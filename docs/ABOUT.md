@@ -44,6 +44,8 @@ The main menu has been reworked and some elements have moved. You can pick maps 
 
 ![Main menu, old and new](images/main-menu.jpg)
 
+![Map selection as a gallery](images/map-gallery.jpg)
+
 **Map window**  
 The in-game map is now computed from the new textures, which gives it a much higher resolution.
 
@@ -73,6 +75,8 @@ After a victory, the game shows you the whole match on the map as a 30-second ti
 
 ### Multiplayer compatibility with RttR
 Because the gameplay is unchanged, RfR stays multiplayer-compatible with RttR. You can play with friends who use the regular RttR as long as everyone has the same RttR version. Each player sees their own graphics.
+
+![The same multiplayer lobby: Bob joined with Return to the Roots, Alice hosts with Rise from the Roots](images/multiplayer-lobby.jpg)
 
 ### Babylonian soldiers
 Until now the Babylonians had no soldiers of their own and used the Roman models. There is, however, an unfinished set of Babylonian soldiers by Spikeone on [GitHub](https://github.com/Spikeone/rttr_babylonian/tree/master/SingleGraphics/). With Spikeone's agreement, I tried my hand at animating them and brought them into the game.
