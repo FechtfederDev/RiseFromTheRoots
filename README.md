@@ -13,6 +13,8 @@ original game as it is:
   cannot be shipped. Instead the setup computes them on your own computer, from your own copy of the game, with a free
   image model and a recipe that is part of this repository.
 
+**[About the project](docs/ABOUT.md)**: what is new, with pictures, how it was made, how to contribute and the roadmap.
+
 ## Status
 
 Version 0.1 (December 2026) is the first public release. It is incomplete on purpose: buildings, ground, nature,
