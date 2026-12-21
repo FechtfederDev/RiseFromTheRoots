@@ -2,6 +2,8 @@
 
 # Rise from the Roots
 
+[![Watch the trailer of Rise from the Roots](docs/images/video-trailer.jpg)](https://youtu.be/Fg3yckIPKwU)
+
 *Rise from the Roots* is a graphics remaster for [Return to the Roots](https://github.com/Return-To-The-Roots/s25client),
 the free open-source remake of *The Settlers II*. It gives the game a modern 2D look: detailed buildings, new ground,
 water, lava and roads drawn by shaders, light and shadows, a new interface theme and map views. It keeps the

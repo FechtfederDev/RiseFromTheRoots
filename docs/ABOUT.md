@@ -3,6 +3,10 @@
 ![Rise from the Roots logo](images/logo.png)
 ![Rise from the Roots in game](images/hero.jpg)
 
+**[Watch the trailer on YouTube](https://youtu.be/Fg3yckIPKwU)** (1:30)
+
+[![Watch the trailer](images/video-trailer.jpg)](https://youtu.be/Fg3yckIPKwU)
+
 Rise from the Roots (RfR) is a graphics and UI update for Return to the Roots, built on the current nightly. I don't see RfR as an alternative to RttR but as an extension of it, and if you like it, I'd love to keep developing it with the community.
 
 RfR uses the gameplay core of [Return to the Roots](https://github.com/Return-To-The-Roots/s25client/) and reworks much of what surrounds it. I replaced many of the environment graphics with my own. The building graphics, which define the style of the game, are upscaled with an image model that runs on your computer. The gameplay is unchanged.
