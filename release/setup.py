@@ -31,7 +31,7 @@ Steps (each one resumable):
  10. Ground (recipe `recipe/boden/<id>.json`, kern_rfr/boden.py, no GPU, about one hour): download the CC0 sources from
      ambientCG, compute the chain up to the official ground package, check against `soll`, install to `<spiel>/hd/<id>/`
      (log `<bibliothek>/boden/boden.json`; if the build fails the original ground stays). --ohne-boden, --nur-boden
-Measurement: messungen/messung-<host>-<date>.json. The SDXL set ("RfR SDXL", setup_sdxl.py) is not part of version 0.1
+Measurement: messungen/messung-<name>-<date>.json. The SDXL set ("RfR SDXL", setup_sdxl.py) is not part of version 0.1
 (SDXL_ANGEBOTEN): `--set sdxl` stops with a note, `--set auto` always means FLUX."""
 import argparse
 import hashlib
@@ -40,7 +40,6 @@ import os
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -1047,7 +1046,7 @@ def _main(argv: list[str] | None, sp: str) -> int:
     ap.add_argument("--rezept", help=T("cli.sp.rezept"))
     ap.add_argument("--promptdb", help=T("cli.sp.promptdb"))
     ap.add_argument("--backend", default="auto", choices=["auto", "rocm", "cuda", "cpu"])
-    ap.add_argument("--rechner", default=socket.gethostname())
+    ap.add_argument("--rechner", default="computer")   # name in the measurement file, never the host name by itself
     ap.add_argument("--modelle-von", help=T("cli.sp.modelle-von"))
     ap.add_argument("--modell-quelle", help=T("cli.sp.modell-quelle"))
     ap.add_argument("--comfy-ordner", help=T("cli.sp.comfy-ordner"))
@@ -1128,6 +1127,7 @@ def _main(argv: list[str] | None, sp: str) -> int:
         raise SystemExit(texte.m("log.rezept.fehlt"))
     db = db.parent if db.is_file() else db
     messung = basis.Messung(a.rechner, {"nur": a.nur, "rezept": hashlib.sha256(rez.read_bytes()).hexdigest()[:16], "kern": True})
+    messung.privat[str(w)] = "<library>"
 
     def schritt(name, fn, *args):
         t0 = time.monotonic()
@@ -1149,6 +1149,7 @@ def _main(argv: list[str] | None, sp: str) -> int:
     try:
         # 1. Game data
         pfad = a.s2 or basis.fragen(texte.m("log.s2.frage"), texte.m("log.s2.ohne"))
+        messung.privat[str(Path(pfad).expanduser())] = "<s2>"
         s2 = schritt("S2 erkennen", s2erkennung.einrichten, Path(pfad).expanduser(), wurzel)
         if s2["status"] == "keine":
             raise SystemExit(texte.m("log.s2.keine", grund=s2.get("grund", pfad)))

@@ -15,8 +15,8 @@ Steine, Symbole), Bodentexturen aus freien Quellen und alle Echtzeit-Effekte.
   weil keine Möglichkeit bestand, sie zu bauen und zu testen; Beiträge aus der Community sind willkommen.
 - *Die Siedler 2* Gold Edition (der Ordner mit `DATA` und `GFX`). Er wird nur gelesen.
 - Zum Umrechnen (Linux; Windows unten): AMD-Grafikkarte mit ROCm (`/dev/kfd`) und **mindestens 8 GB Grafikspeicher** (FLUX, empfohlen; unter 12 GB
-  mit Hinweis, weil es auf einer echten 8-GB-Karte noch nicht erprobt ist), 10 GB RAM (gemessen etwa
-  9,5 GB beim Umrechnen), rund 45 GB freier Platz (wofür: „Platzbedarf“ unten) und Internet für den ersten Lauf (PyTorch, ComfyUI und Modelle, zusammen rund
+  mit Hinweis, weil es auf einer echten 8-GB-Karte noch nicht erprobt ist), 10 GB RAM (ComfyUI belegt
+  beim Umrechnen gemessen höchstens 6,7 GB), rund 45 GB freier Platz (wofür: „Platzbedarf“ unten) und Internet für den ersten Lauf (PyTorch, ComfyUI und Modelle, zusammen rund
   15 GB). NVIDIA geht vermutlich, ist aber nicht erprobt. Bei einer Karte unter 8 GB hält das Setup mit einem Hinweis
   an: Dann nimmst du ein fertiges Set von einem anderen eigenen Rechner (Setup ohne Umwandlung, unten). Ein Set für kleinere
   Karten ist für eine spätere Version geplant.
@@ -206,7 +206,7 @@ Messgerät: Radeon RX 9070 XT, Ryzen 7 5800X, Fedora 44.
 
 | Umwandeln (einmalig) | VRAM | RAM | Dauer (RX 9070 XT) |
 |---|---|---|---|
-| FLUX.2-klein | Karte ab 8 GB. Gemessen unter harter 6-GiB-Grenze mit denselben Bildern (Prozess 5,8 GiB), auf einer echten 8-GB-Karte noch nicht erprobt; ungebremst belegt ComfyUI bis 9,9 GiB als Zwischenspeicher | etwa 9,5 GB | rund 1 h (17,8 s je Bild, 189 Bilder), dazu Boden rund 1 h |
+| FLUX.2-klein | Karte ab 8 GB. Gemessen unter harter 6-GiB-Grenze mit denselben Bildern (Prozess 5,8 GiB), auf einer echten 8-GB-Karte noch nicht erprobt | ComfyUI höchstens 6,7 GB | rund 1,5 h (239 Gebäude mit je rund 20 s, 21 Ladebilder mit je rund 37 s), dazu Boden rund 1 h |
 | Boden | keine GPU | – | rund 1 h auf dem Prozessor |
 | Fertiges Set übernehmen | keine GPU | – | nicht gemessen |
 
@@ -223,7 +223,7 @@ Messgerät: Radeon RX 9070 XT, Ryzen 7 5800X, Fedora 44.
 
 ## Was zurück soll
 
-Die Zeitmessung liegt in `messungen/messung-<rechner>-<datum>.json`: Hardware, Zeiten je Grafik und Gesamtdauer,
+Die Zeitmessung liegt in `messungen/messung-computer-<datum>.json`: Hardware, Zeiten je Grafik und Gesamtdauer,
 keine Grafiken. Bitte diese Datei an ein Issue auf https://github.com/FechtfederDev/RiseFromTheRoots/issues hängen.
 
 ## Was du nicht weitergeben darfst
@@ -249,8 +249,8 @@ textures from free sources and all real-time effects. The interface and the help
   was no way to build and test one; contributions from the community are welcome.
 - *The Settlers II* Gold Edition (the folder with `DATA` and `GFX`). It is only read.
 - For converting (Linux; Windows below): an AMD graphics card with ROCm (`/dev/kfd`) and **at least 8 GB of graphics memory** (FLUX, recommended; below
-  12 GB with a note, because it has not been tried on a real 8 GB card yet), 10 GB RAM (about
-  9.5 GB measured while converting), about 45 GB of free disk space (what for: "Disk space" below) and internet for the first run (PyTorch, ComfyUI and the models,
+  12 GB with a note, because it has not been tried on a real 8 GB card yet), 10 GB RAM (ComfyUI
+  used at most 6.7 GB while converting), about 45 GB of free disk space (what for: "Disk space" below) and internet for the first run (PyTorch, ComfyUI and the models,
   about 15 GB). NVIDIA probably works but is untested. With a card below 8 GB the setup stops with a note: then
   import a finished set from another computer of yours (setup without conversion, below). A set for smaller cards is planned
   for a later version.
@@ -433,7 +433,7 @@ Test machine: Radeon RX 9070 XT, Ryzen 7 5800X, Fedora 44.
 
 | Converting (one time) | VRAM | RAM | Time (RX 9070 XT) |
 |---|---|---|---|
-| FLUX.2 klein | card with 8 GB or more. Measured under a hard 6 GiB limit with the same images (process 5.8 GiB), not yet tried on a real 8 GB card; unrestricted, ComfyUI caches up to 9.9 GiB | about 9.5 GB | about 1 h (17.8 s per image, 189 images), plus ground about 1 h |
+| FLUX.2 klein | card with 8 GB or more. Measured under a hard 6 GiB limit with the same images (process 5.8 GiB), not yet tried on a real 8 GB card | ComfyUI at most 6.7 GB | about 1.5 h (239 buildings at about 20 s each, 21 loading screens at about 37 s each), plus ground about 1 h |
 | Ground | no GPU | – | about 1 h on the CPU |
 | Import a finished set | no GPU | – | not measured |
 
@@ -451,7 +451,7 @@ Test machine: Radeon RX 9070 XT, Ryzen 7 5800X, Fedora 44.
 
 ## What goes back
 
-The timing is written to `messungen/messung-<computer>-<date>.json`: hardware, times per graphic and total duration, no graphics.
+The timing is written to `messungen/messung-computer-<date>.json`: hardware, times per graphic and total duration, no graphics, no names or folders.
 Please attach this file to an issue at https://github.com/FechtfederDev/RiseFromTheRoots/issues.
 
 ## Legal notice

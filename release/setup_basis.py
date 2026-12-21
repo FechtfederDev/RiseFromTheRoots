@@ -1,12 +1,14 @@
 """Shared base of both setup paths (release/setup.py with the core, release/setup_sdxl.py for the SDXL set, which is not
 part of version 0.1): console output and questions, system check (CPU, RAM, disk, GPUs and VRAM on Linux and Windows),
-backend choice and assessment, PyTorch pins and the measurement file messungen/messung-<host>-<date>.json.
+backend choice and assessment, PyTorch pins and the measurement file messungen/messung-<name>-<date>.json.
 Standard library only."""
+import getpass
 import json
 import os
 import platform
 import re
 import shutil
+import socket
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -263,11 +265,49 @@ def bewerten(s: dict, backend: str, vram_min: float | None = None) -> tuple[list
 
 # --- Measurement file -----------------------------------------------------------------------------------------------
 
+def anonym(text: str, ersetzen: dict[str, str]) -> str:
+    """Replace private details: the longest paths first (also with / instead of \\ and with doubled \\ from JSON), then
+        everything below a user folder, then user and host name as whole words (three characters or more)."""
+    for alt, neu in sorted(ersetzen.items(), key=lambda x: -len(x[0])):
+        if len(alt) < 3:
+            continue
+        if re.search(r"[\\/]", alt):
+            for form in {alt.replace("\\", "\\\\"), alt, alt.replace("\\", "/")}:
+                text = re.sub(re.escape(form), lambda _: neu, text, flags=re.I)
+        else:
+            text = re.sub(rf"(?<!\w){re.escape(alt)}(?!\w)", lambda _: neu, text, flags=re.I)
+    return re.sub(r"(?i)((?:[a-z]:)?(?:\\\\|\\|/)(?:users|home)(?:\\\\|\\|/))[^\\/\r\n\"']+", r"\1<user>", text)
+
+
+def private_angaben(s2: str, w: Path) -> dict[str, str]:
+    d = {str(R): "<release>", str(w): "<library>", str(Path.home()): "<home>", s2: "<s2>", socket.gethostname(): "<computer>"}
+    try:
+        d[getpass.getuser()] = "<user>"
+    except (OSError, KeyError, ImportError):
+        pass
+    return {k: v for k, v in d.items() if k}
+
+
+def ohne_namen(wert, ersetzen: dict[str, str]):
+    """Copy of a measurement value without private details: texts through `anonym`, a value that is a folder outside the
+    release becomes `<path>` (device paths below /sys stay)."""
+    if isinstance(wert, dict):
+        return {k: ohne_namen(v, ersetzen) for k, v in wert.items()}
+    if isinstance(wert, list):
+        return [ohne_namen(v, ersetzen) for v in wert]
+    if not isinstance(wert, str):
+        return wert
+    text = anonym(wert, ersetzen)
+    return "<path>" if re.match(r"(?:/(?!sys/)|[A-Za-z]:[\\/]|\\\\)\S", text) and "\n" not in text else text
+
+
 class Messung:
-    """messungen/messung-<host>-<date>.json. An incomplete run is continued on the next start (same file, new entry in
-        `laeufe`); after a complete run a new file begins."""
+    """messungen/messung-<name>-<date>.json. An incomplete run is continued on the next start (same file, new entry in
+        `laeufe`); after a complete run a new file begins. The file may be attached to a
+        public report, so it is written without computer name, user name and folders (`ohne_namen`)."""
 
     def __init__(self, rechner: str, ziel: dict):
+        self.privat = private_angaben("", Path())
         MESSUNGEN.mkdir(parents=True, exist_ok=True)
         zustand = ARBEIT / "messung-aktuell.txt"
         alt = R / zustand.read_text(encoding="utf-8").strip() if zustand.exists() else None
@@ -294,7 +334,7 @@ class Messung:
 
     def schreiben(self):
         tmp = self.pfad.with_suffix(".neu")
-        tmp.write_text(json.dumps(self.daten, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(ohne_namen(self.daten, self.privat), indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(tmp, self.pfad)
 
 

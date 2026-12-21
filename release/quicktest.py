@@ -12,11 +12,9 @@ images. The setup runs as a separate process with its own licence prompt; it wor
 setup continues there."""
 import argparse
 import codecs
-import getpass
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import threading
@@ -29,31 +27,11 @@ sys.path.insert(0, str(R))
 from kern_rfr import bibliothek, nvidia, s2erkennung, texte  # noqa: E402
 from kern_rfr.setup_ui import VORSCHLAEGE, VORSCHLAEGE_WIN  # noqa: E402
 
+sys.path.insert(0, str(HIER))
+from setup_basis import anonym, private_angaben  # noqa: E402
+
 ERGEBNIS = R / "quicktest-result.txt"
 PROTOKOLL_ZEILEN = 60
-
-
-def anonym(text: str, ersetzen: dict[str, str]) -> str:
-    """Replace private details: the longest paths first (also with / instead of \\ and with doubled \\ from JSON), then
-        everything below a user folder, then user and host name as whole words (three characters or more)."""
-    for alt, neu in sorted(ersetzen.items(), key=lambda x: -len(x[0])):
-        if len(alt) < 3:
-            continue
-        if re.search(r"[\\/]", alt):
-            for form in {alt.replace("\\", "\\\\"), alt, alt.replace("\\", "/")}:
-                text = re.sub(re.escape(form), lambda _: neu, text, flags=re.I)
-        else:
-            text = re.sub(rf"(?<!\w){re.escape(alt)}(?!\w)", lambda _: neu, text, flags=re.I)
-    return re.sub(r"(?i)((?:[a-z]:)?(?:\\\\|\\|/)(?:users|home)(?:\\\\|\\|/))[^\\/\r\n\"']+", r"\1<user>", text)
-
-
-def private_angaben(s2: str, w: Path) -> dict[str, str]:
-    d = {str(R): "<release>", str(w): "<library>", str(Path.home()): "<home>", s2: "<s2>", socket.gethostname(): "<computer>"}
-    try:
-        d[getpass.getuser()] = "<user>"
-    except (OSError, KeyError, ImportError):
-        pass
-    return {k: v for k, v in d.items() if k}
 
 
 class VramSpitze(threading.Thread):

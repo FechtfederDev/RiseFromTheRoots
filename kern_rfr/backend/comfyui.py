@@ -154,7 +154,7 @@ class ComfyUI:
         return self.ausfuehren(graph_flux2klein(name, auftrag.prompt, seed, f"rfr/{auftrag.id}_s{seed}"))
 
 
-def starten(comfy_ordner: Path, port: int = 8188, log: Path | None = None, extra: tuple = ("--reserve-vram", "7"),
+def starten(comfy_ordner: Path, port: int = 8188, log: Path | None = None, extra: tuple = ("--reserve-vram", "7", "--cache-none"),
             python: str = ""):
     """Start ComfyUI as a subprocess (no shell). Returns the Popen; stop with beenden(). Platform-neutral: new session
     (Linux) or process group (Windows) via Popen parameters only, no Unix process group calls."""
@@ -189,10 +189,13 @@ def reserve_vram(vram_gb: float | None) -> int:
 
 def dienst_extra(backend: str = "", vram_gb: float | None = None, nummer: int | None = None) -> tuple:
     """With `cpu`: `--cpu`, since ComfyUI does not fall back to the CPU by itself without a GPU (PyTorch CPU build).
-    Otherwise `--reserve-vram` according to the card size (reserve_vram), with `nummer` also the device number."""
+    Otherwise `--reserve-vram` according to the card size (reserve_vram), with `nummer` also the device number.
+    `--cache-none`: by default ComfyUI keeps the results of earlier images in main memory. Every graphic has its own
+    input and text, so nothing is reused; measured growth about 1 GB per building until the memory was full, without the
+    cache at most 6.7 GB over 19 buildings and 3 loading screens, with pixel-identical images."""
     if backend == "cpu":
-        return ("--cpu",)
-    return ("--reserve-vram", str(reserve_vram(vram_gb)), *(("--cuda-device", str(nummer)) if nummer is not None else ()))
+        return ("--cpu", "--cache-none")
+    return ("--reserve-vram", str(reserve_vram(vram_gb)), "--cache-none", *(("--cuda-device", str(nummer)) if nummer is not None else ()))
 
 
 def dienst_starten(ordner: Path, py: str, log_datei: Path, frist: float = 300, backend: str = "", vram_gb: float | None = None,
