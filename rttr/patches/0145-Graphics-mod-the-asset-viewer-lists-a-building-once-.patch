@@ -1,0 +1,763 @@
+From b6c393ce1523ac6bdf393aa3d6bfda7ec679113b Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 145/677] Graphics mod: the asset viewer lists a building once,
+ its parts open below it (prototype)
+
+The list of graphics named each state of a building as a line of its own, the finished building, its construction
+and its door, so that most of the lines of a category were parts. Now a finished building is one entry, named without
+its state, with the status of the finished building and a mark that it has parts. A click on it shows it as before
+and opens its other states indented below it (Under construction, Door, Standing still for a mill), closing those of
+the building that was open; a click on the shown building again closes them. A part shows its own image. Groups that
+are no state of a finished building stay entries of their own. Sorting the list keeps the parts below their building,
+another set or filter keeps a chosen part with its building open.
+
+makeEntries in AssetIndex makes the entries from the groups, ctrlTable gets InsertRow, which keeps the selected row
+selected. Tests AssetIndexSuite, ReturnToFutureSuite and a test of ctrlTable::InsertRow.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/controls/ctrlTable.cpp           |  10 +-
+ libs/s25main/controls/ctrlTable.h             |   2 +
+ libs/s25main/desktops/dskAssetViewer.cpp      | 259 ++++++++++++++----
+ libs/s25main/desktops/dskAssetViewer.h        |  29 +-
+ .../graphicsMod/assetViewer/AssetIndex.cpp    |  44 +++
+ .../graphicsMod/assetViewer/AssetIndex.h      |  16 ++
+ .../graphicsMod/languages/graphicsMod.pot     |  15 +
+ libs/s25main/graphicsMod/languages/rttr-de.po |  15 +
+ tests/s25Main/UI/testControls.cpp             |  19 ++
+ tests/s25Main/UI/testReturnToFuture.cpp       |  85 +++++-
+ tests/s25Main/simple/testAssetIndex.cpp       |  28 ++
+ 11 files changed, 462 insertions(+), 60 deletions(-)
+
+diff --git a/libs/s25main/controls/ctrlTable.cpp b/libs/s25main/controls/ctrlTable.cpp
+index b25974c19..585f149f1 100644
+--- a/libs/s25main/controls/ctrlTable.cpp
++++ b/libs/s25main/controls/ctrlTable.cpp
+@@ -223,6 +223,12 @@ void ctrlTable::setSelection(const std::optional<unsigned>& selection)
+ 
+ void ctrlTable::addRow(std::vector<std::string> row)
+ {
++    insertRow(getNumRows(), std::move(row));
++}
++
++void ctrlTable::insertRow(const unsigned rowIdx, std::vector<std::string> row)
++{
++    RTTR_Assert(rowIdx <= rows_.size());
+     // We use unsigned short when handling the row count
+     if(rows_.size() == std::numeric_limits<unsigned short>::max())
+         throw std::range_error("Maximum amount of rows exceeded");
+@@ -233,8 +239,10 @@ void ctrlTable::addRow(std::vector<std::string> row)
+         row.push_back("");
+     }
+ 
+-    rows_.emplace_back(Row{std::move(row)});
++    rows_.emplace(rows_.begin() + rowIdx, Row{std::move(row)});
+     getCtrl<ctrlScrollBar>(0)->setRange(getNumRows());
++    if(selection_ && *selection_ >= rowIdx)
++        ++*selection_;
+ }
+ 
+ void ctrlTable::removeRow(unsigned rowIdx)
+diff --git a/libs/s25main/controls/ctrlTable.h b/libs/s25main/controls/ctrlTable.h
+index bd0a840c2..366ad696e 100644
+--- a/libs/s25main/controls/ctrlTable.h
++++ b/libs/s25main/controls/ctrlTable.h
+@@ -51,6 +51,8 @@ public:
+     void deleteAllItems();
+     /// fügt eine Zeile hinzu.
+     void addRow(std::vector<std::string> row);
++    /// Insert a row before the one with the index (at the end for the number of rows), the selected row stays selected
++    void insertRow(unsigned rowIdx, std::vector<std::string> row);
+     void removeRow(unsigned rowIdx);
+     /// liefert den Wert eines Feldes.
+     const std::string& getItemText(unsigned short row, unsigned short column) const;
+diff --git a/libs/s25main/desktops/dskAssetViewer.cpp b/libs/s25main/desktops/dskAssetViewer.cpp
+index 97bf544d6..2209be1e3 100644
+--- a/libs/s25main/desktops/dskAssetViewer.cpp
++++ b/libs/s25main/desktops/dskAssetViewer.cpp
+@@ -76,8 +76,25 @@ constexpr int PICTURE_INSET = 6;
+ constexpr int NAVIGATION_TOP = PICTURE_TOP + PICTURE_HEIGHT + 6;
+ constexpr Extent NAVIGATION_BUTTON_SIZE(30, 20);
+ constexpr int INFO_TOP = NAVIGATION_TOP + 28;
+-/// Column of the table with the index of the group in groups_ (hidden, the table may sort its rows)
+-constexpr unsigned GROUP_INDEX_COLUMN = 2;
++/// Columns of the table: the mark of an entry with parts, its name and status, and hidden the index of the entry in
++/// entries_ and of the part in it (empty for the entry itself), as the table may sort its rows
++enum
++{
++    MARK_COLUMN,
++    NAME_COLUMN,
++    STATUS_COLUMN,
++    ENTRY_COLUMN,
++    PART_COLUMN
++};
++/// Marks of an entry whose parts are hidden or shown
++constexpr const char* CLOSED_MARK = "+";
++constexpr const char* OPEN_MARK = "-";
++/// Space before the name of a part, below its entry
++constexpr const char* PART_INDENT = "   ";
++/// Names of the states of the parts of a building in the ids of the catalog; other states are shown as they are
++constexpr std::array<std::pair<const char*, const char*>, 3> PART_NAMES{{{"rohbau", gettext_noop("Under construction")},
++                                                                         {"tuer", gettext_noop("Door")},
++                                                                         {"steht", gettext_noop("Standing still")}}};
+ 
+ const char* getStatusName(av::Status status)
+ {
+@@ -110,11 +127,18 @@ std::string describe(const av::SetInfo& set)
+     return text;
+ }
+ 
+-/// Id of the group without its category, which the list shows above it
+-std::string getGroupName(const av::Group& group)
++/// The id without the category of the group, which the list shows above it
++std::string getName(const std::string& id, const av::Group& group)
+ {
+     const std::string prefix = group.category + "/";
+-    return group.id.compare(0, prefix.size(), prefix) == 0 ? group.id.substr(prefix.size()) : group.id;
++    return id.compare(0, prefix.size(), prefix) == 0 ? id.substr(prefix.size()) : id;
++}
++
++std::string getPartName(const av::Group& part)
++{
++    const std::string state = av::getState(part);
++    const auto it = helpers::findIf(PART_NAMES, [&state](const auto& name) { return state == name.first; });
++    return PART_INDENT + (it == PART_NAMES.end() ? state : std::string(_(it->second)));
+ }
+ 
+ } // namespace
+@@ -143,10 +167,13 @@ dskAssetViewer::dskAssetViewer() : Desktop(LOADER.getImageN("setup013", 0))
+         top += ROW_HEIGHT;
+     }
+     using SRT = ctrlTable::SortType;
+-    addTable(
+-      ID_tblGroups, DrawPoint(LIST_LEFT, TABLE_TOP), Extent(LIST_WIDTH, CONTENT_BOTTOM - TABLE_TOP), TextureColor::Grey,
+-      NormalFont,
+-      ctrlTable::Columns{{_("Graphic"), 190, SRT::String}, {_("Status"), 80, SRT::String}, {"", 0, SRT::Default}});
++    addTable(ID_tblGroups, DrawPoint(LIST_LEFT, TABLE_TOP), Extent(LIST_WIDTH, CONTENT_BOTTOM - TABLE_TOP),
++             TextureColor::Grey, NormalFont,
++             ctrlTable::Columns{{"", 14, SRT::String},
++                                {_("Graphic"), 176, SRT::String},
++                                {_("Status"), 80, SRT::String},
++                                {"", 0, SRT::Default},
++                                {"", 0, SRT::Default}});
+ 
+     const int versionLeft = VIEW_LEFT + PICTURE_WIDTH + PICTURE_GAP;
+     addText(ID_txtOriginal, DrawPoint(VIEW_LEFT + PICTURE_WIDTH / 2, ROW_TOP), _("Original"), COLOR_YELLOW,
+@@ -298,20 +325,185 @@ void dskAssetViewer::msgComboSelectItem(const unsigned ctrl_id, const unsigned s
+ 
+ void dskAssetViewer::msgTableSelectItem(const unsigned ctrl_id, const std::optional<unsigned>& selection)
+ {
+-    if(ctrl_id != ID_tblGroups)
++    if(ctrl_id != ID_tblGroups || isChangingRows_)
++        return;
++    if(!isLaidOut())
++    {
++        // The rows were sorted: the parts follow their entry again and the shown group stays
++        openEntry(openEntryIdx_);
+         return;
+-    group_ = nullptr;
++    }
++    const av::Group* group = nullptr;
+     if(selection)
+     {
+-        const unsigned groupIdx =
+-          std::stoul(getCtrl<ctrlTable>(ID_tblGroups)->getItemText(*selection, GROUP_INDEX_COLUMN));
+-        RTTR_Assert(groupIdx < groups_.size());
+-        group_ = groups_[groupIdx];
++        const RowKey key = getRowKey(*selection);
++        const av::ListEntry& entry = entries_[key.entryIdx];
++        group = key.partIdx ? entry.parts[*key.partIdx] : entry.group;
+     }
++    isSelectedAgain_ = group && group == group_;
++    group_ = group;
+     imageIdx_ = 0;
+     showImage();
+ }
+ 
++void dskAssetViewer::msgTableLeftButton(const unsigned ctrl_id, const std::optional<unsigned>& selection)
++{
++    if(ctrl_id != ID_tblGroups || !selection)
++        return;
++    const RowKey key = getRowKey(*selection);
++    if(key.partIdx || entries_[key.entryIdx].parts.empty())
++        return;
++    if(openEntryIdx_ != key.entryIdx)
++        openEntry(key.entryIdx);
++    else if(isSelectedAgain_)
++        openEntry(std::nullopt);
++}
++
++dskAssetViewer::RowKey dskAssetViewer::getRowKey(const unsigned row) const
++{
++    const auto* table = getCtrl<ctrlTable>(ID_tblGroups);
++    const std::string& part = table->getItemText(row, PART_COLUMN);
++    const RowKey key{static_cast<unsigned>(std::stoul(table->getItemText(row, ENTRY_COLUMN))),
++                     part.empty() ? std::nullopt : std::optional<unsigned>(std::stoul(part))};
++    RTTR_Assert(key.entryIdx < entries_.size());
++    RTTR_Assert(!key.partIdx || *key.partIdx < entries_[key.entryIdx].parts.size());
++    return key;
++}
++
++std::optional<unsigned> dskAssetViewer::findRow(const RowKey& key) const
++{
++    const unsigned numRows = getCtrl<ctrlTable>(ID_tblGroups)->getNumRows();
++    for(unsigned row = 0; row < numRows; ++row)
++    {
++        const RowKey rowKey = getRowKey(row);
++        if(rowKey.entryIdx == key.entryIdx && rowKey.partIdx == key.partIdx)
++            return row;
++    }
++    return std::nullopt;
++}
++
++std::optional<unsigned> dskAssetViewer::findRow(const av::Group& group) const
++{
++    for(unsigned i = 0; i < entries_.size(); ++i)
++    {
++        if(entries_[i].group == &group)
++            return findRow(RowKey{i, std::nullopt});
++        const auto partIdx = helpers::indexOf(entries_[i].parts, &group);
++        if(partIdx >= 0)
++            return findRow(RowKey{i, static_cast<unsigned>(partIdx)});
++    }
++    return std::nullopt;
++}
++
++std::vector<std::string> dskAssetViewer::makeRow(const RowKey& key) const
++{
++    const av::ListEntry& entry = entries_[key.entryIdx];
++    const av::Group& group = key.partIdx ? *entry.parts[*key.partIdx] : *entry.group;
++    std::string mark;
++    if(!key.partIdx && !entry.parts.empty())
++        mark = openEntryIdx_ == key.entryIdx ? OPEN_MARK : CLOSED_MARK;
++    const std::optional<av::PackageView> view = getView();
++    return {mark, key.partIdx ? getPartName(group) : getName(entry.id, group),
++            view ? _(getStatusName(view->getStatus(group))) : "", std::to_string(key.entryIdx),
++            key.partIdx ? std::to_string(*key.partIdx) : ""};
++}
++
++bool dskAssetViewer::isLaidOut() const
++{
++    const unsigned numRows = getCtrl<ctrlTable>(ID_tblGroups)->getNumRows();
++    for(unsigned row = 0; row < numRows;)
++    {
++        const RowKey key = getRowKey(row++);
++        if(key.partIdx)
++            return false;
++        if(key.entryIdx != openEntryIdx_)
++            continue;
++        for(unsigned partIdx = 0; partIdx < entries_[key.entryIdx].parts.size(); ++partIdx, ++row)
++        {
++            if(row >= numRows || getRowKey(row).partIdx != partIdx)
++                return false;
++        }
++    }
++    return true;
++}
++
++void dskAssetViewer::openEntry(const std::optional<unsigned>& entryIdx)
++{
++    RTTR_Assert(!entryIdx || *entryIdx < entries_.size());
++    auto* table = getCtrl<ctrlTable>(ID_tblGroups);
++    isChangingRows_ = true;
++    for(unsigned row = table->getNumRows(); row > 0u; --row)
++    {
++        if(getRowKey(row - 1u).partIdx)
++            table->removeRow(row - 1u);
++    }
++    const std::optional<unsigned> closedIdx = openEntryIdx_;
++    openEntryIdx_ = entryIdx;
++    for(const std::optional<unsigned>& idx : {closedIdx, entryIdx})
++    {
++        // The mark of the entry changes with its row
++        if(const std::optional<unsigned> row = idx ? findRow(RowKey{*idx, std::nullopt}) : std::nullopt)
++        {
++            table->removeRow(*row);
++            table->insertRow(*row, makeRow(RowKey{*idx, std::nullopt}));
++        }
++    }
++    const std::optional<unsigned> entryRow = entryIdx ? findRow(RowKey{*entryIdx, std::nullopt}) : std::nullopt;
++    if(entryRow)
++    {
++        const auto numParts = static_cast<unsigned>(entries_[*entryIdx].parts.size());
++        for(unsigned partIdx = 0; partIdx < numParts; ++partIdx)
++            table->insertRow(*entryRow + 1u + partIdx, makeRow(RowKey{*entryIdx, partIdx}));
++        // Scroll the parts into view
++        table->setSelection(*entryRow + numParts);
++    }
++    table->setSelection(group_ ? findRow(*group_) : std::nullopt);
++    isChangingRows_ = false;
++}
++
++void dskAssetViewer::fillGroups()
++{
++    auto* table = getCtrl<ctrlTable>(ID_tblGroups);
++    // The shown image stays if its group is still in the list (another package chosen)
++    const av::Group* keptGroup = group_;
++    const unsigned keptImageIdx = imageIdx_;
++    table->deleteAllItems();
++    entries_.clear();
++    openEntryIdx_.reset();
++    const auto& category = getCtrl<ctrlComboBox>(ID_cbCategory)->getSelection();
++    const auto& people = getCtrl<ctrlComboBox>(ID_cbPeople)->getSelection();
++    if(catalog_ && category)
++    {
++        std::optional<std::string> wantedPeople;
++        if(people && *people > 0u)
++            wantedPeople = people_[*people - 1u];
++        entries_ = av::makeEntries(av::filterGroups(*catalog_, catalog_->categories[*category].id, wantedPeople));
++    }
++    for(unsigned i = 0; i < entries_.size(); ++i)
++        table->addRow(makeRow(RowKey{i, std::nullopt}));
++    std::optional<unsigned> keptRow = keptGroup ? findRow(*keptGroup) : std::nullopt;
++    if(!keptRow && keptGroup)
++    {
++        // A part of an entry: open it
++        const auto entryIdx = helpers::indexOfIf(
++          entries_, [keptGroup](const av::ListEntry& entry) { return helpers::contains(entry.parts, keptGroup); });
++        if(entryIdx >= 0)
++        {
++            openEntry(static_cast<unsigned>(entryIdx));
++            keptRow = findRow(*keptGroup);
++        }
++    }
++    if(keptRow)
++    {
++        table->setSelection(keptRow);
++        imageIdx_ = keptImageIdx;
++        showImage();
++    } else if(!entries_.empty())
++        table->setSelection(0u);
++    else
++        showImage();
++}
++
+ std::optional<av::PackageView> dskAssetViewer::getView() const
+ {
+     if(!setIdx_ || !sets_[*setIdx_].images)
+@@ -349,43 +541,6 @@ void dskAssetViewer::fillPeople()
+     fillGroups();
+ }
+ 
+-void dskAssetViewer::fillGroups()
+-{
+-    auto* table = getCtrl<ctrlTable>(ID_tblGroups);
+-    // The shown image stays if its group is still in the list (another package chosen)
+-    const av::Group* keptGroup = group_;
+-    const unsigned keptImageIdx = imageIdx_;
+-    table->deleteAllItems();
+-    groups_.clear();
+-    const auto& category = getCtrl<ctrlComboBox>(ID_cbCategory)->getSelection();
+-    const auto& people = getCtrl<ctrlComboBox>(ID_cbPeople)->getSelection();
+-    if(catalog_ && category)
+-    {
+-        std::optional<std::string> wantedPeople;
+-        if(people && *people > 0u)
+-            wantedPeople = people_[*people - 1u];
+-        groups_ = av::filterGroups(*catalog_, catalog_->categories[*category].id, wantedPeople);
+-    }
+-    const std::optional<av::PackageView> view = getView();
+-    std::optional<unsigned> keptRow;
+-    for(unsigned i = 0; i < groups_.size(); ++i)
+-    {
+-        const std::string status = view ? _(getStatusName(view->getStatus(*groups_[i]))) : "";
+-        table->addRow({getGroupName(*groups_[i]), status, std::to_string(i)});
+-        if(groups_[i] == keptGroup)
+-            keptRow = i;
+-    }
+-    if(keptRow)
+-    {
+-        table->setSelection(keptRow);
+-        imageIdx_ = keptImageIdx;
+-        showImage();
+-    } else if(!groups_.empty())
+-        table->setSelection(0u);
+-    else
+-        showImage();
+-}
+-
+ void dskAssetViewer::showImage()
+ {
+     const Set* set = setIdx_ ? &sets_[*setIdx_] : nullptr;
+diff --git a/libs/s25main/desktops/dskAssetViewer.h b/libs/s25main/desktops/dskAssetViewer.h
+index 16c1a23f6..57caf4ad6 100644
+--- a/libs/s25main/desktops/dskAssetViewer.h
++++ b/libs/s25main/desktops/dskAssetViewer.h
+@@ -19,8 +19,9 @@ struct PackageInfo;
+ /// the HD packages and the sets only for viewing that the list of sets names. For the chosen set it lists the graphics
+ /// of the catalog by category and people, marks which of them the set has (converted, crafted, missing) and shows the
+ /// original beside the version of the set with what is known of how it was made (model, prompt, seed, method); a
+-/// missing version is marked as not converted. Only shows files, nothing is made or changed. Offered while the theme
+-/// of the interface is.
++/// missing version is marked as not converted. A building is one entry of the list, a click on it opens its other
++/// states (construction, door) below it and closes those of another building, a click on it again closes them. Only
++/// shows files, nothing is made or changed. Offered while the theme of the interface is.
+ class dskAssetViewer : public Desktop
+ {
+ public:
+@@ -47,6 +48,7 @@ private:
+     void msgButtonClick(unsigned ctrl_id) override;
+     void msgComboSelectItem(unsigned ctrl_id, unsigned selection) override;
+     void msgTableSelectItem(unsigned ctrl_id, const std::optional<unsigned>& selection) override;
++    void msgTableLeftButton(unsigned ctrl_id, const std::optional<unsigned>& selection) override;
+ 
+     /// Rectangle of a picture inside its frame (a control)
+     Rect getPictureRect(unsigned frameId) const;
+@@ -57,6 +59,21 @@ private:
+     void showSet();
+     void fillPeople();
+     void fillGroups();
++
++    /// What a row of the list shows: an entry or one of its parts
++    struct RowKey
++    {
++        unsigned entryIdx;
++        std::optional<unsigned> partIdx;
++    };
++    RowKey getRowKey(unsigned row) const;
++    std::optional<unsigned> findRow(const RowKey& key) const;
++    std::optional<unsigned> findRow(const graphicsMod::assetViewer::Group& group) const;
++    std::vector<std::string> makeRow(const RowKey& key) const;
++    /// The parts of the open entry follow it directly
++    bool isLaidOut() const;
++    /// Show the parts of this entry below it (none for nullopt), the shown group stays selected
++    void openEntry(const std::optional<unsigned>& entryIdx);
+     void showImage();
+ 
+     std::optional<graphicsMod::assetViewer::Catalog> catalog_;
+@@ -66,7 +83,13 @@ private:
+     std::optional<unsigned> setIdx_;
+     /// People of the entries of the combo box after "All"
+     std::vector<std::string> people_;
+-    std::vector<const graphicsMod::assetViewer::Group*> groups_;
++    std::vector<graphicsMod::assetViewer::ListEntry> entries_;
++    /// Entry whose parts the list shows
++    std::optional<unsigned> openEntryIdx_;
++    /// The rows of the list are being changed, the selection of the table is no choice of the user
++    bool isChangingRows_ = false;
++    /// The last selection chose the group that was shown before
++    bool isSelectedAgain_ = false;
+     const graphicsMod::assetViewer::Group* group_ = nullptr;
+     unsigned imageIdx_ = 0;
+     graphicsMod::assetViewer::Pictures pictures_;
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp b/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
+index 0c866ac3e..88f915749 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
++++ b/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
+@@ -10,6 +10,7 @@
+ #include <boost/property_tree/ptree.hpp>
+ #include <algorithm>
+ #include <exception>
++#include <map>
+ #include <stdexcept>
+ 
+ namespace bfs = boost::filesystem;
+@@ -19,6 +20,15 @@ namespace graphicsMod::assetViewer {
+ namespace {
+     /// Version of both files this reader understands
+     constexpr unsigned FORMAT_VERSION = 1;
++    /// State of a finished building in the ids of the catalog, the other states of the building are its parts
++    constexpr const char* FINISHED_STATE = "fertig";
++
++    /// Id of the group without its state, empty if the id has a single part
++    std::string getObjectId(const Group& group)
++    {
++        const auto pos = group.id.rfind('/');
++        return pos == std::string::npos ? std::string() : group.id.substr(0, pos);
++    }
+ 
+     ptree readFile(const bfs::path& file)
+     {
+@@ -210,4 +220,38 @@ std::vector<std::string> getPeople(const Catalog& catalog, const std::string& ca
+     return result;
+ }
+ 
++std::vector<ListEntry> makeEntries(const std::vector<const Group*>& groups)
++{
++    std::vector<ListEntry> entries;
++    std::map<std::string, unsigned> buildingEntries;
++    for(const Group* group : groups)
++    {
++        if(getState(*group) == FINISHED_STATE && !getObjectId(*group).empty())
++            buildingEntries.emplace(getObjectId(*group), 0u);
++    }
++    std::vector<const Group*> parts;
++    for(const Group* group : groups)
++    {
++        const std::string objectId = getObjectId(*group);
++        const auto building = buildingEntries.find(objectId);
++        if(building == buildingEntries.end())
++            entries.push_back(ListEntry{group->id, group, {}});
++        else if(getState(*group) == FINISHED_STATE)
++        {
++            building->second = static_cast<unsigned>(entries.size());
++            entries.push_back(ListEntry{objectId, group, {}});
++        } else
++            parts.push_back(group);
++    }
++    for(const Group* part : parts)
++        entries[buildingEntries.at(getObjectId(*part))].parts.push_back(part);
++    return entries;
++}
++
++std::string getState(const Group& group)
++{
++    const auto pos = group.id.rfind('/');
++    return pos == std::string::npos ? group.id : group.id.substr(pos + 1);
++}
++
+ } // namespace graphicsMod::assetViewer
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetIndex.h b/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
+index b16c56c9c..e42cad3ee 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
++++ b/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
+@@ -140,4 +140,20 @@ std::vector<const Group*> filterGroups(const Catalog& catalog, const std::string
+ /// The people of the groups of the category, sorted, without the empty one
+ std::vector<std::string> getPeople(const Catalog& catalog, const std::string& category);
+ 
++/// An entry of the list of graphics: a group with the groups that are parts of it
++struct ListEntry
++{
++    /// Id of what the entry shows: the id of the group, for a finished building without its state
++    std::string id;
++    const Group* group;
++    /// The other states of a finished building, like its construction and its door, in their order
++    std::vector<const Group*> parts;
++};
++
++/// The groups as entries of the list in their order: a finished building with the other states of the same building as
++/// its parts, every other group as an entry of its own
++std::vector<ListEntry> makeEntries(const std::vector<const Group*>& groups);
++/// State of the group, the last part of its id
++std::string getState(const Group& group);
++
+ } // namespace graphicsMod::assetViewer
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 8c9b305cb..46dc654fe 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -1220,3 +1220,18 @@ msgstr ""
+ #: libs/s25main/desktops/dskAssetViewer.cpp
+ msgid "Map symbols"
+ msgstr ""
++
++#. Part of a building in the list of the asset viewer
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Under construction"
++msgstr ""
++
++#. Part of a building in the list of the asset viewer
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Door"
++msgstr ""
++
++#. Part of a building in the list of the asset viewer
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Standing still"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 7778db47c..831cf7525 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -1220,3 +1220,18 @@ msgstr "Schiffe"
+ #: libs/s25main/desktops/dskAssetViewer.cpp
+ msgid "Map symbols"
+ msgstr "Kartensymbole"
++
++#. Part of a building in the list of the asset viewer
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Under construction"
++msgstr "Rohbau"
++
++#. Part of a building in the list of the asset viewer
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Door"
++msgstr "Tür"
++
++#. Part of a building in the list of the asset viewer
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Standing still"
++msgstr "Stillstand"
+diff --git a/tests/s25Main/UI/testControls.cpp b/tests/s25Main/UI/testControls.cpp
+index 9c8e903bb..27edba474 100644
+--- a/tests/s25Main/UI/testControls.cpp
++++ b/tests/s25Main/UI/testControls.cpp
+@@ -505,4 +505,23 @@ BOOST_AUTO_TEST_CASE(TableSorting)
+     BOOST_TEST_CONTEXT("Date column") testRowsEqual({&r6, &r5, &r3, &r2, &r1, &r4});
+ }
+ 
++BOOST_AUTO_TEST_CASE(TableInsertRowKeepsTheSelection)
++{
++    auto font = createMockFont({'?', 'a', 'z'});
++    ctrlTable table(nullptr, 0, DrawPoint::all(0), Extent(400, 300), TextureColor::Green1, font.get(),
++                    ctrlTable::Columns{{"String", 1, TableSortType::String}});
++    table.addRow({"a"});
++    table.addRow({"c"});
++    table.setSelection(1u);
++    table.insertRow(1, {"b"});
++    table.insertRow(3, {"d"});
++    BOOST_TEST_REQUIRE(table.getNumRows() == 4u);
++    for(const auto& [row, text] : {std::pair<unsigned, std::string>{0, "a"}, {1, "b"}, {2, "c"}, {3, "d"}})
++        BOOST_TEST(table.getItemText(row, 0) == text);
++    BOOST_TEST((table.getSelection() == 2u));
++    table.insertRow(0, {"z"});
++    BOOST_TEST(table.getItemText(0, 0) == "z");
++    BOOST_TEST((table.getSelection() == 3u));
++}
++
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/UI/testReturnToFuture.cpp b/tests/s25Main/UI/testReturnToFuture.cpp
+index 0209d3ea6..309bbf8f7 100644
+--- a/tests/s25Main/UI/testReturnToFuture.cpp
++++ b/tests/s25Main/UI/testReturnToFuture.cpp
+@@ -262,8 +262,8 @@ BOOST_AUTO_TEST_CASE(ListMarksWhatTheChosenPackageHas)
+     BOOST_TEST_REQUIRE(tables.size() == 1u);
+     const ctrlTable& table = *tables.front();
+     // First category, all peoples: the mill has one converted and one crafted image
+-    BOOST_TEST((getColumn(table, 0) == std::vector<std::string>{"Romans/sommer/Mill", "Africans/sommer/Well"}));
+-    BOOST_TEST((getColumn(table, 1) == std::vector<std::string>{"partly", "converted"}));
++    BOOST_TEST((getColumn(table, 1) == std::vector<std::string>{"Romans/sommer/Mill", "Africans/sommer/Well"}));
++    BOOST_TEST((getColumn(table, 2) == std::vector<std::string>{"partly", "converted"}));
+ 
+     // The first image of the selected mill with what is known of it
+     const auto infos = desktop.getCtrls<ctrlMultiline>();
+@@ -279,7 +279,7 @@ BOOST_AUTO_TEST_CASE(ListMarksWhatTheChosenPackageHas)
+     const auto [packages, crafted] = findPackage(desktop, "Crafted");
+     BOOST_TEST_REQUIRE(packages->getNumItems() == 2u);
+     static_cast<Window&>(desktop).msgComboSelectItem(packages->getID(), crafted);
+-    BOOST_TEST((getColumn(table, 1) == std::vector<std::string>{"partly", "missing"}));
++    BOOST_TEST((getColumn(table, 2) == std::vector<std::string>{"partly", "missing"}));
+     BOOST_TEST(info.getLine(1) == "Status: missing");
+     logAcc.clearLog();
+ }
+@@ -307,7 +307,7 @@ BOOST_AUTO_TEST_CASE(EachSetShowsOnlyItsOwnGraphics)
+     const std::string details = "Model: Model X 1.0 | License: Apache-2.0 | Needs: 16 GB VRAM | State: sample";
+     BOOST_TEST(hasText(getTexts<ctrlText>(desktop), details + " | only for viewing"));
+     ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
+-    BOOST_TEST((getColumn(table, 1) == std::vector<std::string>{"missing", "converted"}));
++    BOOST_TEST((getColumn(table, 2) == std::vector<std::string>{"missing", "converted"}));
+     const ctrlMultiline& info = *desktop.getCtrls<ctrlMultiline>().front();
+     BOOST_TEST_REQUIRE(info.getNumLines() >= 2u);
+     BOOST_TEST(info.getLine(1) == "Status: missing");
+@@ -320,6 +320,83 @@ BOOST_AUTO_TEST_CASE(EachSetShowsOnlyItsOwnGraphics)
+     logAcc.clearLog();
+ }
+ 
++BOOST_AUTO_TEST_CASE(BuildingOpensItsPartsBelowIt)
++{
++    boost::nowide::ofstream((dir / av::CATALOG_FILE).string()) << R"({"version": 1,
++        "kategorien": [{"id": "gebaeude", "titel": "Buildings"}],
++        "archive": ["<RTTR_GAME>/DATA/MBOB/AFR_Z.LST"],
++        "gruppen": [
++          {"id": "gebaeude/Romans/sommer/Mill/fertig", "kategorie": "gebaeude", "volk": "Romans", "bilder": [[0, 250]]},
++          {"id": "gebaeude/Romans/sommer/Mill/rohbau", "kategorie": "gebaeude", "volk": "Romans", "bilder": [[0, 251]]},
++          {"id": "gebaeude/Romans/sommer/Mill/tuer", "kategorie": "gebaeude", "volk": "Romans", "bilder": [[0, 252]]},
++          {"id": "gebaeude/Africans/sommer/Well/fertig", "kategorie": "gebaeude", "volk": "Africans",
++           "bilder": [[0, 300]]},
++          {"id": "gebaeude/Africans/sommer/Well/rohbau", "kategorie": "gebaeude", "volk": "Africans",
++           "bilder": [[0, 301]]},
++          {"id": "gebaeude/gruen/Truppenfahne", "kategorie": "gebaeude", "volk": "", "bilder": [[0, 400]]}]})";
++    BOOST_TEST_REQUIRE(isLoaded);
++    dskAssetViewer desktop;
++    ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
++    const ctrlMultiline& info = *desktop.getCtrls<ctrlMultiline>().front();
++    const auto clickRow = [&desktop, &table](const unsigned row) {
++        table.setSelection(row);
++        static_cast<Window&>(desktop).msgTableLeftButton(table.getID(), table.getSelection());
++    };
++    using Texts = std::vector<std::string>;
++    const std::string mill = "Romans/sommer/Mill";
++    const std::string well = "Africans/sommer/Well";
++    const std::string flag = "gruen/Truppenfahne";
++
++    // Each building once, with the status of the finished one
++    BOOST_TEST((getColumn(table, 0) == Texts{"+", "+", ""}));
++    BOOST_TEST((getColumn(table, 1) == Texts{mill, well, flag}));
++    BOOST_TEST((getColumn(table, 2) == Texts{"converted", "converted", "missing"}));
++
++    // A click on the building opens its parts below it, a part shows its image
++    clickRow(0);
++    BOOST_TEST((getColumn(table, 0) == Texts{"-", "", "", "+", ""}));
++    BOOST_TEST((getColumn(table, 1) == Texts{mill, "   Under construction", "   Door", well, flag}));
++    BOOST_TEST((getColumn(table, 2) == Texts{"converted", "crafted", "missing", "converted", "missing"}));
++    clickRow(1);
++    BOOST_TEST_REQUIRE(info.getNumLines() >= 2u);
++    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/sommer/Mill/rohbau, AFR_Z.LST 251");
++    BOOST_TEST(info.getLine(1) == "Status: crafted");
++    BOOST_TEST(table.getNumRows() == 5u);
++
++    // Choosing the building leaves it open, a click on it again closes it
++    clickRow(0);
++    BOOST_TEST(table.getNumRows() == 5u);
++    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/sommer/Mill/fertig, AFR_Z.LST 250");
++    clickRow(0);
++    BOOST_TEST((getColumn(table, 1) == Texts{mill, well, flag}));
++    BOOST_TEST((table.getSelection() == 0u));
++
++    // Opening another building closes the first one
++    clickRow(0);
++    clickRow(3);
++    BOOST_TEST((getColumn(table, 0) == Texts{"+", "-", "", ""}));
++    BOOST_TEST((getColumn(table, 1) == Texts{mill, well, "   Under construction", flag}));
++    BOOST_TEST((table.getSelection() == 1u));
++    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Africans/sommer/Well/fertig, AFR_Z.LST 300");
++
++    // Sorted, the parts still follow their building and the shown one stays chosen
++    table.sortRows(1, TableSortDir::Ascending);
++    table.setSelection(table.getSelection());
++    BOOST_TEST((getColumn(table, 1) == Texts{well, "   Under construction", flag, mill}));
++    BOOST_TEST((table.getSelection() == 0u));
++    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Africans/sommer/Well/fertig, AFR_Z.LST 300");
++    BOOST_TEST(table.getSortColumn() == 1);
++
++    // Another set keeps the chosen part and its building open
++    clickRow(1);
++    const auto [sets, crafted] = findPackage(desktop, "Crafted");
++    static_cast<Window&>(desktop).msgComboSelectItem(sets->getID(), crafted);
++    BOOST_TEST((getColumn(table, 1) == Texts{mill, well, "   Under construction", flag}));
++    BOOST_TEST((table.getSelection() == 2u));
++    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Africans/sommer/Well/rohbau, AFR_Z.LST 301");
++    logAcc.clearLog();
++}
++
+ BOOST_AUTO_TEST_CASE(WithoutCatalogTheListIsEmpty)
+ {
+     bfs::remove(dir / av::CATALOG_FILE);
+diff --git a/tests/s25Main/simple/testAssetIndex.cpp b/tests/s25Main/simple/testAssetIndex.cpp
+index 30e5ce7cd..7f528ff3f 100644
+--- a/tests/s25Main/simple/testAssetIndex.cpp
++++ b/tests/s25Main/simple/testAssetIndex.cpp
+@@ -224,4 +224,32 @@ BOOST_AUTO_TEST_CASE(GroupsAreFilteredByCategoryAndPeople)
+     BOOST_TEST(av::getPeople(*catalog, "ware").empty());
+ }
+ 
++BOOST_AUTO_TEST_CASE(FinishedBuildingHasItsOtherStatesAsParts)
++{
++    const std::vector<av::Group> groups{{"gebaeude/Africans/sommer/Well/rohbau", "gebaeude", "Africans", {}},
++                                        {"gebaeude/Romans/sommer/Mill/fertig", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/sommer/Mill/rohbau", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/sommer/Mill/tuer", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Africans/sommer/Well/fertig", "gebaeude", "Africans", {}},
++                                        {"gebaeude/Romans/sommer/Harbor/feuer", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Truppenfahne", "gebaeude", "", {}}};
++    std::vector<const av::Group*> pointers;
++    for(const av::Group& group : groups)
++        pointers.push_back(&group);
++    const std::vector<av::ListEntry> entries = av::makeEntries(pointers);
++    // In the order of the finished buildings and the other groups, a part before its building included
++    BOOST_TEST_REQUIRE(entries.size() == 4u);
++    BOOST_TEST(entries[0].id == "gebaeude/Romans/sommer/Mill");
++    BOOST_TEST(entries[0].group == &groups[1]);
++    BOOST_TEST((entries[0].parts == std::vector<const av::Group*>{&groups[2], &groups[3]}));
++    BOOST_TEST(entries[1].id == "gebaeude/Africans/sommer/Well");
++    BOOST_TEST((entries[1].parts == std::vector<const av::Group*>{&groups[0]}));
++    // A state without a finished building stays an entry of its own
++    BOOST_TEST(entries[2].id == "gebaeude/Romans/sommer/Harbor/feuer");
++    BOOST_TEST(entries[2].parts.empty());
++    BOOST_TEST(entries[3].group == &groups[6]);
++    BOOST_TEST(av::getState(groups[2]) == "rohbau");
++    BOOST_TEST(av::getState(av::Group{"gebaeude", "gebaeude", "", {}}) == "gebaeude");
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

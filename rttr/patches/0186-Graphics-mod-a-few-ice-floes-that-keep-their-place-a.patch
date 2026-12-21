@@ -1,0 +1,631 @@
+From 7ecd041c57da0fb9f05b2e3e2bf68f4bade18d0d Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 186/677] Graphics mod: a few ice floes that keep their place
+ and sway, of the HD ice of the ground (prototype)
+
+---
+ libs/s25main/graphicsMod/TerrainHook.layers.h |   6 +-
+ .../s25main/graphicsMod/TerrainHookGround.cpp |  23 ++-
+ libs/s25main/graphicsMod/TerrainHookWater.cpp |   6 +-
+ libs/s25main/graphicsMod/WaterSurface.cpp     |  69 +++++--
+ libs/s25main/graphicsMod/WaterSurface.h       |  27 ++-
+ .../graphicsMod/languages/graphicsMod.pot     |   2 +-
+ libs/s25main/graphicsMod/languages/rttr-de.po |   4 +-
+ libs/s25main/graphicsMod/water/floes.glsl     | 195 ++++++++++++------
+ libs/s25main/graphicsMod/water/switches.inc   |   2 +-
+ tests/s25Main/simple/testWaterSurface.cpp     |  16 +-
+ 10 files changed, 252 insertions(+), 98 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index 835d50716..2c664771e 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -86,8 +86,10 @@ struct TerrainHook::Map : TerrainMap
+     /// nullptr: nothing is left out
+     const GameWorldViewer* viewer = nullptr;
+     bool swamp = false;
+-    /// The ice floes are drawn by the water shader (waterSurface::getFloes), not from their texture
++    /// The ice floes are drawn by the water shader (waterSurface::getFloes), not from their texture, of this ice (the
++    /// ground layer takes it from the HD ground of the ice)
+     bool floes = false;
++    waterSurface::FloeIce floeIce;
+     GroundOccupancy occupancy;
+     bool allVisible = false;
+     Game gameView;
+@@ -226,6 +228,8 @@ private:
+     void updateHdPaints();
+     /// HD ground texture of a terrain in this frame, nullptr: its original texture
+     const hdGround::Paint* getHdPaint(MapIdx<MapTerrain> t) const;
++    /// The ice of the floes drawn by the water shader: the HD ground of the first ice terrain that has a texture
++    waterSurface::FloeIce getFloeIce() const;
+ 
+     const Water* const water_;
+     const SnowLayer* snow_ = nullptr;
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index 9b1b080de..ff1eceaf8 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -149,6 +149,7 @@ void TerrainHook::Ground::beginFrame(const frame::FrameContext& context)
+     rockSeam_ = softTransitions_ && mountainLook::hasSeam() && !surface_->rockBorder.empty();
+     map_.swamp = swamp_;
+     map_.floes = floes_;
++    map_.floeIce = floes_ ? getFloeIce() : waterSurface::FloeIce();
+     // (the mask pass shows no water surface: the G-buffer marks the swamp as the frame drawn in colour showed it)
+     if(!captureMask::isActive())
+         swampShown_ = swamp_;
+@@ -492,6 +493,26 @@ const hdGround::Paint* TerrainHook::Ground::getHdPaint(MapIdx<MapTerrain> t) con
+     return t.value < hdPaints_.size() && hdPaints_[t.value].tile ? &hdPaints_[t.value] : nullptr;
+ }
+ 
++waterSurface::FloeIce TerrainHook::Ground::getFloeIce() const
++{
++    waterSurface::FloeIce ice;
++    for(const auto t : view_.terrainIndices())
++    {
++        const hdGround::Paint* paint = getHdPaint(t);
++        if(!isIceTerrain(view_, t) || !paint || !paint->tile->texture)
++            continue;
++        const hdGround::Tile& tile = *paint->tile;
++        const std::array<float, 2> groundPeriod = {{period_[0], period_[1] * frame::GROUND_Y_SCALE}};
++        ice.texture = tile.texture;
++        ice.uv = hdGround::getLattice(tile.pxPerNode, tile.size, groundPeriod).uv;
++        ice.tint = paint->tint;
++        for(unsigned c = 0; c < ice.mean.size(); c++)
++            ice.mean[c] = tile.meanColor[c] * paint->tint[c];
++        break;
++    }
++    return ice;
++}
++
+ void TerrainHook::Ground::drawTransitions()
+ {
+     const MapView& desc = view_;
+@@ -537,7 +558,7 @@ void TerrainHook::Ground::drawCoastWater(bool swashOnly)
+     TerrainSurfaceData* const surface = surface_;
+     const MapIdx<MapTerrain> w(*surface->coastWater);
+     const waterSurface::DrawScope waterScope(frame(), *shore(), getTexture(renderer_, w), period_, textureColorDivisor_,
+-                                             getWaterLandscape(view_, w));
++                                             getWaterLandscape(view_, w), false, &map_.floeIce);
+     const auto drawShore = [&](bool swash) {
+         if(cached_)
+         {
+diff --git a/libs/s25main/graphicsMod/TerrainHookWater.cpp b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+index db7109a91..e15d980e4 100644
+--- a/libs/s25main/graphicsMod/TerrainHookWater.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+@@ -69,7 +69,7 @@ void TerrainHook::Water::openScope(std::optional<waterSurface::DrawScope>& scope
+     // (animated water; ice floes keep their floes and get the water of their landscape between them)
+     if(shore && desc.get(t).kind == MapTerrainKind::Water && numFrames > 1)
+         scope.emplace(frame(), *shore, getTexture(renderer_, t), period_, textureColorDivisor_,
+-                      getWaterLandscape(desc, t));
++                      getWaterLandscape(desc, t), false, &map_.floeIce);
+     else if(shore && waterSurface::isShown(frame())
+             && (isFloeTerrain(desc, t) || (map_.swamp && isSwampTerrain(desc, t))))
+     {
+@@ -83,7 +83,7 @@ void TerrainHook::Water::openScope(std::optional<waterSurface::DrawScope>& scope
+                && desc.get(w).landscape == desc.get(t).landscape)
+             {
+                 scope.emplace(frame(), *shore, getTexture(renderer_, w), period_, textureColorDivisor_,
+-                              getWaterLandscape(desc, t), floes);
++                              getWaterLandscape(desc, t), floes, &map_.floeIce);
+                 break;
+             }
+         }
+@@ -104,7 +104,7 @@ void TerrainHook::Water::openEdgeScope(std::optional<waterSurface::DrawScope>& s
+                && renderer.get(t).numFrames > 1)
+             {
+                 scope.emplace(frame(), *shore(), getTexture(renderer_, t), period_, textureColorDivisor_,
+-                              getWaterLandscape(desc, t));
++                              getWaterLandscape(desc, t), false, &map_.floeIce);
+                 break;
+             }
+         }
+diff --git a/libs/s25main/graphicsMod/WaterSurface.cpp b/libs/s25main/graphicsMod/WaterSurface.cpp
+index db040761a..109f8cb37 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.cpp
++++ b/libs/s25main/graphicsMod/WaterSurface.cpp
+@@ -14,6 +14,7 @@
+ #include "graphicsMod/core/GlHandle.h"
+ #include "graphicsMod/core/GlProgram.h"
+ #include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/MathHelpers.h"
+ #include "graphicsMod/core/StreamArrays.h"
+ #include "graphicsMod/core/TriangleBorder.h"
+ #include "graphicsMod/core/WorldNoise.h"
+@@ -42,10 +43,10 @@ namespace {
+     // worldNoise::getGlsl() goes after line 1
+     const graphicsMod::glsl::Source FRAGMENT_SHADER("water/WaterSurface.frag.glsl");
+ 
+-    // Ice floes (water_floes): drift in world pixels per second (slowly towards the lower right) and a slow sway
+-    constexpr std::array<double, 2> FLOE_DRIFT = {{1.6, 0.7}};
+-    constexpr double FLOE_SWAY_PX = 3.0;
+-    constexpr double FLOE_SWAY_RATE = 0.21;
++    // Ice floes (water_floes): phase rate of their sway in radians per second of the game time (a period of about 7
++    // seconds, calm as a floe in still water) and of their motion across (not in step with it)
++    constexpr double FLOE_SWAY_RATE = 0.9;
++    constexpr double FLOE_ACROSS_RATE = 0.63;
+ 
+     const std::array<WaveLayer, NUM_WAVE_LAYERS> WAVE_LAYERS = {{
+       // Lattices rotated by 26.6, 56.3, 18.4, 63.4, 33.7 and 71.6 degrees (modulo 90): no common axis
+@@ -73,7 +74,8 @@ namespace {
+         GLint texture = -1, dark = -1, depth = -1, flowPhase = -1, mud = -1, waveHeight = -1, foam = -1, floes = -1;
+         GLint edge = -1, coast = -1, iceEdge = -1, iceBreaks = -1;
+         GLint swamp = -1, swampShallow = -1, swampDeep = -1, swampShift = -1, coastSwamp = -1;
+-        GLint toxic = -1, mudSize = -1, mudShore = -1, floeLook = -1, snowShore = -1, coastSnow = -1;
++        GLint toxic = -1, mudSize = -1, mudShore = -1, floeLook = -1, floeTexture = -1, floeUv = -1, floeTint = -1,
++              floeMean = -1, snowShore = -1, coastSnow = -1;
+         GLint mudLife = -1, mudNoise = -1, mudNoiseOn = -1;
+         GLint surf = -1, surfTexture = -1, surfTextureSize = -1, swashLook = -1, surfRock = -1, swashEdge = -1,
+               surfLace = -1;
+@@ -167,6 +169,10 @@ namespace {
+             p.foam = glGetUniformLocation(program, "uFoam");
+             p.floes = glGetUniformLocation(program, "uFloes");
+             p.floeLook = glGetUniformLocation(program, "uFloeLook");
++            p.floeTexture = glGetUniformLocation(program, "uFloeTexture");
++            p.floeUv = glGetUniformLocation(program, "uFloeUv");
++            p.floeTint = glGetUniformLocation(program, "uFloeTint");
++            p.floeMean = glGetUniformLocation(program, "uFloeMean");
+             p.snowShore = glGetUniformLocation(program, "uSnowShore");
+             p.coastSnow = glGetUniformLocation(program, "uCoastSnow");
+             p.edge = glGetUniformLocation(program, "uEdge");
+@@ -670,6 +676,19 @@ namespace {
+     bool mudNoiseOff() { return !devConfig::get().mudNoise; }
+     /// Texture unit of the baked noise of the mud
+     constexpr GLenum MUD_NOISE_UNIT = GL_TEXTURE7;
++    /// Texture unit of the ice of the floes
++    constexpr GLenum FLOE_TEXTURE_UNIT = GL_TEXTURE8;
++    /// The driver has this texture unit
++    bool hasTextureUnit(GLenum unit)
++    {
++        State& s = state();
++        if(s.textureUnits < 0)
++        {
++            s.textureUnits = 0;
++            glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &s.textureUnits);
++        }
++        return s.textureUnits > static_cast<GLint>(unit - GL_TEXTURE0);
++    }
+     /// Texels of the baked noise per lattice cell of the finer layer (the cells are smoothed, 8 keep the filtering
+     /// error of the linear lookup below a gray level), and the most texels per axis
+     constexpr unsigned MUD_NOISE_TEXELS = 8;
+@@ -679,14 +698,9 @@ namespace {
+     GLuint getMudNoiseTexture(const std::array<float, 2 * NUM_WAVE_LAYERS>& cells,
+                               const std::array<float, 2 * NUM_WAVE_LAYERS>& rots, std::array<unsigned, 2>& size)
+     {
+-        State& s = state();
+-        if(s.textureUnits < 0)
+-        {
+-            s.textureUnits = 0;
+-            glGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, &s.textureUnits);
+-        }
+-        if(s.textureUnits <= static_cast<GLint>(MUD_NOISE_UNIT - GL_TEXTURE0))
++        if(!hasTextureUnit(MUD_NOISE_UNIT))
+             return 0;
++        State& s = state();
+         const std::array<float, 2> base1 = {{cells[2], cells[3]}}, base2 = {{cells[4], cells[5]}};
+         const std::array<float, 2> rot1 = {{rots[2], rots[3]}}, rot2 = {{rots[5], rots[4]}};
+         const std::array<float, 8> key = {{base1[0], base1[1], base2[0], base2[1], rot1[0], rot1[1], rot2[0], rot2[1]}};
+@@ -734,7 +748,7 @@ namespace {
+ 
+ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const ShoreDistance& shore,
+                      unsigned originalTexture, const std::array<float, 2>& periodPx, float shadeScale,
+-                     Landscape landscape, bool floes)
++                     Landscape landscape, bool floes, const FloeIce* floeIce)
+     : active_(false)
+ {
+     if(!isShown(context))
+@@ -815,10 +829,25 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+     glUniform1f(prog->floes, floes && !profile.mud && !floeShare ? 1.f : 0.f);
+     if(floeShare)
+     {
+-        // (the floes drift slowly with the game time and sway a little, in world pixels)
++        // (the floes sway with the game time: the phases wrapped here, the float of the shader stays exact)
+         const double t = getTime();
+-        glUniform4f(prog->floeLook, static_cast<float>(t * FLOE_DRIFT[0]),
+-                    static_cast<float>(t * FLOE_DRIFT[1] + FLOE_SWAY_PX * std::sin(t * FLOE_SWAY_RATE)), 0.f, 0.f);
++        const FloeIce ice = floeIce ? *floeIce : FloeIce();
++        floeBound_ = ice.texture && hasTextureUnit(FLOE_TEXTURE_UNIT);
++        glUniform4f(prog->floeLook, static_cast<float>(std::fmod(t * FLOE_SWAY_RATE, math::TWO_PI)),
++                    static_cast<float>(std::fmod(t * FLOE_ACROSS_RATE, math::TWO_PI)), floeBound_ ? 1.f : 0.f, 0.f);
++        glUniform4fv(prog->floeUv, 1, ice.uv.data());
++        glUniform3fv(prog->floeTint, 1, ice.tint.data());
++        glUniform3fv(prog->floeMean, 1, ice.mean.data());
++        if(floeBound_)
++        {
++            GLint unit = GL_TEXTURE0;
++            glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++            glActiveTexture(FLOE_TEXTURE_UNIT);
++            glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevFloeTexture_);
++            glBindTexture(GL_TEXTURE_2D, ice.texture);
++            glActiveTexture(static_cast<GLenum>(unit));
++            glUniform1i(prog->floeTexture, static_cast<GLint>(FLOE_TEXTURE_UNIT - GL_TEXTURE0));
++        }
+     }
+     glUniform1f(prog->edge, 0.f);
+     std::array<float, 4 * 3 * NUM_SHORE_KINDS> coast;
+@@ -1077,6 +1106,14 @@ DrawScope::~DrawScope()
+         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevMudNoiseTexture_));
+         glActiveTexture(static_cast<GLenum>(unit));
+     }
++    if(floeBound_)
++    {
++        GLint unit = GL_TEXTURE0;
++        glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++        glActiveTexture(FLOE_TEXTURE_UNIT);
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevFloeTexture_));
++        glActiveTexture(static_cast<GLenum>(unit));
++    }
+     glClientActiveTexture(GL_TEXTURE1);
+     glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+     glClientActiveTexture(GL_TEXTURE0);
+diff --git a/libs/s25main/graphicsMod/WaterSurface.h b/libs/s25main/graphicsMod/WaterSurface.h
+index e2cdd5687..574200d69 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.h
++++ b/libs/s25main/graphicsMod/WaterSurface.h
+@@ -65,10 +65,21 @@ unsigned getDepth();
+ constexpr unsigned MAX_SWAMP = 3;
+ void setSwamp(unsigned swamp);
+ unsigned getSwamp();
+-/// Ice floes (water_floes, prototype): 1 draws drifting floes in the color of the ice where the share of floes of the
+-/// corners says (a shore distance built with the floes as its share, ShoreDistance::isFloeShare), instead of the
+-/// floes of the texture. Only with the coast (terrain_blend 2), the caller decides (TerrainHook).
++/// Ice floes (water_floes, prototype): 1 draws a few single floes of the ice of the ground where the share of floes of
++/// the corners says (a shore distance built with the floes as its share, ShoreDistance::isFloeShare), instead of the
++/// floes of the texture; they keep their place and only sway a little. Only with the coast (terrain_blend 2), the
++/// caller decides (TerrainHook).
+ unsigned getFloes();
++/// The ice the floes are made of: the HD ground of the ice terrain (texture 0: none, the floes take the mean color)
++struct FloeIce
++{
++    unsigned texture = 0;
++    /// Ground position (world pixels, y on the ground plane) -> uv of the texture (row major 2 x 2, hdGround::Lattice)
++    std::array<float, 4> uv = {};
++    /// Factor on the color of the texture (the tint of the HD ground) and the mean color of the ice with it
++    std::array<float, 3> tint = {{1.f, 1.f, 1.f}};
++    std::array<float, 3> mean = {{0.24f, 0.5f, 0.72f}};
++};
+ /// Width of the wet band on the land at the coast (setting "water_wet"): 0 narrow, 1 to 3 wider (COAST_WET_STAGES), at
+ /// stage 3 the grass shore as wide as the narrow beach and the beach about twice as wide; WET_NARROW_BEACH the grass
+ /// shore as at 3 and the beach as narrow as at 0. A key of the settings file without a menu item (default 3).
+@@ -772,7 +783,7 @@ enum Part : unsigned
+     PART_MUD = 1u << 4,   ///< mud of the wasteland with its shore and the toxic mud (water_mud_shore, water_toxic)
+     PART_RIVER = 1u << 5, ///< flow of the rivers and its data view (water_river, water_river_view)
+     PART_WAKE = 1u << 6,  ///< wake of the ships (water_wake)
+-    PART_FLOES = 1u << 7, ///< drifting ice floes (water_floes)
++    PART_FLOES = 1u << 7, ///< a few swaying ice floes (water_floes)
+     PART_SNOW = 1u << 8,  ///< snow shores of the winter (water_surf_winter SNOW_SHORE_STAGE)
+ };
+ constexpr unsigned NUM_PARTS = 9;
+@@ -818,10 +829,11 @@ public:
+     /// periodPx: size of the map in world pixels (it wraps around), shadeScale: factor of the vertex colors as in
+     /// the fixed function path (GL_RGB_SCALE), landscape: chooses the water profile (getProfile).
+     /// floes: what is drawn is a texture of ice floes on water (winter): the light floes stay from the texture on
+-    /// unit 0, the water between them is drawn by the shader; originalTexture is then the water of the landscape
++    /// unit 0, the water between them is drawn by the shader; originalTexture is then the water of the landscape.
++    /// floeIce: the ice of the floes the shader draws (getFloes; nullptr: their mean color of FloeIce)
+     DrawScope(const graphicsMod::frame::FrameContext& context, const ShoreDistance& shore, unsigned originalTexture,
+               const std::array<float, 2>& periodPx, float shadeScale, Landscape landscape = Landscape::Greenland,
+-              bool floes = false);
++              bool floes = false, const FloeIce* floeIce = nullptr);
+     ~DrawScope();
+     DrawScope(const DrawScope&) = delete;
+     DrawScope& operator=(const DrawScope&) = delete;
+@@ -859,6 +871,9 @@ private:
+     int prevRiverTexture_ = 0;
+     bool mudNoiseBound_ = false;
+     int prevMudNoiseTexture_ = 0;
++    /// The texture of the ice of the floes is bound on its unit (the texture bound there before is restored)
++    bool floeBound_ = false;
++    int prevFloeTexture_ = 0;
+     /// Parts of the program in use (see Part)
+     unsigned parts_ = 0;
+ };
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index c6e778fef..f783df092 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -875,7 +875,7 @@ msgid "Ice floes"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/water/switches.inc
+-msgid "Ice floes (0 from the texture, 1 drifting floes in the color of the ice)"
++msgid "Ice floes (0 from the texture, 1 a few floes of the ice, swaying in place)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/water/switches.inc
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index d5291802d..c87cd43c2 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -875,8 +875,8 @@ msgid "Ice floes"
+ msgstr "Eisschollen"
+ 
+ #: libs/s25main/graphicsMod/water/switches.inc
+-msgid "Ice floes (0 from the texture, 1 drifting floes in the color of the ice)"
+-msgstr "Eisschollen (0 aus der Textur, 1 treibende Schollen in der Farbe des Eises)"
++msgid "Ice floes (0 from the texture, 1 a few floes of the ice, swaying in place)"
++msgstr "Eisschollen (0 aus der Textur, 1 einige Schollen aus dem Eis, schaukeln an ihrem Platz)"
+ 
+ #: libs/s25main/graphicsMod/water/switches.inc
+ msgid "Surf at rocky shores"
+diff --git a/libs/s25main/graphicsMod/water/floes.glsl b/libs/s25main/graphicsMod/water/floes.glsl
+index 4b9de4822..801c10950 100644
+--- a/libs/s25main/graphicsMod/water/floes.glsl
++++ b/libs/s25main/graphicsMod/water/floes.glsl
+@@ -2,99 +2,162 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+-// Building block of the family water: drifting ice floes in the color of the ice (water_floes, prototype;
++// Building block of the family water: a few single ice floes of the ice of the ground (water_floes, prototype;
+ // waterSurface::PART_FLOES). The share of floes of the corners (vSwamp: the shore distance is built with the floes as
+-// its share, ShoreDistance::isFloeShare) fades over several nodes; where it is, the cells of a Voronoi pattern that
+-// drifts slowly over the water become floes, more and closer together the higher the share, and the water between
+-// them is slush instead of the dark open water. Far out (cells of a few pixels) only their mean color stays.
++// its share, ShoreDistance::isFloeShare) fades over several nodes; where it is, some cells of a lattice fixed to the
++// world get one floe each, more of them the higher the share, the open water stays between them. A floe keeps its
++// place and only sways a little to and fro and tilts with it; its top is the texture of the ice of the ground (the HD
++// ground of the ice terrain, waterSurface::FloeIce) with a frosted rim, its side shows below it. Far out (floes of a
++// few pixels) only their mean color stays.
+ #if WATER_FLOES
+ #if WATER_AT == WATER_AT_DECL
+-// uFloeLook = (drift x, drift y in world pixels, 0, 0)
++// uFloeLook = (phase of the sway, phase of its motion across in radians, 1 with the texture of the ice, -)
+ uniform vec4 uFloeLook;
++// Texture of the ice, ground position -> its uv (row major 2 x 2), factor on its color; mean color of the ice
++uniform sampler2D uFloeTexture;
++uniform vec4 uFloeUv;
++uniform vec3 uFloeTint;
++uniform vec3 uFloeMean;
+ #if !WATER_SWAMP
+ varying float vSwamp;
+ #endif
+-// Size of a cell of the floes in world pixels (a floe is about a third of a node, as the floes of the original)
+-const float FLOE_CELL_PX = 17.0;
+-// Top of a floe: the blue of the ice of the HD ground (boden8, ww_ice1/2), a frosted rim lighter, the slush between
+-const vec3 FLOE_TOP = vec3(0.24, 0.52, 0.75);
+-const vec3 FLOE_RIM = vec3(0.64, 0.78, 0.88);
+-const vec3 FLOE_SLUSH = vec3(0.22, 0.42, 0.56);
++// Lattice of the floes in ground pixels: at most one floe per cell, its center in the middle FLOE_JITTER of the cell
++const float FLOE_CELL_PX = 48.0;
++const float FLOE_JITTER = 0.34;
++// Radius of a floe as a share of the cell (smallest, added at most): its edges reach at most 1.2 radii and its side
++// lies below it, so floes of neighbouring cells never touch ((1 - FLOE_JITTER) / 2 cells > 1.2 radii and the side)
++const float FLOE_RADIUS = 0.13;
++const float FLOE_RADIUS_RANGE = 0.1;
++// Share of the cells with a floe where the share of floes of the corners is FLOE_FULL or more ("a few floes"; on the
++// ice floes of the map the share is a third to a half, it fades out over the water around them)
++const float FLOE_CELLS = 0.6;
++const float FLOE_FULL = 0.35;
++// Straight edges of a floe
++const int FLOE_SIDES = 7;
++// Sway: shift in ground pixels (along, across), tilt in radians, change of the light with the tilt
++const vec2 FLOE_SWAY_PX = vec2(1.1, 0.5);
++const float FLOE_TILT = 0.025;
++const float FLOE_TILT_LIGHT = 0.05;
++// Side of a floe below its top in ground pixels, its brightness against the top; width of the frosted rim in ground
++// pixels, its color and strength; how far the lighter ice under the water shows around a floe in ground pixels
++const float FLOE_SIDE_PX = 1.6;
++const float FLOE_SIDE_DARK = 0.8;
++const float FLOE_RIM_PX = 1.4;
++const vec3 FLOE_RIM = vec3(0.86, 0.91, 0.95);
++const float FLOE_RIM_STRENGTH = 0.35;
++// Thin snow on the top: patches of this size in ground pixels, their largest share of white
++const float FLOE_SNOW_PX = 5.0;
++const float FLOE_SNOW = 0.3;
++const float FLOE_UNDER_PX = 3.5;
++// The ice of the ground a little whiter and bluer (as the material of the ice of the terrain surface, ICE_PALE)
++const float FLOE_PALE = 0.4;
+ 
+ vec2 floeHash2(vec2 c)
+ {
+     return fract(sin(vec2(dot(c, vec2(127.1, 311.7)), dot(c, vec2(269.5, 183.3)))) * 43758.5453);
+ }
+ 
+-// Voronoi cells of p (in cells): x distance to the border of the nearest cell (in cells), y and z two hashes of it
+-vec3 floeCells(vec2 p)
++// Smooth value noise 0..1 on a lattice of cells of one unit
++float floeNoise(vec2 p)
+ {
+     vec2 c = floor(p);
+     vec2 f = p - c;
+-    vec2 nearest = vec2(0.0);
+-    vec2 nearestCell = vec2(0.0);
+-    float best = 8.0;
+-    for(int j = -1; j <= 1; j++)
+-    {
+-        for(int i = -1; i <= 1; i++)
+-        {
+-            vec2 g = vec2(float(i), float(j));
+-            vec2 r = g + 0.15 + 0.7 * floeHash2(c + g) - f;
+-            float d = dot(r, r);
+-            if(d < best)
+-            {
+-                best = d;
+-                nearest = r;
+-                nearestCell = c + g;
+-            }
+-        }
+-    }
+-    float border = 8.0;
+-    for(int j = -2; j <= 2; j++)
++    f = f * f * (3.0 - 2.0 * f);
++    return mix(mix(floeHash2(c).x, floeHash2(c + vec2(1.0, 0.0)).x, f.x),
++               mix(floeHash2(c + vec2(0.0, 1.0)).x, floeHash2(c + vec2(1.0, 1.0)).x, f.x), f.y);
++}
++
++// Signed distance of q (ground pixels from the center of a floe) to its border in ground pixels (< 0 inside): a plate
++// broken off with FLOE_SIDES straight edges of their own direction and distance per shape seed s, turned by angle
++float floeBorder(vec2 q, float angle, float radius, vec2 s)
++{
++    float d = -radius;
++    for(int k = 0; k < FLOE_SIDES; k++)
+     {
+-        for(int i = -2; i <= 2; i++)
+-        {
+-            vec2 g = vec2(float(i), float(j));
+-            vec2 r = g + 0.15 + 0.7 * floeHash2(c + g) - f;
+-            vec2 d = r - nearest;
+-            if(dot(d, d) > 1e-5)
+-                border = min(border, dot(0.5 * (nearest + r), normalize(d)));
+-        }
++        float fk = float(k);
++        vec2 h = floeHash2(s * 97.0 + vec2(fk, 3.0 * fk));
++        float a = angle + 6.2831853 * (fk + 0.8 * (h.x - 0.5)) / float(FLOE_SIDES);
++        d = max(d, dot(q, vec2(cos(a), sin(a))) - radius * (0.7 + 0.5 * h.y));
+     }
+-    return vec3(border, floeHash2(nearestCell + vec2(31.0, 17.0)));
++    return d;
+ }
+ #endif
+ #if WATER_AT == WATER_AT_SHARE
+     // Share of floes of the water here (soft: the share already fades over several nodes)
+     float floeShare = smoothstep(0.0, 1.0, min(vSwamp, 1.0));
+ #endif
+-#if WATER_AT == WATER_AT_COLOR
+-    // (no dark open water between the floes: slush)
+-    body = mix(body, FLOE_SLUSH * (0.94 + 0.12 * stillB), 0.6 * floeShare);
+-#endif
+ #if WATER_AT == WATER_AT_FOAM
+     if(floeShare > 0.001)
+     {
+-        vec2 p = (vGround - uFloeLook.xy) / FLOE_CELL_PX;
+-        // (slightly bent borders, not a regular pavement)
+-        vec3 cell = floeCells(p + 0.14 * vec2(sin(1.9 * p.y + 0.7), sin(2.3 * p.x + 1.3)));
+-        // (a floe where its cell is below the share, fading in and out as it drifts over the share; the higher the
+-        // share, the narrower the gaps)
+-        // (some open water even where the share is full; none on the water line over land and beach, at ice they stay)
+-        float present = smoothstep(cell.y - 0.12, cell.y + 0.12, min(1.15 * floeShare, 0.82))
+-                        * mix(1.0, smoothstep(0.02, 0.1, colorShore), uEdge);
+-        float gap = (mix(0.2, 0.06, floeShare) + 0.04 * stillB) * (0.6 + 0.8 * cell.z);
+-        float aa = max(fwidth(cell.x), 0.01);
+-        float inside = smoothstep(gap - aa, gap + aa, cell.x) * present;
+-        float rim = inside * (1.0 - smoothstep(gap + 0.02, gap + 0.07 + aa, cell.x));
+-        vec3 top = FLOE_TOP * (0.93 + 0.12 * cell.z) * (0.95 + 0.08 * stillA);
+-        vec3 floeColor = mix(top, FLOE_RIM, 0.55 * rim);
+-        // (a soft shadow in the water beside the floe)
+-        float shadow = present * (1.0 - smoothstep(0.0, gap + aa, cell.x)) * (1.0 - inside);
+-        // Far out the cells get too small: their mean color only (no flicker)
+-        float far = smoothstep(0.12, 0.35, fwidth(p.x));
+-        vec3 near = mix(color * (1.0 - 0.15 * shadow), floeColor, inside);
+-        vec3 mean = mix(color, top, 0.6 * min(1.15 * floeShare, 1.0));
++        vec2 p = vGround / FLOE_CELL_PX;
++        vec2 c = floor(p);
++        // The floe of the cells around closest to here: distance to the border of its top and of its side, its shift
++        // and tilt now; the distance to the closest floe for the ice under the water
++        float best = 8.0 * FLOE_CELL_PX;
++        float bestSide = best;
++        float bestUnder = best;
++        vec2 bestShift = vec2(0.0);
++        float bestTilt = 0.0;
++        float found = 0.0;
++        for(int j = -1; j <= 1; j++)
++        {
++            for(int i = -1; i <= 1; i++)
++            {
++                vec2 cell = c + vec2(float(i), float(j));
++                vec2 h = floeHash2(cell);
++                // (a floe where the hash of its cell is below the share, smaller close to the limit; the share does
++                // not move)
++                float present = smoothstep(h.x, h.x + 0.15, FLOE_CELLS * min(floeShare / FLOE_FULL, 1.0));
++                if(present <= 0.0)
++                    continue;
++                vec2 s = floeHash2(cell + vec2(31.0, 17.0));
++                float phase = 6.2831853 * h.y;
++                vec2 shift = FLOE_SWAY_PX * vec2(sin(uFloeLook.x + phase), sin(uFloeLook.y + 1.7 * phase));
++                float tilt = sin(uFloeLook.x + phase + 1.3);
++                vec2 q = vGround - (cell + 0.5 + FLOE_JITTER * (s - 0.5)) * FLOE_CELL_PX - shift;
++                float angle = 6.2831853 * s.x + FLOE_TILT * tilt;
++                float radius = (FLOE_RADIUS + FLOE_RADIUS_RANGE * h.y) * FLOE_CELL_PX * (0.4 + 0.6 * present);
++                float d = floeBorder(q, angle, radius, s);
++                // (the side: the outline moved down by the height of the floe, higher on the side it tilts to)
++                float dSide = floeBorder(q - vec2(0.0, FLOE_SIDE_PX * (1.0 + 0.25 * tilt)), angle, radius, s);
++                float m = min(d, dSide);
++                if(m < min(best, bestSide))
++                {
++                    best = d;
++                    bestSide = dSide;
++                    bestShift = shift;
++                    bestTilt = tilt;
++                    found = 1.0;
++                }
++                bestUnder = min(bestUnder, m);
++            }
++        }
++        // (none on the water line over land and beach, at ice they stay)
++        float keep = mix(1.0, smoothstep(0.02, 0.1, colorShore), uEdge);
++        float aa = max(footprint, 0.5);
++        float top = (1.0 - smoothstep(-aa, aa, best)) * found * keep;
++        float side = (1.0 - smoothstep(-aa, aa, bestSide)) * found * keep * (1.0 - top);
++        float rim = smoothstep(-FLOE_RIM_PX - aa, -0.3 * FLOE_RIM_PX, best);
++        // Top: the ice of the ground where the floe is now (the texture moves with it), as the ice of the terrain
++        // surface a little whiter and bluer, lighter or darker as the floe tilts
++        vec3 ice = uFloeMean;
++        vec2 g = vGround - bestShift;
++        if(uFloeLook.z > 0.5)
++            ice = texture2D(uFloeTexture, vec2(dot(uFloeUv.xy, g), dot(uFloeUv.zw, g))).rgb * uFloeTint;
++        float l = dot(ice, vec3(0.299, 0.587, 0.114));
++        ice = mix(ice, min(mix(vec3(l), ice, 0.6) * vec3(0.95, 1.02, 1.1) + 0.07, 1.0), FLOE_PALE);
++        ice *= 1.0 + FLOE_TILT_LIGHT * bestTilt;
++        // (snow: two scales of the noise, fixed to the floe, faded out where its patches get smaller than a pixel)
++        float snow = floeNoise(g / FLOE_SNOW_PX) * 0.65 + floeNoise(g / (2.7 * FLOE_SNOW_PX) + 7.0) * 0.35;
++        snow = FLOE_SNOW * smoothstep(0.55, 0.85, snow) * (1.0 - smoothstep(1.0, 2.5, footprint));
++        // Under the water around a floe its ice shows lighter
++        float under = (1.0 - smoothstep(0.0, FLOE_UNDER_PX, bestUnder)) * keep;
++        vec3 near = mix(color, min(color * 1.12 + vec3(0.01, 0.04, 0.05), 1.0), 0.6 * under);
++        near = mix(near, ice * FLOE_SIDE_DARK, side);
++        near = mix(near, mix(ice, FLOE_RIM, max(FLOE_RIM_STRENGTH * rim, snow)), top);
++        // Far out the floes get too small: their mean color only (no flicker)
++        float far = smoothstep(0.12, 0.3, fwidth(p.x));
++        vec3 mean = mix(color, uFloeMean, 0.25 * FLOE_CELLS * min(floeShare / FLOE_FULL, 1.0) * keep);
+         color = mix(near, mean, far);
+     }
+ #endif
+diff --git a/libs/s25main/graphicsMod/water/switches.inc b/libs/s25main/graphicsMod/water/switches.inc
+index 04a58799b..9b4ab31c1 100644
+--- a/libs/s25main/graphicsMod/water/switches.inc
++++ b/libs/s25main/graphicsMod/water/switches.inc
+@@ -36,7 +36,7 @@ GM_SWITCH(water_surf_winter, Water, false, true, 0, 3, 0x0F, 0, 1, Stages, Proto
+                        "also lively snow shores)"))
+ GM_SWITCH(water_floes, Water, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-11-14",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Ice floes"), "water",
+-          gettext_noop("Ice floes (0 from the texture, 1 drifting floes in the color of the ice)"))
++          gettext_noop("Ice floes (0 from the texture, 1 a few floes of the ice, swaying in place)"))
+ GM_SWITCH(water_swash, Water, false, true, 0, 3, 0, 2, 2, Switch, Accepted, "2026-10-24",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Surf"), "water",
+           gettext_noop("Bolder waves on the beach"))
+diff --git a/tests/s25Main/simple/testWaterSurface.cpp b/tests/s25Main/simple/testWaterSurface.cpp
+index 4a2d124b3..1a659be4c 100644
+--- a/tests/s25Main/simple/testWaterSurface.cpp
++++ b/tests/s25Main/simple/testWaterSurface.cpp
+@@ -1537,7 +1537,7 @@ const std::array<std::set<std::string>, ws::NUM_PARTS> PART_UNIFORMS = {{
+   {"uMud", "uMudLife", "uMudNoise", "uMudNoiseOn", "uMudShore", "uMudSize", "uToxic"},
+   {"uRiverTexture", "uRiverTextureSize"},
+   {"uWake", "uWakePts"},
+-  {"uFloeLook"},
++  {"uFloeLook", "uFloeMean", "uFloeTexture", "uFloeTint", "uFloeUv"},
+   {"uCoastSnow", "uSnowShore"},
+ }};
+ /// vec4 per kind of shore in uCoast and in uCoastSwamp, uCoastSnow (the profile of the coast)
+@@ -1639,6 +1639,20 @@ BOOST_AUTO_TEST_CASE(ArraysHoldWhatTheCodeUploads)
+         BOOST_TEST(fs.uniforms.count(array.first) == 1u, array.first);
+ }
+ 
++BOOST_AUTO_TEST_CASE(IceFloesNeverTouch)
++{
++    using namespace graphicsMod::waterSurface;
++    // At most one floe per cell of the lattice, its center in the middle FLOE_JITTER of the cell: its farthest edge
++    // (1.2 radii) and its side below it stay inside half the smallest distance of two centers, so neighbouring floes
++    // keep open water between them and none is cut by another
++    const glslTest::Interface fs = glslTest::parse(getFragmentShader(PART_FLOES));
++    const double cellPx = fs.constants.at("FLOE_CELL_PX");
++    const double maxRadius = fs.constants.at("FLOE_RADIUS") + fs.constants.at("FLOE_RADIUS_RANGE");
++    const double halfGap = (1.0 - fs.constants.at("FLOE_JITTER")) / 2.0;
++    BOOST_TEST(1.2 * maxRadius * cellPx + fs.constants.at("FLOE_SIDE_PX") * 1.25 < halfGap * cellPx);
++    BOOST_TEST(fs.constants.at("FLOE_CELLS") <= 1.0);
++}
++
+ BOOST_AUTO_TEST_CASE(ShaderConstantsMatchTheCode)
+ {
+     using namespace graphicsMod::waterSurface;

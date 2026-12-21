@@ -1,0 +1,1388 @@
+From 98bd3cf4c159042600cd40787b606dd1b53cc9b7 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 019/677] Graphics mod: soft roads
+
+---
+ libs/s25main/CMakeLists.txt                   |   7 +
+ libs/s25main/graphicsMod/SoftRoads.cpp        | 565 ++++++++++++++++++
+ libs/s25main/graphicsMod/SoftRoads.h          | 192 ++++++
+ .../graphicsMod/terrain/SoftRoads.frag.glsl   | 280 +++++++++
+ .../graphicsMod/terrain/SoftRoads.vert.glsl   |  21 +
+ libs/s25main/graphicsMod/terrain/switches.inc |  14 +
+ tests/s25Main/simple/testSoftRoads.cpp        | 235 ++++++++
+ 7 files changed, 1314 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/SoftRoads.cpp
+ create mode 100644 libs/s25main/graphicsMod/SoftRoads.h
+ create mode 100644 libs/s25main/graphicsMod/terrain/SoftRoads.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/terrain/SoftRoads.vert.glsl
+ create mode 100644 tests/s25Main/simple/testSoftRoads.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index 49f1fa563..e38c968ce 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -40,6 +40,10 @@ option(RTTR_LAVA_SHADER "Build the lava surface shader (shown with the world loo
+ # Off: the terrain is drawn without decoration.
+ option(RTTR_GROUND_DECORATION "Build the ground decoration shader (shown with the world look)" OFF)
+ 
++# Soft roads (graphicsMod/SoftRoads): roads drawn by a GLSL shader with rounded bends, soft edges and a procedural
++# material from the colors of the original road textures, shown together with the world look. Needs no library.
++# Off: the roads are drawn with the original textures.
++option(RTTR_SOFT_ROADS "Build the soft roads shader (shown with the world look)" OFF)
+ 
+ set(SOURCES_SUBDIRS )
+ macro(AddDirectory dir)
+@@ -147,6 +151,9 @@ endif()
+ if(RTTR_GROUND_DECORATION)
+     target_compile_definitions(s25Main PRIVATE RTTR_GROUND_DECORATION)
+ endif()
++if(RTTR_SOFT_ROADS)
++    target_compile_definitions(s25Main PRIVATE RTTR_SOFT_ROADS)
++endif()
+ if(RTTR_HD_ASSETS)
+     target_link_libraries(s25Main PRIVATE ZLIB::ZLIB)
+     target_compile_definitions(s25Main PRIVATE RTTR_HD_ASSETS)
+diff --git a/libs/s25main/graphicsMod/SoftRoads.cpp b/libs/s25main/graphicsMod/SoftRoads.cpp
+new file mode 100644
+index 000000000..71d12ca21
+--- /dev/null
++++ b/libs/s25main/graphicsMod/SoftRoads.cpp
+@@ -0,0 +1,565 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "SoftRoads.h"
++#include "CaptureMask.h"
++#include "Register.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/core/RoundedPath.h"
++#include "graphicsMod/core/WorldNoise.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <numeric>
++#include <stdexcept>
++#include <utility>
++
++namespace graphicsMod::softRoads {
++namespace reg = graphicsMod::reg;
++
++namespace {
++    // GLSL 1.20 with the fixed function inputs, see Vertex
++    const graphicsMod::glsl::Source VERTEX_SHADER("terrain/SoftRoads.vert.glsl");
++
++    // Distance of the pixel from the route of the road (straight piece, rounded bends, round caps), a soft irregular
++    // edge from world noise, and the material: all positions in ground pixels (y times uGroundY), fixed to the world
++    // and wrapping with the map (noise lattices and cells with a whole number across it).
++    const graphicsMod::glsl::Source FRAGMENT_SHADER("terrain/SoftRoads.frag.glsl");
++
++    /// Noise layers: fine fraying of the edge (about 3.5 ground pixels), slow wandering of the width (20), patches of
++    /// the ground (9), grain (1.4), wandering of the band to both sides (30, 34: about half a node), grass growing
++    /// in (5.5). Rotations as in the water and lava shaders: no common axis.
++    struct NoiseLayer
++    {
++        float cellSize;
++        std::array<float, 2> rotation;
++    };
++    // BEGIN ROADS NOISE (parsed by external benchmarks)
++    constexpr std::array<NoiseLayer, 7> NOISE_LAYERS = {{
++      {3.5f, {{1.f, 2.f}}},
++      {20.f, {{-2.f, 3.f}}},
++      {9.f, {{2.f, 3.f}}},
++      {1.4f, {{-1.f, 3.f}}},
++      {30.f, {{1.f, 4.f}}},
++      {34.f, {{-3.f, 2.f}}},
++      {5.5f, {{2.f, -1.f}}},
++    }};
++    /// Brightening of the packed earth making up for its ruts and edge (the mean stays that of the original texture)
++    constexpr float EARTH_GAIN = 0.06f;
++    // END ROADS NOISE
++
++    /// Grass fringe (greenland), dust (wasteland), snow (winter): color and strength
++    // BEGIN ROADS FRINGE (parsed by external benchmarks)
++    constexpr std::array<std::array<float, 4>, 3> FRINGES = {{
++      {{0.30f, 0.42f, 0.10f, 0.35f}},
++      {{0.55f, 0.50f, 0.42f, 0.30f}},
++      {{0.80f, 0.84f, 0.90f, 0.20f}},
++    }};
++    // END ROADS FRINGE
++
++    struct Program
++    {
++        gl::Program program;
++        GLint period = -1, groundY = -1, base = -1, rot = -1, pxPerWorld = -1, shadeScale = -1, halfWidth = -1,
++              detail = -1, style = -1, dry = -1, dark = -1, mid = -1, light = -1, fringe = -1, earthGain = -1,
++              wild = -1, holes = -1;
++    };
++
++    struct State
++    {
++        std::string error;
++        Program prog;
++        Stats stats;
++        double cpuMs = 0.;
++    };
++    void releaseGl(bool /*contextCurrent*/);
++    State& state()
++    {
++        static State s;
++        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return s;
++    }
++    /// The GL context goes away: delete the program (if it is still current) and create it again on the next use
++    void releaseGl(bool /*contextCurrent*/)
++    {
++        State& s = state();
++        s.prog = Program{};
++    }
++
++    /// Program for the current GL context, created on first use. nullptr if the driver lacks something.
++    const Program* getProgram()
++    {
++        State& s = state();
++        if(s.prog.program.isValid() || reg::isFailed(reg::Key::roads))
++            return s.prog.program.isValid() ? &s.prog : nullptr;
++        try
++        {
++            graphicsMod::fallback::require(glCreateShader && glUseProgram && glClientActiveTexture
++                                             && glBlendFuncSeparate,
++                                           "OpenGL shaders (2.0) are not available");
++            Program& p = s.prog;
++            p.program =
++              graphicsMod::glProgram::build(VERTEX_SHADER.text(), getFragmentShader(), "soft roads shader (vertex)",
++                                            "soft roads shader (fragment)", "soft roads shader (link)");
++            const GLuint program = p.program.get();
++            p.period = glGetUniformLocation(program, "uPeriod");
++            p.groundY = glGetUniformLocation(program, "uGroundY");
++            p.base = glGetUniformLocation(program, "uBase");
++            p.rot = glGetUniformLocation(program, "uRot");
++            p.pxPerWorld = glGetUniformLocation(program, "uPxPerWorld");
++            p.shadeScale = glGetUniformLocation(program, "uShadeScale");
++            p.halfWidth = glGetUniformLocation(program, "uHalfWidth");
++            p.detail = glGetUniformLocation(program, "uDetail");
++            p.style = glGetUniformLocation(program, "uStyle");
++            p.dry = glGetUniformLocation(program, "uDry");
++            p.dark = glGetUniformLocation(program, "uDark");
++            p.mid = glGetUniformLocation(program, "uMid");
++            p.light = glGetUniformLocation(program, "uLight");
++            p.fringe = glGetUniformLocation(program, "uFringe");
++            p.earthGain = glGetUniformLocation(program, "uEarthGain");
++            p.wild = glGetUniformLocation(program, "uWild");
++            p.holes = glGetUniformLocation(program, "uHoles");
++            LOG.write("Soft roads shader ready\n");
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::roads, e.what());
++            s.error = e.what();
++            LOG.write("Soft roads shader is not available, drawing the original roads: %1%\n") % s.error;
++            return nullptr;
++        }
++        return &s.prog;
++    }
++
++    Vec2 sub(const Vec2& a, const Vec2& b) { return {{a[0] - b[0], a[1] - b[1]}}; }
++    Vec2 normalized(const Vec2& a)
++    {
++        const float l = math::length(a);
++        return l > 0.f ? Vec2{{a[0] / l, a[1] / l}} : Vec2{{0.f, 0.f}};
++    }
++    bool lessPos(const Vec2& a, const Vec2& b) { return a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]); }
++
++    /// One end of a piece: mode, arc center and radius, split normal (towards this piece)
++    struct End
++    {
++        float mode = END_CAP;
++        Vec2 center = {{0.f, 0.f}};
++        float radius = 0.f;
++        Vec2 split = {{0.f, 0.f}};
++        float deviation = 0.f;
++    };
++
++    /// The end of a piece at `node` (its other end `own`) continuing into a piece to `other`
++    End makeEnd(const Vec2& node, const Vec2& own, const Vec2& other, float maxDeviation)
++    {
++        End end;
++        // Split normal from the canonical order of both ends, so both pieces get exactly opposite normals
++        const bool ownFirst = !lessPos(other, own);
++        const Vec2& p = ownFirst ? own : other;
++        const Vec2& q = ownFirst ? other : own;
++        const Vec2 up = normalized(sub(p, node)), uq = normalized(sub(q, node));
++        const Vec2 n = normalized(sub(up, uq));
++        if(n[0] == 0.f && n[1] == 0.f)
++            return end;
++        end.split = ownFirst ? n : Vec2{{-n[0], -n[1]}};
++        end.mode = END_SPLIT;
++        if(maxDeviation > 0.f)
++        {
++            // Largest arc the corner allows, then scaled down to the deviation limit (the deviation grows linearly
++            // with the trim); the corner is the same for both pieces
++            roundedPath::Corner corner = roundedPath::makeCorner(node, own, other, 1.e6f);
++            if(corner.rounded)
++            {
++                const float dev = roundedPath::getDeviation(corner);
++                if(dev > maxDeviation)
++                    corner = roundedPath::makeCorner(node, own, other, corner.trim * maxDeviation / dev);
++            }
++            if(corner.rounded)
++            {
++                end.mode = END_ARC;
++                end.center = corner.center;
++                end.radius = corner.radius;
++                end.deviation = roundedPath::getDeviation(corner);
++            }
++        }
++        return end;
++    }
++} // namespace
++
++void setEnabled(bool enabled)
++{
++    reg::set(reg::Key::roads, enabled ? 1 : 0);
++}
++
++bool isEnabled()
++{
++    return (reg::value(reg::Key::roads) != 0);
++}
++
++static_assert(static_cast<int>(MAX_ROUND) == reg::entry(reg::Key::roads_round).maxValue);
++void setRound(unsigned round)
++{
++    reg::set(reg::Key::roads_round, static_cast<int>(std::min(round, MAX_ROUND)));
++}
++
++unsigned getRound()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::roads_round));
++}
++
++float getMaxDeviation(unsigned round)
++{
++    switch(std::min(round, MAX_ROUND))
++    {
++        case 0: return 0.f;
++        case 2: return 4.5f;
++        default: return 2.5f;
++    }
++}
++
++static_assert(static_cast<int>(MAX_DETAIL) == reg::entry(reg::Key::roads_detail).maxValue);
++void setDetail(unsigned detail)
++{
++    reg::set(reg::Key::roads_detail, static_cast<int>(std::min(detail, MAX_DETAIL)));
++}
++
++unsigned getDetail()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::roads_detail));
++}
++
++float getDetailFactor(unsigned detail)
++{
++    switch(std::min(detail, MAX_DETAIL))
++    {
++        case 0: return 0.55f;
++        case 2: return 1.45f;
++        default: return 1.f;
++    }
++}
++
++static_assert(static_cast<int>(MAX_WILD) == reg::entry(reg::Key::roads_wild).maxValue);
++void setWild(unsigned wild)
++{
++    reg::set(reg::Key::roads_wild, static_cast<int>(std::min(wild, MAX_WILD)));
++}
++
++unsigned getWild()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::roads_wild));
++}
++
++float getWildFactor(unsigned wild)
++{
++    switch(std::min(wild, MAX_WILD))
++    {
++        case 0: return 0.f;
++        case 1: return 0.45f;
++        case 3: return 1.2f;
++        case 4: return 1.5f;
++        default: return 0.8f;
++    }
++}
++
++void setHoles(bool holes)
++{
++    reg::set(reg::Key::roads_holes, holes ? 1 : 0);
++}
++
++bool getHoles()
++{
++    return (reg::value(reg::Key::roads_holes) != 0);
++}
++
++bool isAvailable()
++{
++#ifdef RTTR_SOFT_ROADS
++    return true;
++#else
++    return false;
++#endif
++}
++
++bool isShown(const graphicsMod::frame::FrameContext& context)
++{
++    return isAvailable() && (reg::value(reg::Key::roads) != 0) && !reg::isFailed(reg::Key::roads)
++           && context.isLookActive() && !captureMask::isActive();
++}
++
++Palette makePalette(const std::vector<std::array<uint8_t, 4>>& pixels)
++{
++    std::vector<std::pair<float, std::array<float, 3>>> px;
++    px.reserve(pixels.size());
++    for(const auto& c : pixels)
++    {
++        if(c[3] == 0)
++            continue;
++        const std::array<float, 3> rgb = {{c[0] / 255.f, c[1] / 255.f, c[2] / 255.f}};
++        px.emplace_back(0.299f * rgb[0] + 0.587f * rgb[1] + 0.114f * rgb[2], rgb);
++    }
++    Palette res;
++    if(px.empty())
++        return res;
++    // (stable: equal brightness keeps the order of the pixels, the result is the same on every platform)
++    std::stable_sort(px.begin(), px.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
++    const auto mean = [&](size_t from, size_t to) {
++        std::array<float, 3> m = {{0.f, 0.f, 0.f}};
++        for(size_t i = from; i < to; i++)
++            for(unsigned c = 0; c < 3; c++)
++                m[c] += px[i].second[c];
++        for(float& v : m)
++            v /= static_cast<float>(std::max<size_t>(to - from, 1));
++        return m;
++    };
++    const size_t third = std::max<size_t>(px.size() / 3, 1);
++    res.dark = mean(0, third);
++    res.mid = mean(0, px.size());
++    res.light = mean(px.size() - third, px.size());
++    return res;
++}
++
++Quads buildQuads(const std::vector<Segment>& segments, const std::vector<Vec2>& fixedNodes, float maxDeviation,
++                 float halfExtent)
++{
++    std::vector<std::array<Vec2, 2>> legs;
++    legs.reserve(segments.size());
++    for(const Segment& seg : segments)
++        legs.push_back({{seg.from, seg.to}});
++    const std::vector<std::array<int, 2>> next = roundedPath::findContinuations(legs);
++    std::vector<Vec2> fixed = fixedNodes;
++    std::sort(fixed.begin(), fixed.end(), lessPos);
++    const auto isFixed = [&](const Vec2& pos) {
++        const auto it = std::lower_bound(fixed.begin(), fixed.end(), pos, lessPos);
++        return it != fixed.end() && (*it)[0] == pos[0] && (*it)[1] == pos[1];
++    };
++    Stats st;
++    std::vector<Vertex> quads;
++    quads.reserve(segments.size() * 4);
++    for(unsigned i = 0; i < segments.size(); i++)
++    {
++        const Segment& seg = segments[i];
++        const Vec2 d = sub(seg.to, seg.from);
++        const float len = math::length(d);
++        if(!(len > 0.f))
++            continue;
++        st.segments++;
++        std::array<End, 2> ends;
++        for(unsigned e = 0; e < 2; e++)
++        {
++            const int j = next[i][e];
++            const Vec2& node = legs[i][e];
++            if(j < 0 || isFixed(node))
++                continue;
++            const Vec2& other = legs[j][0] == node ? legs[j][1] : legs[j][0];
++            ends[e] = makeEnd(node, legs[i][1 - e], other, maxDeviation);
++            // (each bend is seen from both pieces: count it once)
++            if(static_cast<int>(i) < j)
++            {
++                st.bends++;
++                if(ends[e].mode == END_ARC)
++                {
++                    st.rounded++;
++                    st.maxDeviation = std::max(st.maxDeviation, ends[e].deviation);
++                }
++            }
++        }
++        const Vec2 u = {{d[0] / len, d[1] / len}};
++        const Vec2 n = {{-u[1], u[0]}};
++        const float across = halfExtent + std::max(ends[0].deviation, ends[1].deviation);
++        const auto corner = [&](float along, float side) {
++            // (shading linear along the piece like the original strip, continued beyond the nodes)
++            const float shade = seg.shade1 + (seg.shade2 - seg.shade1) * along / len;
++            Vertex v;
++            v.x = seg.from[0] + u[0] * along + n[0] * side * across;
++            v.y = seg.from[1] + u[1] * along + n[1] * side * across;
++            v.r = v.g = v.b = shade;
++            v.nodes = {{seg.from[0], seg.from[1], seg.to[0], seg.to[1]}};
++            v.end0 = {{ends[0].center[0], ends[0].center[1], ends[0].radius, ends[0].mode}};
++            v.end1 = {{ends[1].center[0], ends[1].center[1], ends[1].radius, ends[1].mode}};
++            v.split = {{ends[0].split[0], ends[0].split[1], ends[1].split[0], ends[1].split[1]}};
++            return v;
++        };
++        // (corners in the order of the waterway quads: right, left at the start, left, right at the end)
++        quads.push_back(corner(-halfExtent, -1.f));
++        quads.push_back(corner(-halfExtent, 1.f));
++        quads.push_back(corner(len + halfExtent, 1.f));
++        quads.push_back(corner(len + halfExtent, -1.f));
++    }
++    return {std::move(quads), st};
++}
++
++static_assert(sizeof(Vertex) == 21 * sizeof(float), "Vertex is read as a packed client array");
++
++void draw(const graphicsMod::frame::FrameContext& context, const std::vector<Segment>& segments,
++          const std::vector<Vec2>& fixedNodes, const std::vector<Group>& groups, const std::array<float, 2>& periodPx,
++          float shadeScale)
++{
++    State& s = state();
++    s.stats = Stats{};
++    if(segments.empty() || !isShown(context) || periodPx[0] <= 0 || periodPx[1] <= 0)
++        return;
++    const Program* prog = getProgram();
++    if(!prog)
++        return;
++    const auto start = std::chrono::steady_clock::now();
++    // Screen pixels per world pixel from the current matrices (zoom, GUI scale) and the viewport
++    std::array<GLfloat, 16> projection, modelview;
++    std::array<GLint, 4> viewport;
++    glGetFloatv(GL_PROJECTION_MATRIX, projection.data());
++    glGetFloatv(GL_MODELVIEW_MATRIX, modelview.data());
++    glGetIntegerv(GL_VIEWPORT, viewport.data());
++    const float pxPerWorld = std::abs(projection[0] * modelview[0]) * viewport[2] * 0.5f;
++    if(!(pxPerWorld > 0.f))
++        return;
++    // Pieces by group (stable: the same order every frame), quads built for all together so bends between groups
++    // (e.g. a road going onto a mountain) are rounded too
++    std::vector<unsigned> order(segments.size());
++    std::iota(order.begin(), order.end(), 0u);
++    std::stable_sort(order.begin(), order.end(),
++                     [&](unsigned a, unsigned b) { return segments[a].group < segments[b].group; });
++    std::vector<Segment> sorted;
++    sorted.reserve(segments.size());
++    for(const unsigned i : order)
++    {
++        if(segments[i].group < groups.size())
++            sorted.push_back(segments[i]);
++    }
++    const float fp = 1.f / pxPerWorld;
++    // (reach of the band: widest edge, wandering to the side, soft edge)
++    const float wild = getWildFactor(getWild());
++    const float halfExtent =
++      HALF_WIDTH * (1.12f + 0.2f * wild) + 0.6f + 1.3f * wild + std::max(0.75f, 0.9f * fp) + 0.5f;
++    Quads built = buildQuads(sorted, fixedNodes, getMaxDeviation(getRound()), halfExtent);
++    s.stats = built.stats;
++    const std::vector<Vertex>& quads = built.vertices;
++    if(quads.empty())
++        return;
++
++    glUseProgram(prog->program.get());
++    const std::array<float, 2> ground = {{periodPx[0], periodPx[1] * frame::GROUND_Y_SCALE}};
++    glUniform2f(prog->period, ground[0], ground[1]);
++    glUniform1f(prog->groundY, frame::GROUND_Y_SCALE);
++    std::array<float, NOISE_LAYERS.size() * 2> base, rot;
++    for(unsigned k = 0; k < NOISE_LAYERS.size(); k++)
++    {
++        const std::array<float, 2> b = worldNoise::getBase(NOISE_LAYERS[k].cellSize, NOISE_LAYERS[k].rotation, ground);
++        base[k * 2] = b[0];
++        base[k * 2 + 1] = b[1];
++        rot[k * 2] = NOISE_LAYERS[k].rotation[0];
++        rot[k * 2 + 1] = NOISE_LAYERS[k].rotation[1];
++    }
++    glUniform2fv(prog->base, static_cast<GLsizei>(NOISE_LAYERS.size()), base.data());
++    glUniform2fv(prog->rot, static_cast<GLsizei>(NOISE_LAYERS.size()), rot.data());
++    glUniform1f(prog->earthGain, EARTH_GAIN);
++    glUniform1f(prog->wild, wild);
++    glUniform1f(prog->holes, getHoles() ? 1.f : 0.f);
++    glUniform1f(prog->pxPerWorld, pxPerWorld);
++    glUniform1f(prog->shadeScale, shadeScale);
++    glUniform1f(prog->halfWidth, HALF_WIDTH);
++    glUniform1f(prog->detail, getDetailFactor(getDetail()));
++
++    GLint prevBuffer = 0;
++    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
++    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    constexpr GLsizei stride = sizeof(Vertex);
++    const Vertex& v0 = quads.front();
++    glVertexPointer(2, GL_FLOAT, stride, &v0.x);
++    glColorPointer(3, GL_FLOAT, stride, &v0.r);
++    glTexCoordPointer(4, GL_FLOAT, stride, v0.nodes.data());
++    const std::array<std::pair<GLenum, const float*>, 3> units = {
++      {{GL_TEXTURE1, v0.end0.data()}, {GL_TEXTURE2, v0.end1.data()}, {GL_TEXTURE3, v0.split.data()}}};
++    for(const auto& unit : units)
++    {
++        glClientActiveTexture(unit.first);
++        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++        glTexCoordPointer(4, GL_FLOAT, stride, unit.second);
++    }
++    glClientActiveTexture(GL_TEXTURE0);
++    // Coverage in alpha over what is drawn, the alpha of the target stays; no alpha test (soft edges)
++    const GLboolean alphaTest = glIsEnabled(GL_ALPHA_TEST);
++    if(alphaTest)
++        glDisable(GL_ALPHA_TEST);
++    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
++    // One draw call per group (its look in the uniforms); the quads are in the order of `sorted`
++    size_t first = 0;
++    size_t segIdx = 0;
++    while(segIdx < sorted.size())
++    {
++        const unsigned group = sorted[segIdx].group;
++        size_t count = 0;
++        for(; segIdx < sorted.size() && sorted[segIdx].group == group; segIdx++)
++        {
++            const Vec2 d = sub(sorted[segIdx].to, sorted[segIdx].from);
++            if(math::length(d) > 0.f)
++                count++;
++        }
++        const Group& g = groups[group];
++        const auto set3 = [](GLint loc, const std::array<float, 3>& c) { glUniform3f(loc, c[0], c[1], c[2]); };
++        set3(prog->dark, g.palette.dark);
++        set3(prog->mid, g.palette.mid);
++        set3(prog->light, g.palette.light);
++        const auto& fr = FRINGES[static_cast<unsigned>(g.landscape)];
++        glUniform4f(prog->fringe, fr[0], fr[1], fr[2], fr[3]);
++        glUniform1f(prog->style, static_cast<float>(static_cast<unsigned>(g.style)));
++        glUniform1f(prog->dry, g.landscape == Landscape::Wasteland ? 1.f : 0.f);
++        if(count > 0)
++            glDrawArrays(GL_QUADS, static_cast<GLint>(first), static_cast<GLsizei>(count * 4));
++        first += count * 4;
++    }
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    if(alphaTest)
++        glEnable(GL_ALPHA_TEST);
++    for(const auto& unit : units)
++    {
++        glClientActiveTexture(unit.first);
++        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++    }
++    glClientActiveTexture(GL_TEXTURE0);
++    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevBuffer));
++    glUseProgram(0);
++    s.cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++}
++
++const char* getVertexShader()
++{
++    return VERTEX_SHADER;
++}
++
++const char* getFragmentShader()
++{
++    // The functions of the world noise go right after the #version line
++    static graphicsMod::glsl::Joined source([] {
++        std::string s = FRAGMENT_SHADER.text();
++        s.insert(s.find('\n') + 1, worldNoise::getGlsl());
++        return s;
++    });
++    return source.text();
++}
++
++Info getInfo()
++{
++    const State& s = state();
++    Info info;
++    info.available = isAvailable();
++    info.enabled = isEnabled();
++    info.round = getRound();
++    info.detail = getDetail();
++    info.wild = getWild();
++    info.holes = getHoles();
++    info.failed = reg::isFailed(reg::Key::roads);
++    info.error = s.error;
++    info.stats = s.stats;
++    info.cpuMs = s.cpuMs;
++    return info;
++}
++
++} // namespace graphicsMod::softRoads
+diff --git a/libs/s25main/graphicsMod/SoftRoads.h b/libs/s25main/graphicsMod/SoftRoads.h
+new file mode 100644
+index 000000000..cf57c0bf5
+--- /dev/null
++++ b/libs/s25main/graphicsMod/SoftRoads.h
+@@ -0,0 +1,190 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace graphicsMod::frame {
++struct FrameContext;
++}
++
++/// Soft roads of the graphics mod: instead of straight texture strips from node to node, roads are drawn by a GLSL
++/// shader as a soft band along their route, with irregular soft edges and a procedural material (packed earth with
++/// wheel ruts and pebbles, gravel for donkey roads, flagstones on mountains, dusty in the wasteland). The colors come
++/// from the original road texture of the landscape and road type, so the roads keep their colors and stay readable.
++///
++/// Where exactly two road pieces meet at a node that is not fixed (no flag there), the bend is rounded like the
++/// waterways (graphicsMod/RoundedPath): an arc tangent to both pieces, its distance from the node limited to a few
++/// pixels (getMaxDeviation), because carriers walk straight from node to node. Fixed nodes (flags, junctions, ends)
++/// keep the road on the node with a round cap. Everything depends only on the world position (noise and cells fixed to
++/// the world, wrapping with the map), so the roads do not move or flicker while scrolling. No animation.
++///
++/// Display only: nothing in game state, savegames, replays or network changes. Like water, terrain, lava and the ground
++/// decoration it belongs to the world look and is shown only while the world look is shown (shader key, --shaders) and
++/// its own switch (roads in the graphics mod settings) is on. Without it, when the driver lacks shaders, in the mask
++/// pass of the capture mode or when built without the CMake option RTTR_SOFT_ROADS, the original roads are drawn.
++///
++/// Game independent: the caller gives the road pieces (node positions in world pixels, shading at both ends, a group
++/// with the look of the piece) and the fixed nodes.
++namespace graphicsMod::softRoads {
++
++using Vec2 = std::array<float, 2>;
++
++/// Switch of the graphics mod (setting "roads"), default on
++void setEnabled(bool enabled);
++bool isEnabled();
++/// Rounding of the bends (setting "roads_round"): 0 none, 1 default, 2 stronger
++constexpr unsigned DEFAULT_ROUND = 1;
++constexpr unsigned MAX_ROUND = 2;
++void setRound(unsigned round);
++unsigned getRound();
++/// Largest distance of the rounded road from the node of a bend in world pixels (= screen pixels at zoom 1) for a
++/// rounding stage, 0 without rounding
++float getMaxDeviation(unsigned round);
++/// Strength of the details of the material (setting "roads_detail"): 0 subtle, 1 default, 2 strong
++constexpr unsigned DEFAULT_DETAIL = 1;
++constexpr unsigned MAX_DETAIL = 2;
++void setDetail(unsigned detail);
++unsigned getDetail();
++float getDetailFactor(unsigned detail);
++/// How worn and overgrown the roads look (setting "roads_wild"): 0 clean, 1 slightly, 2 medium, 3 strongly (default;
++/// the medium stage still looks too orderly), 4 very strongly (for comparisons, not shown to players): the band
++/// wanders to both sides and changes its width, the edge frays more and dips into sharper, still soft indentations,
++/// grass grows into it, stones at the edge are gone, more of them missing, moss in the joints
++constexpr unsigned DEFAULT_WILD = 3;
++constexpr unsigned MAX_WILD = 4;
++void setWild(unsigned wild);
++unsigned getWild();
++float getWildFactor(unsigned wild);
++/// Sparse structural holes in the middle of the road where the ground shows through (setting "roads_holes"),
++/// independent of the wild stage so the same wild stage can be compared with and without them. World-fixed,
++/// soft round shapes (no pixel noise), never closer to a fixed node (flag, junction) than about two road widths, so
++/// the road stays readable as one continuous connection. Needs a wild stage above 0 (getWildFactor(wild) > 0).
++constexpr bool DEFAULT_HOLES = true;
++void setHoles(bool holes);
++bool getHoles();
++/// True if built with RTTR_SOFT_ROADS
++bool isAvailable();
++/// True if the soft roads are drawn now: available, switched on, the world look applies, not in the mask pass and the
++/// shader did not fail so far
++bool isShown(const graphicsMod::frame::FrameContext& context);
++
++/// Material of a road type
++enum class Style
++{
++    Earth,  ///< normal road: packed earth, wheel ruts, a few pebbles
++    Gravel, ///< donkey road: fine gravel
++    Stone   ///< road on a mountain: flagstones
++};
++/// Landscape: grass fringe on the greenland, dusty and dry in the wasteland, cold in the winter world
++enum class Landscape
++{
++    Greenland,
++    Wasteland,
++    Winter
++};
++/// Colors of the original road texture: mean of the darkest and the lightest third and of all opaque pixels
++struct Palette
++{
++    std::array<float, 3> dark = {{0.f, 0.f, 0.f}};
++    std::array<float, 3> mid = {{0.f, 0.f, 0.f}};
++    std::array<float, 3> light = {{0.f, 0.f, 0.f}};
++};
++/// Palette from RGBA pixels (8 bit), pixels with alpha 0 are left out. All black without opaque pixels.
++Palette makePalette(const std::vector<std::array<uint8_t, 4>>& pixels);
++
++/// Half the width of the road in world pixels (the original strip is 6 to 8.5 pixels wide)
++constexpr float HALF_WIDTH = 3.9f;
++
++/// A piece of road between two neighbouring nodes
++struct Segment
++{
++    Vec2 from, to;        ///< node positions in world pixels
++    float shade1, shade2; ///< vertex colors of the terrain at both ends (shading, fog of war)
++    unsigned group;       ///< look of the piece (index into the groups given to draw)
++};
++
++/// Corner of the quad drawn for a piece (GL_QUADS, 4 per piece), interleaved client arrays: position in world pixels,
++/// vertex color (shade), unit 0: both nodes, units 1 and 2: the ends (arc center, radius, mode), unit 3: the normals
++/// splitting the pixels at both ends between this piece and the next one
++struct Vertex
++{
++    float x, y;
++    float r, g, b;
++    std::array<float, 4> nodes;
++    std::array<float, 4> end0;
++    std::array<float, 4> end1;
++    std::array<float, 4> split;
++};
++/// Mode of an end (w of end0/end1)
++constexpr float END_CAP = 0.f;   ///< fixed node or end: round cap, the pixels are not split
++constexpr float END_SPLIT = 1.f; ///< continues without rounding: split along the bisector, round join
++constexpr float END_ARC = 2.f;   ///< continues with a rounded bend: arc (center xy, radius z), split along the bisector
++
++/// What buildQuads did (status display and measurement)
++struct Stats
++{
++    unsigned segments = 0;
++    unsigned bends = 0;       ///< nodes where two pieces continue (not fixed)
++    unsigned rounded = 0;     ///< of these rounded
++    float maxDeviation = 0.f; ///< largest distance of a rounded road from its node (world pixels)
++};
++
++/// Quads of the pieces and what building them did
++struct Quads
++{
++    std::vector<Vertex> vertices;
++    Stats stats;
++};
++
++/// Quads of the pieces in the order given. fixedNodes: positions of nodes where the road stays on the node (flags),
++/// compared exactly. maxDeviation: limit of the rounding (0: none). halfExtent: how far the quads reach to both sides
++/// of the route (at least the half width plus the edge).
++Quads buildQuads(const std::vector<Segment>& segments, const std::vector<Vec2>& fixedNodes, float maxDeviation,
++                 float halfExtent);
++
++/// Look of a group of pieces
++struct Group
++{
++    Style style = Style::Earth;
++    Landscape landscape = Landscape::Greenland;
++    Palette palette;
++};
++
++/// Draw the roads (needs the vertex, texture coordinate and color arrays enabled, blending on; changes their pointers,
++/// the alpha of the target stays). Pieces are drawn by group; groups[segment.group] must exist. periodPx: size of the
++/// map in world pixels (it wraps around), shadeScale: factor of the vertex colors as in the fixed function path
++/// (GL_RGB_SCALE).
++void draw(const graphicsMod::frame::FrameContext& context, const std::vector<Segment>& segments,
++          const std::vector<Vec2>& fixedNodes, const std::vector<Group>& groups, const std::array<float, 2>& periodPx,
++          float shadeScale);
++
++/// GLSL sources (GLSL 1.20) as the program compiles them, exposed for tests. The fragment shader includes the functions
++/// of worldNoise::getGlsl().
++const char* getVertexShader();
++const char* getFragmentShader();
++
++/// State for status displays
++struct Info
++{
++    bool available = false;
++    bool enabled = false;
++    unsigned round = DEFAULT_ROUND;
++    unsigned detail = DEFAULT_DETAIL;
++    unsigned wild = DEFAULT_WILD;
++    bool holes = DEFAULT_HOLES;
++    /// The shader could not be set up with this driver (the original roads are drawn), see error
++    bool failed = false;
++    std::string error;
++    /// Last frame drawn
++    Stats stats;
++    double cpuMs = 0.;
++};
++Info getInfo();
++
++} // namespace graphicsMod::softRoads
+diff --git a/libs/s25main/graphicsMod/terrain/SoftRoads.frag.glsl b/libs/s25main/graphicsMod/terrain/SoftRoads.frag.glsl
+new file mode 100644
+index 000000000..dac42fb17
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/SoftRoads.frag.glsl
+@@ -0,0 +1,280 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform vec2 uPeriod;
++uniform float uGroundY;
++uniform vec2 uBase[7];
++uniform vec2 uRot[7];
++uniform float uPxPerWorld;
++uniform float uShadeScale;
++uniform float uHalfWidth;
++uniform float uDetail;
++uniform float uStyle;
++uniform float uDry;
++uniform vec3 uDark;
++uniform vec3 uMid;
++uniform vec3 uLight;
++uniform vec4 uFringe;
++uniform float uEarthGain;
++uniform float uWild;
++uniform float uHoles;
++varying vec2 vWorld;
++varying float vShade;
++varying vec4 vNodes;
++varying vec4 vEnd0;
++varying vec4 vEnd1;
++varying vec4 vSplit;
++
++// The sun like the water and the ground decoration
++#include "core/glsl/sun.glsl"
++
++vec3 noiseAt(int k, vec2 g)
++{
++    return worldNoise(g / uPeriod * uBase[k], uBase[k], uRot[k]);
++}
++
++// Nearest of the jittered points in cells of about sizePx ground pixels (a whole number across the map): offset from
++// the point to g in ground pixels (xy) and two random values of its cell (zw); f2: distance to the second nearest
++vec4 nearestPoint(vec2 g, float sizePx, float salt, out float f2)
++{
++    vec2 cells = max(floor(uPeriod / sizePx + 0.5), 1.0);
++    vec2 cellPx = uPeriod / cells;
++    vec2 q = g / cellPx;
++    vec2 i = floor(q);
++    vec2 f = q - i;
++    float d1 = 1.0e8;
++    f2 = 1.0e8;
++    vec4 res = vec4(0.0);
++    for(int y = -1; y <= 1; y++)
++    {
++        for(int x = -1; x <= 1; x++)
++        {
++            vec2 o = vec2(float(x), float(y));
++            vec2 c = i + o;
++            c -= cells * floor((c + 0.5) / cells);
++            float h1 = hashUnit(c + vec2(salt, 0.0));
++            float h2 = hashUnit(c.yx + vec2(0.0, salt + 13.0));
++            vec2 delta = (f - o - (0.15 + 0.7 * vec2(h1, h2))) * cellPx;
++            float d = dot(delta, delta);
++            if(d < d1)
++            {
++                f2 = d1;
++                d1 = d;
++                res = vec4(delta, fract(h1 * 37.13 + h2), fract(h2 * 53.71 + h1));
++            } else if(d < f2)
++                f2 = d;
++        }
++    }
++    f2 = sqrt(f2);
++    return res;
++}
++
++// A small rounded stone at offset delta from its middle: coverage and brightness (lit from the front left)
++vec2 pebble(vec2 delta, float radius, float fp)
++{
++    float r = length(delta);
++    float cover = 1.0 - smoothstep(radius - 0.5 * fp, radius + 0.5 * fp, r);
++    vec3 n = normalize(vec3(delta / max(radius, 0.05), 1.1));
++    return vec2(cover, 0.72 + 0.5 * max(dot(n, SUN_LIGHT), 0.0));
++}
++
++// Signed distance of p from the route along the local normal m (straight part: across the piece, arcs of rounded
++// bends: towards their center) and how far p lies beyond the end of the route (round caps and joins). Flipping the
++// piece flips the sign and m together, so anything measured as across - dot(field, m) is the same for both pieces.
++float routeAcross(vec2 p, vec2 a, vec2 u, float len, out vec2 m, out float over)
++{
++    vec2 n = vec2(-u.y, u.x);
++    float t = dot(p - a, u);
++    // Straight part up to the arcs of rounded bends (their tangent points), round caps and joins elsewhere
++    float s0 = vEnd0.w > 1.5 ? dot(vEnd0.xy - a, u) : 0.0;
++    float s1 = vEnd1.w > 1.5 ? dot(vEnd1.xy - a, u) : len;
++    float across = dot(p - a, n);
++    over = max(max(s0 - t, t - s1), 0.0);
++    m = n;
++    float best = length(vec2(across, over));
++    for(int e = 0; e < 2; e++)
++    {
++        vec4 end = e == 0 ? vEnd0 : vEnd1;
++        vec2 node = e == 0 ? a : vNodes.zw;
++        if(end.w > 1.5 && (e == 0 ? t < s0 : t > s1) && dot(p - end.xy, node - end.xy) > 0.0)
++        {
++            vec2 cp = end.xy - p;
++            float r = max(length(cp), 1.0e-4);
++            float sc = dot(end.xy - a, n) >= 0.0 ? 1.0 : -1.0;
++            if(abs(end.z - r) < best)
++            {
++                best = abs(end.z - r);
++                across = sc * (end.z - r);
++                m = sc * cp / r;
++                over = 0.0;
++            }
++        }
++    }
++    return across;
++}
++
++void main()
++{
++    vec2 p = vWorld;
++    vec2 a = vNodes.xy;
++    vec2 b = vNodes.zw;
++    // Where the road goes on at a node, each pixel belongs to one of the two pieces (split along the bisector)
++    if(vEnd0.w > 0.5 && dot(p - a, vSplit.xy) < -0.02)
++        discard;
++    if(vEnd1.w > 0.5 && dot(p - b, vSplit.zw) < -0.02)
++        discard;
++    float len = length(b - a);
++    vec2 u = (b - a) / len;
++    vec2 m;
++    float over;
++    float across = routeAcross(p, a, u, len, m, over);
++
++    float w = uWild;
++    float fp = 1.0 / uPxPerWorld;
++    float soft = max(0.75, 0.9 * fp);
++    float maxEdge = uHalfWidth * (1.12 + 0.2 * w) + 0.6;
++    float maxShift = 1.3 * w;
++    if(length(vec2(max(abs(across) - maxShift, 0.0), over)) > maxEdge + soft)
++        discard;
++
++    vec2 g = vec2(p.x, p.y * uGroundY);
++    vec3 nFine = noiseAt(0, g);
++    vec3 nWide = noiseAt(1, g);
++    vec3 nPatch = noiseAt(2, g);
++    float nGrain = noiseAt(3, g).x;
++    // Trodden path: the visible band wanders to both sides independently of its width (a world field projected on
++    // the local normal: the left and the right edge move independently), the carriers stay on it
++    float shift = 0.0;
++    if(w > 0.0)
++        shift = dot(vec2(noiseAt(4, g).x, noiseAt(5, g).x), m) * maxShift;
++    float sd = across - shift;
++    float d = length(vec2(sd, over));
++    // Soft, irregular edge: the width wanders slowly, the border frays, here and there a narrow place
++    float edge = uHalfWidth * (1.0 + (0.09 + 0.12 * w) * nWide.x) + (0.45 + 0.35 * w) * nFine.x
++                 + (0.3 + 0.4 * w) * nGrain;
++    // Deeper, still soft indentations (wider trigger range, stronger dip) instead of only a mild narrowing
++    edge *= 1.0 - 0.5 * w * smoothstep(0.32, 0.8, -nWide.x);
++    edge = clamp(edge, uHalfWidth * 0.6, maxEdge);
++    float cover = 1.0 - smoothstep(edge - soft, edge + soft, d);
++    if(cover <= 0.0)
++        discard;
++    // Grass of the ground grows into the road: patches at the edge, now and then a tuft in the middle of a path
++    float nGrass = w > 0.0 ? noiseAt(6, g).x : -1.0;
++    float grassEdge = smoothstep(-0.1, 0.5, nGrass) * smoothstep(0.35, 0.95, d / edge);
++    float grassMid = step(uStyle, 0.5) * smoothstep(0.45, 0.8, nGrass) * (1.0 - smoothstep(0.0, 0.9, d));
++    cover *= 1.0 - clamp(w * (0.9 * grassEdge + 0.6 * grassMid), 0.0, 0.95);
++
++    // Details smaller than a screen pixel fade out when zoomed out (quiet, no shimmer)
++    float zoomFine = 1.0 - smoothstep(0.7, 1.6, fp);
++    float zoomMid = 1.0 - smoothstep(1.3, 2.6, fp);
++    float k = uDetail;
++    // Patches of lighter and darker ground from the colors of the original texture
++    vec3 col = mix(uMid, nPatch.x > 0.0 ? uLight : uDark, min(abs(nPatch.x) * 0.9, 0.6) * 0.7 * k);
++    // Fine grain of the ground and mottling (no change of the mean)
++    col *= 1.0 + k * (0.09 * nGrain * zoomFine + 0.06 * nFine.x * zoomMid);
++    float f2;
++    if(uStyle < 0.5)
++    {
++        // Packed earth: two wheel ruts along the road, the crown between them lighter (trodden), a few pebbles
++        float rut = exp(-pow((d - 1.5) / 0.55, 2.0)) * clamp(0.7 + 0.6 * nWide.x, 0.0, 1.0);
++        col *= 1.0 - 0.22 * k * rut * zoomMid;
++        col *= 1.0 + (0.05 + 0.04 * w) * k * (1.0 - smoothstep(0.0, 1.1, d)) * zoomMid;
++        // (the ruts and the worn edge darken the road on average: back to the mean of the original texture)
++        col *= 1.0 + uEarthGain * k * zoomMid;
++        vec4 pb = nearestPoint(g, 2.9, 11.0, f2);
++        if(pb.z < 0.16 + 0.1 * k)
++        {
++            vec2 s = pebble(pb.xy, 0.4 + 0.35 * pb.w, fp);
++            vec3 stone = mix(uLight, vec3(dot(uLight, vec3(0.3333))), 0.4) * (0.86 + 0.22 * pb.w) * s.y;
++            col = mix(col, stone, s.x * 0.85 * zoomFine);
++        }
++        // Dry ground (wasteland): fine cracks in the earth
++        if(uDry > 0.5)
++        {
++            vec4 cr = nearestPoint(g, 8.0, 51.0, f2);
++            float gap = f2 - length(cr.xy);
++            col *= 1.0 - 0.14 * k * (1.0 - smoothstep(0.1, 0.4, gap)) * zoomFine * step(0.35, cr.z);
++        }
++    } else
++    {
++        // Gravel (small rounded stones) or flagstones (irregular plates) of the colors of the texture, dark joints.
++        // Worn: stones at the edge stay or are gone as a whole (the edge follows the stones), single stones missing
++        // or shifted, weeds and moss in the joints.
++        bool plates = uStyle > 1.5;
++        vec4 st = nearestPoint(g, plates ? 5.2 : 1.9, plates ? 37.0 : 23.0, f2);
++        float gap = f2 - length(st.xy);
++        float sdStone = sd - dot(vec2(st.x, st.y / uGroundY), m);
++        float keep = step(abs(sdStone), edge - 0.2 + 0.9 * w * (st.w - 0.5));
++        float missing = step(fract(st.z * 7.31 + st.w * 3.7), 0.12 * w);
++        float gone = max(1.0 - keep, missing) * step(0.001, w);
++        float tone = 0.2 + 0.7 * st.z + 0.15 * w * (fract(st.w * 11.3) - 0.5);
++        vec3 stone = mix(uDark, uLight, plates ? 0.05 + 0.85 * tone : tone);
++        float fade = plates ? zoomMid : zoomFine;
++        if(plates)
++        {
++            stone = mix(stone, vec3(dot(stone, vec3(0.3333))), 0.25);
++            col = mix(col, stone, 0.65 * min(k, 1.2) * fade * (1.0 - gone));
++            col *= 1.0 + 0.08 * k * fade * dot(normalize(vec3(st.xy, 3.0)), SUN_LIGHT) * (1.0 - gone);
++        } else
++        {
++            vec2 s = pebble(st.xy, 0.9, fp);
++            col = mix(col, stone * mix(1.0, s.y, 0.6), 0.6 * min(k, 1.2) * fade * (1.0 - gone));
++        }
++        float jointWidth = (plates ? 0.12 : 0.05) * (1.0 + 1.2 * w * (st.w - 0.3));
++        float joint = (1.0 - smoothstep(jointWidth, jointWidth + (plates ? 0.48 : 0.4), gap)) * (1.0 - gone);
++        col *= 1.0 - (plates ? 0.4 : 0.25) * k * fade * joint;
++        // Moss and weeds in the joints, loose earth and grass where a stone is gone
++        float moss = w * fade * joint * smoothstep(-0.2, 0.5, nGrass);
++        col = mix(col, uFringe.rgb * 0.75, clamp(moss, 0.0, 0.8));
++        col = mix(col, mix(uDark, uMid, 0.4), gone * 0.8);
++        cover *= 1.0 - gone * clamp(0.35 + 0.6 * nGrass, 0.0, 0.9);
++    }
++    // Dust (wasteland): fine light specks
++    if(uDry > 0.5)
++    {
++        vec4 du = nearestPoint(g, 1.6, 61.0, f2);
++        float speck = step(du.z, 0.12) * (1.0 - smoothstep(0.2, 0.6, length(du.xy)));
++        col = mix(col, uLight * 1.1, 0.35 * k * zoomFine * speck);
++    }
++    // Edge: worn a bit deeper into the ground, and the landscape grows into it (grass on the greenland, dust on dry
++    // land), more so on an overgrown path
++    float rim = smoothstep(0.55 - 0.15 * w, 1.0, d / edge);
++    col *= 1.0 - 0.08 * rim;
++    float fringe = rim * clamp(0.55 + 0.9 * nFine.x, 0.0, 1.0) * uFringe.w * (1.0 + 0.8 * w) * min(k, 1.2);
++    col = mix(col, uFringe.rgb * (0.85 + 0.25 * nPatch.x), clamp(fringe, 0.0, 0.85));
++    // Structural holes: sparse, world-fixed spots in the middle of the road where the ground shows through, on any
++    // material, independent of the wild stage's other effects (own switch uHoles). Never close to a fixed node (the
++    // road stays readable as one continuous connection), a soft round shape from a cellular field (world-fixed, no
++    // pixel noise), so it reads as a small gap, not a break of the path. Own cell only, no 3x3 neighbor search like
++    // nearestPoint(): holes are isolated round shapes well inside their cell and never need to match a neighbor's
++    // jittered point across the border, so the costly search (measured: +0.2 ms at zoom 0.5 in a dense town
++    // network) is skipped; about 12 % of cells still show a hole.
++    if(uHoles > 0.5 && w > 0.0 && abs(sd) < edge * 0.6)
++    {
++        float distNode = min(length(p - a), length(p - b));
++        if(distNode > uHalfWidth * 2.2 + 1.0)
++        {
++            vec2 hCells = max(floor(uPeriod / 12.0 + 0.5), 1.0);
++            vec2 hCellPx = uPeriod / hCells;
++            vec2 hq = g / hCellPx;
++            vec2 hi = floor(hq);
++            hi -= hCells * floor((hi + 0.5) / hCells);
++            float hh1 = hashUnit(hi + vec2(71.0, 0.0));
++            float hh2 = hashUnit(hi.yx + vec2(0.0, 71.0 + 13.0));
++            if(fract(hh1 * 37.13 + hh2) > 0.88)
++            {
++                vec2 hf = hq - floor(hq);
++                vec2 hdelta = (hf - (0.15 + 0.7 * vec2(hh1, hh2))) * hCellPx;
++                float hw = fract(hh2 * 53.71 + hh1);
++                float r = length(hdelta);
++                float rad = (0.45 + 0.5 * hw) * min(edge * 0.55, uHalfWidth * 0.85);
++                float hole = 1.0 - smoothstep(rad - soft, rad + soft, r);
++                cover *= 1.0 - 0.9 * hole;
++                col = mix(col, uFringe.rgb * 0.7, 0.55 * hole);
++            }
++        }
++    }
++    gl_FragColor = vec4(col * vShade * uShadeScale, cover);
++}
+diff --git a/libs/s25main/graphicsMod/terrain/SoftRoads.vert.glsl b/libs/s25main/graphicsMod/terrain/SoftRoads.vert.glsl
+new file mode 100644
+index 000000000..7da186b8c
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/SoftRoads.vert.glsl
+@@ -0,0 +1,21 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++varying vec2 vWorld;
++varying float vShade;
++varying vec4 vNodes;
++varying vec4 vEnd0;
++varying vec4 vEnd1;
++varying vec4 vSplit;
++void main()
++{
++    gl_Position = ftransform();
++    vWorld = gl_Vertex.xy;
++    vShade = gl_Color.r;
++    vNodes = gl_MultiTexCoord0;
++    vEnd0 = gl_MultiTexCoord1;
++    vEnd1 = gl_MultiTexCoord2;
++    vSplit = gl_MultiTexCoord3;
++}
+diff --git a/libs/s25main/graphicsMod/terrain/switches.inc b/libs/s25main/graphicsMod/terrain/switches.inc
+index 22a7ed080..99c81bbda 100644
+--- a/libs/s25main/graphicsMod/terrain/switches.inc
++++ b/libs/s25main/graphicsMod/terrain/switches.inc
+@@ -93,3 +93,17 @@ GM_SWITCH(deco_grass_free, Deco, false, true, 0, 3, 0, 1, 1, Switch, Accepted, "
+ GM_SWITCH(deco_wasteland_grass, Deco, false, true, 0, 3, 0, 2, 2, Switch, Accepted, "2026-10-24",
+           gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Tall grass"), "",
+           gettext_noop("Bunch grass in the wasteland"))
++GM_SWITCH(roads, Roads, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
++          gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Soft roads"), "", gettext_noop("Soft roads"))
++GM_SWITCH(roads_round, Roads, false, true, 0, 2, 0, 2, 2, Switch, Accepted, "2026-10-24",
++          gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Soft roads"), "roads",
++          gettext_noop("Round the bends"))
++GM_SWITCH(roads_detail, Roads, false, true, 0, 2, 0, 2, 2, Switch, Accepted, "2026-10-24",
++          gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Soft roads"), "roads",
++          gettext_noop("Road detail"))
++GM_SWITCH(roads_wild, Roads, false, true, 0, 4, 0, 4, 4, Switch, Accepted, "2026-10-24",
++          gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Soft roads"), "roads",
++          gettext_noop("Overgrown"))
++GM_SWITCH(roads_holes, Roads, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
++          gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Soft roads"), "roads",
++          gettext_noop("Holes in the middle"))
+diff --git a/tests/s25Main/simple/testSoftRoads.cpp b/tests/s25Main/simple/testSoftRoads.cpp
+new file mode 100644
+index 000000000..2865a96bb
+--- /dev/null
++++ b/tests/s25Main/simple/testSoftRoads.cpp
+@@ -0,0 +1,235 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GlslInterface.h"
++#include "graphicsMod/SoftRoads.h"
++#include "graphicsMod/core/WorldNoise.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include <boost/test/unit_test.hpp>
++#include <array>
++#include <cmath>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace sr = graphicsMod::softRoads;
++
++namespace {
++float luma(const std::array<float, 3>& c)
++{
++    return 0.299f * c[0] + 0.587f * c[1] + 0.114f * c[2];
++}
++
++sr::Segment seg(float x0, float y0, float x1, float y1, unsigned group = 0)
++{
++    return sr::Segment{{{x0, y0}}, {{x1, y1}}, 0.8f, 1.f, group};
++}
++
++/// The end of piece i at the node (0: from, 1: to) as it is in all four corners of its quad
++std::array<float, 4> endOf(const std::vector<sr::Vertex>& quads, unsigned i, unsigned e)
++{
++    const std::array<float, 4> res = e == 0 ? quads[i * 4].end0 : quads[i * 4].end1;
++    for(unsigned k = 1; k < 4; k++)
++        BOOST_TEST((e == 0 ? quads[i * 4 + k].end0 : quads[i * 4 + k].end1) == res);
++    return res;
++}
++std::array<float, 2> splitOf(const std::vector<sr::Vertex>& quads, unsigned i, unsigned e)
++{
++    const auto& s = quads[i * 4].split;
++    return e == 0 ? std::array<float, 2>{{s[0], s[1]}} : std::array<float, 2>{{s[2], s[3]}};
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(SoftRoadsSuite)
++
++BOOST_AUTO_TEST_CASE(PaletteFromTexture)
++{
++    std::vector<std::array<uint8_t, 4>> px = {
++      {{200, 180, 150, 255}}, {{100, 80, 60, 255}}, {{150, 130, 100, 255}}, {{0, 0, 0, 0}}, {{255, 0, 0, 0}}};
++    const sr::Palette p = sr::makePalette(px);
++    // Transparent pixels are left out: the mean is that of the three opaque ones
++    BOOST_TEST(std::abs(p.mid[0] - 150.f / 255.f) < 1e-5f);
++    BOOST_TEST(std::abs(p.mid[2] - 310.f / 3.f / 255.f) < 1e-5f);
++    BOOST_TEST(luma(p.dark) < luma(p.mid));
++    BOOST_TEST(luma(p.mid) < luma(p.light));
++    BOOST_TEST(std::abs(p.dark[0] - 100.f / 255.f) < 1e-5f);
++    BOOST_TEST(std::abs(p.light[0] - 200.f / 255.f) < 1e-5f);
++    // Nothing opaque: black
++    const sr::Palette none = sr::makePalette({{{10, 20, 30, 0}}});
++    BOOST_TEST(luma(none.mid) == 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(Switches)
++{
++    BOOST_TEST(sr::isEnabled());
++    sr::setEnabled(false);
++    BOOST_TEST(!sr::isEnabled());
++    sr::setEnabled(true);
++    sr::setRound(sr::DEFAULT_ROUND);
++    sr::setRound(7);
++    BOOST_TEST(sr::getRound() == sr::MAX_ROUND);
++    sr::setRound(sr::DEFAULT_ROUND);
++    sr::setDetail(9);
++    BOOST_TEST(sr::getDetail() == sr::MAX_DETAIL);
++    sr::setDetail(sr::DEFAULT_DETAIL);
++    sr::setWild(sr::DEFAULT_WILD);
++    sr::setWild(9);
++    BOOST_TEST(sr::getWild() == sr::MAX_WILD);
++    sr::setWild(sr::DEFAULT_WILD);
++    // Stage 0 is the clean look of the first version, the others grow; stage 3 ("stark") is the default, stage 4
++    // is kept for comparisons only
++    BOOST_TEST(sr::DEFAULT_WILD == 3u);
++    BOOST_TEST(sr::MAX_WILD == 4u);
++    BOOST_TEST(sr::getWildFactor(0) == 0.f);
++    BOOST_TEST(sr::getWildFactor(1) < sr::getWildFactor(2));
++    BOOST_TEST(sr::getWildFactor(2) < sr::getWildFactor(3));
++    BOOST_TEST(sr::getWildFactor(3) < sr::getWildFactor(4));
++    // Structural holes: own switch, independent of the wild stage, default on
++    BOOST_TEST(sr::getHoles() == sr::DEFAULT_HOLES);
++    sr::setHoles(false);
++    BOOST_TEST(!sr::getHoles());
++    sr::setHoles(true);
++    BOOST_TEST(sr::getHoles());
++    // No rounding at stage 0, a few pixels at most (carriers walk straight from node to node)
++    BOOST_TEST(sr::getMaxDeviation(0) == 0.f);
++    BOOST_TEST(sr::getMaxDeviation(1) > 0.f);
++    BOOST_TEST(sr::getMaxDeviation(2) > sr::getMaxDeviation(1));
++    BOOST_TEST(sr::getMaxDeviation(2) <= 5.f);
++    BOOST_TEST(sr::getDetailFactor(0) < sr::getDetailFactor(1));
++    BOOST_TEST(sr::getDetailFactor(1) < sr::getDetailFactor(2));
++    // Not shown without the world look (and without the CMake option)
++    BOOST_TEST(!sr::isShown(graphicsMod::frame::current()));
++}
++
++BOOST_AUTO_TEST_CASE(StraightRoadIsSplitNotRounded)
++{
++    // Three pieces east along a row of nodes (56 pixels apart): two nodes where the road goes on
++    const std::vector<sr::Segment> segs = {seg(0, 100, 56, 100), seg(56, 100, 112, 100), seg(112, 100, 168, 100)};
++    const auto [quads, st] = sr::buildQuads(segs, {}, sr::getMaxDeviation(1), 6.f);
++    BOOST_TEST_REQUIRE(quads.size() == 12u);
++    BOOST_TEST(st.segments == 3u);
++    BOOST_TEST(st.bends == 2u);
++    BOOST_TEST(st.rounded == 0u);
++    BOOST_TEST(st.maxDeviation == 0.f);
++    // Road ends: caps; inner nodes: split, the two pieces with exactly opposite normals
++    BOOST_TEST(endOf(quads, 0, 0)[3] == sr::END_CAP);
++    BOOST_TEST(endOf(quads, 2, 1)[3] == sr::END_CAP);
++    BOOST_TEST(endOf(quads, 0, 1)[3] == sr::END_SPLIT);
++    BOOST_TEST(endOf(quads, 1, 0)[3] == sr::END_SPLIT);
++    const auto a = splitOf(quads, 0, 1), b = splitOf(quads, 1, 0);
++    BOOST_TEST(a[0] == -b[0]);
++    BOOST_TEST(a[1] == -b[1]);
++    // (pointing to the own piece: west for the first, east for the second)
++    BOOST_TEST(a[0] < 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(BendsAreRoundedWithinTheLimit)
++{
++    // Turns on the node grid: east then south east (45 degrees), south east then south west (90), east then south west
++    // (135), in both directions of the pieces
++    const std::array<std::array<float, 2>, 3> node = {{{{100.f, 100.f}}, {{100.f, 100.f}}, {{100.f, 100.f}}}};
++    const std::array<std::array<float, 4>, 3> legs = {
++      {{{44.f, 100.f, 128.f, 128.f}}, {{72.f, 72.f, 72.f, 128.f}}, {{44.f, 100.f, 72.f, 128.f}}}};
++    for(unsigned round = 0; round <= sr::MAX_ROUND; round++)
++    {
++        const float limit = sr::getMaxDeviation(round);
++        float largest = 0.f;
++        for(unsigned k = 0; k < legs.size(); k++)
++        {
++            for(const bool reversed : {false, true})
++            {
++                const auto& n = node[k];
++                std::vector<sr::Segment> segs = {seg(legs[k][0], legs[k][1], n[0], n[1]),
++                                                 seg(n[0], n[1], legs[k][2], legs[k][3])};
++                if(reversed)
++                    segs = {seg(n[0], n[1], legs[k][0], legs[k][1]), seg(legs[k][2], legs[k][3], n[0], n[1])};
++                const auto [quads, st] = sr::buildQuads(segs, {}, limit, 6.f);
++                BOOST_TEST_REQUIRE(quads.size() == 8u);
++                BOOST_TEST(st.bends == 1u);
++                BOOST_TEST(st.rounded == (round > 0 ? 1u : 0u));
++                BOOST_TEST(st.maxDeviation <= limit + 1e-4f);
++                largest = std::max(largest, st.maxDeviation);
++                const unsigned e0 = reversed ? 0 : 1, e1 = reversed ? 1 : 0;
++                const auto end0 = endOf(quads, 0, e0), end1 = endOf(quads, 1, e1);
++                BOOST_TEST(end0[3] == (round > 0 ? sr::END_ARC : sr::END_SPLIT));
++                // The same arc for both pieces, exactly opposite split normals
++                BOOST_TEST(end0 == end1);
++                const auto s0 = splitOf(quads, 0, e0), s1 = splitOf(quads, 1, e1);
++                BOOST_TEST(s0[0] == -s1[0]);
++                BOOST_TEST(s0[1] == -s1[1]);
++                if(round > 0)
++                {
++                    // The arc touches both pieces: its center is its radius away from both lines
++                    for(const auto& s : segs)
++                    {
++                        const float dx = s.to[0] - s.from[0], dy = s.to[1] - s.from[1];
++                        const float len = std::sqrt(dx * dx + dy * dy);
++                        const float dist = std::abs((end0[0] - s.from[0]) * dy - (end0[1] - s.from[1]) * dx) / len;
++                        BOOST_TEST(std::abs(dist - end0[2]) < 1e-3f);
++                    }
++                }
++            }
++        }
++        // The sharpest bend reaches the limit
++        if(round > 0)
++            BOOST_TEST(largest > 0.9f * limit);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(FlagsAndJunctionsKeepTheNode)
++{
++    // A bend on a flag: not rounded, not split (the road stays on the flag with round caps)
++    const std::vector<sr::Segment> bend = {seg(44, 100, 100, 100), seg(100, 100, 128, 128)};
++    sr::Quads built = sr::buildQuads(bend, {{{100.f, 100.f}}}, sr::getMaxDeviation(2), 6.f);
++    BOOST_TEST(built.stats.bends == 0u);
++    BOOST_TEST(endOf(built.vertices, 0, 1)[3] == sr::END_CAP);
++    BOOST_TEST(endOf(built.vertices, 1, 0)[3] == sr::END_CAP);
++    // Three pieces at a node (only at flags in the game, but also without the flag given): caps
++    const std::vector<sr::Segment> junction = {seg(44, 100, 100, 100), seg(100, 100, 128, 128), seg(100, 100, 72, 128)};
++    built = sr::buildQuads(junction, {}, sr::getMaxDeviation(1), 6.f);
++    BOOST_TEST(built.stats.bends == 0u);
++    for(unsigned i = 0; i < 3; i++)
++        BOOST_TEST(endOf(built.vertices, i, i == 0 ? 1 : 0)[3] == sr::END_CAP);
++}
++
++BOOST_AUTO_TEST_CASE(QuadsCoverThePiece)
++{
++    const float half = 6.f;
++    const std::vector<sr::Segment> segs = {seg(10, 20, 66, 20), seg(66, 20, 94, 48), seg(5, 5, 5, 5)};
++    const auto quads = sr::buildQuads(segs, {}, sr::getMaxDeviation(1), half).vertices;
++    // (the empty piece is left out)
++    BOOST_TEST_REQUIRE(quads.size() == 8u);
++    // First piece: from half before the first node to half after the second, across by at least half
++    BOOST_TEST(quads[0].x == 10.f - half);
++    BOOST_TEST(quads[2].x == 66.f + half);
++    BOOST_TEST(std::abs(quads[1].y - quads[0].y) >= 2.f * half);
++    // Nodes in all corners, shading linear along the piece (continued beyond the nodes)
++    for(unsigned k = 0; k < 4; k++)
++        BOOST_TEST(quads[k].nodes == (std::array<float, 4>{{10.f, 20.f, 66.f, 20.f}}));
++    const float slope = (1.f - 0.8f) / 56.f;
++    BOOST_TEST(std::abs(quads[0].r - (0.8f - slope * half)) < 1e-5f);
++    BOOST_TEST(std::abs(quads[2].r - (1.f + slope * half)) < 1e-5f);
++}
++
++BOOST_AUTO_TEST_CASE(GlslSources)
++{
++    const glslTest::Interface vs = glslTest::parse(sr::getVertexShader()),
++                              fs = glslTest::parse(sr::getFragmentShader());
++    BOOST_TEST(vs.version == glslTest::MOD_VERSION);
++    BOOST_TEST(fs.version == glslTest::MOD_VERSION);
++    BOOST_TEST(glslTest::getLinkErrors(vs, fs).empty(), boost::test_tools::per_element());
++    // The road from the world position (noise layers of the ground), its width at the zoom and the look of the style
++    BOOST_TEST(fs.getUniformNames()
++                 == (std::set<std::string>{"uBase", "uDark", "uDetail", "uDry", "uEarthGain", "uFringe", "uGroundY",
++                                           "uHalfWidth", "uHoles", "uLight", "uMid", "uPeriod", "uPxPerWorld", "uRot",
++                                           "uShadeScale", "uStyle", "uWild"}),
++               boost::test_tools::per_element());
++    BOOST_TEST(fs.uniforms.at("uBase") == fs.uniforms.at("uRot"));
++    // The fragment shader includes the world noise it calls
++    const glslTest::Interface noise = glslTest::parse(graphicsMod::worldNoise::getGlsl());
++    BOOST_TEST(fs.uses("worldNoise"));
++    BOOST_TEST(glslTest::getMissingFunctions(fs, noise).empty(), boost::test_tools::per_element());
++}
++
++BOOST_AUTO_TEST_SUITE_END()

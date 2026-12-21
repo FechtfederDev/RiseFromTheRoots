@@ -1,0 +1,778 @@
+From a79cea8e634b0c6e8d9c282a845cd4e2ae763186 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 518/677] Graphics mod: the chain of a chosen good shows the
+ traffic of that good on each road (prototype)
+
+With a good or a category chosen the goods and roads view as a plan lays the chain of those goods in gold, every road
+alike. Now the light and the width of each piece of road of the chain follow the traffic of the chosen goods on its
+road: how much of the time its carrier, donkey or boat carries one of them, smoothed over the game time with the time
+constant of the light of the roads by their traffic, as a share of the busiest road of the chain. The busy roads are
+bright and wide, the quiet ones faint and narrow but still seen, with the same three values of the developer menu as
+the whole network (at 100 each the chain looks as before). Wares waiting at the flags do not count: a flag tells the
+number of its wares for a road only, not their goods.
+
+The weights start at nothing when the goods are chosen, and the look of the roads goes over from the plain chain to
+that of the traffic as it gets known, so the first carrier after the choice does not light his road alone. Another
+choice, a long pause of the view or a jump back in the game time starts it anew. wareTraffic::FrameShares weighs the
+segments of the gold roads once per frame into a history kept with the chain (blueprint::getWareHistory), each
+segment knows the direction of its road from its first node and GoldRoads tells the segment of each gold edge.
+
+Kept as before: the whole network with nothing chosen, the copper chain of the workshops view, the highlighted
+buildings of the chain with the light of their roles, the glowing carriers and flag wares of the chosen goods, the
+threads between the flags and the fainter gold of the farther links. Display only: no game state changes.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ .../graphicsMod/farview/FarViewBlueprint.cpp  | 45 ++++++---
+ .../graphicsMod/farview/FarViewBlueprint.h    | 26 ++++-
+ .../graphicsMod/farview/FarViewRoadLooks.cpp  | 50 ++++++++--
+ .../graphicsMod/farview/FarViewRoadLooks.h    | 15 ++-
+ .../farview/FarViewWareTraffic.cpp            | 99 +++++++++++++++++++
+ .../graphicsMod/farview/FarViewWareTraffic.h  | 73 ++++++++++++++
+ .../graphicsMod/roadtraffic/RoadTraffic.cpp   |  3 -
+ .../graphicsMod/roadtraffic/RoadTraffic.h     |  5 +
+ tests/s25Main/integration/testRoadTraffic.cpp | 79 ++++++++++++++-
+ tests/s25Main/simple/testFarViewRoadLooks.cpp | 53 ++++++++++
+ 10 files changed, 420 insertions(+), 28 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewWareTraffic.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewWareTraffic.h
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+index 1a8b8f25f..09f8b3e3e 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+@@ -13,6 +13,7 @@
+ #include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
++#include "graphicsMod/farview/FarViewWareTraffic.h"
+ #include "graphicsMod/farview/FarViewWorkshops.h"
+ #include "helpers/EnumRange.h"
+ #include "world/GameWorldBase.h"
+@@ -33,6 +34,8 @@
+ namespace graphicsMod::farView::blueprint {
+ 
+ namespace {
++    using Edge = GoldRoads::Edge;
++
+     /// Game frames between two searches of the ways (a second at the normal speed)
+     constexpr unsigned SEARCH_PERIOD_GF = 20;
+     /// At most this many buildings of a chain of the goods and roads view are joined, the nearest links first (its ways
+@@ -53,14 +56,16 @@ namespace {
+         std::vector<GoodType> goods;
+         goods::Depth depth;
+         bool isValid = false;
+-        /// The edges of the gold roads with their share of the gold
+-        std::unordered_map<unsigned, float> edges;
++        /// The edges of the gold roads
++        std::unordered_map<unsigned, Edge> edges;
+         std::vector<GoldSegment> segments;
+         /// The places of the types of buildings in the chain of the goods and roads view
+         goods::PlaceTable chainPlaces;
+         /// The roads of the chain of the workshops view, laid by setChainRoads
+-        std::unordered_map<unsigned, float> chainEdges;
++        std::unordered_map<unsigned, Edge> chainEdges;
+         std::vector<GoldSegment> chainSegments;
++        /// The traffic of the chosen goods on the roads of the chain of the goods and roads view
++        wareTraffic::History wareHistory;
+     };
+ 
+     Cache& cache()
+@@ -75,10 +80,11 @@ namespace {
+     }
+ 
+     /// Adds the edges of a segment of a road: each as the road from a node in one of the three RoadDirs
+-    void addEdges(const GameWorldBase& world, const RoadSegment& segment, const float share,
+-                  std::unordered_map<unsigned, float>& edges)
++    void addEdges(const GameWorldBase& world, const RoadSegment& segment, const Edge& edge,
++                  std::unordered_map<unsigned, Edge>& edges)
+     {
+-        const auto add = [&edges, share](const unsigned key) { edges[key] = std::max(edges[key], share); };
++        // (each edge belongs to one segment of a road only)
++        const auto add = [&edges, &edge](const unsigned key) { edges.emplace(key, edge); };
+         MapPoint pt = segment.getF1()->getPos();
+         for(unsigned i = 0; i < segment.getLength(); i++)
+         {
+@@ -95,12 +101,12 @@ namespace {
+ 
+     /// The gold of the segments: their edges and their ways for the threads
+     void addSegments(const GameWorldBase& world, const std::map<const RoadSegment*, float>& segments,
+-                     std::unordered_map<unsigned, float>& edges, std::vector<GoldSegment>& golds)
++                     std::unordered_map<unsigned, Edge>& edges, std::vector<GoldSegment>& golds)
+     {
+         for(const auto& [segment, share] : segments)
+         {
+-            addEdges(world, *segment, share, edges);
+-            GoldSegment gold{{segment->getF1()->getPos()}, share};
++            addEdges(world, *segment, Edge{share, golds.size()}, edges);
++            GoldSegment gold{{segment->getF1()->getPos()}, segment->getRoute(0), share};
+             for(unsigned i = 0; i < segment->getLength(); i++)
+                 gold.nodes.push_back(world.getNeighbour(gold.nodes.back(), segment->getRoute(i)));
+             golds.push_back(std::move(gold));
+@@ -268,12 +274,24 @@ GoldRoads::GoldRoads(const GameWorldViewer& viewer)
+ }
+ 
+ float GoldRoads::getShare(const MapPoint pt, const RoadDir dir) const
++{
++    const Edge* edge = findEdge(pt, dir);
++    return edge ? edge->share : 0.f;
++}
++
++std::optional<size_t> GoldRoads::getSegment(const MapPoint pt, const RoadDir dir) const
++{
++    const Edge* edge = findEdge(pt, dir);
++    return edge ? std::optional<size_t>(edge->segment) : std::nullopt;
++}
++
++const GoldRoads::Edge* GoldRoads::findEdge(const MapPoint pt, const RoadDir dir) const
+ {
+     if(!hasGold_)
+-        return 0.f;
++        return nullptr;
+     const auto& edges = isChain_ ? cache().chainEdges : cache().edges;
+     const auto it = edges.find(getEdgeKey(width_, pt, dir));
+-    return it != edges.end() ? it->second : 0.f;
++    return it != edges.end() ? &it->second : nullptr;
+ }
+ 
+ const goods::ChainPlace& getChainPlace(const BuildingType type)
+@@ -281,6 +299,11 @@ const goods::ChainPlace& getChainPlace(const BuildingType type)
+     return cache().chainPlaces[type];
+ }
+ 
++wareTraffic::History& getWareHistory()
++{
++    return cache().wareHistory;
++}
++
+ const std::vector<GoldSegment>& getGoldSegments()
+ {
+     return showsEconomyPlan() ? cache().chainSegments : cache().segments;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+index 1291ddf31..f56aa123f 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+@@ -5,9 +5,11 @@
+ #pragma once
+ 
+ #include "gameTypes/BuildingType.h"
++#include "gameTypes/Direction.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include "gameTypes/MapTypes.h"
+ #include <map>
++#include <optional>
+ #include <set>
+ #include <utility>
+ #include <vector>
+@@ -19,6 +21,9 @@ class RoadSegment;
+ namespace graphicsMod::farView::goods {
+ struct ChainPlace;
+ }
++namespace graphicsMod::farView::wareTraffic {
++struct History;
++}
+ 
+ namespace graphicsMod::farView::blueprint {
+ 
+@@ -55,8 +60,22 @@ public:
+     float getShare(MapPoint pt, RoadDir dir) const;
+     /// No good is chosen: the gold roads are the whole network of the viewer
+     bool isNetwork() const { return isNetwork_; }
++    /// The gold roads are those of the chain of the chosen goods
++    bool isGoodsChain() const { return hasGold_ && !isChain_ && !isNetwork_; }
++    /// The index in getGoldSegments of the segment of the gold edge of a road from pt in direction dir, none if it is
++    /// not gold
++    std::optional<size_t> getSegment(MapPoint pt, RoadDir dir) const;
++
++    /// An edge of the gold roads: its share of the gold and the index of its segment in getGoldSegments
++    struct Edge
++    {
++        float share;
++        size_t segment;
++    };
+ 
+ private:
++    const Edge* findEdge(MapPoint pt, RoadDir dir) const;
++
+     bool isActive_ = false;
+     bool isNetwork_ = false;
+     /// The view has gold roads (those of the workshops view only with a chain)
+@@ -66,11 +85,12 @@ private:
+     unsigned width_ = 0;
+ };
+ 
+-/// A segment of the gold roads: the nodes of its way from the flag at one end to the flag at the other, and its share
+-/// of the gold (1 in full)
++/// A segment of the gold roads: the nodes of its way from the flag at one end to the flag at the other, the direction
++/// of the road from the first one and its share of the gold (1 in full)
+ struct GoldSegment
+ {
+     std::vector<MapPoint> nodes;
++    Direction start;
+     float share;
+ };
+ /// The segments of the gold roads of the last search (GoldRoads), in the workshops view those of its chain
+@@ -93,6 +113,8 @@ std::map<const noFlag*, Way> getWays(const noFlag& source);
+ std::set<const RoadSegment*> getNetwork(const GameWorldBase& world, unsigned playerId);
+ /// The place of a type of building in the chain of the goods and roads view of the last search (GoldRoads)
+ const goods::ChainPlace& getChainPlace(BuildingType type);
++/// The traffic of the chosen goods on the roads of the chain of the goods and roads view, kept with the chain
++wareTraffic::History& getWareHistory();
+ 
+ /// Sets the uniforms of the blueprint look in the colour program (bound)
+ void upload(unsigned program);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRoadLooks.cpp b/libs/s25main/graphicsMod/farview/FarViewRoadLooks.cpp
+index a00594c15..fca5a5e5e 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRoadLooks.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewRoadLooks.cpp
+@@ -5,8 +5,10 @@
+ #include "graphicsMod/farview/FarViewRoadLooks.h"
+ #include "RTTR_Assert.h"
+ #include "graphicsMod/Register.h"
++#include "graphicsMod/farview/FarViewGoods.h"
+ #include "world/GameWorldViewer.h"
+ #include <algorithm>
++#include <vector>
+ 
+ namespace graphicsMod::farView::roads {
+ 
+@@ -16,6 +18,17 @@ namespace {
+     /// Weight of the traffic from which a road counts as busy and gets the full light: in a grown economy about the
+     /// busiest tenth of the roads weighs more, half of them less than a third of it
+     constexpr float BUSY_WEIGHT = 0.6f;
++    /// The plain look of a road of the chain of the chosen goods, all alike
++    constexpr Look PLAIN{1.f, 1.f};
++
++    /// The look of a road from that of the quiet roads (busy 0) to that of the busy ones (busy 1)
++    Look getUseLook(const Params& params, const float busy)
++    {
++        RTTR_Assert(params.quietLight >= 0.f && params.quietLight <= 1.f);
++        RTTR_Assert(params.quietWidth > 0.f && params.busyWidth > 0.f);
++        return Look{params.quietLight + ((1.f - params.quietLight) * busy),
++                    params.quietWidth + ((params.busyWidth - params.quietWidth) * busy)};
++    }
+ } // namespace
+ 
+ Params getParams()
+@@ -28,16 +41,29 @@ Params getParams()
+ 
+ Look getNetworkLook(const Params& params, const float weight)
+ {
+-    RTTR_Assert(params.quietLight >= 0.f && params.quietLight <= 1.f);
+-    RTTR_Assert(params.quietWidth > 0.f && params.busyWidth > 0.f);
+-    const float busy = std::clamp(weight / BUSY_WEIGHT, 0.f, 1.f);
+-    return Look{params.quietLight + ((1.f - params.quietLight) * busy),
+-                params.quietWidth + ((params.busyWidth - params.quietWidth) * busy)};
++    return getUseLook(params, std::clamp(weight / BUSY_WEIGHT, 0.f, 1.f));
++}
++
++Look getChainLook(const Params& params, const float share, const float certainty)
++{
++    const Look use = getUseLook(params, std::clamp(share, 0.f, 1.f));
++    const float known = std::clamp(certainty, 0.f, 1.f);
++    return Look{PLAIN.light + ((use.light - PLAIN.light) * known), PLAIN.width + ((use.width - PLAIN.width) * known)};
+ }
+ 
+ FrameLooks::FrameLooks(const GameWorldViewer& viewer)
+     : viewer_(viewer), traffic_(viewer), gold_(viewer), params_(getParams())
+-{}
++{
++    if(!gold_.isGoodsChain())
++        return;
++    std::vector<wareTraffic::RoadStart> roads;
++    for(const blueprint::GoldSegment& segment : blueprint::getGoldSegments())
++    {
++        RTTR_Assert(!segment.nodes.empty());
++        roads.push_back(wareTraffic::RoadStart{segment.nodes.front(), segment.start});
++    }
++    wares_.emplace(viewer.getWorld(), goods::getGoods(), roads, blueprint::getWareHistory());
++}
+ 
+ Look FrameLooks::getLook(const MapPoint pt, const RoadDir dir)
+ {
+@@ -47,9 +73,17 @@ Look FrameLooks::getLook(const MapPoint pt, const RoadDir dir)
+     if(!gold_.isActive())
+         return Look{traffic_.getShare(pt, dir), 1.f};
+     const float gold = gold_.getShare(pt, dir);
+-    if(!gold_.isNetwork() || gold <= 0.f)
++    if(gold <= 0.f)
++        return Look{gold, 1.f};
++    if(gold_.isNetwork())
++    {
++        const Look use = getNetworkLook(params_, traffic_.getWeight(pt, dir));
++        return Look{gold * use.light, use.width};
++    }
++    const std::optional<size_t> segment = wares_ ? gold_.getSegment(pt, dir) : std::nullopt;
++    if(!segment)
+         return Look{gold, 1.f};
+-    const Look use = getNetworkLook(params_, traffic_.getWeight(pt, dir));
++    const Look use = getChainLook(params_, wares_->getShare(*segment), wares_->getCertainty());
+     return Look{gold * use.light, use.width};
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRoadLooks.h b/libs/s25main/graphicsMod/farview/FarViewRoadLooks.h
+index bb052daab..bbf1be80a 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRoadLooks.h
++++ b/libs/s25main/graphicsMod/farview/FarViewRoadLooks.h
+@@ -5,16 +5,19 @@
+ #pragma once
+ 
+ #include "graphicsMod/farview/FarViewBlueprint.h"
++#include "graphicsMod/farview/FarViewWareTraffic.h"
+ #include "graphicsMod/roadtraffic/RoadTraffic.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include "gameTypes/MapTypes.h"
++#include <optional>
+ 
+ class GameWorldViewer;
+ 
+ /// The light of the roads in the map look of the far view, piece by piece: by their traffic, in the goods and roads
+-/// view as a plan the gold of the chain of the chosen goods, and with nothing chosen the whole network with gold, light
+-/// and width by the use of each road (the busy roads bright, wide and glowing, the quiet ones faint and narrow but
+-/// still seen). Only the own land shows anything. Display only: it reads the roads and their traffic.
++/// view as a plan the gold of the chain of the chosen goods with light and width by the traffic of those goods on each
++/// road, and with nothing chosen the whole network with gold, light and width by the use of each road (the busy roads
++/// bright, wide and glowing, the quiet ones faint and narrow but still seen). Only the own land shows anything. Display
++/// only: it reads the roads and their traffic.
+ namespace graphicsMod::farView::roads {
+ 
+ /// The values of the settings of the use of the roads in their units
+@@ -35,6 +38,10 @@ struct Look
+ /// The look of a piece of the whole network whose road has this smoothed weight of its traffic (0 quiet to 1), from
+ /// that of the quiet roads up to that of the busy ones with the full light, which a road gets well before weight 1
+ Look getNetworkLook(const Params& params, float weight);
++/// The look of a piece of the chain of the chosen goods whose road has this share of the traffic of those goods of the
++/// busiest road of the chain (wareTraffic::getShare), from that of the quiet roads to that of the busy ones as in the
++/// network; while the traffic is known little (certainty below 1) all roads are nearer the plain look of the chain
++Look getChainLook(const Params& params, float share, float certainty);
+ 
+ /// The looks of the pieces of road of one frame
+ class FrameLooks
+@@ -49,6 +56,8 @@ private:
+     roadTraffic::FrameLights traffic_;
+     const blueprint::GoldRoads gold_;
+     const Params params_;
++    /// The traffic of the chosen goods on the chain of the goods and roads view as a plan, none for other looks
++    std::optional<wareTraffic::FrameShares> wares_;
+ };
+ 
+ } // namespace graphicsMod::farView::roads
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWareTraffic.cpp b/libs/s25main/graphicsMod/farview/FarViewWareTraffic.cpp
+new file mode 100644
+index 000000000..a21089050
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewWareTraffic.cpp
+@@ -0,0 +1,99 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewWareTraffic.h"
++#include "EventManager.h"
++#include "RTTR_Assert.h"
++#include "RoadSegment.h"
++#include "Ware.h"
++#include "figures/nofCarrier.h"
++#include "graphicsMod/roadtraffic/RoadTraffic.h"
++#include "helpers/containerUtils.h"
++#include "world/GameWorldBase.h"
++#include "nodeObjs/noRoadNode.h"
++#include "gameData/ShieldConsts.h"
++#include <algorithm>
++#include <cmath>
++
++namespace graphicsMod::farView::wareTraffic {
++
++namespace {
++    /// Smoothed weight of the busiest road of a chain below which the chain carries next to nothing: a carrier that
++    /// carries one of the goods a twentieth of the time
++    constexpr float MIN_BUSIEST = 0.05f;
++    /// Game frames without a frame of the chain after which its traffic is weighed anew: the view was left for a while,
++    /// what the roads carried meanwhile is not known
++    constexpr unsigned MAX_PAUSE_GF = 2 * static_cast<unsigned>(roadTraffic::TIME_CONSTANT_GF);
++
++    /// The road now, nullptr if it is gone
++    const RoadSegment* findRoad(const GameWorldBase& world, const RoadStart& start)
++    {
++        const auto* node = world.getSpecObj<noRoadNode>(start.pt);
++        return node ? node->getRoute(start.dir) : nullptr;
++    }
++} // namespace
++
++unsigned getNumCarrying(const RoadSegment& road, const std::vector<GoodType>& goods)
++{
++    unsigned num = 0;
++    for(unsigned char i = 0; i < 2; i++)
++    {
++        const nofCarrier* carrier = road.getCarrier(i);
++        const Ware* ware = carrier ? carrier->getCarriedWare() : nullptr;
++        if(ware && helpers::contains(goods, convertShields(ware->type)))
++            num++;
++    }
++    return num;
++}
++
++float getShare(const float weight, const float busiest)
++{
++    return std::clamp(weight / std::max(busiest, MIN_BUSIEST), 0.f, 1.f);
++}
++
++float getCertainty(const unsigned chosenGF, const unsigned gf)
++{
++    if(gf <= chosenGF)
++        return 0.f;
++    return 1.f - std::exp(-static_cast<float>(gf - chosenGF) / roadTraffic::TIME_CONSTANT_GF);
++}
++
++FrameShares::FrameShares(const GameWorldBase& world, const std::vector<GoodType>& goods,
++                         const std::vector<RoadStart>& roads, History& history)
++{
++    const unsigned gf = world.getEvMgr().getCurrentGF();
++    if(history.world != &world || history.goods != goods || gf < history.gf || gf > history.gf + MAX_PAUSE_GF)
++    {
++        history.weights.clear();
++        history.world = &world;
++        history.goods = goods;
++        history.chosenGF = gf;
++    }
++    history.gf = gf;
++    shares_.assign(roads.size(), 0.f);
++    float busiest = 0.f;
++    for(size_t i = 0; i < roads.size(); i++)
++    {
++        const RoadSegment* road = findRoad(world, roads[i]);
++        if(!road)
++            continue;
++        // (a road starts without traffic: what it carried before it was weighed is not known)
++        const unsigned id = road->getObjId();
++        if(!history.weights.hasRoad(id))
++            history.weights.update(id, 0.f, gf);
++        shares_[i] = history.weights.update(id, static_cast<float>(getNumCarrying(*road, goods)), gf);
++        busiest = std::max(busiest, shares_[i]);
++    }
++    for(float& share : shares_)
++        share = wareTraffic::getShare(share, busiest);
++    certainty_ = wareTraffic::getCertainty(history.chosenGF, gf);
++}
++
++float FrameShares::getShare(const size_t road) const
++{
++    RTTR_Assert(road < shares_.size());
++    return shares_[road];
++}
++
++} // namespace graphicsMod::farView::wareTraffic
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWareTraffic.h b/libs/s25main/graphicsMod/farview/FarViewWareTraffic.h
+new file mode 100644
+index 000000000..caea9ca65
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewWareTraffic.h
+@@ -0,0 +1,73 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/roadtraffic/RoadTraffic.h"
++#include "gameTypes/Direction.h"
++#include "gameTypes/GoodTypes.h"
++#include "gameTypes/MapCoordinates.h"
++#include <cstddef>
++#include <vector>
++
++class GameWorldBase;
++class RoadSegment;
++
++/// The traffic of the chosen goods on the roads of the chain of the goods and roads view as a plan: how much of the
++/// time the carriers, donkeys and boats of each road carry one of them over it, smoothed over the game time as the
++/// light of the roads by their traffic, as a share of the traffic of the busiest road of the chain. Display only: it
++/// reads the carriers of the roads and keeps a cache of the weights by road, nothing of it goes into the game state,
++/// savegames, replays or the network.
++namespace graphicsMod::farView::wareTraffic {
++
++/// The carriers of the road (its carrier and a donkey or a boat) that carry one of the goods (a shield of any nation
++/// for a shield)
++unsigned getNumCarrying(const RoadSegment& road, const std::vector<GoodType>& goods);
++
++/// Share of a road whose traffic has the smoothed weight of the traffic of the busiest road of the chain, whose weight
++/// is busiest: from 0 to 1, small for all roads while the chain carries next to nothing
++float getShare(float weight, float busiest);
++
++/// How well the traffic of goods chosen at game frame chosenGF is known at game frame gf: from 0 just after the choice,
++/// when all roads of the chain look alike, to 1 once the smoothing has caught up with it
++float getCertainty(unsigned chosenGF, unsigned gf);
++
++/// The smoothed traffic of the chosen goods by road since they were chosen, kept from frame to frame with the chain
++/// (blueprint::getWareHistory)
++struct History
++{
++    /// World and goods the weights belong to, game frame of the choice and of the last frame weighed
++    const GameWorldBase* world = nullptr;
++    std::vector<GoodType> goods;
++    unsigned chosenGF = 0;
++    unsigned gf = 0;
++    roadTraffic::SmoothedWeights weights;
++};
++
++/// Where a road of the chain starts: the flag or building at one of its ends and the direction of the road from there
++struct RoadStart
++{
++    MapPoint pt;
++    Direction dir;
++};
++
++/// The traffic of the chosen goods on the roads of a chain in one frame, by their index in the roads (those of the
++/// segments of blueprint::getGoldSegments). Each road is weighed once per frame, into the history: other goods,
++/// another world, a jump back in the game time or a long pause of the weighing start it anew.
++class FrameShares
++{
++public:
++    FrameShares(const GameWorldBase& world, const std::vector<GoodType>& goods, const std::vector<RoadStart>& roads,
++                History& history);
++    /// Share of the traffic of the road of that of the busiest one (getShare)
++    float getShare(size_t road) const;
++    /// How well the traffic is known (getCertainty)
++    float getCertainty() const { return certainty_; }
++
++private:
++    std::vector<float> shares_;
++    float certainty_ = 0.f;
++};
++
++} // namespace graphicsMod::farView::wareTraffic
+diff --git a/libs/s25main/graphicsMod/roadtraffic/RoadTraffic.cpp b/libs/s25main/graphicsMod/roadtraffic/RoadTraffic.cpp
+index 31dadc8d8..5f820bc99 100644
+--- a/libs/s25main/graphicsMod/roadtraffic/RoadTraffic.cpp
++++ b/libs/s25main/graphicsMod/roadtraffic/RoadTraffic.cpp
+@@ -43,9 +43,6 @@ namespace {
+     constexpr std::array<StageShares, MAX_STAGE + 1> STAGE_SHARES = {
+       StageShares{.quiet = 1.f, .busy = 1.f}, StageShares{.quiet = 0.6f, .busy = 1.3f},
+       StageShares{.quiet = 0.3f, .busy = 1.8f}, StageShares{.quiet = 0.15f, .busy = MAX_LIGHT_SHARE}};
+-    /// Time constant of the smoothing in game frames: 200 frames are 10 s at the normal speed of the game, the light
+-    /// of a road follows a change of its traffic within about half a minute
+-    constexpr float TIME_CONSTANT_GF = 200.f;
+     /// Roads not updated for this many game frames are forgotten, checked every FORGET_INTERVAL_GF game frames
+     constexpr unsigned FORGET_AFTER_GF = 6000;
+     constexpr unsigned FORGET_INTERVAL_GF = 1000;
+diff --git a/libs/s25main/graphicsMod/roadtraffic/RoadTraffic.h b/libs/s25main/graphicsMod/roadtraffic/RoadTraffic.h
+index 0e5eb29b2..347b86f8b 100644
+--- a/libs/s25main/graphicsMod/roadtraffic/RoadTraffic.h
++++ b/libs/s25main/graphicsMod/roadtraffic/RoadTraffic.h
+@@ -28,6 +28,9 @@ namespace graphicsMod::roadTraffic {
+ constexpr unsigned MAX_STAGE = 3;
+ /// Largest share of the light of the roads a piece gets (the busiest roads at the highest stage)
+ constexpr float MAX_LIGHT_SHARE = 2.1f;
++/// Time constant of the smoothing of the weights in game frames: 200 frames are 10 s at the normal speed of the game,
++/// the light of a road follows a change of its traffic within about half a minute
++constexpr float TIME_CONSTANT_GF = 200.f;
+ 
+ /// What a road carries at a moment
+ struct RoadLoad
+@@ -57,6 +60,8 @@ public:
+     float update(unsigned roadId, float target, unsigned gf);
+     /// Forgets the roads not updated for a long time before game frame gf (removed, or long out of sight)
+     void forgetOld(unsigned gf);
++    /// The road has a weight
++    bool hasRoad(unsigned roadId) const { return entries_.count(roadId) > 0; }
+     size_t size() const { return entries_.size(); }
+     void clear() { entries_.clear(); }
+ 
+diff --git a/tests/s25Main/integration/testRoadTraffic.cpp b/tests/s25Main/integration/testRoadTraffic.cpp
+index 465e18a2d..4cc9f9eaa 100644
+--- a/tests/s25Main/integration/testRoadTraffic.cpp
++++ b/tests/s25Main/integration/testRoadTraffic.cpp
+@@ -2,16 +2,22 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "GamePlayer.h"
+ #include "RoadSegment.h"
++#include "Ware.h"
++#include "buildings/nobHQ.h"
++#include "figures/nofCarrier.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewRoadLooks.h"
++#include "graphicsMod/farview/FarViewWareTraffic.h"
+ #include "graphicsMod/roadtraffic/RoadTraffic.h"
+ #include "worldFixtures/WorldWithGCExecution.h"
+ #include "world/GameWorldViewer.h"
+ #include "nodeObjs/noFlag.h"
+ #include <boost/test/unit_test.hpp>
++#include <optional>
+ #include <vector>
+ 
+ namespace reg = graphicsMod::reg;
+@@ -45,6 +51,33 @@ struct RoadWorld : WorldWithGCExecution2P
+     ~RoadWorld() { reg::resetToDefaults(); }
+ };
+ 
++/// A building site with a road from its flag to that of the headquarters, which brings its boards and stones
++struct SiteWorld : WorldWithGCExecution2P
++{
++    MapPoint sitePt = world.makeMapPoint(hqPos + Position(5, 0));
++    MapPoint siteFlag = world.getNeighbour(sitePt, Direction::SouthEast);
++    std::vector<Direction> route = std::vector<Direction>(5, Direction::West);
++    std::vector<MapPoint> nodes;
++    RoadSegment* road = nullptr;
++
++    SiteWorld()
++    {
++        reg::resetToDefaults();
++        nobHQ& hq = *world.getPlayer(curPlayer).getHQ();
++        hq.addToInventory(hq.getStartInventory(StartWares::VLow), true);
++        SetBuildingSite(sitePt, BuildingType::Woodcutter);
++        BuildRoad(siteFlag, false, route);
++        nodes.push_back(siteFlag);
++        for(const Direction dir : route)
++            nodes.push_back(world.getNeighbour(nodes.back(), dir));
++        auto* flag = world.getSpecObj<noFlag>(siteFlag);
++        BOOST_TEST_REQUIRE(flag);
++        road = flag->getRoute(route.front());
++        BOOST_TEST_REQUIRE(road);
++    }
++    ~SiteWorld() { reg::resetToDefaults(); }
++};
++
+ /// Game frames after which the smoothed weight of a road is that of its traffic (many times the time constant of the
+ /// smoothing)
+ constexpr unsigned SETTLED_GFS = 3000;
+@@ -146,7 +179,7 @@ BOOST_FIXTURE_TEST_CASE(TheWholeNetworkShowsTheUseOfItsRoads, RoadWorld)
+     BOOST_TEST(busier.light == expectedNow().light, WEIGHT_TOLERANCE);
+     BOOST_TEST(busier.light > plain.light);
+     BOOST_TEST(busier.width > plain.width);
+-    // A chosen good shows the gold of its chain only, every gold road alike: the new road is in none
++    // A chosen good shows the gold of its chain only: the new road is in none
+     reg::set(reg::Key::far_view_goods, 5);
+     const farView::roads::Look chain = lookNow();
+     BOOST_TEST(chain.light == 0.f);
+@@ -162,4 +195,48 @@ BOOST_FIXTURE_TEST_CASE(TheWholeNetworkShowsTheUseOfItsRoads, RoadWorld)
+     farView::set(farView::View::Off);
+ }
+ 
++BOOST_FIXTURE_TEST_CASE(TheChainShowsTheTrafficOfTheChosenGoodsOnItsRoads, SiteWorld)
++{
++    namespace wareTraffic = farView::wareTraffic;
++    const std::vector<GoodType> boards = {GoodType::Boards};
++    const std::vector<GoodType> bread = {GoodType::Bread};
++    // The road to the site and one that is gone
++    const std::vector<wareTraffic::RoadStart> roads = {{siteFlag, route.front()},
++                                                       {siteFlag + MapPoint(0, 6), Direction::East}};
++    wareTraffic::History history;
++    std::optional<wareTraffic::FrameShares> shares;
++    const auto weigh = [&](const std::vector<GoodType>& goods) { shares.emplace(world, goods, roads, history); };
++    weigh(boards);
++    // Just after the choice nothing is known of the traffic
++    BOOST_TEST(shares->getCertainty() == 0.f);
++    BOOST_TEST(shares->getShare(0) == 0.f);
++    // The carrier brings the boards over the road: it is the busiest of the chain, the gone one carries nothing
++    const auto isBusiest = [&] {
++        weigh(boards);
++        return shares->getShare(0) == 1.f;
++    };
++    RTTR_EXEC_TILL(3000, isBusiest());
++    BOOST_TEST(shares->getShare(1) == 0.f);
++    BOOST_TEST(shares->getCertainty() > 0.f);
++    BOOST_TEST(shares->getCertainty() < 1.f);
++    // It carries no bread: another choice starts anew, and no road of its chain carries anything
++    BOOST_TEST(wareTraffic::getNumCarrying(*road, bread) == 0u);
++    weigh(bread);
++    BOOST_TEST(shares->getCertainty() == 0.f);
++    RTTR_SKIP_GFS(100);
++    weigh(bread);
++    BOOST_TEST(shares->getShare(0) == 0.f);
++    BOOST_TEST(shares->getCertainty() > 0.f);
++}
++
++BOOST_FIXTURE_TEST_CASE(ACarrierCountsWithTheGoodHeCarries, SiteWorld)
++{
++    RTTR_EXEC_TILL(3000, road->getCarrier(0) && road->getCarrier(0)->getCarriedWare());
++    const GoodType carried = road->getCarrier(0)->getCarriedWare()->type;
++    BOOST_TEST(farView::wareTraffic::getNumCarrying(*road, {carried}) == 1u);
++    BOOST_TEST(farView::wareTraffic::getNumCarrying(*road, {GoodType::Bread, carried}) == 1u);
++    BOOST_TEST(farView::wareTraffic::getNumCarrying(*road, {GoodType::Bread}) == 0u);
++    BOOST_TEST(farView::wareTraffic::getNumCarrying(*road, {}) == 0u);
++}
++
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testFarViewRoadLooks.cpp b/tests/s25Main/simple/testFarViewRoadLooks.cpp
+index 878cc3be8..3199d9f88 100644
+--- a/tests/s25Main/simple/testFarViewRoadLooks.cpp
++++ b/tests/s25Main/simple/testFarViewRoadLooks.cpp
+@@ -4,11 +4,13 @@
+ 
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewRoadLooks.h"
++#include "graphicsMod/farview/FarViewWareTraffic.h"
+ #include <boost/test/unit_test.hpp>
+ #include <array>
+ 
+ namespace reg = graphicsMod::reg;
+ namespace roads = graphicsMod::farView::roads;
++namespace wareTraffic = graphicsMod::farView::wareTraffic;
+ 
+ namespace {
+ struct DefaultSettings
+@@ -62,8 +64,59 @@ BOOST_AUTO_TEST_CASE(TheSettingsAreShares)
+         BOOST_TEST(look.light == 1.f);
+         BOOST_TEST(look.width == 1.f);
+     }
++    // So do those of a chain
++    BOOST_TEST(roads::getChainLook(params, 0.f, 1.f).light == 1.f);
++    BOOST_TEST(roads::getChainLook(params, 0.f, 1.f).width == 1.f);
+     // The quiet roads are never without light
+     BOOST_TEST(reg::entry(reg::Key::far_view_goods_quiet_light_percent).minValue > 0);
+ }
+ 
++BOOST_AUTO_TEST_CASE(TheChainOfAGoodShowsItsTrafficOnceItIsKnown)
++{
++    const roads::Params params = roads::getParams();
++    // Known, the busiest road of the chain looks as a busy road of the network, one without the goods as a quiet one
++    const roads::Look busiest = roads::getChainLook(params, 1.f, 1.f);
++    const roads::Look quiet = roads::getChainLook(params, 0.f, 1.f);
++    BOOST_TEST(busiest.light == 1.f);
++    BOOST_TEST(busiest.width == params.busyWidth);
++    BOOST_TEST(quiet.light == params.quietLight);
++    BOOST_TEST(quiet.width == params.quietWidth);
++    const roads::Look middling = roads::getChainLook(params, 0.5f, 1.f);
++    BOOST_TEST(middling.light > quiet.light);
++    BOOST_TEST(middling.light < busiest.light);
++    // Just chosen, all roads look alike as the plain chain, and they part as the traffic gets known
++    for(const float share : std::array<float, 3>{0.f, 0.5f, 1.f})
++    {
++        const roads::Look look = roads::getChainLook(params, share, 0.f);
++        BOOST_TEST(look.light == 1.f);
++        BOOST_TEST(look.width == 1.f);
++    }
++    const roads::Look half = roads::getChainLook(params, 0.f, 0.5f);
++    BOOST_TEST(half.light < 1.f);
++    BOOST_TEST(half.light > quiet.light);
++}
++
++BOOST_AUTO_TEST_CASE(TheTrafficOfAGoodIsAShareOfThatOfTheBusiestRoad)
++{
++    BOOST_TEST(wareTraffic::getShare(0.4f, 0.8f) == 0.5f);
++    BOOST_TEST(wareTraffic::getShare(0.8f, 0.8f) == 1.f);
++    BOOST_TEST(wareTraffic::getShare(0.f, 0.8f) == 0.f);
++    // A chain that carries next to nothing does not make its roads busy
++    BOOST_TEST(wareTraffic::getShare(0.001f, 0.001f) < 0.1f);
++    BOOST_TEST(wareTraffic::getShare(0.f, 0.f) == 0.f);
++    // The traffic is known more and more after the choice, never fully at once
++    constexpr unsigned chosenGF = 1000;
++    BOOST_TEST(wareTraffic::getCertainty(chosenGF, chosenGF) == 0.f);
++    BOOST_TEST(wareTraffic::getCertainty(chosenGF, chosenGF - 1) == 0.f);
++    float before = 0.f;
++    for(const unsigned afterGF : std::array<unsigned, 3>{20, 200, 2000})
++    {
++        const float certainty = wareTraffic::getCertainty(chosenGF, chosenGF + afterGF);
++        BOOST_TEST(certainty > before);
++        BOOST_TEST(certainty <= 1.f);
++        before = certainty;
++    }
++    BOOST_TEST(before > 0.99f);
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

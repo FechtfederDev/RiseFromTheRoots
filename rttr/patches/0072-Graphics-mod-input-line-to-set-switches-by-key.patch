@@ -1,0 +1,1161 @@
+From d90912a5ca43ab3b8c227870d5974d620b0859fe Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 072/677] Graphics mod: input line to set switches by key
+
+The developer menu of the graphics mod shows items, not single switches, and
+switches without an item (prototypes) cannot be changed in the running game.
+A button "Set switches..." in the menu opens a small window with an input
+line: "key=value", several separated by blanks, ';' or ',', so a line can be
+pasted (Ctrl+V of the video driver). Return sets, Tab completes the key from
+the register and steps through the matching keys, up and down call up earlier
+lines, Escape closes. The hint shows value, stages, default and label of the
+key being typed.
+
+A value acts as a change in the menu does (switches::set: running game and
+settings), clamped to the stages. Unknown keys, values that are no number and
+keys that are no switches are reported, nothing is silent. A value the items
+of the menu set differently when the settings file is loaded is reported with
+the item and the value it gets at the next start.
+
+Only with dev_menu, like the menu itself. Display only: nothing touches game
+state, savegames, replays or network.
+---
+ libs/s25main/gameData/const_gui_ids.h         |   3 +-
+ libs/s25main/graphicsMod/SwitchConsole.cpp    | 307 ++++++++++++++++++
+ libs/s25main/graphicsMod/SwitchConsole.h      |  87 +++++
+ .../graphicsMod/languages/graphicsMod.pot     |  78 ++++-
+ libs/s25main/graphicsMod/languages/rttr-de.po |  80 ++++-
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |  15 +-
+ .../ingameWindows/iwGraphicsModConsole.cpp    | 128 ++++++++
+ .../ingameWindows/iwGraphicsModConsole.h      |  33 ++
+ tests/s25Main/simple/testSwitchConsole.cpp    | 277 ++++++++++++++++
+ 9 files changed, 1002 insertions(+), 6 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/SwitchConsole.cpp
+ create mode 100644 libs/s25main/graphicsMod/SwitchConsole.h
+ create mode 100644 libs/s25main/ingameWindows/iwGraphicsModConsole.cpp
+ create mode 100644 libs/s25main/ingameWindows/iwGraphicsModConsole.h
+ create mode 100644 tests/s25Main/simple/testSwitchConsole.cpp
+
+diff --git a/libs/s25main/gameData/const_gui_ids.h b/libs/s25main/gameData/const_gui_ids.h
+index 68ac159bc..958aeb306 100644
+--- a/libs/s25main/gameData/const_gui_ids.h
++++ b/libs/s25main/gameData/const_gui_ids.h
+@@ -25,7 +25,8 @@ enum GUI_ID : unsigned
+     CGI_DISTRIBUTION,
+     CGI_ECONOMICPROGRESS,
+     CGI_ENDGAME,
+-    CGI_GRAPHICS_MOD, /// Developer menu of the graphics mod (iwGraphicsMod)
++    CGI_GRAPHICS_MOD,         /// Developer menu of the graphics mod (iwGraphicsMod)
++    CGI_GRAPHICS_MOD_CONSOLE, /// Input line of the developer menu of the graphics mod (iwGraphicsModConsole)
+     CGI_HELP,
+     CGI_INPUTWINDOW,
+     CGI_INVENTORY,
+diff --git a/libs/s25main/graphicsMod/SwitchConsole.cpp b/libs/s25main/graphicsMod/SwitchConsole.cpp
+new file mode 100644
+index 000000000..814ab6172
+--- /dev/null
++++ b/libs/s25main/graphicsMod/SwitchConsole.cpp
+@@ -0,0 +1,307 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "SwitchConsole.h"
++#include "GraphicsModMenu.h"
++#include "GraphicsModSettings.h"
++#include "GraphicsModSwitches.h"
++#include "helpers/containerUtils.h"
++#include "helpers/format.hpp"
++#include <boost/algorithm/string/predicate.hpp>
++#include <boost/nowide/fstream.hpp>
++#include <charconv>
++#include <mygettext/mygettext.h>
++#include <system_error>
++#include <utility>
++
++namespace graphicsMod::switchConsole {
++
++namespace {
++    Message makeMessage(const bool ok, std::string text)
++    {
++        Message message;
++        message.ok = ok;
++        message.text = std::move(text);
++        return message;
++    }
++
++    /// Separators of the words of a line
++    bool isSeparator(const char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == ','; }
++
++    /// Start of the last word of the line
++    std::size_t lastWordStart(const std::string& line)
++    {
++        std::size_t start = line.size();
++        while(start > 0 && !isSeparator(line[start - 1]))
++            --start;
++        return start;
++    }
++
++    std::string keyOfWord(const std::string& word) { return word.substr(0, word.find('=')); }
++
++    /// Whole number of the text, nothing else in it
++    bool parseNumber(const std::string& text, int& value)
++    {
++        const char* begin = text.data();
++        const char* end = begin + text.size();
++        if(begin != end && *begin == '+')
++            ++begin;
++        const auto result = std::from_chars(begin, end, value);
++        return begin != end && result.ec == std::errc() && result.ptr == end;
++    }
++
++    /// What else the user should know about the switch after setting it, empty if nothing
++    std::vector<std::string> getNotes(const switches::Switch& sw, const GraphicsModSettings& settings)
++    {
++        std::vector<std::string> notes;
++        if(!sw.isSaved())
++        {
++            notes.push_back(_("not saved, acts until the program ends"));
++        } else
++        {
++            // The items of the menu get their stages when the settings file is loaded: a value one of them sets
++            // differently does not last
++            GraphicsModSettings loaded = settings;
++            menu::toItems(loaded);
++            if(loaded.get(sw.regKey) != settings.get(sw.regKey))
++            {
++                const menu::Item* item = menu::findItem(sw.regKey);
++                notes.push_back(helpers::format(_("the menu item %1% sets it to %2% at the next start"),
++                                                item ? menu::getLabel(*item) : std::string(sw.key),
++                                                loaded.get(sw.regKey)));
++            }
++        }
++        if(!switches::isAvailable(sw))
++            notes.push_back(_("nothing is loaded it acts on"));
++        if(reg::isFailed(sw.regKey))
++            notes.push_back(helpers::format(_("draws as the original: %1%"), reg::getError(sw.regKey)));
++        return notes;
++    }
++
++    Message setSwitch(const switches::Switch& sw, const std::string& valueText, GraphicsModSettings& settings,
++                      bool& settingsChanged)
++    {
++        int value = 0;
++        if(!parseNumber(valueText, value))
++            return makeMessage(false, helpers::format(_("%1%: %2% is no number"), sw.key, valueText));
++        const reg::Entry& e = sw.getEntry();
++        const int clamped = e.clamp(value);
++        const unsigned before = switches::getCurrent(sw, settings);
++        const int savedBefore = settings.get(sw.regKey);
++        switches::set(sw, settings, static_cast<unsigned>(clamped));
++        settingsChanged = settingsChanged || (sw.isSaved() && settings.get(sw.regKey) != savedBefore);
++
++        std::string text = before == switches::getCurrent(sw, settings) ?
++                             helpers::format(_("%1% = %2% (unchanged)"), sw.key, clamped) :
++                             helpers::format(_("%1% = %2% (was %3%)"), sw.key, clamped, before);
++        std::vector<std::string> notes = getNotes(sw, settings);
++        if(clamped != value)
++        {
++            notes.insert(notes.begin(), helpers::format(_("%1% is out of %2%..%3%"), value, e.minValue, e.maxValue));
++        }
++        for(const std::string& note : notes)
++            text += "; " + note;
++        return makeMessage(true, text);
++    }
++
++    Message runWord(const std::string& word, GraphicsModSettings& settings, bool& settingsChanged)
++    {
++        const std::size_t equals = word.find('=');
++        const std::string key = word.substr(0, equals);
++        if(key.empty())
++            return makeMessage(false, helpers::format(_("Expected key=value: %1%"), word));
++        const switches::Switch* sw = switches::find(key);
++        if(!sw)
++        {
++            if(helpers::contains(switches::getOtherKeys(), key))
++                return makeMessage(false, helpers::format(_("%1% is no switch, set it in the settings file"), key));
++            const std::vector<std::string> matches = findKeys(key);
++            if(matches.empty())
++                return makeMessage(false, helpers::format(_("Unknown key %1%"), key));
++            return makeMessage(false, helpers::format(_("Unknown key %1%, meant %2%?"), key, matches.front()));
++        }
++        if(equals == std::string::npos)
++            return makeMessage(true, describe(key));
++        return setSwitch(*sw, word.substr(equals + 1), settings, settingsChanged);
++    }
++} // namespace
++
++std::vector<std::string> splitWords(const std::string& line)
++{
++    std::vector<std::string> words(1);
++    for(std::size_t i = 0; i < line.size(); i++)
++    {
++        if(!isSeparator(line[i]))
++        {
++            words.back() += line[i];
++            continue;
++        }
++        // Blanks before or after '=' belong to the word
++        std::size_t next = i;
++        while(next < line.size() && isSeparator(line[next]) && line[next] != ';' && line[next] != ',')
++            ++next;
++        const bool aroundEquals = (!words.back().empty() && words.back().back() == '=')
++                                  || (next < line.size() && line[next] == '=' && !words.back().empty());
++        if(aroundEquals && next > i)
++        {
++            i = next - 1;
++            continue;
++        }
++        if(!words.back().empty())
++            words.emplace_back();
++    }
++    if(words.back().empty())
++        words.pop_back();
++    return words;
++}
++
++Outcome run(const std::string& line, GraphicsModSettings& settings)
++{
++    Outcome outcome;
++    for(const std::string& word : splitWords(line))
++        outcome.messages.push_back(runWord(word, settings, outcome.settingsChanged));
++    return outcome;
++}
++
++std::vector<std::string> findKeys(const std::string& part)
++{
++    std::vector<std::string> starting, containing;
++    for(const reg::Entry& e : reg::ENTRIES)
++    {
++        const std::string key = e.key;
++        if(boost::algorithm::starts_with(key, part))
++            starting.push_back(key);
++        else if(key.find(part) != std::string::npos)
++            containing.push_back(key);
++    }
++    starting.insert(starting.end(), containing.begin(), containing.end());
++    return starting;
++}
++
++Completion complete(const std::string& line, const unsigned n)
++{
++    const std::size_t start = lastWordStart(line);
++    const std::string word = line.substr(start);
++    // After "key =" the value follows, no key
++    std::size_t before = start;
++    while(before > 0 && line[before - 1] == ' ')
++        --before;
++    if(word.find('=') != std::string::npos || (word.empty() && before > 0 && line[before - 1] == '='))
++    {
++        Completion unchanged;
++        unchanged.line = line;
++        return unchanged;
++    }
++    Completion completion;
++    completion.line = line;
++    completion.matches = findKeys(word);
++    if(!completion.matches.empty())
++        completion.line = line.substr(0, start) + completion.matches[n % completion.matches.size()] + "=";
++    return completion;
++}
++
++std::string describe(const std::string& key)
++{
++    const switches::Switch* sw = switches::find(key);
++    if(!sw)
++        return {};
++    const reg::Entry& e = sw->getEntry();
++    return helpers::format(_("%1% = %2% (%3%..%4%, default %5%): %6%"), key, switches::getByKey(key).value_or(0),
++                           e.minValue, e.maxValue, e.defaultValue, _(e.text));
++}
++
++std::string hint(const std::string& line)
++{
++    const std::size_t start = lastWordStart(line);
++    if(start == line.size())
++        return _("key=value, several separated by blanks. Tab: complete, up/down: earlier lines");
++    const std::string key = keyOfWord(line.substr(start));
++    if(switches::find(key))
++        return describe(key);
++    const std::vector<std::string> matches = findKeys(key);
++    if(matches.empty())
++        return helpers::format(_("No key contains %1%"), key);
++    if(matches.size() == 1u)
++        return describe(matches.front());
++    constexpr std::size_t maxShown = 8;
++    std::string shown;
++    for(std::size_t i = 0; i < matches.size() && i < maxShown; i++)
++        shown += (i ? ", " : "") + matches[i];
++    if(matches.size() > maxShown)
++        shown += ", ...";
++    return helpers::format(_("%1% keys: %2%"), matches.size(), shown);
++}
++
++History::History(const unsigned maxSize) : maxSize_(maxSize) {}
++
++void History::add(const std::string& line)
++{
++    if(!line.empty() && (lines_.empty() || lines_.back() != line))
++    {
++        lines_.push_back(line);
++        if(lines_.size() > maxSize_)
++            lines_.erase(lines_.begin());
++    }
++    pos_ = static_cast<unsigned>(lines_.size());
++    draft_.clear();
++}
++
++std::string History::older(const std::string& current)
++{
++    if(lines_.empty())
++        return current;
++    if(pos_ >= lines_.size())
++    {
++        draft_ = current;
++        pos_ = static_cast<unsigned>(lines_.size());
++    }
++    if(pos_ > 0)
++        --pos_;
++    return lines_[pos_];
++}
++
++std::string History::newer(const std::string& current)
++{
++    if(pos_ >= lines_.size())
++    {
++        if(lines_.empty() || !current.empty())
++            return current;
++        draft_ = current;
++        pos_ = static_cast<unsigned>(lines_.size()) - 1;
++        return lines_[pos_];
++    }
++    ++pos_;
++    return pos_ == lines_.size() ? draft_ : lines_[pos_];
++}
++
++bool History::load(const boost::filesystem::path& file)
++{
++    boost::nowide::ifstream in(file);
++    if(!in)
++        return false;
++    lines_.clear();
++    std::string line;
++    while(std::getline(in, line))
++    {
++        if(!line.empty() && line.back() == '\r')
++            line.pop_back();
++        if(!line.empty())
++            lines_.push_back(line);
++    }
++    if(lines_.size() > maxSize_)
++        lines_.erase(lines_.begin(), lines_.end() - maxSize_);
++    pos_ = static_cast<unsigned>(lines_.size());
++    draft_.clear();
++    return true;
++}
++
++bool History::save(const boost::filesystem::path& file) const
++{
++    boost::nowide::ofstream out(file, std::ios::trunc);
++    for(const std::string& line : lines_)
++        out << line << '\n';
++    return static_cast<bool>(out);
++}
++
++} // namespace graphicsMod::switchConsole
+diff --git a/libs/s25main/graphicsMod/SwitchConsole.h b/libs/s25main/graphicsMod/SwitchConsole.h
+new file mode 100644
+index 000000000..10abe70d3
+--- /dev/null
++++ b/libs/s25main/graphicsMod/SwitchConsole.h
+@@ -0,0 +1,87 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <boost/filesystem/path.hpp>
++#include <string>
++#include <vector>
++
++struct GraphicsModSettings;
++
++/// Input line of the developer menu of the graphics mod (iwGraphicsModConsole): sets switches of the register by their
++/// key, also those without an item of the menu (prototypes), from a line like "lava_look=2 water_color=1" that can be
++/// pasted. A value acts as a change in the menu does: at once in the running game and in the settings. Only the
++/// switches of [graphics_mod]: nothing here touches game state, savegames, replays or network.
++namespace graphicsMod::switchConsole {
++
++struct Message
++{
++    /// The assignment or query was done; false for an unknown key or a value that is no number
++    bool ok = false;
++    std::string text;
++};
++
++struct Outcome
++{
++    std::vector<Message> messages;
++    /// A saved value changed, so the settings file should be written
++    bool settingsChanged = false;
++};
++
++/// The words of a line: separated by blanks, ';' or ',', blanks around '=' are ignored ("a = 1; b=2" gives "a=1",
++/// "b=2")
++std::vector<std::string> splitWords(const std::string& line);
++
++/// Runs every word of the line: "key=value" sets the switch (the value clamped to its stages), a key alone tells
++/// its value. One message per word, in their order.
++Outcome run(const std::string& line, GraphicsModSettings& settings);
++
++/// Keys of the register for a part of a key: those starting with it, then those containing it, each in the order of
++/// the register. All keys for an empty part.
++std::vector<std::string> findKeys(const std::string& part);
++
++struct Completion
++{
++    /// The line with its last word replaced by the match and '=', unchanged without a match
++    std::string line;
++    std::vector<std::string> matches;
++};
++/// Completes the last word of the line (the key being typed) with the match number n (counted round the matches),
++/// so repeated completion steps through them. A last word with '=' is not completed.
++Completion complete(const std::string& line, unsigned n);
++
++/// Key, value in the running game, stages, default and label of a switch, empty if the key is unknown
++std::string describe(const std::string& key);
++/// Hint for the line being typed: the description of the key of its last word, else the keys matching it
++std::string hint(const std::string& line);
++
++/// Lines entered before, the newest last, to call them up again (keys up and down)
++class History
++{
++public:
++    explicit History(unsigned maxSize = 30);
++    /// Adds an entered line (not empty, not equal to the newest) and starts at the end again
++    void add(const std::string& line);
++    /// Next older line; current: the line being typed, given back after the newest one
++    std::string older(const std::string& current);
++    /// Next newer line, after the newest the line that was being typed
++    /// Next newer line, after the newest the line that was being typed. On a fresh line (nothing newer) it gives the
++    /// newest line, so down repeats the last command when nothing was recalled yet.
++    std::string newer(const std::string& current);
++    /// Replaces the lines by those of the file (one per line, the newest last); false if it cannot be read
++    bool load(const boost::filesystem::path& file);
++    /// Writes the lines to the file; false if it cannot be written
++    bool save(const boost::filesystem::path& file) const;
++    const std::vector<std::string>& getLines() const { return lines_; }
++
++private:
++    unsigned maxSize_;
++    std::vector<std::string> lines_;
++    /// Index of the line shown, lines_.size() for the line being typed
++    unsigned pos_ = 0;
++    std::string draft_;
++};
++
++} // namespace graphicsMod::switchConsole
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 9c8b9800f..07433905d 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -30,7 +30,7 @@ msgid "%1% on"
+ msgstr ""
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Acts at once, saved in [graphics_mod]"
++msgid "Acts at once, is saved"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/SwitchNotice.cpp
+@@ -690,3 +690,79 @@ msgstr ""
+ #: libs/s25main/graphicsMod/water/switches.inc
+ msgid "Wet band at the coast"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "not saved, acts until the program ends"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "the menu item %1% sets it to %2% at the next start"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "nothing is loaded it acts on"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "draws as the original: %1%"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1%: %2% is no number"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% = %2% (unchanged)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% = %2% (was %3%)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% is out of %2%..%3%"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "Expected key=value: %1%"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% is no switch, set it in the settings file"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "Unknown key %1%"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "Unknown key %1%, meant %2%?"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% = %2% (%3%..%4%, default %5%): %6%"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "key=value, several separated by blanks. Tab: complete, up/down: earlier lines"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "No key contains %1%"
++msgstr ""
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% keys: %2%"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsModConsole.cpp
++msgid "Set switches"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Set switches..."
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Type key=value, also for switches without an item here. Saved in [graphics_mod]"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index accda5649..d479a20c2 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -30,8 +30,8 @@ msgid "%1% on"
+ msgstr "%1% aktiv"
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Acts at once, saved in [graphics_mod]"
+-msgstr "Wirkt sofort, gespeichert in [graphics_mod]"
++msgid "Acts at once, is saved"
++msgstr "Wirkt sofort, wird gespeichert"
+ 
+ #: libs/s25main/graphicsMod/SwitchNotice.cpp
+ msgid "All effects"
+@@ -690,3 +690,79 @@ msgstr "Wellenzüge"
+ #: libs/s25main/graphicsMod/water/switches.inc
+ msgid "Wet band at the coast"
+ msgstr "Nasser Uferstreifen"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "not saved, acts until the program ends"
++msgstr "nicht gespeichert, wirkt bis zum Programmende"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "the menu item %1% sets it to %2% at the next start"
++msgstr "der Menüpunkt %1% setzt ihn beim nächsten Start auf %2%"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "nothing is loaded it acts on"
++msgstr "nichts geladen, worauf er wirkt"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "draws as the original: %1%"
++msgstr "zeichnet wie das Original: %1%"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1%: %2% is no number"
++msgstr "%1%: %2% ist keine Zahl"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% = %2% (unchanged)"
++msgstr "%1% = %2% (unverändert)"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% = %2% (was %3%)"
++msgstr "%1% = %2% (vorher %3%)"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% is out of %2%..%3%"
++msgstr "%1% liegt außerhalb von %2%..%3%"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "Expected key=value: %1%"
++msgstr "Erwartet Schlüssel=Wert: %1%"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% is no switch, set it in the settings file"
++msgstr "%1% ist kein Schalter, in der Einstellungsdatei setzen"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "Unknown key %1%"
++msgstr "Unbekannter Schlüssel %1%"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "Unknown key %1%, meant %2%?"
++msgstr "Unbekannter Schlüssel %1%, gemeint %2%?"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% = %2% (%3%..%4%, default %5%): %6%"
++msgstr "%1% = %2% (%3%..%4%, Standard %5%): %6%"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "key=value, several separated by blanks. Tab: complete, up/down: earlier lines"
++msgstr "Schlüssel=Wert, mehrere durch Leerzeichen getrennt. Tab: ergänzen, hoch/runter: frühere Zeilen"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "No key contains %1%"
++msgstr "Kein Schlüssel enthält %1%"
++
++#: libs/s25main/graphicsMod/SwitchConsole.cpp
++msgid "%1% keys: %2%"
++msgstr "%1% Schlüssel: %2%"
++
++#: libs/s25main/ingameWindows/iwGraphicsModConsole.cpp
++msgid "Set switches"
++msgstr "Schalter setzen"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Set switches..."
++msgstr "Schalter setzen..."
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Type key=value, also for switches without an item here. Saved in [graphics_mod]"
++msgstr "Schlüssel=Wert eintippen, auch für Schalter ohne Menüpunkt. Gespeichert in [graphics_mod]"
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index abcec6410..124c44b1b 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -5,6 +5,7 @@
+ #include "iwGraphicsMod.h"
+ #include "Loader.h"
+ #include "Settings.h"
++#include "WindowManager.h"
+ #include "controls/ctrlButton.h"
+ #include "controls/ctrlComboBox.h"
+ #include "controls/ctrlGroup.h"
+@@ -17,10 +18,12 @@
+ #include "helpers/containerUtils.h"
+ #include "helpers/format.hpp"
+ #include "helpers/toString.h"
++#include "ingameWindows/iwGraphicsModConsole.h"
+ #include "gameData/const_gui_ids.h"
+ #include "s25util/colors.h"
+ #include <algorithm>
+ #include <cstddef>
++#include <memory>
+ #include <mygettext/mygettext.h>
+ #include <vector>
+ 
+@@ -37,6 +40,7 @@ enum
+     ID_cbPackage,
+     ID_txtGround,
+     ID_cbGround,
++    ID_btConsole,
+     ID_grpCategory = 10, // + group
+     ID_txtRow = 100,     // + index of the item
+     ID_grpRow = 1000,    // + index of the item
+@@ -233,8 +237,10 @@ iwGraphicsMod::iwGraphicsMod()
+     const int bottom = getSize().y - ctrlHeight - 12;
+     addTextButton(ID_btDefaults, DrawPoint(left, bottom), groupButtonSize, TextureColor::Red1, _("Defaults"),
+                   NormalFont, _("All saved switches to their default"));
+-    addText(ID_txtHint, DrawPoint(contentX, bottom + 4), _("Acts at once, saved in [graphics_mod]"), COLOR_GREY,
+-            FontStyle{}, NormalFont);
++    addTextButton(ID_btConsole, DrawPoint(contentX, bottom), groupButtonSize, TextureColor::Grey, _("Set switches..."),
++                  NormalFont, _("Type key=value, also for switches without an item here. Saved in [graphics_mod]"));
++    addText(ID_txtHint, DrawPoint(contentX + groupButtonSize.x + 10, bottom + 4), _("Acts at once, is saved"),
++            COLOR_GREY, FontStyle{}, NormalFont);
+ 
+     if(shownGroup_ != 0)
+     {
+@@ -290,6 +296,11 @@ void iwGraphicsMod::msgComboSelectItem(const unsigned ctrl_id, const unsigned se
+ 
+ void iwGraphicsMod::msgButtonClick(const unsigned ctrl_id)
+ {
++    if(ctrl_id == ID_btConsole)
++    {
++        WINDOWMANAGER.toggleWindow(std::make_unique<iwGraphicsModConsole>());
++        return;
++    }
+     if(ctrl_id != ID_btDefaults)
+         return;
+     switches::restoreDefaults(SETTINGS.getGraphicsMod());
+diff --git a/libs/s25main/ingameWindows/iwGraphicsModConsole.cpp b/libs/s25main/ingameWindows/iwGraphicsModConsole.cpp
+new file mode 100644
+index 000000000..2e97ddf1e
+--- /dev/null
++++ b/libs/s25main/ingameWindows/iwGraphicsModConsole.cpp
+@@ -0,0 +1,128 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "iwGraphicsModConsole.h"
++#include "Loader.h"
++#include "RttrConfig.h"
++#include "Settings.h"
++#include "controls/ctrlEdit.h"
++#include "controls/ctrlMultiline.h"
++#include "driver/KeyEvent.h"
++#include "graphicsMod/SwitchConsole.h"
++#include "gameData/const_gui_ids.h"
++#include "s25util/colors.h"
++#include <mygettext/mygettext.h>
++
++namespace console = graphicsMod::switchConsole;
++
++namespace {
++enum
++{
++    ID_edLine,
++    ID_txtHint,
++    ID_txtLog
++};
++
++constexpr int border = 15;
++constexpr int top = 30;
++constexpr Extent windowSize(520, 220);
++constexpr unsigned lineHeight = 22;
++constexpr unsigned hintHeight = 36;
++
++boost::filesystem::path historyFile()
++{
++    return RTTRCONFIG.expandPath("<RTTR_USERDATA>/GraphicsModConsole.history");
++}
++
++/// Lines entered before, kept when the window closes and in a file between runs. The console works without the file.
++console::History& getHistory()
++{
++    static console::History history = [] {
++        console::History loaded;
++        loaded.load(historyFile());
++        return loaded;
++    }();
++    return history;
++}
++} // namespace
++
++iwGraphicsModConsole::iwGraphicsModConsole()
++    : IngameWindow(CGI_GRAPHICS_MOD_CONSOLE, IngameWindow::posLastOrCenter, windowSize, _("Set switches"),
++                   LOADER.getImageN("resource", 41), false, CloseBehavior::NoRightClick)
++{
++    const unsigned width = windowSize.x - (2 * border);
++    ctrlEdit* edit = addEdit(ID_edLine, DrawPoint(border, top), Extent(width, lineHeight), TextureColor::Grey,
++                             NormalFont, 0, false, false, true);
++    ctrlMultiline* hint = addMultiline(ID_txtHint, DrawPoint(border, top + lineHeight + 4), Extent(width, hintHeight),
++                                       TextureColor::Invisible, NormalFont);
++    hint->showBackground(false);
++    hint->setScrollBarAllowed(false);
++    const int logTop = top + lineHeight + 4 + hintHeight + 4;
++    addMultiline(ID_txtLog, DrawPoint(border, logTop), Extent(width, windowSize.y - logTop - border),
++                 TextureColor::Grey, NormalFont);
++    edit->setFocus();
++    setLine("");
++}
++
++bool iwGraphicsModConsole::msgKeyDown(const KeyEvent& ke)
++{
++    auto* edit = getCtrl<ctrlEdit>(ID_edLine);
++    switch(ke.kt)
++    {
++        case KeyType::Tab:
++        {
++            if(edit->getText() != completedLine_)
++            {
++                completionBase_ = edit->getText();
++                completionStep_ = 0;
++            }
++            const console::Completion completion = console::complete(completionBase_, completionStep_++);
++            completedLine_ = completion.line;
++            setLine(completion.line);
++            return true;
++        }
++        case KeyType::Up: setLine(getHistory().older(edit->getText())); return true;
++        case KeyType::Down: setLine(getHistory().newer(edit->getText())); return true;
++        case KeyType::Char:
++            // Pasted lines become words of one line
++            if(ke.c == '\n' || ke.c == '\r')
++                return edit->msgKeyDown(KeyEvent(U' '));
++            return false;
++        default: return false;
++    }
++}
++
++void iwGraphicsModConsole::msgEditEnter(const unsigned ctrl_id)
++{
++    if(ctrl_id != ID_edLine)
++        return;
++    const std::string line = getCtrl<ctrlEdit>(ID_edLine)->getText();
++    if(line.empty())
++        return;
++    auto* log = getCtrl<ctrlMultiline>(ID_txtLog);
++    log->addString("> " + line, COLOR_GREY);
++    const console::Outcome outcome = console::run(line, SETTINGS.getGraphicsMod());
++    for(const console::Message& message : outcome.messages)
++        log->addString(message.text, message.ok ? COLOR_YELLOW : COLOR_RED);
++    if(outcome.settingsChanged)
++        SETTINGS.save();
++    getHistory().add(line);
++    getHistory().save(historyFile());
++    setLine("");
++}
++
++void iwGraphicsModConsole::msgEditChange(const unsigned ctrl_id)
++{
++    if(ctrl_id != ID_edLine)
++        return;
++    auto* hint = getCtrl<ctrlMultiline>(ID_txtHint);
++    hint->clear();
++    hint->addString(console::hint(getCtrl<ctrlEdit>(ID_edLine)->getText()), COLOR_GREY, false);
++}
++
++void iwGraphicsModConsole::setLine(const std::string& line)
++{
++    // Sets the hint too (msgEditChange)
++    getCtrl<ctrlEdit>(ID_edLine)->setText(line);
++}
+diff --git a/libs/s25main/ingameWindows/iwGraphicsModConsole.h b/libs/s25main/ingameWindows/iwGraphicsModConsole.h
+new file mode 100644
+index 000000000..54af4bda4
+--- /dev/null
++++ b/libs/s25main/ingameWindows/iwGraphicsModConsole.h
+@@ -0,0 +1,33 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "IngameWindow.h"
++#include <string>
++
++/// Input line of the developer menu of the graphics mod (iwGraphicsMod, button "Set switches"): sets switches by their
++/// key, also those without an item of the menu (prototypes), e.g. "lava_look=2 water_color=1", pasted with Ctrl+V.
++/// Tab completes the key, up calls up earlier lines and down later ones (on a fresh line the newest one), the lines
++/// are kept in the user data folder between runs. Return sets, Escape closes; a right click does not. A value acts at
++/// once in the running game and is saved in the settings file (graphicsMod::switchConsole). Display only: nothing here
++/// touches game state, savegames, replays or network.
++class iwGraphicsModConsole : public IngameWindow
++{
++public:
++    iwGraphicsModConsole();
++
++    bool msgKeyDown(const KeyEvent& ke) override;
++    void msgEditEnter(unsigned ctrl_id) override;
++    void msgEditChange(unsigned ctrl_id) override;
++
++private:
++    void setLine(const std::string& line);
++
++    /// Line before the first completion step and the number of steps, so Tab steps through the matching keys
++    std::string completionBase_;
++    unsigned completionStep_ = 0;
++    /// Line after the last completion step: typing something else starts a new completion
++    std::string completedLine_;
++};
+diff --git a/tests/s25Main/simple/testSwitchConsole.cpp b/tests/s25Main/simple/testSwitchConsole.cpp
+new file mode 100644
+index 000000000..455561c62
+--- /dev/null
++++ b/tests/s25Main/simple/testSwitchConsole.cpp
+@@ -0,0 +1,277 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/GraphicsModMenu.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/GraphicsModSwitches.h"
++#include "graphicsMod/SwitchConsole.h"
++#include <boost/algorithm/string/predicate.hpp>
++#include <boost/filesystem.hpp>
++#include <boost/nowide/fstream.hpp>
++#include <boost/test/unit_test.hpp>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace reg = graphicsMod::reg;
++namespace console = graphicsMod::switchConsole;
++using boost::algorithm::contains;
++using boost::algorithm::starts_with;
++
++namespace {
++/// The register values of the running game are shared with the other suites: restore them afterwards
++struct KeepRegister
++{
++    std::vector<int> values;
++    KeepRegister()
++    {
++        for(const reg::Entry& e : reg::ENTRIES)
++            values.push_back(reg::value(reg::keyOf(e)));
++    }
++    ~KeepRegister()
++    {
++        for(unsigned i = 0; i < values.size(); i++)
++            reg::set(static_cast<reg::Key>(i), values[i]);
++    }
++};
++
++/// Saved switches with stages and something always loaded they act on, the first and the second one of the register
++std::vector<const reg::Entry*> getPlainStageSwitches()
++{
++    std::vector<const reg::Entry*> result;
++    for(const reg::Entry& e : reg::ENTRIES)
++    {
++        const auto* sw = graphicsMod::switches::find(e.key);
++        if(e.saved && !e.onOff && e.maxValue > e.minValue + 1 && !sw->available && !sw->apply)
++            result.push_back(&e);
++    }
++    return result;
++}
++
++/// A saved prototype: it has no item in the menu
++const reg::Entry* findPrototype()
++{
++    for(const reg::Entry& e : reg::ENTRIES)
++    {
++        if(e.saved && e.status == reg::Status::Prototype && !graphicsMod::menu::findItem(reg::keyOf(e)))
++            return &e;
++    }
++    return nullptr;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(SwitchConsoleSuite)
++
++BOOST_AUTO_TEST_CASE(LineIsSplitIntoWords)
++{
++    const std::vector<std::string> expected = {"a=1", "b=2", "c=3", "d", "e=4"};
++    BOOST_TEST(console::splitWords("a=1 b = 2;c=3, d\ne= 4 ") == expected, boost::test_tools::per_element());
++    BOOST_TEST(console::splitWords(" ;, ").empty());
++}
++
++BOOST_AUTO_TEST_CASE(SeveralAssignmentsInOneLine)
++{
++    const KeepRegister keep;
++    const auto switches = getPlainStageSwitches();
++    BOOST_TEST_REQUIRE(switches.size() >= 2u);
++    const reg::Entry& a = *switches[0];
++    const reg::Entry& b = *switches[1];
++    GraphicsModSettings settings;
++    const std::string line =
++      std::string(a.key) + "=" + std::to_string(a.minValue + 1) + "; " + b.key + " = " + std::to_string(b.minValue);
++    const console::Outcome outcome = console::run(line, settings);
++    BOOST_TEST_REQUIRE(outcome.messages.size() == 2u);
++    BOOST_TEST(outcome.messages[0].ok);
++    BOOST_TEST(outcome.messages[1].ok);
++    BOOST_TEST(starts_with(outcome.messages[0].text, std::string(a.key) + " = " + std::to_string(a.minValue + 1)));
++    // In the settings and in the running game, as a change in the menu
++    BOOST_TEST(settings.get(reg::keyOf(a)) == a.minValue + 1);
++    BOOST_TEST(reg::value(reg::keyOf(a)) == a.minValue + 1);
++    BOOST_TEST(settings.get(reg::keyOf(b)) == b.minValue);
++    BOOST_TEST(reg::value(reg::keyOf(b)) == b.minValue);
++    BOOST_TEST(outcome.settingsChanged == (a.defaultValue != a.minValue + 1 || b.defaultValue != b.minValue));
++}
++
++BOOST_AUTO_TEST_CASE(ValuesAreClampedToTheStages)
++{
++    const KeepRegister keep;
++    const reg::Entry& e = *getPlainStageSwitches().front();
++    GraphicsModSettings settings;
++    const console::Outcome outcome = console::run(std::string(e.key) + "=" + std::to_string(e.maxValue + 7), settings);
++    BOOST_TEST_REQUIRE(outcome.messages.size() == 1u);
++    BOOST_TEST(outcome.messages[0].ok);
++    BOOST_TEST(contains(outcome.messages[0].text, std::to_string(e.maxValue + 7) + " is out of "
++                                                    + std::to_string(e.minValue) + ".." + std::to_string(e.maxValue)));
++    BOOST_TEST(settings.get(reg::keyOf(e)) == e.maxValue);
++    BOOST_TEST(reg::value(reg::keyOf(e)) == e.maxValue);
++}
++
++BOOST_AUTO_TEST_CASE(ErrorsChangeNothing)
++{
++    const KeepRegister keep;
++    const reg::Entry& e = *getPlainStageSwitches().front();
++    GraphicsModSettings settings;
++    const int before = reg::value(reg::keyOf(e));
++    const console::Outcome outcome =
++      console::run("no_such_switch=1 " + std::string(e.key) + "=many; =2 hd_package=x", settings);
++    BOOST_TEST_REQUIRE(outcome.messages.size() == 4u);
++    for(const console::Message& message : outcome.messages)
++        BOOST_TEST(!message.ok, message.text);
++    BOOST_TEST(starts_with(outcome.messages[0].text, "Unknown key no_such_switch"));
++    BOOST_TEST(outcome.messages[1].text == std::string(e.key) + ": many is no number");
++    BOOST_TEST(outcome.messages[2].text == "Expected key=value: =2");
++    BOOST_TEST(outcome.messages[3].text == "hd_package is no switch, set it in the settings file");
++    BOOST_TEST(!outcome.settingsChanged);
++    BOOST_TEST(reg::value(reg::keyOf(e)) == before);
++}
++
++BOOST_AUTO_TEST_CASE(PrototypeWithoutMenuItemIsSet)
++{
++    const KeepRegister keep;
++    const reg::Entry* e = findPrototype();
++    if(!e)
++        return; // No prototype at the moment
++    GraphicsModSettings settings;
++    const int value = e->defaultValue == e->minValue ? e->maxValue : e->minValue;
++    const console::Outcome outcome = console::run(std::string(e->key) + "=" + std::to_string(value), settings);
++    BOOST_TEST_REQUIRE(outcome.messages.size() == 1u);
++    BOOST_TEST(outcome.messages[0].ok);
++    // Loading the settings file keeps it: no note about the menu
++    BOOST_TEST(!contains(outcome.messages[0].text, "next start"), outcome.messages[0].text);
++    BOOST_TEST(settings.get(reg::keyOf(*e)) == value);
++    BOOST_TEST(outcome.settingsChanged);
++    GraphicsModSettings loaded = settings;
++    graphicsMod::menu::toItems(loaded);
++    BOOST_TEST(loaded.get(reg::keyOf(*e)) == value);
++}
++
++BOOST_AUTO_TEST_CASE(ValueTheMenuSetsBackIsNoted)
++{
++    const KeepRegister keep;
++    // A row of an item and a value of it that loading the settings file changes
++    for(const graphicsMod::menu::Item& item : graphicsMod::menu::getItems())
++    {
++        for(const reg::Key key : item.keys)
++        {
++            const reg::Entry& e = reg::entry(key);
++            if(!e.saved)
++                continue;
++            for(int value = e.minValue; value <= e.maxValue; value++)
++            {
++                GraphicsModSettings probe;
++                probe.set(key, value);
++                graphicsMod::menu::toItems(probe);
++                if(probe.get(key) == value)
++                    continue;
++                GraphicsModSettings settings;
++                const console::Outcome outcome =
++                  console::run(std::string(e.key) + "=" + std::to_string(value), settings);
++                BOOST_TEST_REQUIRE(outcome.messages.size() == 1u);
++                BOOST_TEST(outcome.messages[0].ok);
++                BOOST_TEST(contains(outcome.messages[0].text, "the menu item " + graphicsMod::menu::getLabel(item)
++                                                                + " sets it to " + std::to_string(probe.get(key))
++                                                                + " at the next start"),
++                           outcome.messages[0].text);
++                return;
++            }
++        }
++    }
++    BOOST_TEST_FAIL("no value found that the menu sets back");
++}
++
++BOOST_AUTO_TEST_CASE(KeyAloneTellsItsValue)
++{
++    const reg::Entry& e = *getPlainStageSwitches().front();
++    GraphicsModSettings settings;
++    const console::Outcome outcome = console::run(e.key, settings);
++    BOOST_TEST_REQUIRE(outcome.messages.size() == 1u);
++    BOOST_TEST(outcome.messages[0].ok);
++    BOOST_TEST(outcome.messages[0].text == console::describe(e.key));
++    BOOST_TEST(starts_with(outcome.messages[0].text, std::string(e.key) + " = "
++                                                       + std::to_string(reg::value(reg::keyOf(e))) + " ("
++                                                       + std::to_string(e.minValue) + ".." + std::to_string(e.maxValue)
++                                                       + ", default " + std::to_string(e.defaultValue) + "): "));
++    BOOST_TEST(!outcome.settingsChanged);
++}
++
++BOOST_AUTO_TEST_CASE(CompletionStepsThroughTheMatchingKeys)
++{
++    const std::string key = getPlainStageSwitches().front()->key;
++    const std::string part = key.substr(0, 3);
++    const std::vector<std::string> matches = console::findKeys(part);
++    BOOST_TEST_REQUIRE(!matches.empty());
++    for(const std::string& match : matches)
++        BOOST_TEST(contains(match, part));
++    // Keys starting with the part first
++    BOOST_TEST(starts_with(matches.front(), part));
++    BOOST_TEST(console::complete("x=1 " + part, 0).line == "x=1 " + matches[0] + "=");
++    BOOST_TEST(console::complete("x=1 " + part, static_cast<unsigned>(matches.size())).line
++               == "x=1 " + matches[0] + "=");
++    if(matches.size() > 1u)
++        BOOST_TEST(console::complete(part, 1).line == matches[1] + "=");
++    // A value is no key, nor is the text after "key ="
++    BOOST_TEST(console::complete(key + "=1", 0).line == key + "=1");
++    BOOST_TEST(console::complete(key + " = ", 0).line == key + " = ");
++    BOOST_TEST(console::complete("zzzz_no_key", 0).matches.empty());
++    BOOST_TEST(console::complete("zzzz_no_key", 0).line == "zzzz_no_key");
++    BOOST_TEST(console::hint(key + "=") == console::describe(key));
++}
++
++BOOST_AUTO_TEST_CASE(HistoryUpAndDown)
++{
++    console::History history(2);
++    BOOST_TEST(history.older("typed") == "typed");
++    history.add("a=1");
++    history.add("b=2");
++    history.add("b=2");
++    history.add("");
++    history.add("c=3");
++    // At most two, the oldest dropped, no doubles
++    BOOST_TEST(history.getLines() == (std::vector<std::string>{"b=2", "c=3"}), boost::test_tools::per_element());
++    BOOST_TEST(history.older("typed") == "c=3");
++    BOOST_TEST(history.older("c=3") == "b=2");
++    BOOST_TEST(history.older("b=2") == "b=2");
++    BOOST_TEST(history.newer("b=2") == "c=3");
++    BOOST_TEST(history.newer("c=3") == "typed");
++    BOOST_TEST(history.newer("typed") == "typed");
++}
++
++BOOST_AUTO_TEST_CASE(HistoryDownOnFreshLineRecallsNewest)
++{
++    console::History history;
++    BOOST_TEST(history.newer("") == "");
++    history.add("a=1");
++    history.add("b=2");
++    BOOST_TEST(history.newer("") == "b=2");
++    BOOST_TEST(history.older("b=2") == "a=1");
++    BOOST_TEST(history.newer("a=1") == "b=2");
++    // Back at the end the typed line is given back
++    BOOST_TEST(history.newer("b=2") == "");
++    // A line being typed is kept, not replaced
++    BOOST_TEST(history.newer("typed") == "typed");
++}
++
++BOOST_AUTO_TEST_CASE(HistoryKeptInFile)
++{
++    const boost::filesystem::path file = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path();
++    console::History history(2);
++    history.add("a=1");
++    history.add("b=2");
++    BOOST_TEST_REQUIRE(history.save(file));
++    console::History loaded(2);
++    BOOST_TEST_REQUIRE(loaded.load(file));
++    BOOST_TEST(loaded.getLines() == history.getLines(), boost::test_tools::per_element());
++    BOOST_TEST(loaded.older("") == "b=2");
++    // Only the newest lines fit a smaller history
++    console::History small(1);
++    BOOST_TEST_REQUIRE(small.load(file));
++    BOOST_TEST(small.getLines() == (std::vector<std::string>{"b=2"}), boost::test_tools::per_element());
++    boost::filesystem::remove(file);
++    // Missing or unwritable files are reported and change nothing
++    BOOST_TEST(!loaded.load(file));
++    BOOST_TEST(loaded.getLines().size() == 2u);
++    BOOST_TEST(!loaded.save(boost::filesystem::temp_directory_path() / "no_such_dir" / "x"));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

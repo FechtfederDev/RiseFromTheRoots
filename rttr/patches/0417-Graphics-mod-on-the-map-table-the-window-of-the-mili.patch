@@ -1,0 +1,1487 @@
+From 341d0a7bb0b703ac01fec95cf1d3841ca9fe6b94 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 417/677] Graphics mod: on the map table the window of the
+ military view tells under each military setting what it does with the own
+ buildings and stores, in words and numbers of the game (recruits of the kits,
+ who steps out, attackers intercepted, soldiers for an attack, soldiers of a
+ fortress in each zone), its exact meaning as a tooltip; where the game allows
+ treaties a tab beside the settings lists the players who can answer with the
+ state of the alliance and the non-aggression pact and buttons that do what
+ those of iwDiplomacy do (prototype)
+
+The numbers follow nobBaseWarehouse, nobMilitary and nofAttacker read only. The diplomacy shows nothing while the teams
+are locked and lists an AI only with a treaty or a script of the map, as no AI answers a suggestion otherwise. Without
+the map table the window is as before. Tooltips of the windows of the views break into lines.
+---
+ .../graphicsMod/farview/FarViewDiplomacy.cpp  | 216 +++++++++++++++++
+ .../graphicsMod/farview/FarViewDiplomacy.h    |  88 +++++++
+ .../farview/FarViewMilitaryNotes.cpp          | 222 ++++++++++++++++++
+ .../farview/FarViewMilitaryNotes.h            |  78 ++++++
+ .../farview/FarViewMilitaryPanel.cpp          | 160 +++++++++++--
+ .../farview/FarViewMilitaryPanel.h            |  41 +++-
+ .../graphicsMod/farview/FarViewPanels.cpp     |  57 ++++-
+ .../graphicsMod/farview/FarViewPanels.h       |   9 +-
+ .../graphicsMod/languages/graphicsMod.pot     | 168 +++++++++++++
+ libs/s25main/graphicsMod/languages/rttr-de.po | 168 +++++++++++++
+ 10 files changed, 1179 insertions(+), 28 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewDiplomacy.h
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.h
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp b/libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
+new file mode 100644
+index 000000000..07e9b5fc4
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
+@@ -0,0 +1,216 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewDiplomacy.h"
++#include "CollisionDetection.h"
++#include "GamePlayer.h"
++#include "GlobalGameSettings.h"
++#include "Loader.h"
++#include "WindowManager.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "factories/GameCommandFactory.h"
++#include "graphicsMod/farview/FarViewGoodsPanel.h"
++#include "graphicsMod/farview/FarViewPanels.h"
++#include "graphicsMod/ui/UiPainter.h"
++#include "graphicsMod/ui/UiTokens.h"
++#include "helpers/EnumRange.h"
++#include "helpers/format.hpp"
++#include "ingameWindows/iwDiplomacy.h"
++#include "mygettext/mygettext.h"
++#include "network/GameClient.h"
++#include "ogl/FontStyle.h"
++#include "ogl/ITexture.h"
++#include "ogl/glArchivItem_Bitmap.h"
++#include "world/GameWorld.h"
++#include "world/GameWorldBase.h"
++
++namespace graphicsMod::farView::diplomacy {
++
++namespace {
++    namespace tok = uiTokens;
++    /// The buttons of the treaties at the right of the name, as high as a row of a setting
++    constexpr Extent BUTTON_SIZE(32, 24);
++    constexpr int BUTTON_GAP = 4;
++    constexpr int SWATCH_SIZE = 10;
++    constexpr int SWATCH_GAP = 6;
++    constexpr int LINE_HEIGHT = 24;
++    constexpr int PICTURE_PAD = 2;
++    /// The text of the state of the treaties under the name, smaller than that of the rows
++    constexpr float STATUS_TEXT_SIZE = 11.f;
++    /// The pictures of the treaties in the window of the diplomacy of the game (numbers of "io")
++    constexpr helpers::EnumArray<unsigned, PactType> PACT_PICTURES = {61, 100};
++    /// The colours of the buttons by the state of their treaty, as the window of the game tints them red, yellow and
++    /// green, here in the colours of the theme
++    constexpr helpers::EnumArray<tok::Rgba, PactState> STATE_COLORS = {tok::LINE, tok::WARN, tok::GOOD};
++
++    /// The state of the treaty, as the other player sees it: a suggestion of the other waits for the answer of the own
++    PactState getOtherState(const GamePlayer& own, const unsigned char other, const PactType pact)
++    {
++        return own.getGameWorld().getPlayer(other).getPactState(pact, own.getPlayerId());
++    }
++
++    std::string getPactStatus(const GamePlayer& own, const unsigned char other, const PactType pact)
++    {
++        const bool isAlliance = pact == PactType::TreatyOfAlliance;
++        switch(own.getPactState(pact, other))
++        {
++            case PactState::Accepted:
++            {
++                const unsigned remaining = own.getRemainingPactTime(pact, other);
++                if(remaining == DURATION_INFINITE)
++                    return isAlliance ? _("allied for ever") : _("non-aggression for ever");
++                return helpers::format(isAlliance ? _("allied, %1% left") : _("non-aggression, %1% left"),
++                                       GAMECLIENT.formatGFTime(remaining));
++            }
++            case PactState::InProgress: return isAlliance ? _("alliance suggested") : _("non-aggression suggested");
++            case PactState::None: break;
++        }
++        if(getOtherState(own, other, pact) == PactState::InProgress)
++            return isAlliance ? _("offers an alliance: see the messages") :
++                                _("offers non-aggression: see the messages");
++        return {};
++    }
++
++    void drawButton(const Rect& button, const PactType pact, const PactState state, const bool isChangeable)
++    {
++        const uiPainter::RectF r = uiPainter::toRectF(button);
++        const bool isHovered = isChangeable && isPointInRect(VIDEODRIVER.getMousePos(), button);
++        uiPainter::fillRoundRect(r, tok::RADIUS, isHovered ? tok::SURFACE_HOVER : tok::SURFACE_RAISED);
++        uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH,
++                                   state == PactState::None && isHovered ? tok::ORNAMENT : STATE_COLORS[state]);
++        const Rect pictureBox(button.getOrigin() + Position(PICTURE_PAD, PICTURE_PAD),
++                              button.getSize() - Extent(2 * PICTURE_PAD, 2 * PICTURE_PAD));
++        if(ITexture* picture = LOADER.getImageN("io", PACT_PICTURES[pact]))
++            panels::drawFittedPicture(*picture, pictureBox);
++    }
++} // namespace
++
++Facts getFacts(const GameWorldBase& world, const unsigned char ownId)
++{
++    Facts facts;
++    facts.isLocked = world.getGGS().lockedTeams;
++    facts.hasScript = world.hasLua();
++    const GamePlayer& own = world.getPlayer(ownId);
++    for(unsigned i = 0; i < world.getNumPlayers(); i++)
++    {
++        const GamePlayer& player = world.getPlayer(i);
++        if(i == ownId || !player.isUsed())
++            continue;
++        const auto id = static_cast<unsigned char>(i);
++        bool hasPact = false;
++        for(const PactType pact : helpers::enumRange<PactType>())
++        {
++            hasPact |=
++              own.getPactState(pact, id) != PactState::None || player.getPactState(pact, ownId) != PactState::None;
++        }
++        facts.others.push_back(Other{id, player.isHuman(), hasPact});
++    }
++    return facts;
++}
++
++std::vector<unsigned char> getPartners(const Facts& facts)
++{
++    std::vector<unsigned char> partners;
++    if(facts.isLocked)
++        return partners;
++    for(const Other& other : facts.others)
++    {
++        if(other.isHuman || facts.hasScript || other.hasPact)
++            partners.push_back(other.id);
++    }
++    return partners;
++}
++
++Row getRow(const Position& origin, const int width, const unsigned char player)
++{
++    Row row;
++    row.player = player;
++    const int buttonsLeft = origin.x + width - 2 * static_cast<int>(BUTTON_SIZE.x) - BUTTON_GAP;
++    row.alliance = Rect(Position(buttonsLeft, origin.y), BUTTON_SIZE);
++    row.nonAggression = Rect(Position(row.alliance.right + BUTTON_GAP, origin.y), BUTTON_SIZE);
++    row.swatch = Rect(Position(origin.x, origin.y + (LINE_HEIGHT - SWATCH_SIZE) / 2), Extent(SWATCH_SIZE, SWATCH_SIZE));
++    const int nameLeft = row.swatch.right + SWATCH_GAP;
++    row.name = Rect(Position(nameLeft, origin.y),
++                    Extent(static_cast<unsigned>(std::max(buttonsLeft - BUTTON_GAP - nameLeft, 0)), LINE_HEIGHT));
++    row.status = Rect(Position(origin.x, origin.y + LINE_HEIGHT),
++                      Extent(static_cast<unsigned>(width), static_cast<unsigned>(ROW_HEIGHT - LINE_HEIGHT)));
++    return row;
++}
++
++std::optional<Button> getButton(const Row& row, const Position& pos)
++{
++    if(isPointInRect(pos, row.alliance))
++        return Button{row.player, PactType::TreatyOfAlliance};
++    if(isPointInRect(pos, row.nonAggression))
++        return Button{row.player, PactType::NonAgressionPact};
++    return std::nullopt;
++}
++
++Action getAction(const PactState state)
++{
++    return state == PactState::None ? Action::Suggest : Action::Cancel;
++}
++
++void press(const Button& button, const GamePlayer& own, GameCommandFactory& factory)
++{
++    switch(getAction(own.getPactState(button.pact, button.player)))
++    {
++        case Action::Suggest:
++            WINDOWMANAGER.replaceWindow(
++              std::make_unique<iwSuggestPact>(button.pact, own.getGameWorld().getPlayer(button.player), factory));
++            break;
++        case Action::Cancel: factory.CancelPact(button.pact, button.player); break;
++    }
++}
++
++std::string getStatus(const GamePlayer& own, const unsigned char other)
++{
++    // (an alliance forbids attacks anyway, so it hides the non-aggression pact)
++    const std::string alliance = getPactStatus(own, other, PactType::TreatyOfAlliance);
++    if(own.getPactState(PactType::TreatyOfAlliance, other) == PactState::Accepted)
++        return alliance;
++    const std::string nonAggression = getPactStatus(own, other, PactType::NonAgressionPact);
++    if(alliance.empty() && nonAggression.empty())
++        return _("no treaty");
++    if(alliance.empty() || nonAggression.empty())
++        return alliance + nonAggression;
++    return alliance + ", " + nonAggression;
++}
++
++std::string getTooltip(const Button& button, const GamePlayer& own)
++{
++    const bool isAlliance = button.pact == PactType::TreatyOfAlliance;
++    switch(own.getPactState(button.pact, button.player))
++    {
++        case PactState::None:
++            return isAlliance ? _("Suggest a treaty of alliance: allies do not attack each other and help to "
++                                  "defend each other") :
++                                _("Suggest a non-aggression pact: neither attacks the other");
++        case PactState::InProgress:
++            return isAlliance ? _("Treaty of alliance suggested, waiting for the answer") :
++                                _("Non-aggression pact suggested, waiting for the answer");
++        case PactState::Accepted:
++            return isAlliance ? _("Cancel the treaty of alliance: it ends when the other cancels it too") :
++                                _("Cancel the non-aggression pact: it ends when the other cancels it too");
++    }
++    return {};
++}
++
++void drawRow(const Row& row, const GamePlayer& own, const bool isChangeable)
++{
++    const GamePlayer& other = own.getGameWorld().getPlayer(row.player);
++    uiPainter::fillRoundRect(uiPainter::toRectF(row.swatch), tok::RADIUS_SMALL, tok::fromArgb(other.color));
++    goodsPanel::drawText(uiFont::Face::Text, goodsPanel::ROW_TEXT_SIZE,
++                         DrawPoint(row.name.left, goodsPanel::getCentreY(row.name)), other.name,
++                         FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT);
++    goodsPanel::drawText(uiFont::Face::Text, STATUS_TEXT_SIZE,
++                         DrawPoint(row.status.left, goodsPanel::getCentreY(row.status)), getStatus(own, row.player),
++                         FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT_QUIET);
++    drawButton(row.alliance, PactType::TreatyOfAlliance, own.getPactState(PactType::TreatyOfAlliance, row.player),
++               isChangeable);
++    drawButton(row.nonAggression, PactType::NonAgressionPact, own.getPactState(PactType::NonAgressionPact, row.player),
++               isChangeable);
++}
++
++} // namespace graphicsMod::farView::diplomacy
+diff --git a/libs/s25main/graphicsMod/farview/FarViewDiplomacy.h b/libs/s25main/graphicsMod/farview/FarViewDiplomacy.h
+new file mode 100644
+index 000000000..56fbea419
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewDiplomacy.h
+@@ -0,0 +1,88 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "Rect.h"
++#include "gameTypes/PactTypes.h"
++#include <optional>
++#include <string>
++#include <vector>
++
++class GameCommandFactory;
++class GamePlayer;
++class GameWorldBase;
++enum class PactState;
++
++/// The diplomacy of the window of the military view: a row for each other player with whom the own player can make
++/// or cancel treaties, with the state of the treaty of alliance and of the non-aggression pact and a button for each.
++/// The buttons do what those of the window of the diplomacy of the game do (iwDiplomacy): without a treaty they open
++/// the window of the game that suggests one, with one they cancel it.
++namespace graphicsMod::farView::diplomacy {
++
++/// What decides whether the own player can make treaties with another one
++struct Other
++{
++    unsigned char id;
++    /// A human answers a suggestion; an AI never does, unless the script of the map answers for it
++    bool isHuman;
++    /// A treaty between them is suggested or made
++    bool hasPact;
++};
++struct Facts
++{
++    /// The teams are locked: the game allows no treaties (as iwDiplomacy)
++    bool isLocked = false;
++    /// The map has a script, which may answer suggestions in place of an AI
++    bool hasScript = false;
++    /// The other players in the game
++    std::vector<Other> others;
++};
++Facts getFacts(const GameWorldBase& world, unsigned char ownId);
++/// The players the diplomacy lists: none while the teams are locked, else those who can answer a suggestion and
++/// those with a treaty already. Without any the window shows no diplomacy.
++std::vector<unsigned char> getPartners(const Facts& facts);
++
++/// A row of a player: its colour and name, the state of the treaties under them and at the right the buttons of
++/// the treaty of alliance and of the non-aggression pact
++struct Row
++{
++    unsigned char player;
++    Rect swatch, name, status;
++    Rect alliance, nonAggression;
++};
++/// The height of a row and the gap between two rows, in pixels of the interface
++constexpr int ROW_HEIGHT = 40;
++constexpr int ROW_GAP = 4;
++/// The row of the player with its top left corner at origin, as wide as width
++Row getRow(const Position& origin, int width, unsigned char player);
++
++/// A button of a row
++struct Button
++{
++    unsigned char player;
++    PactType pact;
++};
++std::optional<Button> getButton(const Row& row, const Position& pos);
++
++/// What a click on the button of a treaty in the state does, as in the window of the diplomacy of the game
++enum class Action
++{
++    Suggest, ///< open the window of the game that suggests the treaty
++    Cancel   ///< send the cancellation; the treaty ends when the other cancels too
++};
++Action getAction(PactState state);
++/// Does what a click on the button does for the own player: sends the cancellation to factory or opens the window
++/// of the suggestion, which sends it
++void press(const Button& button, const GamePlayer& own, GameCommandFactory& factory);
++
++/// The state of the treaties with the other player in words
++std::string getStatus(const GamePlayer& own, unsigned char other);
++/// The tooltip of a button
++std::string getTooltip(const Button& button, const GamePlayer& own);
++/// Draws the row; the buttons quiet where the own player cannot change the treaties
++void drawRow(const Row& row, const GamePlayer& own, bool isChangeable);
++
++} // namespace graphicsMod::farView::diplomacy
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp b/libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
+new file mode 100644
+index 000000000..f590c1804
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
+@@ -0,0 +1,222 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewMilitaryNotes.h"
++#include "GamePlayer.h"
++#include "buildings/nobBaseWarehouse.h"
++#include "enum_cast.hpp"
++#include "helpers/format.hpp"
++#include "mygettext/mygettext.h"
++#include "gameData/BuildingConsts.h"
++#include "gameData/SettingTypeConv.h"
++#include <algorithm>
++
++namespace graphicsMod::farView::militaryNotes {
++
++namespace {
++    /// The first of the settings of the occupation, that of the interior (FrontierDistance::Far)
++    constexpr unsigned FIRST_ZONE_SETTING = rttr::enumCast(Setting::Interior);
++    /// The ranks a player may hold, all of which the note of the defence assumes
++    constexpr unsigned ALL_RANKS = NUM_SOLDIER_RANKS;
++    /// The helpers a store wants at the value 0 of the recruits, ten fewer for each step up, at least one
++    /// (nobBaseWarehouse::canRecruitSoldiers)
++    constexpr int RECRUIT_HELPERS_AT_NONE = 100;
++    constexpr int RECRUIT_HELPERS_PER_STEP = 10;
++    /// The military buildings by their sizes, the order of NUM_TROOPS
++    constexpr std::array<BuildingType, NUM_MILITARY_BLDS> SIZES = {BuildingType::Barracks, BuildingType::Guardhouse,
++                                                                   BuildingType::Watchtower, BuildingType::Fortress};
++
++    /// What the soldier going out against an attacker is, from the weakest of all ranks to the strongest
++    constexpr std::array<const char*, ALL_RANKS> DEFENCE_NOTES = {
++      gettext_noop("Defence: the weakest steps out"), gettext_noop("Defence: a weak one steps out"),
++      gettext_noop("Defence: a middle rank steps out"), gettext_noop("Defence: a strong one steps out"),
++      gettext_noop("Defence: the strongest steps out")};
++    /// The notes of the occupation of the zones in the order of FrontierDistance, with the soldiers of a fortress
++    constexpr helpers::EnumArray<const char*, FrontierDistance> ZONE_NOTES = {
++      {gettext_noop("Interior: fortress %1% of %2% soldiers"), gettext_noop("Centre: fortress %1% of %2% soldiers"),
++       gettext_noop("Harbours: fortress %1% of %2% soldiers"), gettext_noop("Border: fortress %1% of %2% soldiers")}};
++    /// Which buildings stand in a zone, as nobMilitary::lookForEnemyBuildings sorts them
++    constexpr helpers::EnumArray<const char*, FrontierDistance> ZONE_MEANINGS = {
++      {gettext_noop("Military buildings no enemy military building can reach with an attack."),
++       gettext_noop("Military buildings in reach of an attack from an enemy military building, about 21 nodes and "
++                    "more for larger buildings, but not at the border."),
++       gettext_noop("Military buildings near a harbour point where enemies can land by sea, unless at the border."),
++       gettext_noop("Military buildings whose land touches the land of an enemy military building.")}};
++
++    /// The steps of the bar of the setting, as a number (the scales are bytes)
++    unsigned getScale(const Setting setting) { return MILITARY_SETTINGS_SCALE[rttr::enumCast(setting)]; }
++
++    /// Percent of the kits a store recruits at the value
++    unsigned getRecruitPercent(const unsigned value)
++    {
++        constexpr unsigned percent = 100;
++        return value * percent / getScale(Setting::Recruits);
++    }
++
++    unsigned getValue(const MilitarySettings& settings, const Setting setting)
++    {
++        return settings[rttr::enumCast(setting)];
++    }
++
++    unsigned getMaxTroops(const GamePlayer& player, const BuildingType type)
++    {
++        const auto* size = std::find(SIZES.begin(), SIZES.end(), type);
++        RTTR_Assert(size != SIZES.end());
++        return static_cast<unsigned>(NUM_TROOPS[player.nation][static_cast<size_t>(size - SIZES.begin())]);
++    }
++
++    std::string getOccupationTooltip(const FrontierDistance zone, const unsigned value, const Effects& effects)
++    {
++        std::string text = _(ZONE_MEANINGS[zone]);
++        text += " ";
++        text += _("Soldiers each holds:");
++        const char* separator = " ";
++        for(size_t i = 0; i < SIZES.size(); i++)
++        {
++            const unsigned places = effects.maxTroops[i];
++            text += separator;
++            text +=
++              helpers::format(_("%1% %2% of %3%"), _(BUILDING_NAMES[SIZES[i]]), getOccupation(places, value), places);
++            separator = ", ";
++        }
++        text += ". ";
++        text +=
++          helpers::format(_("Buildings there now: %1%, wanting %2% soldiers. The flag at a building shows its zone."),
++                          effects.zoneBuildings[zone], effects.zoneSoldiers[zone]);
++        return text;
++    }
++} // namespace
++
++Setting getZoneSetting(const FrontierDistance zone)
++{
++    return Setting(FIRST_ZONE_SETTING + rttr::enumCast(zone));
++}
++
++unsigned getRecruitHelpers(const unsigned value)
++{
++    return static_cast<unsigned>(
++      std::max(1, RECRUIT_HELPERS_AT_NONE - RECRUIT_HELPERS_PER_STEP * static_cast<int>(value)));
++}
++
++unsigned getDefenceRank(const unsigned numRanksHeld, const unsigned value)
++{
++    RTTR_Assert(numRanksHeld > 0);
++    return (numRanksHeld - 1) * value / getScale(Setting::Defence);
++}
++
++unsigned getAttackers(const unsigned numTroops, const unsigned value)
++{
++    if(numTroops <= 1)
++        return 0;
++    return (numTroops - 1) * value / getScale(Setting::Attackers);
++}
++
++unsigned getOccupation(const unsigned maxTroops, const unsigned value)
++{
++    RTTR_Assert(maxTroops > 0);
++    // (the four zones have the same scale)
++    return (maxTroops - 1) * value / getScale(Setting::Interior) + 1;
++}
++
++Effects getEffects(const GamePlayer& player, const MilitarySettings& settings)
++{
++    Effects effects;
++    for(size_t i = 0; i < SIZES.size(); i++)
++        effects.maxTroops[i] = getMaxTroops(player, SIZES[i]);
++    const BuildingRegister& buildings = player.getBuildingRegister();
++    for(const nobBaseWarehouse* store : buildings.getStorehouses())
++    {
++        const Inventory& inventory = store->getInventory();
++        effects.kits += std::min({inventory[GoodType::Sword], inventory[GoodType::ShieldRomans],
++                                  inventory[GoodType::Beer], inventory[Job::Helper]});
++    }
++    const unsigned attackValue = getValue(settings, Setting::Attackers);
++    for(const nobMilitary* building : buildings.getMilitaryBuildings())
++    {
++        const unsigned troops = building->getNumTroops();
++        effects.soldiers += troops;
++        effects.attackers += getAttackers(troops, attackValue);
++        const FrontierDistance zone = building->getFrontierDistance();
++        effects.zoneBuildings[zone]++;
++        effects.zoneSoldiers[zone] +=
++          getOccupation(getMaxTroops(player, building->getBuildingType()), getValue(settings, getZoneSetting(zone)));
++    }
++    return effects;
++}
++
++std::string getNote(const Setting setting, const MilitarySettings& settings, const Effects& effects)
++{
++    const unsigned value = getValue(settings, setting);
++    switch(setting)
++    {
++        case Setting::Recruits:
++            if(value == 0)
++                return _("Recruits: none");
++            if(effects.kits == 0)
++                return helpers::format(_("Recruits: %1% %% of the kits"), getRecruitPercent(value));
++            return helpers::format(_("Recruits: %1% %% of %2% kits"), getRecruitPercent(value), effects.kits);
++        case Setting::Defence: return _(DEFENCE_NOTES[getDefenceRank(ALL_RANKS, value)]);
++        case Setting::Defenders:
++            if(value == 0)
++                return _("Intercept: no attacker");
++            return helpers::format(_("Intercept: %1% of %2% attackers"), value, getScale(setting));
++        case Setting::Attackers:
++            return helpers::format(_("Attack: up to %1% of %2% soldiers"), effects.attackers, effects.soldiers);
++        case Setting::Interior:
++        case Setting::Centre:
++        case Setting::Harbours:
++        case Setting::Border:
++        {
++            const auto zone = FrontierDistance(rttr::enumCast(setting) - FIRST_ZONE_SETTING);
++            const unsigned fortress = effects.maxTroops.back();
++            return helpers::format(_(ZONE_NOTES[zone]), getOccupation(fortress, value), fortress);
++        }
++    }
++    return {};
++}
++
++std::string getTooltip(const Setting setting, const MilitarySettings& settings, const Effects& effects,
++                       const bool isLimitingReoccupation)
++{
++    const unsigned value = getValue(settings, setting);
++    const unsigned scale = getScale(setting);
++    switch(setting)
++    {
++        case Setting::Recruits:
++            return helpers::format(_("Each round a store makes this share of its kits into privates: a sword, a "
++                                     "shield and a beer with a helper each. Helpers a store needs before it "
++                                     "recruits: %1%. Kits in your stores now: %2%."),
++                                   getRecruitHelpers(value), effects.kits);
++        case Setting::Defence:
++            return _("Who of a building steps out against an attacker: at 5 the strongest rank in it, at 0 and 1 the "
++                     "weakest, in between a rank between them. From 2 on the stores send the strongest soldiers "
++                     "first; from 3 on a building with too many sends its weakest home first.");
++        case Setting::Defenders:
++        {
++            std::string text = helpers::format(
++              _("When enemies march to attack you or an ally, a building near their way sends a soldier to meet "
++                "them: for %1% of every %2% attackers. A building always keeps one soldier."),
++              value, scale);
++            if(isLimitingReoccupation)
++            {
++                text += " ";
++                text += _("While under attack a building calls only this share of the soldiers it misses.");
++            }
++            return text;
++        }
++        case Setting::Attackers:
++            return helpers::format(_("In an attack each military building in reach can send this share of its "
++                                     "soldiers but one: %1% of a full fortress. From 22 nodes away one soldier "
++                                     "fewer for each node. All your buildings: up to %2% of %3% soldiers."),
++                                   getAttackers(effects.maxTroops.back(), value), effects.attackers, effects.soldiers);
++        case Setting::Interior:
++        case Setting::Centre:
++        case Setting::Harbours:
++        case Setting::Border:
++            return getOccupationTooltip(FrontierDistance(rttr::enumCast(setting) - FIRST_ZONE_SETTING), value, effects);
++    }
++    return {};
++}
++
++} // namespace graphicsMod::farView::militaryNotes
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.h b/libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.h
+new file mode 100644
+index 000000000..ab9701482
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.h
+@@ -0,0 +1,78 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "buildings/nobMilitary.h"
++#include "helpers/EnumArray.h"
++#include "gameTypes/SettingsTypes.h"
++#include "gameData/MilitaryConsts.h"
++#include <array>
++#include <string>
++
++class GamePlayer;
++
++/// What each military setting does, in words and in the numbers of the own player: a short note under its bar in the
++/// window of the military view and a tooltip with its exact meaning. The numbers follow the rules of the game
++/// (nobBaseWarehouse, nobMilitary, nofAttacker) for the settings shown, which may not have reached the game yet; the
++/// notes read the buildings and stores of the own player and change nothing.
++namespace graphicsMod::farView::militaryNotes {
++
++/// The settings by their places in MilitarySettings
++enum class Setting : unsigned
++{
++    Recruits,
++    Defence,
++    Defenders,
++    Attackers,
++    Interior,
++    Centre,
++    Harbours,
++    Border
++};
++constexpr auto maxEnumValue(Setting)
++{
++    return Setting::Border;
++}
++
++/// The setting of the occupation of the buildings in the zone: the four last ones, in the order of FrontierDistance
++Setting getZoneSetting(FrontierDistance zone);
++
++/// Helpers a store must hold before it recruits at the value of the recruits (as nobBaseWarehouse::canRecruitSoldiers)
++unsigned getRecruitHelpers(unsigned value);
++/// The rank a building sends out against an attacker, as the place among the ranks it holds, counted from the weakest
++/// (as nobMilitary::chooseSoldier)
++unsigned getDefenceRank(unsigned numRanksHeld, unsigned value);
++/// Soldiers of a building with numTroops in it that may join an attack close by (as
++/// nobMilitary::getNumSoldiersForAttack, without the soldiers it loses for a far target)
++unsigned getAttackers(unsigned numTroops, unsigned value);
++/// Soldiers a military building with places for maxTroops wants at the value of its zone (as
++/// nobMilitary::calcRequiredNumTroops)
++unsigned getOccupation(unsigned maxTroops, unsigned value);
++
++/// The numbers of the own player the notes tell
++struct Effects
++{
++    /// Places for soldiers in a barracks, a guardhouse, a watchtower and a fortress of the nation of the player
++    std::array<unsigned, NUM_MILITARY_BLDS> maxTroops{};
++    /// Sets of a sword, a shield, a beer and a helper in the stores, the stuff of a recruit
++    unsigned kits = 0;
++    /// Soldiers in the military buildings
++    unsigned soldiers = 0;
++    /// Of them those the buildings may send to an attack close by
++    unsigned attackers = 0;
++    /// The military buildings in each zone and the soldiers they want together
++    helpers::EnumArray<unsigned, FrontierDistance> zoneBuildings{};
++    helpers::EnumArray<unsigned, FrontierDistance> zoneSoldiers{};
++};
++Effects getEffects(const GamePlayer& player, const MilitarySettings& settings);
++
++/// The note under the bar: the name of the setting and what its value does now
++std::string getNote(Setting setting, const MilitarySettings& settings, const Effects& effects);
++/// The tooltip: what the setting does exactly. isLimitingReoccupation: the addon of the defenders limits the soldiers
++/// a building under attack calls to the setting of the defenders.
++std::string getTooltip(Setting setting, const MilitarySettings& settings, const Effects& effects,
++                       bool isLimitingReoccupation);
++
++} // namespace graphicsMod::farView::militaryNotes
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryPanel.cpp b/libs/s25main/graphicsMod/farview/FarViewMilitaryPanel.cpp
+index f2d21a714..8b020dc18 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMilitaryPanel.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryPanel.cpp
+@@ -14,6 +14,8 @@
+ #include "factories/GameCommandFactory.h"
+ #include "figures/nofPassiveSoldier.h"
+ #include "graphicsMod/farview/FarViewGoodsPanel.h"
++#include "graphicsMod/farview/FarViewMapTable.h"
++#include "graphicsMod/farview/FarViewMilitaryNotes.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewPanels.h"
+ #include "graphicsMod/farview/FarViewStatistics.h"
+@@ -50,6 +52,16 @@ namespace {
+     constexpr int STEP_GAP = 2;
+     /// Space between the sections
+     constexpr int SECTION_GAP = 6;
++    /// The note under the bar of a setting: one line of small text
++    constexpr int NOTE_HEIGHT = 14;
++    constexpr float NOTE_TEXT_SIZE = 11.f;
++    /// The text of the tabs, as that of the rows; the line under the chosen tab is thicker
++    constexpr float TAB_TEXT_SIZE = 13.f;
++    constexpr float CHOSEN_TAB_LINE_WIDTH = 2.f;
++    /// Tooltips of the settings and the treaties break into lines this wide, in pixels of the interface
++    constexpr int TOOLTIP_WIDTH = 320;
++    /// The tab chosen, until the end of the game
++    Tab chosenTab = Tab::Settings;
+     /// The pictures of fewer and more of the settings in the window of the military settings (iwMilitary): numbers of
+     /// "io", those from 1000 on of "io_new"
+     constexpr std::array<std::array<unsigned, 2>, NUM_SETTINGS> SETTING_PICTURES = {
+@@ -57,6 +69,10 @@ namespace {
+     constexpr unsigned NEW_PICTURES = 1000;
+     /// The settings the game hides by its options (as iwMilitary does)
+     constexpr unsigned DEFENDERS_SETTING = 2;
++    /// The choices of the addon of the defenders (AddonDefenderBehavior): 1 hides their setting, 2 limits the soldiers
++    /// a building under attack calls to it
++    constexpr unsigned HIDING_DEFENDERS = 1;
++    constexpr unsigned LIMITING_REOCCUPATION = 2;
+     constexpr unsigned HARBOR_SETTING = 6;
+     /// The button of the coins: the coin of the window of a military building in it with free space round it
+     constexpr Extent COINS_BUTTON_SIZE(44, 32);
+@@ -162,12 +178,31 @@ namespace {
+                         coins == Coins::Off ? STROKE_OFF : tok::WARN);
+     }
+ 
++    /// A tab as a heading in the text of the rows, the chosen one in the colour of the choice over a thicker line
++    void drawTab(const Rect& tab, const std::string& name, const bool isChosen)
++    {
++        const bool isHovered = !isChosen && isPointInRect(VIDEODRIVER.getMousePos(), tab);
++        const tok::Rgba color = isChosen ? tok::TEXT_SELECTED : (isHovered ? tok::TEXT : tok::TEXT_QUIET);
++        goodsPanel::drawText(uiFont::Face::Text, TAB_TEXT_SIZE, getCentre(tab), name,
++                             FontStyle::CENTER | FontStyle::VCENTER, color);
++        const uiPainter::RectF r = toRect(tab);
++        const float lineWidth = isChosen ? CHOSEN_TAB_LINE_WIDTH : tok::LINE_WIDTH;
++        uiPainter::line(r.left, r.bottom - lineWidth / 2.f, r.right, r.bottom - lineWidth / 2.f, lineWidth,
++                        isChosen ? tok::ORNAMENT : tok::LINE);
++    }
++
++    void drawNote(const Rect& note, const std::string& text)
++    {
++        goodsPanel::drawText(uiFont::Face::Text, NOTE_TEXT_SIZE, DrawPoint(note.left, goodsPanel::getCentreY(note)),
++                             text, FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT_QUIET);
++    }
++
+     std::array<bool, NUM_SETTINGS> getShownSettings(const GamePlayer& player)
+     {
+         std::array<bool, NUM_SETTINGS> shown{};
+         shown.fill(true);
+         const GlobalGameSettings& settings = player.getGameWorld().getGGS();
+-        shown[DEFENDERS_SETTING] = settings.getSelection(AddonId::DEFENDER_BEHAVIOR) != 1;
++        shown[DEFENDERS_SETTING] = settings.getSelection(AddonId::DEFENDER_BEHAVIOR) != HIDING_DEFENDERS;
+         shown[HARBOR_SETTING] = settings.isEnabled(AddonId::SEA_ATTACK);
+         return shown;
+     }
+@@ -187,7 +222,7 @@ namespace {
+     }
+ } // namespace
+ 
+-Layout getLayout(const Extent& screenSize, const std::array<bool, NUM_SETTINGS>& isSettingShown)
++Layout getLayout(const Extent& screenSize, const std::array<bool, NUM_SETTINGS>& isSettingShown, const Extras& extras)
+ {
+     Layout layout;
+     const int width = 2 * PAD + COLUMNS * static_cast<int>(CELL_SIZE.x);
+@@ -213,13 +248,38 @@ Layout getLayout(const Extent& screenSize, const std::array<bool, NUM_SETTINGS>&
+         layout.ranks[i] = cell(i);
+     y += static_cast<int>(CELL_SIZE.y) + SECTION_GAP;
+     layout.settingsHeading = heading();
++    const bool hasTabs = !extras.partners.empty();
++    const bool showsDiplomacy = hasTabs && extras.tab == Tab::Diplomacy;
++    if(hasTabs)
++    {
++        const Extent tabSize(static_cast<unsigned>(inner / 2), HEADING_HEIGHT);
++        layout.settingsTab = Rect(layout.settingsHeading.getOrigin(), tabSize);
++        layout.diplomacyTab = Rect(Position(layout.settingsTab->right, layout.settingsHeading.top), tabSize);
++    }
+     y += SETTING_GAP;
++    const int contentTop = y;
+     for(unsigned i = 0; i < NUM_SETTINGS; i++)
+     {
+         if(!isSettingShown[i])
+             continue;
+         layout.settings[i] = Rect(Position(PAD, y), Extent(inner, SETTING_HEIGHT));
+-        y += SETTING_HEIGHT + SETTING_GAP;
++        y += SETTING_HEIGHT;
++        if(extras.hasNotes)
++        {
++            layout.notes[i] = Rect(Position(PAD, y), Extent(inner, NOTE_HEIGHT));
++            y += NOTE_HEIGHT;
++        }
++        y += SETTING_GAP;
++    }
++    if(hasTabs)
++    {
++        const auto numRows = static_cast<int>(extras.partners.size());
++        y = std::max(y, contentTop + (numRows * (diplomacy::ROW_HEIGHT + diplomacy::ROW_GAP)));
++    }
++    if(showsDiplomacy)
++    {
++        layout.settings = {};
++        layout.notes = {};
+     }
+     y += SECTION_GAP;
+     layout.coinsButton = Rect(Position((width - static_cast<int>(COINS_BUTTON_SIZE.x)) / 2, y), COINS_BUTTON_SIZE);
+@@ -234,10 +294,27 @@ Layout getLayout(const Extent& screenSize, const std::array<bool, NUM_SETTINGS>&
+         rect.move(offset);
+     for(Rect& rect : layout.ranks)
+         rect.move(offset);
+-    for(std::optional<Rect>& rect : layout.settings)
++    for(auto* rows : {&layout.settings, &layout.notes})
+     {
+-        if(rect)
+-            rect->move(offset);
++        for(std::optional<Rect>& rect : *rows)
++        {
++            if(rect)
++                rect->move(offset);
++        }
++    }
++    for(std::optional<Rect>* tab : {&layout.settingsTab, &layout.diplomacyTab})
++    {
++        if(*tab)
++            (*tab)->move(offset);
++    }
++    if(showsDiplomacy)
++    {
++        Position origin = offset + Position(PAD, contentTop);
++        for(const unsigned char partner : extras.partners)
++        {
++            layout.diplomacy.push_back(diplomacy::getRow(origin, inner, partner));
++            origin.y += diplomacy::ROW_HEIGHT + diplomacy::ROW_GAP;
++        }
+     }
+     return layout;
+ }
+@@ -293,6 +370,15 @@ Hit getHit(const Layout& layout, const Position& pos, const MilitarySettings& se
+     }
+     hit.isCoins = isPointInRect(pos, layout.coinsButton);
+     hit.isStatistics = isPointInRect(pos, layout.statisticsButton);
++    if(layout.settingsTab && isPointInRect(pos, *layout.settingsTab))
++        hit.tab = Tab::Settings;
++    else if(layout.diplomacyTab && isPointInRect(pos, *layout.diplomacyTab))
++        hit.tab = Tab::Diplomacy;
++    for(const diplomacy::Row& row : layout.diplomacy)
++    {
++        if(const auto button = diplomacy::getButton(row, pos))
++            hit.pact = button;
++    }
+     return hit;
+ }
+ 
+@@ -348,6 +434,17 @@ unsigned setCoins(const std::vector<nobMilitary*>& buildings, const bool accepts
+     return sent;
+ }
+ 
++Extras getExtras(const GamePlayer& player)
++{
++    Extras extras;
++    extras.hasNotes = mapTable::getParams().isShown;
++    if(!extras.hasNotes)
++        return extras;
++    extras.partners = diplomacy::getPartners(diplomacy::getFacts(player.getGameWorld(), player.getPlayerId()));
++    extras.tab = chosenTab;
++    return extras;
++}
++
+ bool isShown()
+ {
+     return isEnabled() && sitesShown() && showsMilitaryPlan();
+@@ -357,7 +454,8 @@ void draw(const GamePlayer& player)
+ {
+     if(!isShown())
+         return;
+-    const Layout layout = getLayout(VIDEODRIVER.getRenderSize(), getShownSettings(player));
++    const Extras extras = getExtras(player);
++    const Layout layout = getLayout(VIDEODRIVER.getRenderSize(), getShownSettings(player), extras);
+     const Counts counts = getCounts(player);
+     const militaryPlan::Choice& choice = militaryPlan::getChoice();
+     goodsPanel::drawFrame(layout.frame);
+@@ -373,16 +471,44 @@ void draw(const GamePlayer& player)
+     for(unsigned rank = 0; rank < NUM_RANKS; rank++)
+         drawCell(layout.ranks[rank], LOADER.getMapImage(RANK_TEXTURE + rank), counts.soldiers[rank],
+                  choice.hasRank(rank));
+-    goodsPanel::drawHeadingLine(layout.settingsHeading, _("Military settings"), false);
++    if(layout.settingsTab && layout.diplomacyTab)
++    {
++        drawTab(*layout.settingsTab, _("Settings"), extras.tab == Tab::Settings);
++        drawTab(*layout.diplomacyTab, _("Diplomacy"), extras.tab == Tab::Diplomacy);
++    } else
++        goodsPanel::drawHeadingLine(layout.settingsHeading, _("Military settings"), false);
++    const MilitarySettings& settings = GAMECLIENT.visual_settings.military_settings;
++    const Position mouse = VIDEODRIVER.getMousePos();
++    std::string tooltip;
++    const militaryNotes::Effects effects =
++      extras.hasNotes ? militaryNotes::getEffects(player, settings) : militaryNotes::Effects{};
++    const bool isLimitingReoccupation =
++      player.getGameWorld().getGGS().getSelection(AddonId::DEFENDER_BEHAVIOR) == LIMITING_REOCCUPATION;
+     for(unsigned i = 0; i < NUM_SETTINGS; i++)
+     {
+-        if(layout.settings[i])
+-            drawSetting(*layout.settings[i], i, GAMECLIENT.visual_settings.military_settings[i]);
++        if(!layout.settings[i])
++            continue;
++        drawSetting(*layout.settings[i], i, settings[i]);
++        if(!layout.notes[i])
++            continue;
++        const auto setting = militaryNotes::Setting(i);
++        drawNote(*layout.notes[i], militaryNotes::getNote(setting, settings, effects));
++        if(isPointInRect(mouse, *layout.settings[i]) || isPointInRect(mouse, *layout.notes[i]))
++            tooltip = militaryNotes::getTooltip(setting, settings, effects, isLimitingReoccupation);
++    }
++    const bool isPlayerChangeable = isChangeable(player);
++    for(const diplomacy::Row& row : layout.diplomacy)
++    {
++        diplomacy::drawRow(row, player, isPlayerChangeable);
++        if(const auto button = diplomacy::getButton(row, mouse))
++            tooltip = diplomacy::getTooltip(*button, player);
+     }
+     const Coins coins = getCoins(getAcceptsCoins(player));
+-    drawCoins(layout.coinsButton, coins, isChangeable(player));
+-    if(isPointInRect(VIDEODRIVER.getMousePos(), layout.coinsButton))
++    drawCoins(layout.coinsButton, coins, isPlayerChangeable);
++    if(isPointInRect(mouse, layout.coinsButton))
+         panels::drawTooltip(getCoinsTooltip(coins));
++    else
++        panels::drawTooltip(tooltip, TOOLTIP_WIDTH);
+ }
+ 
+ bool onClick(const Position& pos, GameWorldViewer& viewer)
+@@ -390,12 +516,18 @@ bool onClick(const Position& pos, GameWorldViewer& viewer)
+     if(!isShown())
+         return false;
+     const GamePlayer& player = viewer.getPlayer();
+-    const Layout layout = getLayout(VIDEODRIVER.getRenderSize(), getShownSettings(player));
++    const Layout layout = getLayout(VIDEODRIVER.getRenderSize(), getShownSettings(player), getExtras(player));
+     MilitarySettings& settings = GAMECLIENT.visual_settings.military_settings;
+     const Hit hit = getHit(layout, pos, settings);
+     if(hit.isStatistics)
+         statistics::setOpen(!statistics::isOpen());
+-    else if(hit.type)
++    else if(hit.tab)
++        chosenTab = *hit.tab;
++    else if(hit.pact)
++    {
++        if(isChangeable(player))
++            diplomacy::press(*hit.pact, player, GAMECLIENT);
++    } else if(hit.type)
+         militaryPlan::chooseType(*hit.type);
+     else if(hit.rank)
+         militaryPlan::chooseRank(*hit.rank);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryPanel.h b/libs/s25main/graphicsMod/farview/FarViewMilitaryPanel.h
+index ead3b574b..38b3a7a48 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMilitaryPanel.h
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryPanel.h
+@@ -6,6 +6,7 @@
+ 
+ #include "Point.h"
+ #include "Rect.h"
++#include "graphicsMod/farview/FarViewDiplomacy.h"
+ #include "graphicsMod/farview/FarViewMilitaryPlan.h"
+ #include "gameTypes/SettingsTypes.h"
+ #include <array>
+@@ -21,13 +22,32 @@ class nobMilitary;
+ /// buildings by their types and the own soldiers by their ranks with their numbers, a click on a type or a rank
+ /// highlights only the buildings of it (militaryPlan::chooseType, chooseRank); under them the military settings of the
+ /// player and the coins of all its military buildings, changed by the commands the windows of the game send
+-/// (ChangeMilitary, SetCoinsAllowed). It reads the buildings, soldiers and settings of the own player and nothing else.
++/// (ChangeMilitary, SetCoinsAllowed). On the map table each setting tells what it does (militaryNotes) and, where the
++/// game allows treaties, a tab beside the settings holds the diplomacy (diplomacy, the commands of iwDiplomacy). It
++/// reads the buildings, soldiers, settings and treaties of the own player and nothing else.
+ namespace graphicsMod::farView::militaryPanel {
+ 
+ /// The military settings: rows like the window of the military settings, each a bar of its steps between the
+ /// pictures of fewer and more
+ constexpr unsigned NUM_SETTINGS = std::tuple_size_v<MilitarySettings>;
+ 
++/// The section under the soldiers where the game allows treaties: the military settings or the diplomacy
++enum class Tab
++{
++    Settings,
++    Diplomacy
++};
++
++/// What the window shows besides the parts it has always
++struct Extras
++{
++    /// A note under the bar of each setting with what it does (militaryNotes) and its meaning as a tooltip
++    bool hasNotes = false;
++    /// The players of the diplomacy (diplomacy::getPartners); with any the settings and the diplomacy are two tabs
++    std::vector<unsigned char> partners;
++    Tab tab = Tab::Settings;
++};
++
+ /// Where the parts of the window stand on the screen, in pixels of the interface
+ struct Layout
+ {
+@@ -42,12 +62,20 @@ struct Layout
+     /// The row of a setting, empty for those the game hides (the defenders with their addon, the harbours without
+     /// attacks over the sea)
+     std::array<std::optional<Rect>, NUM_SETTINGS> settings;
++    /// The note under the bar of a setting, where it has a row and the window notes
++    std::array<std::optional<Rect>, NUM_SETTINGS> notes;
++    /// In place of the heading of the settings the tabs of the settings and of the diplomacy, where there is diplomacy;
++    /// the rows of the tab not chosen are empty
++    std::optional<Rect> settingsTab, diplomacyTab;
++    std::vector<diplomacy::Row> diplomacy;
+     /// The button of the coins of all military buildings: the coin, struck through where they take none
+     Rect coinsButton;
+ };
+-/// The window for a screen of this size with the settings shown, floating a little off its right edge and centred in
+-/// its height
+-Layout getLayout(const Extent& screenSize, const std::array<bool, NUM_SETTINGS>& isSettingShown);
++/// The window for a screen of this size with the settings shown, floating a little off its left edge and centred in
++/// its height. Its width is the same whatever it shows; with the tabs it is as high as the longer of them, so it does
++/// not move when the tab changes.
++Layout getLayout(const Extent& screenSize, const std::array<bool, NUM_SETTINGS>& isSettingShown,
++                 const Extras& extras = {});
+ 
+ /// The parts of the row of a setting: the picture of fewer, the bar of the steps, the picture of more
+ struct SettingRow
+@@ -70,6 +98,8 @@ struct Hit
+     unsigned value = 0;
+     bool isCoins = false;
+     bool isStatistics = false;
++    std::optional<Tab> tab;
++    std::optional<diplomacy::Button> pact;
+ };
+ Hit getHit(const Layout& layout, const Position& pos, const MilitarySettings& settings);
+ 
+@@ -96,6 +126,9 @@ Coins getCoins(const std::vector<bool>& acceptsCoins);
+ /// at once, as the window of the building does; returns the number of commands sent
+ unsigned setCoins(const std::vector<nobMilitary*>& buildings, bool accepts, GameCommandFactory& factory);
+ 
++/// What the window shows of player besides its parts: the notes and the diplomacy only on the map table
++Extras getExtras(const GamePlayer& player);
++
+ /// True while the window is shown: with the military view as a plan
+ bool isShown();
+ /// Draws the window of player, if it is shown
+diff --git a/libs/s25main/graphicsMod/farview/FarViewPanels.cpp b/libs/s25main/graphicsMod/farview/FarViewPanels.cpp
+index 9be3876eb..0a9d5a818 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewPanels.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewPanels.cpp
+@@ -22,6 +22,8 @@
+ #include <array>
+ #include <cmath>
+ #include <optional>
++#include <string>
++#include <vector>
+ 
+ namespace graphicsMod::farView::panels {
+ 
+@@ -29,6 +31,8 @@ namespace {
+     /// The text of a tooltip as the texts of the windows, with free space round it
+     constexpr float TOOLTIP_TEXT_SIZE = 13.f;
+     constexpr int TOOLTIP_PAD = 6;
++    /// From one line of a tooltip of several lines to the next
++    constexpr int TOOLTIP_LINE_HEIGHT = 17;
+     /// The tooltip stands this far right of the tip of the mouse, as those of the game clear the cursor
+     constexpr int TOOLTIP_MOUSE_GAP = 24;
+     /// Half the length of a stroke of the cross, from its centre
+@@ -89,22 +93,59 @@ std::optional<int> getLeftWindowRight(const Extent& screenSize)
+     return std::nullopt;
+ }
+ 
+-void drawTooltip(const std::string& text)
++std::vector<std::string> getTooltipLines(const std::string& text, const int maxWidth)
++{
++    std::vector<std::string> lines;
++    std::string line;
++    size_t start = 0;
++    while(start < text.size())
++    {
++        const size_t end = std::min(text.find(' ', start), text.size());
++        const std::string word = text.substr(start, end - start);
++        start = end + 1;
++        if(word.empty())
++            continue;
++        const std::string longer = line.empty() ? word : line + " " + word;
++        if(!line.empty() && getTextWidth(longer) > maxWidth)
++        {
++            lines.push_back(line);
++            line = word;
++        } else
++            line = longer;
++    }
++    if(!line.empty())
++        lines.push_back(line);
++    return lines;
++}
++
++void drawTooltip(const std::string& text, const std::optional<int> maxWidth)
+ {
+     if(text.empty())
+         return;
++    const std::vector<std::string> lines = maxWidth ? getTooltipLines(text, *maxWidth) : std::vector{text};
++    int width = 0;
++    for(const std::string& line : lines)
++        width = std::max(width, getTextWidth(line));
+     const Position mouse = VIDEODRIVER.getMousePos();
+-    const Extent size(static_cast<unsigned>(getTextWidth(text) + 2 * TOOLTIP_PAD),
+-                      static_cast<unsigned>(TOOLTIP_TEXT_SIZE) + 2u * TOOLTIP_PAD);
++    const auto numLines = static_cast<int>(lines.size());
++    const auto textHeight = static_cast<int>(TOOLTIP_TEXT_SIZE);
++    const Extent size(static_cast<unsigned>(width + 2 * TOOLTIP_PAD),
++                      static_cast<unsigned>(((numLines - 1) * TOOLTIP_LINE_HEIGHT) + textHeight + (2 * TOOLTIP_PAD)));
++    const Extent screen = VIDEODRIVER.getRenderSize();
+     Position pos(mouse.x + TOOLTIP_MOUSE_GAP, mouse.y);
+-    // (at the left of the mouse where it would leave the screen)
+-    if(pos.x + static_cast<int>(size.x) > static_cast<int>(VIDEODRIVER.getRenderSize().x))
++    // (at the left of the mouse where it would leave the screen, and higher where it would leave it at the bottom)
++    if(pos.x + static_cast<int>(size.x) > static_cast<int>(screen.x))
+         pos.x = mouse.x - static_cast<int>(size.x);
++    pos.y = std::max(0, std::min(pos.y, static_cast<int>(screen.y) - static_cast<int>(size.y)));
+     const Rect frame(pos, size);
+     goodsPanel::drawFrame(frame);
+-    goodsPanel::drawText(uiFont::Face::Text, TOOLTIP_TEXT_SIZE,
+-                         DrawPoint(frame.left + TOOLTIP_PAD, goodsPanel::getCentreY(frame)), text,
+-                         FontStyle::LEFT | FontStyle::VCENTER, uiTokens::TEXT);
++    const int firstCentre = frame.top + TOOLTIP_PAD + textHeight / 2;
++    for(int i = 0; i < numLines; i++)
++    {
++        goodsPanel::drawText(uiFont::Face::Text, TOOLTIP_TEXT_SIZE,
++                             DrawPoint(frame.left + TOOLTIP_PAD, firstCentre + i * TOOLTIP_LINE_HEIGHT),
++                             lines[static_cast<size_t>(i)], FontStyle::LEFT | FontStyle::VCENTER, uiTokens::TEXT);
++    }
+ }
+ 
+ void drawCloseButton(const Rect& button)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewPanels.h b/libs/s25main/graphicsMod/farview/FarViewPanels.h
+index e3d6f6327..e917296a1 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewPanels.h
++++ b/libs/s25main/graphicsMod/farview/FarViewPanels.h
+@@ -7,6 +7,7 @@
+ #include "Rect.h"
+ #include <optional>
+ #include <string>
++#include <vector>
+ 
+ class GamePlayer;
+ class ITexture;
+@@ -33,8 +34,12 @@ Rect getFrameBeside(const Extent& screenSize, const Rect& frame, const Extent& s
+ /// windows of the distribution and of the statistics stand beside it
+ std::optional<int> getLeftWindowRight(const Extent& screenSize);
+ 
+-/// The text of a control drawn as a picture in a small window beside the mouse, as the tooltips of the game
+-void drawTooltip(const std::string& text);
++/// The text of a control drawn as a picture in a small window beside the mouse, as the tooltips of the game; a text
++/// wider than maxWidth pixels of the interface breaks into lines between its words
++void drawTooltip(const std::string& text, std::optional<int> maxWidth = std::nullopt);
++/// The lines of text, broken between its words so that each is at most maxWidth wide as a tooltip draws it; a word
++/// wider than that stands alone in its line
++std::vector<std::string> getTooltipLines(const std::string& text, int maxWidth);
+ 
+ /// The cross that closes a window: in its top left corner as in the windows of the game, as high as a heading
+ constexpr int CLOSE_SIZE = 22;
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 95f08f2ba..26eb3b50e 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2982,3 +2982,171 @@ msgstr ""
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Light of enemy soldiers seen"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Defence: the weakest steps out"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Defence: a weak one steps out"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Defence: a middle rank steps out"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Defence: a strong one steps out"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Defence: the strongest steps out"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Interior: fortress %1% of %2% soldiers"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Centre: fortress %1% of %2% soldiers"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Harbours: fortress %1% of %2% soldiers"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Border: fortress %1% of %2% soldiers"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Military buildings no enemy military building can reach with an attack."
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Military buildings in reach of an attack from an enemy military building, about 21 nodes and more for larger buildings, but not at the border."
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Military buildings near a harbour point where enemies can land by sea, unless at the border."
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Military buildings whose land touches the land of an enemy military building."
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Soldiers each holds:"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "%1% %2% of %3%"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Buildings there now: %1%, wanting %2% soldiers. The flag at a building shows its zone."
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Recruits: none"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Recruits: %1% %% of the kits"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Recruits: %1% %% of %2% kits"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Intercept: no attacker"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Intercept: %1% of %2% attackers"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Attack: up to %1% of %2% soldiers"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Each round a store makes this share of its kits into privates: a sword, a shield and a beer with a helper each. Helpers a store needs before it recruits: %1%. Kits in your stores now: %2%."
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Who of a building steps out against an attacker: at 5 the strongest rank in it, at 0 and 1 the weakest, in between a rank between them. From 2 on the stores send the strongest soldiers first; from 3 on a building with too many sends its weakest home first."
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "When enemies march to attack you or an ally, a building near their way sends a soldier to meet them: for %1% of every %2% attackers. A building always keeps one soldier."
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "While under attack a building calls only this share of the soldiers it misses."
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "In an attack each military building in reach can send this share of its soldiers but one: %1% of a full fortress. From 22 nodes away one soldier fewer for each node. All your buildings: up to %2% of %3% soldiers."
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "allied for ever"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "non-aggression for ever"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "allied, %1% left"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "non-aggression, %1% left"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "alliance suggested"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "non-aggression suggested"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "offers an alliance: see the messages"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "offers non-aggression: see the messages"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "no treaty"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Suggest a treaty of alliance: allies do not attack each other and help to defend each other"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Suggest a non-aggression pact: neither attacks the other"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Treaty of alliance suggested, waiting for the answer"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Non-aggression pact suggested, waiting for the answer"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Cancel the treaty of alliance: it ends when the other cancels it too"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Cancel the non-aggression pact: it ends when the other cancels it too"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 0d9de9cbf..18a2329a7 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2982,3 +2982,171 @@ msgstr "Militär als Kartentisch: Soldaten der Gegner, wo sie gerade zu sehen si
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Light of enemy soldiers seen"
+ msgstr "Licht sichtbarer gegnerischer Soldaten"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Defence: the weakest steps out"
++msgstr "Verteidigung: der Schwächste tritt an"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Defence: a weak one steps out"
++msgstr "Verteidigung: ein Schwacher tritt an"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Defence: a middle rank steps out"
++msgstr "Verteidigung: ein mittlerer Rang tritt an"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Defence: a strong one steps out"
++msgstr "Verteidigung: ein Starker tritt an"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Defence: the strongest steps out"
++msgstr "Verteidigung: der Stärkste tritt an"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Interior: fortress %1% of %2% soldiers"
++msgstr "Landesinneres: Festung %1% von %2% Soldaten"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Centre: fortress %1% of %2% soldiers"
++msgstr "Landesmitte: Festung %1% von %2% Soldaten"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Harbours: fortress %1% of %2% soldiers"
++msgstr "Häfen: Festung %1% von %2% Soldaten"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Border: fortress %1% of %2% soldiers"
++msgstr "Grenze: Festung %1% von %2% Soldaten"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Military buildings no enemy military building can reach with an attack."
++msgstr "Militärgebäude, die kein gegnerisches Militärgebäude mit einem Angriff erreicht."
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Military buildings in reach of an attack from an enemy military building, about 21 nodes and more for larger buildings, but not at the border."
++msgstr "Militärgebäude in Angriffsreichweite eines gegnerischen Militärgebäudes, etwa 21 Knoten, bei größeren Gebäuden mehr, aber nicht an der Grenze."
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Military buildings near a harbour point where enemies can land by sea, unless at the border."
++msgstr "Militärgebäude nahe einem Hafenplatz, an dem Gegner über See landen können, außer an der Grenze."
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Military buildings whose land touches the land of an enemy military building."
++msgstr "Militärgebäude, deren Land an das Land eines gegnerischen Militärgebäudes stößt."
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Soldiers each holds:"
++msgstr "Soldaten je Gebäude:"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "%1% %2% of %3%"
++msgstr "%1% %2% von %3%"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Buildings there now: %1%, wanting %2% soldiers. The flag at a building shows its zone."
++msgstr "Gebäude dort jetzt: %1%, sie wollen %2% Soldaten. Die Fahne am Gebäude zeigt seine Lage."
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Recruits: none"
++msgstr "Rekruten: keine"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Recruits: %1% %% of the kits"
++msgstr "Rekruten: %1% %% der Ausrüstung"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Recruits: %1% %% of %2% kits"
++msgstr "Rekruten: %1% %% von %2% Ausrüstungen"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Intercept: no attacker"
++msgstr "Abfangen: kein Angreifer"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Intercept: %1% of %2% attackers"
++msgstr "Abfangen: %1% von %2% Angreifern"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Attack: up to %1% of %2% soldiers"
++msgstr "Angriff: bis %1% von %2% Soldaten"
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Each round a store makes this share of its kits into privates: a sword, a shield and a beer with a helper each. Helpers a store needs before it recruits: %1%. Kits in your stores now: %2%."
++msgstr "Jede Runde macht ein Lager diesen Anteil seiner Ausrüstungen zu Schützen: je ein Schwert, ein Schild und ein Bier mit einem Gehilfen. Gehilfen, die ein Lager zum Rekrutieren braucht: %1%. Ausrüstungen in deinen Lagern jetzt: %2%."
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "Who of a building steps out against an attacker: at 5 the strongest rank in it, at 0 and 1 the weakest, in between a rank between them. From 2 on the stores send the strongest soldiers first; from 3 on a building with too many sends its weakest home first."
++msgstr "Wer aus einem Gebäude einem Angreifer entgegentritt: bei 5 der stärkste Rang darin, bei 0 und 1 der schwächste, dazwischen ein Rang dazwischen. Ab 2 schicken die Lager die stärksten Soldaten zuerst; ab 3 schickt ein Gebäude mit zu vielen seine schwächsten zuerst heim."
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "When enemies march to attack you or an ally, a building near their way sends a soldier to meet them: for %1% of every %2% attackers. A building always keeps one soldier."
++msgstr "Ziehen Gegner zum Angriff auf dich oder einen Verbündeten, schickt ein Gebäude nahe ihrem Weg einen Soldaten zum Abfangen: für %1% von je %2% Angreifern. Ein Gebäude behält immer einen Soldaten."
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "While under attack a building calls only this share of the soldiers it misses."
++msgstr "Während eines Angriffs ruft ein Gebäude nur diesen Anteil der fehlenden Soldaten nach."
++
++#: libs/s25main/graphicsMod/farview/FarViewMilitaryNotes.cpp
++msgid "In an attack each military building in reach can send this share of its soldiers but one: %1% of a full fortress. From 22 nodes away one soldier fewer for each node. All your buildings: up to %2% of %3% soldiers."
++msgstr "Bei einem Angriff kann jedes Militärgebäude in Reichweite diesen Anteil seiner Soldaten außer einem schicken: %1% aus einer vollen Festung. Ab 22 Knoten Entfernung je Knoten ein Soldat weniger. Alle deine Gebäude: bis %2% von %3% Soldaten."
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "allied for ever"
++msgstr "verbündet auf ewig"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "non-aggression for ever"
++msgstr "Nichtangriff auf ewig"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "allied, %1% left"
++msgstr "verbündet, noch %1%"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "non-aggression, %1% left"
++msgstr "Nichtangriff, noch %1%"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "alliance suggested"
++msgstr "Bündnis vorgeschlagen"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "non-aggression suggested"
++msgstr "Nichtangriff vorgeschlagen"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "offers an alliance: see the messages"
++msgstr "bietet ein Bündnis an: siehe Nachrichten"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "offers non-aggression: see the messages"
++msgstr "bietet Nichtangriff an: siehe Nachrichten"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "no treaty"
++msgstr "kein Vertrag"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Suggest a treaty of alliance: allies do not attack each other and help to defend each other"
++msgstr "Bündnis vorschlagen: Verbündete greifen sich nicht an und helfen einander bei der Verteidigung"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Suggest a non-aggression pact: neither attacks the other"
++msgstr "Nichtangriffspakt vorschlagen: keiner greift den anderen an"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Treaty of alliance suggested, waiting for the answer"
++msgstr "Bündnis vorgeschlagen, wartet auf die Antwort"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Non-aggression pact suggested, waiting for the answer"
++msgstr "Nichtangriffspakt vorgeschlagen, wartet auf die Antwort"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Cancel the treaty of alliance: it ends when the other cancels it too"
++msgstr "Bündnis kündigen: es endet, wenn der andere auch kündigt"
++
++#: libs/s25main/graphicsMod/farview/FarViewDiplomacy.cpp
++msgid "Cancel the non-aggression pact: it ends when the other cancels it too"
++msgstr "Nichtangriffspakt kündigen: er endet, wenn der andere auch kündigt"

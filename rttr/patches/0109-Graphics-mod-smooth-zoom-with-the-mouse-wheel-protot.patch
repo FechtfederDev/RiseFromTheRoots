@@ -1,0 +1,448 @@
+From d1fdbf06991d140eb99b3f0b8504bd7b45644213 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 109/677] Graphics mod: smooth zoom with the mouse wheel
+ (prototype)
+
+A tick of the wheel multiplies the target zoom by a base step (7 % by
+default instead of the 3 % of the original); ticks that follow each other
+within 0.2 s in the same direction grow the step along a smoothstep in its
+logarithm up to a largest step (22 %) within five ticks, so the first quick
+ticks stay close to a single one and a fast turn of the wheel still crosses
+the range from 0.5 to 3 in about twelve ticks. Beyond 100 % a single tick
+shrinks evenly in the logarithm of the zoom to a share of the base step at
+zoom 3 (60 % by default), so a move in the near zoom starts gently. Single
+ticks are even steps on a stretched axis: a tick in and a tick out cancel.
+Only a single tick close to 100 % snaps to it. Events of the wheel in the
+same direction within 12 ms are one tick: some input layers send a press
+of a button bound to the wheel as several events at once.
+
+The view glides to its target in the logarithm of the zoom over the real
+time of the frames (half life 70 ms by default), the same at every frame
+rate, without overshooting: eased by default (critically damped, it sets
+off softly and keeps its speed from one tick to the next) or exponential.
+
+Switches smooth_zoom (default 0: the original wheel and animation),
+smooth_zoom_step, smooth_zoom_speedup, smooth_zoom_glide, smooth_zoom_near,
+smooth_zoom_ease. Display only: the zoom is not part of the game state,
+savegames, replays or network. The module is hooked in by the next commit.
+---
+ libs/s25main/graphicsMod/main/switches.inc   |  18 ++
+ libs/s25main/graphicsMod/zoom/SmoothZoom.cpp | 238 +++++++++++++++++++
+ libs/s25main/graphicsMod/zoom/SmoothZoom.h   | 133 +++++++++++
+ 3 files changed, 389 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/zoom/SmoothZoom.cpp
+ create mode 100644 libs/s25main/graphicsMod/zoom/SmoothZoom.h
+
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index 88c15243a..0556f276f 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -18,6 +18,24 @@ GM_SWITCH(new_look, Main, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-
+ GM_SWITCH(ui_theme, Main, true, true, 0, 1, 0x03, 0, 1, Stages, Accepted, "2026-11-07",
+           gettext_noop("Top level"), "", gettext_noop("New interface"), "",
+           gettext_noop("New interface (0 off, 1 Roman plan)"))
++GM_SWITCH(smooth_zoom, Main, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-11-08",
++          gettext_noop("Top level"), "", gettext_noop("Smooth wheel zoom"), "",
++          gettext_noop("Smooth wheel zoom (0 off, 1 on: quick ticks zoom faster, the view glides)"))
++GM_SWITCH(smooth_zoom_step, Main, false, true, 0, 4, 0x1F, 2, 2, Stages, Prototype, "2026-11-08",
++          gettext_noop("Top level"), "", gettext_noop("Wheel zoom step"), "smooth_zoom",
++          gettext_noop("Smooth wheel zoom: step of a single tick up to zoom 1 (0 to 4: 5, 6, 7, 8, 10 percent)"))
++GM_SWITCH(smooth_zoom_speedup, Main, false, true, 0, 3, 0x0F, 2, 2, Stages, Prototype, "2026-11-08",
++          gettext_noop("Top level"), "", gettext_noop("Wheel zoom speed-up"), "smooth_zoom",
++          gettext_noop("Smooth wheel zoom: largest step of quick ticks (0 none, 1 to 3: 15, 22, 30 percent)"))
++GM_SWITCH(smooth_zoom_glide, Main, false, true, 0, 3, 0x0F, 1, 1, Stages, Prototype, "2026-11-08",
++          gettext_noop("Top level"), "", gettext_noop("Wheel zoom glide"), "smooth_zoom",
++          gettext_noop("Smooth wheel zoom: glide of the view (0 short, 1 medium, 2 long, 3 very long)"))
++GM_SWITCH(smooth_zoom_near, Main, false, true, 0, 3, 0x0F, 2, 2, Stages, Prototype, "2026-11-08",
++          gettext_noop("Top level"), "", gettext_noop("Wheel zoom near step"), "smooth_zoom",
++          gettext_noop("Smooth wheel zoom: single tick at zoom 3 in percent of the step (0 to 3: 100, 80, 60, 45)"))
++GM_SWITCH(smooth_zoom_ease, Main, false, true, 0, 1, 0x03, 1, 1, Stages, Prototype, "2026-11-08",
++          gettext_noop("Top level"), "", gettext_noop("Wheel zoom soft start"), "smooth_zoom",
++          gettext_noop("Smooth wheel zoom: start of the glide (0 at once, 1 soft)"))
+ GM_SWITCH(shaders, Diagnosis, true, true, 0, 1, 0x03, 0, 0, Diagnosis, Diagnosis, "2026-10-24",
+           gettext_noop("Developer/diagnosis"), gettext_noop("Common"), gettext_noop("Shaders without look package"), "",
+           gettext_noop("Shaders without look package"))
+diff --git a/libs/s25main/graphicsMod/zoom/SmoothZoom.cpp b/libs/s25main/graphicsMod/zoom/SmoothZoom.cpp
+new file mode 100644
+index 000000000..2be8e2326
+--- /dev/null
++++ b/libs/s25main/graphicsMod/zoom/SmoothZoom.cpp
+@@ -0,0 +1,238 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/zoom/SmoothZoom.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/NewLook.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/DevConfig.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++
++namespace graphicsMod::smoothZoom {
++
++namespace {
++    /// Base step of a single tick per stage: about twice the step of the original wheel (3 %) at the default
++    constexpr std::array<float, MAX_STEP_LEVEL + 1> BASE_STEPS = {{0.05f, 0.06f, 0.07f, 0.08f, 0.1f}};
++    /// Largest step of quick ticks per stage, 0: no speed-up (the base step stays)
++    constexpr std::array<float, MAX_SPEEDUP_LEVEL + 1> MAX_STEPS = {{0.f, 0.15f, 0.22f, 0.3f}};
++    /// Half life of the glide per stage (seconds): from a short follow to a slow drift
++    constexpr std::array<double, MAX_GLIDE_LEVEL + 1> HALF_LIVES_S = {{0.045, 0.07, 0.1, 0.15}};
++    /// Share of the base step at NEAR_ZOOM per stage: the same step everywhere down to a gentle step in the near zoom
++    /// (60 %: 3 % at 300 % for a base step of 5 %)
++    constexpr std::array<float, MAX_NEAR_LEVEL + 1> NEAR_STEP_SHARES = {{1.f, 0.8f, 0.6f, 0.45f}};
++    /// More ticks of a quick run do not change the step any more (it is at its largest long before)
++    constexpr unsigned MAX_RUN = 32;
++    /// Rate of the eased glide times its half life: from rest a critically damped glide covers half of its way in
++    /// x / rate with (1 + x) * exp(-x) = 1/2
++    constexpr double EASE_RATE_HALF_LIVES = 1.6783469900166608;
++
++    using Clock = std::chrono::steady_clock;
++
++    /// State of the wheel and the glide of the one view of the game
++    struct State
++    {
++        WheelMomentum wheel;
++        /// The last tick had the time of its event, not of the clock (the two do not compare)
++        bool hasEventTime = false;
++        EasedGlide easedGlide;
++        std::optional<Clock::time_point> lastGlide;
++    };
++    State state;
++
++    double getClockSeconds() { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); }
++
++    /// Position on the axis on which single ticks are even, from the logarithm of the zoom: the logarithm up to 100 %,
++    /// beyond stretched by exp(shrink * logZoom) up to NEAR_ZOOM, so that an even tick there is a smaller step
++    float toTickAxis(float logZoom, float shrink)
++    {
++        if(shrink <= 0.f || logZoom <= 0.f)
++            return logZoom;
++        const float logNear = std::log(NEAR_ZOOM);
++        if(logZoom <= logNear)
++            return std::expm1(shrink * logZoom) / shrink;
++        return (std::expm1(shrink * logNear) / shrink) + ((logZoom - logNear) * std::exp(shrink * logNear));
++    }
++
++    /// Logarithm of the zoom at a position on the axis of the ticks (inverse of toTickAxis)
++    float fromTickAxis(float pos, float shrink)
++    {
++        if(shrink <= 0.f || pos <= 0.f)
++            return pos;
++        const float logNear = std::log(NEAR_ZOOM);
++        const float posNear = std::expm1(shrink * logNear) / shrink;
++        if(pos <= posNear)
++            return std::log1p(shrink * pos) / shrink;
++        return logNear + ((pos - posNear) * std::exp(-shrink * logNear));
++    }
++} // namespace
++
++static_assert(static_cast<int>(MAX_STEP_LEVEL) == reg::entry(reg::Key::smooth_zoom_step).maxValue);
++static_assert(static_cast<int>(MAX_SPEEDUP_LEVEL) == reg::entry(reg::Key::smooth_zoom_speedup).maxValue);
++static_assert(static_cast<int>(MAX_GLIDE_LEVEL) == reg::entry(reg::Key::smooth_zoom_glide).maxValue);
++static_assert(static_cast<int>(MAX_NEAR_LEVEL) == reg::entry(reg::Key::smooth_zoom_near).maxValue);
++static_assert(static_cast<int>(MAX_EASE_LEVEL) == reg::entry(reg::Key::smooth_zoom_ease).maxValue);
++
++Params getParams(const Levels& levels)
++{
++    Params params;
++    params.baseStep = BASE_STEPS[std::min(levels.step, MAX_STEP_LEVEL)];
++    params.maxStep = std::max(params.baseStep, MAX_STEPS[std::min(levels.speedup, MAX_SPEEDUP_LEVEL)]);
++    params.nearStepShare = NEAR_STEP_SHARES[std::min(levels.nearZoom, MAX_NEAR_LEVEL)];
++    params.halfLifeS = HALF_LIVES_S[std::min(levels.glide, MAX_GLIDE_LEVEL)];
++    params.isEased = levels.ease > 0;
++    return params;
++}
++
++Params getParams()
++{
++    const auto level = [](reg::Key key) { return static_cast<unsigned>(reg::value(key)); };
++    Levels levels;
++    levels.step = level(reg::Key::smooth_zoom_step);
++    levels.speedup = level(reg::Key::smooth_zoom_speedup);
++    levels.glide = level(reg::Key::smooth_zoom_glide);
++    levels.nearZoom = level(reg::Key::smooth_zoom_near);
++    levels.ease = level(reg::Key::smooth_zoom_ease);
++    return getParams(levels);
++}
++
++float WheelMomentum::tick(float target, bool zoomIn, double timeS, const Params& params, float minZoom, float maxZoom)
++{
++    RTTR_Assert(target > 0.f && minZoom > 0.f && minZoom <= maxZoom);
++    RTTR_Assert(params.baseStep > 0.f && params.nearStepShare > 0.f && params.nearStepShare <= 1.f);
++    const bool isSameDirection = lastTickS_ && zoomIn == lastZoomIn_ && timeS >= *lastTickS_;
++    if(isSameDirection && timeS - *lastTickS_ < SAME_TICK_S)
++        return std::clamp(target, minZoom, maxZoom);
++    const bool isQuick = isSameDirection && timeS - *lastTickS_ <= QUICK_TICK_S;
++    run_ = isQuick ? std::min(run_ + 1, MAX_RUN) : 0;
++    lastTickS_ = timeS;
++    lastZoomIn_ = zoomIn;
++
++    // A single tick is an even step on the axis of the ticks, so a tick in and a tick out cancel
++    const float logTarget = std::log(target);
++    const float shrink = -std::log(params.nearStepShare) / std::log(NEAR_ZOOM);
++    const float tickLength = std::log1p(params.baseStep);
++    const float singleStep =
++      std::abs(fromTickAxis(toTickAxis(logTarget, shrink) + (zoomIn ? tickLength : -tickLength), shrink) - logTarget);
++    // Quick ticks grow from it to the largest step along a smoothstep in the logarithm of the step: the first ones
++    // stay close to a single tick
++    float logStep = singleStep;
++    if(run_ > 0)
++    {
++        const float maxLogStep = std::max(singleStep, std::log1p(params.maxStep));
++        const float rampShare = math::smoothstep(0.f, static_cast<float>(RAMP_TICKS), static_cast<float>(run_));
++        logStep = singleStep * std::pow(maxLogStep / singleStep, rampShare);
++    }
++    float result = std::exp(zoomIn ? logTarget + logStep : logTarget - logStep);
++    // A single tick close to 100 % lands on it (within half its step), scrolling through does not stop there
++    if(run_ == 0 && std::abs(std::log(result)) < 0.5f * singleStep)
++        result = 1.f;
++    return std::clamp(result, minZoom, maxZoom);
++}
++
++void WheelMomentum::reset()
++{
++    lastTickS_.reset();
++    run_ = 0;
++}
++
++float glide(float current, float target, double dtS, double halfLifeS)
++{
++    RTTR_Assert(current > 0.f && target > 0.f && dtS >= 0.);
++    const float logCurrent = std::log(current);
++    const float diff = std::log(target) - logCurrent;
++    if(halfLifeS <= 0. || std::abs(diff) < END_LOG_DIFF)
++        return target;
++    const auto remaining = static_cast<float>(std::exp2(-dtS / halfLifeS));
++    if(std::abs(diff * remaining) < END_LOG_DIFF)
++        return target;
++    return std::exp(logCurrent + diff * (1.f - remaining));
++}
++
++float EasedGlide::next(float current, float target, double dtS, double halfLifeS)
++{
++    RTTR_Assert(current > 0.f && target > 0.f && dtS >= 0.);
++    if(lastZoom_ != current)
++        speed_ = 0.;
++    const double logTarget = std::log(target);
++    const double way = std::log(current) - logTarget;
++    if(halfLifeS <= 0. || std::abs(way) < END_LOG_DIFF)
++        return arrive(target);
++    // Exact solution of the critically damped motion over dtS, the same at every frame rate
++    const double rate = EASE_RATE_HALF_LIVES / halfLifeS;
++    const double decay = std::exp(-rate * dtS);
++    const double drive = speed_ + (rate * way);
++    const double nextWay = (way + (drive * dtS)) * decay;
++    if(std::abs(nextWay) < END_LOG_DIFF || (nextWay > 0.) != (way > 0.))
++        return arrive(target);
++    speed_ = (speed_ - (rate * drive * dtS)) * decay;
++    const auto result = static_cast<float>(std::exp(logTarget + nextWay));
++    lastZoom_ = result;
++    return result;
++}
++
++void EasedGlide::reset()
++{
++    lastZoom_.reset();
++    speed_ = 0.;
++}
++
++float EasedGlide::arrive(float target)
++{
++    lastZoom_ = target;
++    speed_ = 0.;
++    return target;
++}
++
++bool isActive()
++{
++    return reg::value(reg::Key::smooth_zoom) != 0 && newLook::isOn();
++}
++
++std::optional<float> getWheelTarget(float target, bool zoomIn, float minZoom, float maxZoom, unsigned eventTimeMs)
++{
++    if(!isActive())
++    {
++        state.wheel.reset();
++        return std::nullopt;
++    }
++    // Events that the game reads together in one frame keep the time between them only in the time of the event
++    const bool hasEventTime = eventTimeMs != 0;
++    if(devConfig::isReproducible() || hasEventTime != state.hasEventTime)
++        state.wheel.reset();
++    state.hasEventTime = hasEventTime;
++    const double timeS = hasEventTime ? eventTimeMs / 1000. : getClockSeconds();
++    return state.wheel.tick(target, zoomIn, timeS, getParams(), minZoom, maxZoom);
++}
++
++std::optional<float> getNextZoom(float current, float target)
++{
++    if(!isActive())
++    {
++        state.lastGlide.reset();
++        state.easedGlide.reset();
++        return std::nullopt;
++    }
++    const Clock::time_point now = Clock::now();
++    double dtS = NOMINAL_FRAME_S;
++    if(state.lastGlide && !devConfig::isReproducible())
++    {
++        const double sinceLast = std::chrono::duration<double>(now - *state.lastGlide).count();
++        if(sinceLast <= MAX_FRAME_S)
++            dtS = sinceLast;
++    }
++    state.lastGlide = now;
++    const Params params = getParams();
++    if(!params.isEased)
++    {
++        state.easedGlide.reset();
++        return glide(current, target, dtS, params.halfLifeS);
++    }
++    return state.easedGlide.next(current, target, dtS, params.halfLifeS);
++}
++
++} // namespace graphicsMod::smoothZoom
+diff --git a/libs/s25main/graphicsMod/zoom/SmoothZoom.h b/libs/s25main/graphicsMod/zoom/SmoothZoom.h
+new file mode 100644
+index 000000000..8c58f95a3
+--- /dev/null
++++ b/libs/s25main/graphicsMod/zoom/SmoothZoom.h
+@@ -0,0 +1,133 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <optional>
++
++/// Smooth zoom with the mouse wheel (graphics mod): a tick of the wheel multiplies the target zoom by a base step,
++/// ticks that follow each other quickly in the same direction grow the step softly up to a largest step, so a fast
++/// turn of the wheel crosses the whole range in a few ticks while a single tick stays small. A change of the direction
++/// or a pause starts again with the base step; events of the wheel at once are one tick. In the near zoom a single tick
++/// is smaller (a share of the base step at NEAR_ZOOM), so the first tick of a move there starts gently. Single ticks
++/// are symmetric: a tick in and a tick out cancel. Only a single tick that lands close to 100 % snaps to it, scrolling
++/// through does not. The gaps between the ticks are those of the events where the video driver tells their time (on
++/// Wayland the time of the compositor), not those of the frames in which the game reads them.
++///
++/// The view glides to the target in the logarithm of the zoom over the real time of the frames, so the glide looks the
++/// same at every zoom and every frame rate, without jumps and without overshooting: either exponentially (it sets off
++/// at once) or eased (it sets off softly and keeps its speed from one target to the next). It glides to every target
++/// of the view, also to the zoom levels of the keys.
++///
++/// Display only: the zoom is not part of the game state. Only while the switch (setting "smooth_zoom") is on and the
++/// new look is shown; otherwise the view zooms as the original. With reproducible frames (devConfig::isReproducible)
++/// every frame counts as one at the nominal rate and every tick as a single one, so a capture shows the same zoom.
++namespace graphicsMod::smoothZoom {
++
++/// Steps of the wheel and the glide of the view
++struct Params
++{
++    /// Relative step of a single tick up to 100 % (0.07: 7 % more or less zoom)
++    float baseStep = 0.f;
++    /// Largest relative step of quick ticks (equal to baseStep: no speed-up)
++    float maxStep = 0.f;
++    /// Share of the base step left to a single tick at NEAR_ZOOM and beyond (1: the same step at every zoom)
++    float nearStepShare = 1.f;
++    /// Time in which the view covers half of its way to the target (in the logarithm of the zoom)
++    double halfLifeS = 0.;
++    /// The glide sets off softly instead of at once
++    bool isEased = false;
++};
++
++/// Highest stage of the settings "smooth_zoom_step", "smooth_zoom_speedup", "smooth_zoom_glide", "smooth_zoom_near"
++/// and "smooth_zoom_ease"
++constexpr unsigned MAX_STEP_LEVEL = 4;
++constexpr unsigned MAX_SPEEDUP_LEVEL = 3;
++constexpr unsigned MAX_GLIDE_LEVEL = 3;
++constexpr unsigned MAX_NEAR_LEVEL = 3;
++constexpr unsigned MAX_EASE_LEVEL = 1;
++/// Stages of the settings, in their order
++struct Levels
++{
++    unsigned step = 0;
++    unsigned speedup = 0;
++    unsigned glide = 0;
++    unsigned nearZoom = 0;
++    unsigned ease = 0;
++};
++/// Steps for the stages of the settings (levels beyond the highest one are clamped)
++Params getParams(const Levels& levels);
++/// The same from the register
++Params getParams();
++
++/// Ticks closer than this follow each other quickly (seconds): the step grows
++constexpr double QUICK_TICK_S = 0.2;
++/// Events of the wheel in the same direction closer than this to the first one are one tick (seconds, less than a
++/// frame at 60 frames per second): some input layers send a press of a button bound to the wheel or a notch of a high
++/// resolution wheel as several events at once
++constexpr double SAME_TICK_S = 0.012;
++/// Quick ticks after the first one until the step is the largest one
++constexpr unsigned RAMP_TICKS = 5;
++/// Zoom from which a single tick has the near share of the base step; from 100 % to it the step shrinks evenly in the
++/// logarithm of the zoom (the largest zoom of the game)
++constexpr float NEAR_ZOOM = 3.f;
++
++/// The ticks of the wheel: the step of the next tick from the ticks before it
++class WheelMomentum
++{
++public:
++    /// Target zoom after an event of the wheel at timeS (seconds of a steady clock) from target, clamped to [minZoom,
++    /// maxZoom]; target itself for a further event of the same tick
++    float tick(float target, bool zoomIn, double timeS, const Params& params, float minZoom, float maxZoom);
++    /// Ticks before the last one in its quick run (0: the last tick was a single one)
++    unsigned getRun() const { return run_; }
++    /// Forget the ticks: the next one is a single one
++    void reset();
++
++private:
++    std::optional<double> lastTickS_;
++    bool lastZoomIn_ = false;
++    unsigned run_ = 0;
++};
++
++/// Zoom after an exponential glide of dtS seconds from current towards target (both > 0); exactly target once it is
++/// closer than END_LOG_DIFF in the logarithm of the zoom
++float glide(float current, float target, double dtS, double halfLifeS);
++/// Remaining difference in the logarithm of the zoom at which the glide ends on the target (0.02 %: far below a pixel
++/// of a 4K view)
++constexpr float END_LOG_DIFF = 0.0002f;
++/// Frame time assumed with reproducible frames and after a pause of the glide longer than MAX_FRAME_S
++constexpr double NOMINAL_FRAME_S = 1. / 60.;
++constexpr double MAX_FRAME_S = 0.1;
++
++/// Eased glide: critically damped in the logarithm of the zoom. From rest it covers half of the way in one half life
++/// like the exponential glide, but sets off softly, ends without overshooting and follows a moving target closer.
++class EasedGlide
++{
++public:
++    /// Zoom after dtS seconds from current towards target (both > 0); keeps the speed if current is the zoom it gave
++    /// last, else starts at rest; exactly target once it is closer than END_LOG_DIFF or would pass it
++    float next(float current, float target, double dtS, double halfLifeS);
++    /// Stop: the next glide starts at rest
++    void reset();
++
++private:
++    float arrive(float target);
++
++    std::optional<float> lastZoom_;
++    /// Speed of the zoom in its logarithm per second
++    double speed_ = 0.;
++};
++
++/// True if the wheel and the view zoom smoothly now: switched on and the new look shown
++bool isActive();
++/// dskGameInterface::wheelZoom: the target after an event of the wheel at eventTimeMs (milliseconds of the clock of the
++/// video driver, MouseCoords::time; 0: unknown, then the time of the call counts), nothing if not active (the original
++/// step then). The time of the event keeps the gaps between ticks that the game reads together in one frame.
++std::optional<float> getWheelTarget(float target, bool zoomIn, float minZoom, float maxZoom, unsigned eventTimeMs = 0);
++/// GameWorldView::setNextZoomFactor: the zoom of this frame on the way from current to target, nothing if not
++/// active (the original animation then)
++std::optional<float> getNextZoom(float current, float target);
++
++} // namespace graphicsMod::smoothZoom

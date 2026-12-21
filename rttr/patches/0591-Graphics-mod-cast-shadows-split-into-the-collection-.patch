@@ -1,0 +1,3354 @@
+From a66cb8d229e6a8f177ea03d2e2f6e4062030f265 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 591/677] Graphics mod: cast shadows split into the collection,
+ the silhouettes, the shadows on the objects and the passes
+
+CastShadow.cpp keeps the settings, the scopes and the sprites collected in a frame (onSprite, beginObjects,
+endObjects). The silhouettes into the shadow buffers (foot lines of the bodies, the vertices, their sort and the
+silhouette pass) go to CastShadowSilhouettes.cpp, the shadows on the flat objects and on the objects (the receivers,
+the cover of the effects, the height buffer and the receive pass) to CastShadowReceive.cpp, the GL objects, the blur
+and the composite to CastShadowPasses.cpp. The private header CastShadow.internal.h holds the state and the
+declarations they share (namespace castShadow::detail). renderShadows calls the silhouette pass, the blur and the
+composite as functions of their own. Same calls in the same order: the pictures stay the same.
+---
+ libs/s25main/graphicsMod/CastShadow.cpp       | 1577 +----------------
+ .../s25main/graphicsMod/CastShadow.internal.h |  302 ++++
+ libs/s25main/graphicsMod/CastShadowPasses.cpp |  375 ++++
+ .../s25main/graphicsMod/CastShadowReceive.cpp |  518 ++++++
+ .../graphicsMod/CastShadowSilhouettes.cpp     |  467 +++++
+ 5 files changed, 1715 insertions(+), 1524 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/CastShadow.internal.h
+ create mode 100644 libs/s25main/graphicsMod/CastShadowPasses.cpp
+ create mode 100644 libs/s25main/graphicsMod/CastShadowReceive.cpp
+ create mode 100644 libs/s25main/graphicsMod/CastShadowSilhouettes.cpp
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index a69dd7356..1deedee05 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -6,311 +6,25 @@
+ #include "CaptureMask.h"
+ #include "RTTR_Assert.h"
+ #include "drivers/VideoDriverWrapper.h"
+-#include "graphicsMod/EffectBatch.h"
++#include "graphicsMod/CastShadow.internal.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/SpriteBatch.h"
+-#include "graphicsMod/core/Fallback.h"
+ #include "graphicsMod/core/FrameProfile.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlFramebuffer.h"
+-#include "graphicsMod/core/GlHandle.h"
+-#include "graphicsMod/core/GlProgram.h"
+-#include "graphicsMod/core/Glsl.h"
+-#include "graphicsMod/core/StreamArrays.h"
+ #include "graphicsMod/frame/FrameContext.h"
+-#include "ogl/glBitmapItem.h"
+ #include "ogl/glSmartBitmap.h"
+-#include "libsiedler2/PixelBufferBGRA.h"
+-#include "s25util/Log.h"
+ #include "s25util/colors.h"
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
+-#include <cmath>
+ #include <cstddef>
+-#include <cstdint>
+-#include <limits>
+ #include <memory>
+-#include <numeric>
+-#include <optional>
+-#include <stdexcept>
+-#include <string>
+-#include <tuple>
+-#include <unordered_map>
+ #include <vector>
+ 
+-namespace graphicsMod::castShadow {
++namespace graphicsMod::castShadow::detail {
+ 
+ namespace {
+-    using Clock = std::chrono::steady_clock;
+-
+-    // CAST SHADOW PRESETS: strength, length, fade, softness of the levels 1..3
+-    constexpr std::array<Params, MAX_LEVEL + 1> PRESETS = {
+-      {{0.f, 0.f, 0.f, 0.f}, {0.60f, 0.9f, 0.45f, 0.5f}, {0.84f, 1.0f, 0.55f, 0.7f}, {1.04f, 1.15f, 0.55f, 0.85f}}};
+-    /// The colours of the silhouettes carry the darkness divided by this, the texture environment of the silhouette
+-    /// pass multiplies it back (GL_RGB_SCALE): a darkness above 1 (black near the foot) is interpolated linearly along
+-    /// the silhouette and only clamped per pixel
+-    constexpr float COLOR_SCALE = 2.f;
+-    /// Height (sprite pixels) over which a shadow fades at least: low objects (figures, fields) keep their darkness
+-    constexpr float MIN_FADE_HEIGHT = 40.f;
+-    /// Height of a decoration sprite (world pixels) from which on its shadow is not lengthened any more (DecoScope)
+-    constexpr float DECO_TALL = 40.f;
+-    /// Columns (sprite pixels) between two points of the foot line of a body (Foot::Body)
+-    constexpr int BODY_STRIP = 4;
+-
+-    /// Steepest rise to the right (rows per column) of the foot line of a body: a little above that of the edges of
+-    /// the ground in the isometric view (1/2). Eaves overhanging the right wall end much higher than it, but do not
+-    /// stand on the ground there: their shadow would start next to them instead of further right on the ground (the
+-    /// shadow falls to the right, that of eaves on the left lies under the body).
+-    constexpr float BODY_FOOT_SLOPE = 0.6f;
+-
+-    /// Length of the shadow (world pixels) per step of the height buffer (getReceiveRamp): 8 bits reach 510 pixels,
+-    /// the shadow of a tall building at four times the length
+-    constexpr float HEIGHT_UNIT = 2.f;
+-    /// Texels of the height buffer around the place a point casts onto whose own silhouette may be higher (the
+-    /// maximum within a texel and the linear sampling)
+-    constexpr float HEIGHT_SPREAD_TEXELS = 2.f;
+-    /// Smallest vertical component of the sun the spread is computed with (a sun from the side shears along the rows)
+-    constexpr float MIN_SUN_Y = 0.05f;
+-
+-    /// Foot line of a body (Foot::Body) in rows above the origin of its bitmap, at the columns 0, BODY_STRIP, ...,
+-    /// width: the lower edge of the columns, at least the median over all columns (the front edge of a yard stands
+-    /// below the walls behind it), rising to the right at most BODY_FOOT_SLOPE. A wing further back casts from its own
+-    /// lower edge, not onto the ground in front of it.
+-    struct BodyFoot
+-    {
+-        int width;
+-        int raise;
+-        std::vector<int> columns;
+-        std::vector<float> raises;
+-    };
+-
+-    /// One silhouette: the first quad of a sprite as it was drawn (vertices 0..3 = left top, left bottom, right bottom,
+-    /// right top), its texture and the foot it stands on
+-    struct Quad
+-    {
+-        GLuint texture;
+-        std::array<GLfloat, 8> v;
+-        std::array<GLfloat, 8> tc;
+-        GLfloat footX, footY;
+-        /// Flat (the pad of a ship, collectPad): not sheared, darkness given
+-        bool flat;
+-        /// Length of the shadow relative to Params::length (a rock, getRockLength; a building, getBuildingLength)
+-        float lengthScale = 1.f;
+-        /// Darkness relative to Params::strength (a building, getBuildingStrength)
+-        float strengthScale = 1.f;
+-        /// Cast into the shadow buffer of the buildings (getBuildingBlurRadius above 0)
+-        bool ownBuffer = false;
+-        float darkness;
+-        /// Stands on the lower edge of its body (Foot::Body): nothing below the foot in place
+-        bool body;
+-        /// Foot line of the body (footY is its median) and the foot of the origin it is measured from
+-        std::shared_ptr<const BodyFoot> bodyFoot;
+-        GLfloat originY;
+-        /// The shadow bitmap of a ship (Foot::Hull): flat, only its rows at the waterline (getHullPad), soft
+-        bool pad = false;
+-        /// The shadow bitmap of an object lying on the ground (flatShadow): flat, all of it, darkness and softness
+-        /// LYING_DARKNESS, LYING_SOFTNESS
+-        bool lying = false;
+-        /// Ground mask of the HD texture (0: none, texture coordinate * groundScale): its ground parts cast no shadow
+-        GLuint ground = 0;
+-        PointF groundScale = PointF(1.f, 1.f);
+-        /// Collected under an OwnShadowScope: kept at its end only if its object drew a shadow bitmap on its foot
+-        bool needsOwnShadow = false;
+-        /// Alpha test of the sprite as drawn into the frame (getReceiveRamp)
+-        GLfloat alphaMin = 0.f;
+-        /// A rock (RockScope): the edge of its sprite takes the shadow too (ROCK_EDGE_MARK)
+-        bool rock = false;
+-        /// Share of the sprite in its pixels, a frame of a blend (BlendScope): it casts getBlendCast of it
+-        float share = 1.f;
+-    };
+-
+-    /// A vertex of a visible sprite in the receive pass (getReceiveRamp): where it is drawn, where the sun ray through
+-    /// it meets the ground, its height above its foot and the length of its shadow per pixel of height
+-    struct ReceiveVertex
+-    {
+-        GLfloat x, y, u, v;
+-        GLfloat landsX, landsY, height, length;
+-    };
+-
+-    /// Visible sprites drawn together in the receive pass, in the order they were drawn into the frame
+-    struct ReceiveRun
+-    {
+-        GLuint texture;
+-        GLfloat alphaMin;
+-        unsigned count;
+-    };
+-
+-    /// Silhouettes drawn together: same texture, same kind (pads have another alpha test)
+-    struct Run
+-    {
+-        GLuint texture;
+-        bool pad;
+-        GLuint ground;
+-        bool ownBuffer;
+-        unsigned count;
+-    };
+-
+-    /// One sprite drawn by a flat object on the ground (Receiver): its vertices in State::receiver*
+-    struct ReceiverDraw
+-    {
+-        GLuint texture;
+-        GLfloat alphaMin;
+-        GLint first;
+-        GLsizei count;
+-    };
+-
+-    /// Vertices of the first quad of a sprite: its body (a quad of its player color may follow)
+-    constexpr GLsizei QUAD_VERTICES = 4;
+-
+-    struct Vertex
+-    {
+-        GLfloat x, y, u, v;
+-        GLubyte r, g, b, a;
+-    };
+-
+-    struct Gl
+-    {
+-        glFramebuffer::Functions fb;
+-        bool tried = false;
+-        gl::Program blurProgram, compositeProgram;
+-        GLint blurTex = -1, blurStep = -1;
+-        GLint compFrame = -1, compGround = -1, compSharp = -1, compSoft = -1, compSoftOn = -1, compTexel = -1,
+-              compPadEdge = -1;
+-        gl::Texture ground, frame, sharp, blurA, blurB;
+-        gl::Framebuffer sharpFbo, blurAFbo, blurBFbo, groundFbo;
+-        int width = 0, height = 0;
+-        /// Shadow buffer of the buildings (getBuildingBlurRadius), made on first use in the size of the others
+-        GLint compBuildingOn = -1, compBuildingSharp = -1, compBuildingSoft = -1;
+-        gl::Texture buildingSharp, buildingBlurA, buildingBlurB;
+-        gl::Framebuffer buildingSharpFbo, buildingBlurAFbo, buildingBlurBFbo;
+-        int buildingWidth = 0, buildingHeight = 0;
+-        /// The shadow on the objects (getReceiveRamp): programs built and buffers made on first use
+-        bool receiveTried = false;
+-        gl::Program heightProgram, receiveProgram;
+-        GLint heightTex = -1, heightGround = -1, heightGroundOn = -1, heightAlphaMin = -1;
+-        GLint rcvTex = -1, rcvAlphaMin = -1, rcvHeight = -1, rcvHeightScale = -1, rcvDarknessScale = -1, rcvMargin = -1,
+-              rcvRamp = -1, rcvDepthOn = -1;
+-        GLint compReceivedOn = -1, compReceived = -1;
+-        /// casterHeight: per place the highest caster whose shadow ends there (r its length, g its darkness), kept by
+-        /// the depth casterDepth; heightBlurB: the same blurred at half size
+-        gl::Texture casterHeight, receivedShadow, heightBlurA, heightBlurB;
+-        gl::Framebuffer casterHeightFbo, receivedShadowFbo, heightBlurAFbo, heightBlurBFbo;
+-        /// receivedShadow with the depth buffer casterDepth (the visible sprites drawn sorted, in front by depth)
+-        gl::Framebuffer receivedDepthFbo;
+-        gl::Renderbuffer casterDepth;
+-        int receiveWidth = 0, receiveHeight = 0;
+-        /// The vertices of the cover pass (drawCover)
+-        gl::Buffer coverBuffer;
+-    };
+-
+-    struct State
+-    {
+-        bool active = false;
+-        /// Share of the darkness kept in the far view of this frame (frame::FrameContext::farViewKeep); at 0 the frame
+-        /// is silent: the shadows of the original stay left out, nothing is collected or drawn
+-        float farKeep = 1.f;
+-        bool silent = false;
+-        /// A Caster exists: sprites drawn now cast with this foot
+-        bool casterOn = false;
+-        DrawPoint casterFoot;
+-        Foot casterStand = Foot::Origin;
+-        /// A BodyScope exists: the sprites of this bitmap cast as under a Caster(bodyFoot, Foot::Body)
+-        const glSmartBitmap* bodyImage = nullptr;
+-        DrawPoint bodyFoot;
+-        /// A FacadeScope exists: visible sprites behind the foot line of the body of this bitmap on this foot take on
+-        /// the shadows of others as its wall
+-        const glSmartBitmap* facadeImage = nullptr;
+-        DrawPoint facadeFoot;
+-        /// An OwnShadowScope exists: single bitmaps drawn now cast if their object draws a shadow bitmap on their foot.
+-        /// ownShadowFirst: the first quad collected in it, ownShadowFeet: the feet of its shadow bitmaps.
+-        bool ownShadowOn = false;
+-        Foot ownShadowStand = Foot::Origin;
+-        size_t ownShadowFirst = 0;
+-        std::vector<Position> ownShadowFeet;
+-        /// A Receiver exists: sprites drawn now are drawn into the snapshot of the ground as well
+-        bool receiverOn = false;
+-        std::vector<ReceiverDraw> receivers;
+-        std::vector<GLfloat> receiverPos, receiverTexCoords;
+-        std::vector<GLubyte> receiverColors;
+-        /// The bodies of the trees leaning in the wind (addCover): their cover into the alpha of the snapshot of the
+-        /// ground
+-        std::vector<ReceiverDraw> covers;
+-        std::vector<spriteBatch::Vertex> coverVertices, coverSorted;
+-        std::vector<Quad> quads;
+-        std::vector<Vertex> vertices;
+-        /// Texture coordinates of the vertices in the ground mask of their quad (Quad::ground), empty without one
+-        std::vector<GLfloat> groundCoords;
+-        std::vector<unsigned> order, sorted;
+-        std::vector<uint64_t> sortKeys;
+-        /// Length of the shadows of the sprites drawn now relative to Params::length (a rock under a RockScope)
+-        float lengthScale = 1.f;
+-        /// Decoration under a DecoScope: its low sprites cast a longer shadow (getDecoLength, DECO_TALL)
+-        bool decoOn = false;
+-        /// Sprites under a RockScope
+-        bool rockOn = false;
+-        /// Share of the frame of a blend drawn now (BlendScope), 0 without one
+-        float blendShare = 0.f;
+-        /// Sprites under an Unshaded scope: drawn as they are
+-        bool unshadedOn = false;
+-        /// The objects take on the shadows of the others in this frame (getReceiveRamp): every visible sprite in the
+-        /// order drawn, the vertices of the receive pass
+-        bool receiving = false;
+-        /// The receive pass of this frame draws sorted by texture (isReceiveSorted)
+-        bool receiveSorted = false;
+-        std::vector<Quad> seen;
+-        std::vector<ReceiveVertex> receiveVertices;
+-        std::vector<ReceiveRun> receiveRuns;
+-        /// Drawn sorted (receiveBatch): per vertex of receiveVertices the depth of its sprite, the sprites sorted
+-        std::vector<GLfloat> receiveDepths;
+-        std::vector<unsigned> seenOrder;
+-        /// getReceivedTexture holds the shadow on the objects of this frame
+-        bool hasReceived = false;
+-        /// The alpha of the snapshot of the ground takes on the effects of this frame (getEffectCover)
+-        bool hasCover = false;
+-        GLint coverPrevFbo = 0;
+-        Gl gl;
+-        Stats stats;
+-    };
+-
+-    void releaseGl(bool /*contextCurrent*/);
+-
+-    State& state()
+-    {
+-        static State s;
+-        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
+-        (void)registered;
+-        return s;
+-    }
+-
+-    void clearReceivers(State& s)
+-    {
+-        s.receivers.clear();
+-        s.receiverPos.clear();
+-        s.receiverTexCoords.clear();
+-        s.receiverColors.clear();
+-        s.seen.clear();
+-        s.covers.clear();
+-        s.coverVertices.clear();
+-    }
+-
+-    void deleteTargets(Gl& gl)
+-    {
+-        for(gl::Framebuffer* fbo :
+-            {&gl.sharpFbo, &gl.blurAFbo, &gl.blurBFbo, &gl.groundFbo, &gl.buildingSharpFbo, &gl.buildingBlurAFbo,
+-             &gl.buildingBlurBFbo, &gl.casterHeightFbo, &gl.receivedShadowFbo, &gl.receivedDepthFbo, &gl.heightBlurAFbo,
+-             &gl.heightBlurBFbo})
+-            fbo->reset();
+-        for(gl::Texture* texture :
+-            {&gl.ground, &gl.frame, &gl.sharp, &gl.blurA, &gl.blurB, &gl.buildingSharp, &gl.buildingBlurA,
+-             &gl.buildingBlurB, &gl.casterHeight, &gl.receivedShadow, &gl.heightBlurA, &gl.heightBlurB})
+-            texture->reset();
+-        gl.casterDepth.reset();
+-        gl.width = gl.height = 0;
+-        gl.buildingWidth = gl.buildingHeight = 0;
+-        gl.receiveWidth = gl.receiveHeight = 0;
+-    }
+-
+     /// The GL context goes away: delete the objects (if it is still current) and create them again on the next use
+     void releaseGl(bool /*contextCurrent*/)
+     {
+@@ -321,233 +35,64 @@ namespace {
+         s.quads.clear();
+         clearReceivers(s);
+     }
++} // namespace
+ 
+-    // Full screen passes, position in clip space
+-    const graphicsMod::glsl::Source VERTEX_SHADER("light/CastShadow.vert.glsl");
+-
+-    // 9 taps of a Gaussian with linear sampling, one direction
+-    const graphicsMod::glsl::Source BLUR_SHADER("light/CastShadow.blur.frag.glsl");
+-
+-    // uFrame: the frame after the objects, uGround: the frame before them (terrain and roads), uSharp: the silhouettes
+-    // (r darkness, g darkness * relative height, b darkness of the pads of ships, ROCK_EDGE_MARK of rocks), uSoft: the
+-    // same blurred. Only pixels the objects left untouched get the shadow; near the foot it is sharp, towards the far
+-    // end the blurred one. In the pad of a ship and in the shadow of a rock, the outermost pixels of an object next to
+-    // the ground (its soft edge, partly ground) get a share (HULL_PAD_EDGE): else they stay as a bright seam between
+-    // the object and its shadow.
+-    const graphicsMod::glsl::Source COMPOSITE_SHADER("light/CastShadow.composite.frag.glsl");
+-
+-    // The silhouettes into the height buffer: the length of the shadow of each of their points, the maximum of all
+-    const graphicsMod::glsl::Source HEIGHT_VERTEX_SHADER("light/CastShadow.height.vert.glsl");
+-    const graphicsMod::glsl::Source HEIGHT_SHADER("light/CastShadow.height.frag.glsl");
++State& state()
++{
++    static State s;
++    static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
++    (void)registered;
++    return s;
++}
+ 
+-    // The visible sprites in the order drawn: per pixel the shadow of the other objects on it
+-    const graphicsMod::glsl::Source RECEIVE_VERTEX_SHADER("light/CastShadow.receive.vert.glsl");
+-    const graphicsMod::glsl::Source RECEIVE_SHADER("light/CastShadow.receive.frag.glsl");
++void clearReceivers(State& s)
++{
++    s.receivers.clear();
++    s.receiverPos.clear();
++    s.receiverTexCoords.clear();
++    s.receiverColors.clear();
++    s.seen.clear();
++    s.covers.clear();
++    s.coverVertices.clear();
++}
+ 
+-    gl::Program link(const char* fragment, const char* name)
+-    {
+-        return graphicsMod::glProgram::build(VERTEX_SHADER, fragment, "cast shadow shader (vertex)",
+-                                             std::string("cast shadow shader (") + name + ")",
+-                                             std::string("cast shadow shader (link ") + name + ")");
+-    }
++std::pair<const GLvoid*, const GLvoid*> spriteArrays(const frame::SpriteArrays* arrays)
++{
++    if(arrays && arrays->vertices && arrays->texCoords)
++        return {arrays->vertices, arrays->texCoords};
++    GLvoid* vp = nullptr;
++    GLvoid* tp = nullptr;
++    glGetPointerv(GL_VERTEX_ARRAY_POINTER, &vp);
++    glGetPointerv(GL_TEXTURE_COORD_ARRAY_POINTER, &tp);
++    return {vp, tp};
++}
+ 
+-    gl::Texture makeTexture(int width, int height, GLint filter)
+-    {
+-        gl::Texture tex;
+-        tex.create();
+-        glBindTexture(GL_TEXTURE_2D, tex.get());
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+-        return tex;
+-    }
++} // namespace graphicsMod::castShadow::detail
+ 
+-    gl::Framebuffer makeFramebuffer(const glFramebuffer::Functions& fb, GLuint texture)
+-    {
+-        gl::Framebuffer fbo;
+-        fbo.create(fb);
+-        fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, fbo.get());
+-        fb.framebufferTexture2D(glFramebuffer::FRAMEBUFFER, glFramebuffer::COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture,
+-                                0);
+-        if(!fb.isComplete("cast shadow"))
+-            throw std::runtime_error("cast shadow: framebuffer incomplete");
+-        return fbo;
+-    }
++namespace graphicsMod::castShadow {
+ 
+-    /// Programs, functions and buffers of the size of the current viewport. False if the driver lacks something
+-    /// (then the shadows of the original are drawn).
+-    bool ensureGl(int width, int height)
+-    {
+-        Gl& gl = state().gl;
+-        if(reg::isFailed(reg::Key::cast_shadow))
+-            return false;
+-        try
+-        {
+-            if(!gl.tried)
+-            {
+-                gl.tried = true;
+-                graphicsMod::fallback::require(glCreateShader && glUseProgram && glBlendEquation && glActiveTexture
+-                                                 && glGetPointerv,
+-                                               "OpenGL 2.0 functions are missing");
+-                graphicsMod::fallback::require(gl.fb.load(graphicsMod::glContext::getProcLoader()),
+-                                               "no framebuffer objects");
+-                gl.blurProgram = link(BLUR_SHADER, "blur");
+-                gl.blurTex = glGetUniformLocation(gl.blurProgram.get(), "uTex");
+-                gl.blurStep = glGetUniformLocation(gl.blurProgram.get(), "uStep");
+-                gl.compositeProgram = link(COMPOSITE_SHADER, "composite");
+-                gl.compFrame = glGetUniformLocation(gl.compositeProgram.get(), "uFrame");
+-                gl.compGround = glGetUniformLocation(gl.compositeProgram.get(), "uGround");
+-                gl.compSharp = glGetUniformLocation(gl.compositeProgram.get(), "uSharp");
+-                gl.compSoft = glGetUniformLocation(gl.compositeProgram.get(), "uSoft");
+-                gl.compSoftOn = glGetUniformLocation(gl.compositeProgram.get(), "uSoftOn");
+-                gl.compTexel = glGetUniformLocation(gl.compositeProgram.get(), "uTexel");
+-                gl.compPadEdge = glGetUniformLocation(gl.compositeProgram.get(), "uPadEdge");
+-                gl.compBuildingOn = glGetUniformLocation(gl.compositeProgram.get(), "uBuildingOn");
+-                gl.compBuildingSharp = glGetUniformLocation(gl.compositeProgram.get(), "uBuildingSharp");
+-                gl.compBuildingSoft = glGetUniformLocation(gl.compositeProgram.get(), "uBuildingSoft");
+-                gl.compReceivedOn = glGetUniformLocation(gl.compositeProgram.get(), "uReceivedOn");
+-                gl.compReceived = glGetUniformLocation(gl.compositeProgram.get(), "uReceived");
+-            }
+-            if(gl.width != width || gl.height != height)
+-            {
+-                GLint prevFbo = 0;
+-                glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
+-                deleteTargets(gl);
+-                const int halfW = (width + 1) / 2, halfH = (height + 1) / 2;
+-                gl.ground = makeTexture(width, height, GL_NEAREST);
+-                gl.frame = makeTexture(width, height, GL_NEAREST);
+-                gl.sharp = makeTexture(width, height, GL_LINEAR);
+-                gl.blurA = makeTexture(halfW, halfH, GL_LINEAR);
+-                gl.blurB = makeTexture(halfW, halfH, GL_LINEAR);
+-                gl.sharpFbo = makeFramebuffer(gl.fb, gl.sharp.get());
+-                gl.blurAFbo = makeFramebuffer(gl.fb, gl.blurA.get());
+-                gl.blurBFbo = makeFramebuffer(gl.fb, gl.blurB.get());
+-                gl.groundFbo = makeFramebuffer(gl.fb, gl.ground.get());
+-                gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+-                glBindTexture(GL_TEXTURE_2D, 0);
+-                VIDEODRIVER.bindTexture(0);
+-                gl.width = width;
+-                gl.height = height;
+-            }
+-            return true;
+-        } catch(const std::exception& e)
+-        {
+-            reg::fail(reg::Key::cast_shadow, e.what());
+-            LOG.write("Cast shadows are not available, drawing the shadows of the original: %1%\n") % e.what();
+-            return false;
+-        }
+-    }
++using detail::bodyFoot;
++using detail::BodyFoot;
++using detail::clearBuffer;
++using detail::clearReceivers;
++using detail::collectReceiver;
++using detail::drawReceivers;
++using detail::ensureGl;
++using detail::Quad;
++using detail::ReceiverDraw;
++using detail::renderShadows;
++using detail::spriteArrays;
++using detail::State;
++using detail::state;
+ 
+-    /// The shadow buffer of the buildings in the size of the others (ensureGl). False if it cannot be made (then the
+-    /// buildings cast into the buffer of the others).
+-    bool ensureBuildingTargets(Gl& gl)
+-    {
+-        if(gl.buildingWidth == gl.width && gl.buildingHeight == gl.height)
+-            return true;
+-        GLint prevFbo = 0;
+-        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
+-        try
+-        {
+-            const int halfW = (gl.width + 1) / 2, halfH = (gl.height + 1) / 2;
+-            gl.buildingSharp = makeTexture(gl.width, gl.height, GL_LINEAR);
+-            gl.buildingBlurA = makeTexture(halfW, halfH, GL_LINEAR);
+-            gl.buildingBlurB = makeTexture(halfW, halfH, GL_LINEAR);
+-            gl.buildingSharpFbo = makeFramebuffer(gl.fb, gl.buildingSharp.get());
+-            gl.buildingBlurAFbo = makeFramebuffer(gl.fb, gl.buildingBlurA.get());
+-            gl.buildingBlurBFbo = makeFramebuffer(gl.fb, gl.buildingBlurB.get());
+-            gl.buildingWidth = gl.width;
+-            gl.buildingHeight = gl.height;
+-        } catch(const std::exception& e)
+-        {
+-            LOG.write("Cast shadows: the buildings cast with the blur of the others: %1%\n") % e.what();
+-            gl.buildingWidth = gl.buildingHeight = 0;
+-        }
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+-        glBindTexture(GL_TEXTURE_2D, 0);
+-        VIDEODRIVER.bindTexture(0);
+-        return gl.buildingWidth == gl.width && gl.buildingHeight == gl.height;
+-    }
++namespace {
++    using Clock = std::chrono::steady_clock;
+ 
+-    /// Programs and buffers of the shadow on the objects (getReceiveRamp) in the size of the others (ensureGl). False
+-    /// if they cannot be made (then only the ground takes the shadows).
+-    bool ensureReceive(Gl& gl)
+-    {
+-        if(!gl.receiveTried)
+-        {
+-            gl.receiveTried = true;
+-            try
+-            {
+-                gl.heightProgram = graphicsMod::glProgram::build(
+-                  HEIGHT_VERTEX_SHADER, HEIGHT_SHADER, "cast shadow shader (height vertex)",
+-                  "cast shadow shader (height)", "cast shadow shader (link height)");
+-                GLuint program = gl.heightProgram.get();
+-                gl.heightTex = glGetUniformLocation(program, "uTex");
+-                gl.heightGround = glGetUniformLocation(program, "uGround");
+-                gl.heightGroundOn = glGetUniformLocation(program, "uGroundOn");
+-                gl.heightAlphaMin = glGetUniformLocation(program, "uAlphaMin");
+-                gl.receiveProgram = graphicsMod::glProgram::build(
+-                  RECEIVE_VERTEX_SHADER, RECEIVE_SHADER, "cast shadow shader (receive vertex)",
+-                  "cast shadow shader (receive)", "cast shadow shader (link receive)");
+-                program = gl.receiveProgram.get();
+-                gl.rcvTex = glGetUniformLocation(program, "uTex");
+-                gl.rcvAlphaMin = glGetUniformLocation(program, "uAlphaMin");
+-                gl.rcvHeight = glGetUniformLocation(program, "uHeight");
+-                gl.rcvHeightScale = glGetUniformLocation(program, "uHeightScale");
+-                gl.rcvMargin = glGetUniformLocation(program, "uMargin");
+-                gl.rcvRamp = glGetUniformLocation(program, "uRamp");
+-                gl.rcvDarknessScale = glGetUniformLocation(program, "uDarknessScale");
+-                gl.rcvDepthOn = glGetUniformLocation(program, "uDepthOn");
+-            } catch(const std::exception& e)
+-            {
+-                gl.heightProgram.reset();
+-                gl.receiveProgram.reset();
+-                LOG.write("Cast shadows: the objects take on no shadows of others: %1%\n") % e.what();
+-            }
+-        }
+-        if(!gl.heightProgram.isValid() || !gl.receiveProgram.isValid())
+-            return false;
+-        if(gl.receiveWidth == gl.width && gl.receiveHeight == gl.height)
+-            return true;
+-        GLint prevFbo = 0;
+-        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
+-        try
+-        {
+-            gl.casterHeight = makeTexture(gl.width, gl.height, GL_LINEAR);
+-            gl.receivedShadow = makeTexture(gl.width, gl.height, GL_NEAREST);
+-            gl.heightBlurA = makeTexture((gl.width + 1) / 2, (gl.height + 1) / 2, GL_LINEAR);
+-            gl.heightBlurB = makeTexture((gl.width + 1) / 2, (gl.height + 1) / 2, GL_LINEAR);
+-            gl.receivedShadowFbo = makeFramebuffer(gl.fb, gl.receivedShadow.get());
+-            gl.heightBlurAFbo = makeFramebuffer(gl.fb, gl.heightBlurA.get());
+-            gl.heightBlurBFbo = makeFramebuffer(gl.fb, gl.heightBlurB.get());
+-            gl.casterHeightFbo = makeFramebuffer(gl.fb, gl.casterHeight.get());
+-            if(!gl.casterDepth.isValid())
+-                gl.casterDepth.create(gl.fb);
+-            gl.fb.bindRenderbuffer(glFramebuffer::RENDERBUFFER, gl.casterDepth.get());
+-            gl.fb.renderbufferStorage(glFramebuffer::RENDERBUFFER, GL_DEPTH_COMPONENT24, gl.width, gl.height);
+-            gl.fb.bindRenderbuffer(glFramebuffer::RENDERBUFFER, 0);
+-            gl.fb.framebufferRenderbuffer(glFramebuffer::FRAMEBUFFER, glFramebuffer::DEPTH_ATTACHMENT,
+-                                          glFramebuffer::RENDERBUFFER, gl.casterDepth.get());
+-            if(!gl.fb.isComplete("cast shadow height"))
+-                throw std::runtime_error("cast shadow: height buffer incomplete");
+-            gl.receivedDepthFbo = makeFramebuffer(gl.fb, gl.receivedShadow.get());
+-            gl.fb.framebufferRenderbuffer(glFramebuffer::FRAMEBUFFER, glFramebuffer::DEPTH_ATTACHMENT,
+-                                          glFramebuffer::RENDERBUFFER, gl.casterDepth.get());
+-            if(!gl.fb.isComplete("cast shadow received"))
+-                throw std::runtime_error("cast shadow: buffer of the received shadow incomplete");
+-            gl.receiveWidth = gl.width;
+-            gl.receiveHeight = gl.height;
+-        } catch(const std::exception& e)
+-        {
+-            LOG.write("Cast shadows: the objects take on no shadows of others: %1%\n") % e.what();
+-            gl.receiveWidth = gl.receiveHeight = 0;
+-        }
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+-        glBindTexture(GL_TEXTURE_2D, 0);
+-        VIDEODRIVER.bindTexture(0);
+-        return gl.receiveWidth == gl.width && gl.receiveHeight == gl.height;
+-    }
++    // CAST SHADOW PRESETS: strength, length, fade, softness of the levels 1..3
++    constexpr std::array<Params, MAX_LEVEL + 1> PRESETS = {
++      {{0.f, 0.f, 0.f, 0.f}, {0.60f, 0.9f, 0.45f, 0.5f}, {0.84f, 1.0f, 0.55f, 0.7f}, {1.04f, 1.15f, 0.55f, 0.85f}}};
++    /// Height of a decoration sprite (world pixels) from which on its shadow is not lengthened any more (DecoScope)
++    constexpr float DECO_TALL = 40.f;
+ 
+     unsigned fine(unsigned value) { return std::min(value, MAX_FINE); }
+ 
+@@ -599,111 +144,6 @@ namespace {
+                || (isFarOut(context) && context.farZoomShadows() == frame::FarZoomShadows::CastShadows);
+     }
+ 
+-    // getEffectCover: the alpha of the effects into that of the snapshot of the ground (cleared when the objects began)
+-    void bindCover()
+-    {
+-        State& s = state();
+-        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &s.coverPrevFbo);
+-        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.groundFbo.get());
+-        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+-    }
+-    void blendCover() { glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
+-    void unbindCover()
+-    {
+-        const State& s = state();
+-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(s.coverPrevFbo));
+-    }
+-    constexpr effectBatch::Cover EFFECT_COVER = {bindCover, blendCover, unbindCover};
+-
+-    /// Vertex and texture coordinate arrays of the sprite drawn now: from the sprite class, else asked from GL
+-    std::pair<const GLvoid*, const GLvoid*> spriteArrays(const frame::SpriteArrays* arrays)
+-    {
+-        if(arrays && arrays->vertices && arrays->texCoords)
+-            return {arrays->vertices, arrays->texCoords};
+-        GLvoid* vp = nullptr;
+-        GLvoid* tp = nullptr;
+-        glGetPointerv(GL_VERTEX_ARRAY_POINTER, &vp);
+-        glGetPointerv(GL_TEXTURE_COORD_ARRAY_POINTER, &tp);
+-        return {vp, tp};
+-    }
+-
+-    /// Foot line of the body of a glSmartBitmap (bodyFoot), with what it was computed from: the address of a bitmap may
+-    /// be reused by another one after the caches of the loader were filled again
+-    struct BodyEdge
+-    {
+-        const void* firstItem;
+-        size_t numItems;
+-        Position origin;
+-        Extent size;
+-        std::shared_ptr<const BodyFoot> foot;
+-    };
+-
+-    std::unordered_map<const glSmartBitmap*, BodyEdge>& bodyEdges()
+-    {
+-        static std::unordered_map<const glSmartBitmap*, BodyEdge> edges;
+-        return edges;
+-    }
+-
+-    /// Every texel above the alpha of the baked shadow is part of the body
+-    std::shared_ptr<const BodyFoot> computeBodyFoot(const glSmartBitmap& bmp)
+-    {
+-        auto foot = std::make_shared<BodyFoot>();
+-        const Extent size = bmp.getSize();
+-        foot->width = static_cast<int>(size.x);
+-        foot->raise = 0;
+-        if(size.x == 0 || size.y == 0)
+-            return foot;
+-        const auto width = static_cast<uint16_t>(size.x), height = static_cast<uint16_t>(size.y);
+-        libsiedler2::PixelBufferBGRA buffer(width, height);
+-        bmp.drawTo(buffer);
+-        // The baked shadow has alpha 0x40
+-        const auto isBody = [&](unsigned x, unsigned y) { return buffer.get(x, y).getAlpha() > 0x40; };
+-        const std::vector<int> columnRaises = getLowerEdges(width, height, bmp.getOrigin().y, isBody);
+-        std::vector<int> raises;
+-        raises.reserve(width);
+-        for(const int raise : columnRaises)
+-        {
+-            if(raise != NO_EDGE)
+-                raises.push_back(raise);
+-        }
+-        if(!raises.empty())
+-        {
+-            auto median = raises.begin() + raises.size() / 2;
+-            std::nth_element(raises.begin(), median, raises.end());
+-            foot->raise = std::max(*median, 0);
+-        }
+-        // Lower edge per column, at least the median, then rising to the right at most BODY_FOOT_SLOPE
+-        std::vector<float> line(width);
+-        for(uint16_t x = 0; x < width; ++x)
+-            line[x] = static_cast<float>(std::max(columnRaises[x], foot->raise));
+-        for(uint16_t x = 1; x < width; ++x)
+-            line[x] = std::min(line[x], line[x - 1] + BODY_FOOT_SLOPE);
+-        // Points of the line: the highest of the columns around them (the strips between them lie on their columns)
+-        for(int column = 0;; column = std::min(column + BODY_STRIP, foot->width))
+-        {
+-            float raise = line[std::min(column, foot->width - 1)];
+-            for(int x = std::max(column - BODY_STRIP / 2, 0); x < std::min(column + BODY_STRIP / 2, foot->width); ++x)
+-                raise = std::max(raise, line[x]);
+-            foot->columns.push_back(column);
+-            foot->raises.push_back(raise);
+-            if(column == foot->width)
+-                break;
+-        }
+-        return foot;
+-    }
+-
+-    std::shared_ptr<const BodyFoot> bodyFoot(const glSmartBitmap& bmp)
+-    {
+-        const std::vector<glBitmapItem>& items = bmp.getItems();
+-        const void* firstItem = items.empty() ? nullptr : items.front().bmp;
+-        BodyEdge& edge = bodyEdges()[&bmp];
+-        if(!edge.foot || edge.firstItem != firstItem || edge.numItems != items.size() || edge.origin != bmp.getOrigin()
+-           || edge.size != bmp.getSize())
+-            edge = BodyEdge{firstItem, items.size(), bmp.getOrigin(), bmp.getSize(), computeBodyFoot(bmp)};
+-        return edge.foot;
+-    }
+-
+     /// The sprite is drawn with the colour of the shadow bitmaps of the original (COLOR_SHADOW), also where the bitmap
+     /// is not of the type of a shadow (BobType::BitmapShadow)
+     bool hasShadowColor(const frame::SpriteArrays* arrays)
+@@ -823,919 +263,8 @@ namespace {
+         if(!s.quads.empty() && s.quads.back().flat && s.quads.back().texture == texture.texture)
+             s.quads.back().pad = true;
+     }
+-
+-    /// Keeps a sprite whose vertex arrays are set now (draw.count of them) for drawReceivers
+-    void collectReceiver(State& s, ReceiverDraw draw, const frame::SpriteArrays* arrays)
+-    {
+-        const auto [vp, tp] = spriteArrays(arrays);
+-        if(!vp || !tp || draw.count <= 0 || s.silent)
+-            return;
+-        const auto n = static_cast<size_t>(draw.count);
+-        draw.first = static_cast<GLint>(s.receiverPos.size() / 2);
+-        s.receivers.push_back(draw);
+-        const auto* pos = static_cast<const GLfloat*>(vp);
+-        const auto* tc = static_cast<const GLfloat*>(tp);
+-        s.receiverPos.insert(s.receiverPos.end(), pos, pos + 2 * n);
+-        s.receiverTexCoords.insert(s.receiverTexCoords.end(), tc, tc + 2 * n);
+-        const bool given = arrays && arrays->vertices && arrays->texCoords;
+-        const GLvoid* cp = nullptr;
+-        if(given)
+-            cp = arrays->colors;
+-        else if(glIsEnabled(GL_COLOR_ARRAY) == GL_TRUE)
+-        {
+-            GLvoid* p = nullptr;
+-            glGetPointerv(GL_COLOR_ARRAY_POINTER, &p);
+-            cp = p;
+-        }
+-        if(cp)
+-        {
+-            const auto* colors = static_cast<const GLubyte*>(cp);
+-            s.receiverColors.insert(s.receiverColors.end(), colors, colors + 4 * n);
+-        } else
+-        {
+-            std::array<GLubyte, 4> color{};
+-            if(given)
+-                color = arrays->color;
+-            else
+-            {
+-                std::array<GLfloat, 4> current{};
+-                glGetFloatv(GL_CURRENT_COLOR, current.data());
+-                std::transform(current.begin(), current.end(), color.begin(), toByte);
+-            }
+-            for(size_t i = 0; i < n; ++i)
+-                s.receiverColors.insert(s.receiverColors.end(), color.begin(), color.end());
+-        }
+-    }
+-
+-    /// Draws the sprites of the flat objects into the snapshot of the ground, as they were drawn into the frame (same
+-    /// state, same order). A pixel the objects drew over later differs from the snapshot and stays without shadow, as
+-    /// if the fields had been drawn into it right away.
+-    void drawReceivers(State& s)
+-    {
+-        if(s.receivers.empty())
+-            return;
+-        Gl& gl = s.gl;
+-        GLint prevFbo = 0;
+-        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.groundFbo.get());
+-        // (its alpha keeps the cover of the effects)
+-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+-        glEnableClientState(GL_COLOR_ARRAY);
+-        glVertexPointer(2, GL_FLOAT, 0, s.receiverPos.data());
+-        glTexCoordPointer(2, GL_FLOAT, 0, s.receiverTexCoords.data());
+-        glColorPointer(4, GL_UNSIGNED_BYTE, 0, s.receiverColors.data());
+-        for(const ReceiverDraw& d : s.receivers)
+-        {
+-            glBindTexture(GL_TEXTURE_2D, d.texture);
+-            glAlphaFunc(GL_GREATER, d.alphaMin);
+-            glDrawArrays(GL_QUADS, d.first, d.count);
+-        }
+-        glAlphaFunc(GL_GREATER, 0.f);
+-        glDisableClientState(GL_COLOR_ARRAY);
+-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+-        glBindTexture(GL_TEXTURE_2D, 0);
+-        VIDEODRIVER.bindTexture(0);
+-    }
+-
+-    /// The cover of the bodies of the trees leaning in the wind (addCover) into the alpha of the snapshot of the
+-    /// ground, over that of the effects: the composite lays the shadow on the ground behind their soft edges as behind
+-    /// the effects. One draw per texture: the cover of all bodies on a pixel is the same in every order. Leaves the
+-    /// alpha test and blending as they were.
+-    void drawCover(State& s)
+-    {
+-        if(s.covers.empty())
+-            return;
+-        std::sort(s.covers.begin(), s.covers.end(), [](const ReceiverDraw& a, const ReceiverDraw& b) {
+-            return std::tie(a.texture, a.alphaMin, a.first) < std::tie(b.texture, b.alphaMin, b.first);
+-        });
+-        s.coverSorted.clear();
+-        for(const ReceiverDraw& d : s.covers)
+-            s.coverSorted.insert(s.coverSorted.end(), s.coverVertices.begin() + d.first,
+-                                 s.coverVertices.begin() + d.first + d.count);
+-        Gl& gl = s.gl;
+-        GLint prevFbo = 0;
+-        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
+-        const bool blend = glIsEnabled(GL_BLEND) == GL_TRUE;
+-        const bool alphaTest = glIsEnabled(GL_ALPHA_TEST) == GL_TRUE;
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.groundFbo.get());
+-        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+-        glEnable(GL_BLEND);
+-        glEnable(GL_ALPHA_TEST);
+-        blendCover();
+-        glEnableClientState(GL_COLOR_ARRAY);
+-        // (the trees were collected by the sprite batch: there are buffer objects)
+-        if(!gl.coverBuffer.isValid())
+-            gl.coverBuffer.create();
+-        glBindBuffer(GL_ARRAY_BUFFER, gl.coverBuffer.get());
+-        streamArrays::bufferData(GL_ARRAY_BUFFER, s.coverSorted.size() * sizeof(spriteBatch::Vertex),
+-                                 s.coverSorted.data(), GL_STREAM_DRAW);
+-        const auto offset = [](const size_t bytes) { return reinterpret_cast<const GLvoid*>(bytes); };
+-        constexpr GLsizei stride = sizeof(spriteBatch::Vertex);
+-        glVertexPointer(2, GL_FLOAT, stride, offset(offsetof(spriteBatch::Vertex, x)));
+-        glTexCoordPointer(2, GL_FLOAT, stride, offset(offsetof(spriteBatch::Vertex, u)));
+-        glColorPointer(4, GL_UNSIGNED_BYTE, stride, offset(offsetof(spriteBatch::Vertex, color)));
+-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+-        GLint first = 0;
+-        for(auto it = s.covers.begin(); it != s.covers.end();)
+-        {
+-            GLsizei count = 0;
+-            const ReceiverDraw& d = *it;
+-            for(; it != s.covers.end() && it->texture == d.texture && it->alphaMin == d.alphaMin; ++it) //-V550
+-                count += it->count;
+-            glBindTexture(GL_TEXTURE_2D, d.texture);
+-            // (with the soft edge they are drawn with, spriteBatch::bindSoftEdge)
+-            glAlphaFunc(GL_GREATER, spriteBatch::bindSoftEdge(d.alphaMin) ? 0.f : d.alphaMin);
+-            glDrawArrays(GL_QUADS, first, count);
+-            first += count;
+-        }
+-        spriteBatch::unbindSoftEdge();
+-        glDisableClientState(GL_COLOR_ARRAY);
+-        glAlphaFunc(GL_GREATER, 0.f);
+-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+-        if(!blend)
+-            glDisable(GL_BLEND);
+-        if(!alphaTest)
+-            glDisable(GL_ALPHA_TEST);
+-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-        glBindTexture(GL_TEXTURE_2D, 0);
+-        VIDEODRIVER.bindTexture(0);
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+-    }
+-
+-    /// Alpha of the vertex colour of a silhouette: the length of its shadow (world pixels) in the height buffer
+-    GLubyte lengthByte(float length)
+-    {
+-        constexpr float maxStep = 255.f;
+-        return toByte(length / (HEIGHT_UNIT * maxStep));
+-    }
+-
+-    /// Appends the vertices of a quad of the silhouette: rows from y0 to y1 (y0 < y1) of the sprite quad q
+-    void addPart(std::vector<Vertex>& out, const Quad& q, const Params& p, float y0, float y1)
+-    {
+-        const float left = q.v[0], right = q.v[4], top = q.v[1], bottom = q.v[3];
+-        const float height = bottom - top;
+-        if(height <= 0.f || y1 <= y0)
+-            return;
+-        const float u0 = q.tc[0], u1 = q.tc[4];
+-        const float vTop = q.tc[1], vBottom = q.tc[3];
+-        const float fadeHeight = std::max(q.footY - top, MIN_FADE_HEIGHT);
+-        const frame::Sun sun = frame::getSun();
+-        const float shearX = sun.x * p.length * q.lengthScale, shearY = sun.y * p.length * q.lengthScale;
+-        // Corner rows: y and texture v
+-        const std::array<float, 2> ys = {y0, y1};
+-        std::array<Vertex, 4> corners;
+-        for(unsigned row = 0; row < 2; ++row)
+-        {
+-            const float y = ys[row];
+-            const float texV = vTop + (vBottom - vTop) * (y - top) / height;
+-            float h = q.footY - y;
+-            float darkness;
+-            float farShare;
+-            if(q.flat)
+-            {
+-                h = 0.f;
+-                darkness = q.lying ? p.strength * q.strengthScale * LYING_DARKNESS : q.darkness;
+-                farShare = q.lying ? LYING_SOFTNESS : 0.f;
+-            } else
+-            {
+-                h = std::max(h, 0.f);
+-                farShare = std::min(h / fadeHeight, 1.f);
+-                darkness = p.strength * q.strengthScale * (1.f - p.fade * farShare) * getBlendCast(q.share);
+-            }
+-            const float yOut = q.flat || y >= q.footY ? y : q.footY - shearY * h;
+-            const float dx = q.flat ? 0.f : shearX * h;
+-            const GLubyte r = toByte(darkness / COLOR_SCALE), g = toByte(darkness * farShare / COLOR_SCALE);
+-            const GLubyte a = lengthByte(h * p.length * q.lengthScale);
+-            const GLubyte b = q.rock ? ROCK_EDGE_MARK : 0;
+-            // left, right
+-            corners[row == 0 ? 0 : 1] = Vertex{left + dx, yOut, u0, texV, r, g, b, a};
+-            corners[row == 0 ? 3 : 2] = Vertex{right + dx, yOut, u1, texV, r, g, b, a};
+-        }
+-        out.insert(out.end(), corners.begin(), corners.end());
+-    }
+-
+-    /// Appends the vertices of a body standing on its foot line (Quad::bodyFoot): per strip of BODY_STRIP columns the
+-    /// rows above the line, sheared from it. Neighbouring strips share their corners, the silhouette has no gaps.
+-    void addBody(std::vector<Vertex>& out, const Quad& q, const Params& p)
+-    {
+-        const BodyFoot& foot = *q.bodyFoot;
+-        const float left = q.v[0], right = q.v[4], top = q.v[1], bottom = q.v[3];
+-        const float height = bottom - top;
+-        if(height <= 0.f || foot.width <= 0)
+-            return;
+-        const float u0 = q.tc[0], u1 = q.tc[4];
+-        const float vTop = q.tc[1], vBottom = q.tc[3];
+-        const float fadeHeight = std::max(q.footY - top, MIN_FADE_HEIGHT);
+-        const frame::Sun sun = frame::getSun();
+-        const float shearX = sun.x * p.length * q.lengthScale, shearY = sun.y * p.length * q.lengthScale;
+-        const auto corner = [&](size_t point, bool upper) {
+-            const float t = static_cast<float>(foot.columns[point]) / static_cast<float>(foot.width);
+-            const float footY = std::min(q.originY - foot.raises[point], bottom);
+-            const float y = upper ? std::min(top, footY) : footY;
+-            const float h = footY - y;
+-            const float farShare = std::min(h / fadeHeight, 1.f);
+-            const float darkness = p.strength * q.strengthScale * (1.f - p.fade * farShare);
+-            const GLubyte r = toByte(darkness / COLOR_SCALE), g = toByte(darkness * farShare / COLOR_SCALE);
+-            return Vertex{left + (right - left) * t + shearX * h,
+-                          footY - shearY * h,
+-                          u0 + (u1 - u0) * t,
+-                          vTop + (vBottom - vTop) * (y - top) / height,
+-                          r,
+-                          g,
+-                          0,
+-                          lengthByte(h * p.length * q.lengthScale)};
+-        };
+-        if(foot.columns.size() < 2)
+-            return;
+-        // Neighbouring strips share their corners: each computed once
+-        Vertex leftTop = corner(0, true), leftBottom = corner(0, false);
+-        for(size_t point = 0; point + 1 < foot.columns.size(); ++point)
+-        {
+-            const Vertex rightTop = corner(point + 1, true), rightBottom = corner(point + 1, false);
+-            // left top, left bottom, right bottom, right top
+-            out.insert(out.end(), {leftTop, leftBottom, rightBottom, rightTop});
+-            leftTop = rightTop;
+-            leftBottom = rightBottom;
+-        }
+-    }
+-
+-    /// Appends the vertices of the pad of a ship (Quad::pad): the rows of its shadow bitmap from HULL_PAD_HEIGHT above
+-    /// the foot down, flat, the darkness fading upwards (getHullPad), soft (relative height 1: the blurred buffer)
+-    void addPad(std::vector<Vertex>& out, const Quad& q, const Params& p)
+-    {
+-        const float left = q.v[0], right = q.v[4], top = q.v[1], bottom = q.v[3];
+-        const float height = bottom - top;
+-        const float y0 = std::max(top, q.footY - HULL_PAD_HEIGHT);
+-        if(height <= 0.f || bottom <= y0)
+-            return;
+-        const float u0 = q.tc[0], u1 = q.tc[4];
+-        const float vTop = q.tc[1], vBottom = q.tc[3];
+-        const auto row = [&](float y) {
+-            const float darkness = p.strength * HULL_PAD_DARKNESS * getHullPad(q.footY - y);
+-            const GLubyte shade = toByte(darkness / COLOR_SCALE);
+-            const float texV = vTop + (vBottom - vTop) * (y - top) / height;
+-            return std::array<Vertex, 2>{Vertex{left, y, u0, texV, shade, shade, shade, 255},
+-                                         Vertex{right, y, u1, texV, shade, shade, shade, 255}};
+-        };
+-        // Rows: start of the pad, the foot (where the fading ends), the bottom of the bitmap
+-        std::array<float, 3> ys = {y0, std::clamp(q.footY, y0, bottom), bottom};
+-        for(unsigned i = 0; i + 1 < ys.size(); ++i)
+-        {
+-            if(ys[i + 1] <= ys[i])
+-                continue;
+-            const auto upper = row(ys[i]), lower = row(ys[i + 1]);
+-            // left top, left bottom, right bottom, right top
+-            out.insert(out.end(), {upper[0], lower[0], lower[1], upper[1]});
+-        }
+-    }
+-
+-    /// order: the indices of keys sorted by them, equal ones in the order of their index (as a stable sort): counting
+-    /// sort over the bytes of the key, the lowest byte first (sorted: room for the passes)
+-    void sortByKeys(const std::vector<uint64_t>& keys, const uint64_t maxKey, std::vector<unsigned>& order,
+-                    std::vector<unsigned>& sorted)
+-    {
+-        const size_t n = keys.size();
+-        order.resize(n);
+-        std::iota(order.begin(), order.end(), 0u);
+-        sorted.resize(n);
+-        for(unsigned shift = 0; shift < 64 && (maxKey >> shift) != 0; shift += 8)
+-        {
+-            std::array<size_t, 257> start{};
+-            for(const unsigned i : order)
+-                start[((keys[i] >> shift) & 0xFF) + 1]++;
+-            for(size_t b = 1; b < start.size(); b++)
+-                start[b] += start[b - 1];
+-            for(const unsigned i : order)
+-                sorted[start[(keys[i] >> shift) & 0xFF]++] = i;
+-            order.swap(sorted);
+-        }
+-    }
+-
+-    /// s.order: the indices of the quads sorted by buffer (those of the buildings last), texture and pad, quads of
+-    /// equal ones in the order they were collected (as a stable sort): counting sort over the bytes of the key, the
+-    /// lowest byte first
+-    void sortQuads(State& s)
+-    {
+-        const size_t n = s.quads.size();
+-        s.sortKeys.resize(n);
+-        uint64_t maxKey = 0;
+-        for(size_t i = 0; i < n; i++)
+-        {
+-            const Quad& q = s.quads[i];
+-            s.sortKeys[i] = (static_cast<uint64_t>(q.ownBuffer ? 1u : 0u) << 63u)
+-                            | (static_cast<uint64_t>(q.texture) << 1u) | (q.pad ? 1u : 0u);
+-            maxKey = std::max(maxKey, s.sortKeys[i]);
+-        }
+-        sortByKeys(s.sortKeys, maxKey, s.order, s.sorted);
+-    }
+-
+-    /// Vertices of all silhouettes, sorted by texture (runs of the same texture are drawn together)
+-    void buildVertices(State& s, const Params& p, std::vector<Run>& runs)
+-    {
+-        sortQuads(s);
+-        s.vertices.clear();
+-        s.vertices.reserve(s.quads.size() * 8);
+-        s.groundCoords.clear();
+-        const bool withGround = std::any_of(s.quads.begin(), s.quads.end(), [](const Quad& q) { return q.ground; });
+-        runs.clear();
+-        for(const unsigned i : s.order)
+-        {
+-            const Quad& q = s.quads[i];
+-            const float top = q.v[1], bottom = q.v[3];
+-            const size_t before = s.vertices.size();
+-            if(q.pad)
+-                addPad(s.vertices, q, p);
+-            else if(q.bodyFoot)
+-                addBody(s.vertices, q, p);
+-            else if(q.flat || (q.footY <= top && !q.body))
+-                addPart(s.vertices, q, p, top, bottom);
+-            else
+-            {
+-                // Above the foot: sheared; below it: where it is (hidden by the sprite, it only darkens soft edges),
+-                // except for a body standing on its lower edge (the ground between its parts stays lit)
+-                addPart(s.vertices, q, p, top, std::min(q.footY, bottom));
+-                if(q.footY < bottom && !q.body)
+-                    addPart(s.vertices, q, p, std::max(q.footY, top), bottom);
+-            }
+-            const auto added = static_cast<unsigned>((s.vertices.size() - before) / 4);
+-            if(!added)
+-                continue;
+-            if(withGround)
+-            {
+-                for(size_t v = before; v < s.vertices.size(); ++v)
+-                {
+-                    s.groundCoords.push_back(s.vertices[v].u * q.groundScale.x);
+-                    s.groundCoords.push_back(s.vertices[v].v * q.groundScale.y);
+-                }
+-            }
+-            if(runs.empty() || runs.back().texture != q.texture || runs.back().pad != q.pad
+-               || runs.back().ground != q.ground || runs.back().ownBuffer != q.ownBuffer)
+-                runs.push_back(Run{q.texture, q.pad, q.ground, q.ownBuffer, added});
+-            else
+-                runs.back().count += added;
+-        }
+-    }
+-
+-    /// The second texture unit of the silhouette pass: the darkness times 1 - the ground mask of the texel, so the
+-    /// ground parts add nothing to the maximum. Its texture coordinates are State::groundCoords.
+-    void setGroundUnit(const State& s, const bool on)
+-    {
+-        glActiveTexture(GL_TEXTURE1);
+-        glClientActiveTexture(GL_TEXTURE1);
+-        if(on)
+-        {
+-            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_PREVIOUS);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_TEXTURE);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_ONE_MINUS_SRC_COLOR);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_PREVIOUS);
+-            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+-            glTexCoordPointer(2, GL_FLOAT, 0, s.groundCoords.data());
+-        } else
+-        {
+-            // Defaults of the texture environment
+-            glDisable(GL_TEXTURE_2D);
+-            glBindTexture(GL_TEXTURE_2D, 0);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_PREVIOUS);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_MODULATE);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
+-            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+-            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+-        }
+-        glClientActiveTexture(GL_TEXTURE0);
+-        glActiveTexture(GL_TEXTURE0);
+-    }
+-
+-    /// Binds the ground mask of a run to the unit of setGroundUnit (0: none, the unit passes the darkness on)
+-    void bindGround(const GLuint ground)
+-    {
+-        glActiveTexture(GL_TEXTURE1);
+-        if(ground)
+-        {
+-            glEnable(GL_TEXTURE_2D);
+-            glBindTexture(GL_TEXTURE_2D, ground);
+-        } else
+-            glDisable(GL_TEXTURE_2D);
+-        glActiveTexture(GL_TEXTURE0);
+-    }
+-
+-    void drawFullScreen()
+-    {
+-        static const std::array<GLfloat, 8> pos = {-1.f, -1.f, 1.f, -1.f, 1.f, 1.f, -1.f, 1.f};
+-        static const std::array<GLfloat, 8> uv = {0.f, 0.f, 1.f, 0.f, 1.f, 1.f, 0.f, 1.f};
+-        glVertexPointer(2, GL_FLOAT, 0, pos.data());
+-        glTexCoordPointer(2, GL_FLOAT, 0, uv.data());
+-        glDrawArrays(GL_QUADS, 0, 4);
+-    }
+-
+-    /// Screen pixels per pixel of the world (zoom and GUI scale) from the projection
+-    float worldScale(const GLint* viewport)
+-    {
+-        std::array<GLfloat, 16> projection{};
+-        glGetFloatv(GL_PROJECTION_MATRIX, projection.data());
+-        const float scale = std::abs(projection[0]) * static_cast<float>(viewport[2]) / 2.f;
+-        return scale > 0.f ? scale : 1.f;
+-    }
+-
+-    /// Blurs the shadow buffer source (full size width x height) into targetB at half size, the blur program and
+-    /// the half viewport set: horizontally into targetA, then vertically
+-    void blur(Gl& gl, const GLuint source, const GLuint fboA, const GLuint targetA, const GLuint fboB,
+-              const float radius, const int width, const int height)
+-    {
+-        // The 9 taps reach about 3.5 steps
+-        const float step = std::max(radius / 3.5f, 1.f);
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, fboA);
+-        glBindTexture(GL_TEXTURE_2D, source);
+-        glUniform2f(gl.blurStep, step / static_cast<float>(width), 0.f);
+-        drawFullScreen();
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, fboB);
+-        glBindTexture(GL_TEXTURE_2D, targetA);
+-        glUniform2f(gl.blurStep, 0.f, step / static_cast<float>(height));
+-        drawFullScreen();
+-    }
+-
+-    /// Appends the vertices of a visible sprite for the receive pass: the rows above its foot (per strip of the foot
+-    /// line of a body) with the place their sun ray meets the ground as the silhouette is sheared, the rows below it
+-    /// in place at the height 0
+-    void addSeen(std::vector<ReceiveVertex>& out, const Quad& q, const Params& p, const frame::Sun& sun)
+-    {
+-        const float left = q.v[0], right = q.v[4], top = q.v[1], bottom = q.v[3];
+-        const float height = bottom - top;
+-        if(height <= 0.f)
+-            return;
+-        const float u0 = q.tc[0], u1 = q.tc[4];
+-        const float vTop = q.tc[1], vBottom = q.tc[3];
+-        const float length = p.length * q.lengthScale;
+-        const auto vertex = [&](float t, float y, float footY) {
+-            const float x = left + (right - left) * t;
+-            const float h = std::max(footY - y, 0.f);
+-            return ReceiveVertex{x,
+-                                 y,
+-                                 u0 + (u1 - u0) * t,
+-                                 vTop + (vBottom - vTop) * (y - top) / height,
+-                                 x + sun.x * length * h,
+-                                 y < footY ? footY - sun.y * length * h : y,
+-                                 h,
+-                                 length};
+-        };
+-        // A strip from t0 to t1 standing on footY0..footY1: above the line and below it
+-        const auto strip = [&](float t0, float t1, float footY0, float footY1) {
+-            const float upper0 = std::min(top, footY0), upper1 = std::min(top, footY1);
+-            if(upper0 < footY0 || upper1 < footY1)
+-                out.insert(out.end(), {vertex(t0, upper0, footY0), vertex(t0, footY0, footY0),
+-                                       vertex(t1, footY1, footY1), vertex(t1, upper1, footY1)});
+-            const float lower0 = std::clamp(footY0, top, bottom), lower1 = std::clamp(footY1, top, bottom);
+-            if(lower0 < bottom || lower1 < bottom)
+-                out.insert(out.end(), {vertex(t0, lower0, footY0), vertex(t0, bottom, footY0),
+-                                       vertex(t1, bottom, footY1), vertex(t1, lower1, footY1)});
+-        };
+-        if(!q.bodyFoot)
+-        {
+-            strip(0.f, 1.f, q.footY, q.footY);
+-            return;
+-        }
+-        const BodyFoot& foot = *q.bodyFoot;
+-        const auto t = [&foot](size_t i) {
+-            return static_cast<float>(foot.columns[i]) / static_cast<float>(foot.width);
+-        };
+-        const auto footY = [&](size_t i) { return std::min(q.originY - foot.raises[i], bottom); };
+-        for(size_t point = 0; point + 1 < foot.columns.size(); ++point)
+-            strip(t(point), t(point + 1), footY(point), footY(point + 1));
+-    }
+-
+-    /// Vertices of the visible sprites in the order drawn, runs of the same texture and alpha test drawn together
+-    void buildReceiveVertices(State& s, const Params& p, const bool sorted)
+-    {
+-        s.receiveVertices.clear();
+-        s.receiveRuns.clear();
+-        s.receiveDepths.clear();
+-        // Sorted: by texture and alpha test, the later sprite in front of the earlier by its depth
+-        if(sorted)
+-        {
+-            s.sortKeys.resize(s.seen.size());
+-            uint64_t maxKey = 0;
+-            for(size_t i = 0; i < s.seen.size(); i++)
+-            {
+-                s.sortKeys[i] = (static_cast<uint64_t>(s.seen[i].texture) << 8u) | toByte(s.seen[i].alphaMin);
+-                maxKey = std::max(maxKey, s.sortKeys[i]);
+-            }
+-            sortByKeys(s.sortKeys, maxKey, s.seenOrder, s.sorted);
+-        } else
+-        {
+-            s.seenOrder.resize(s.seen.size());
+-            std::iota(s.seenOrder.begin(), s.seenOrder.end(), 0u);
+-        }
+-        const auto count = static_cast<float>(s.seen.size() + 1);
+-        const frame::Sun sun = frame::getSun();
+-        for(const unsigned i : s.seenOrder)
+-        {
+-            const Quad& q = s.seen[i];
+-            const size_t before = s.receiveVertices.size();
+-            addSeen(s.receiveVertices, q, p, sun);
+-            if(sorted)
+-                s.receiveDepths.resize(s.receiveVertices.size(), 1.f - static_cast<float>(i + 1) / count);
+-            const auto added = static_cast<unsigned>((s.receiveVertices.size() - before) / QUAD_VERTICES);
+-            if(!added)
+-                continue;
+-            if(s.receiveRuns.empty() || s.receiveRuns.back().texture != q.texture
+-               || s.receiveRuns.back().alphaMin != q.alphaMin)
+-                s.receiveRuns.push_back(ReceiveRun{q.texture, q.alphaMin, added});
+-            else
+-                s.receiveRuns.back().count += added;
+-        }
+-    }
+-
+-    /// Clears the colour buffer of the framebuffer bound now to 0, also outside the scissor box
+-    void clearBuffer(const GLbitfield mask)
+-    {
+-        const bool scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
+-        glDisable(GL_SCISSOR_TEST);
+-        std::array<GLfloat, 4> clearColor{};
+-        glGetFloatv(GL_COLOR_CLEAR_VALUE, clearColor.data());
+-        glClearColor(0.f, 0.f, 0.f, 0.f);
+-        glClear(mask);
+-        glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+-        if(scissor)
+-            glEnable(GL_SCISSOR_TEST);
+-    }
+-
+-    /// The silhouettes (s.vertices, runs as drawn into the shadow buffer) into the height buffer: per place the
+-    /// length of the shadow of the highest of them ending there and its darkness. Leaves the alpha test and blending
+-    /// off.
+-    void drawHeights(State& s, const std::vector<Run>& runs)
+-    {
+-        Gl& gl = s.gl;
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.casterHeightFbo.get());
+-        glDisable(GL_ALPHA_TEST);
+-        glDisable(GL_BLEND);
+-        glPushAttrib(GL_DEPTH_BUFFER_BIT);
+-        glDepthMask(GL_TRUE);
+-        clearBuffer(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+-        if(s.vertices.empty())
+-        {
+-            glPopAttrib();
+-            return;
+-        }
+-        // The highest caster wins (its depth is 1 - its length), its darkness comes with it
+-        glEnable(GL_DEPTH_TEST);
+-        glDepthFunc(GL_LESS);
+-        glUseProgram(gl.heightProgram.get());
+-        glUniform1i(gl.heightTex, 0);
+-        glUniform1i(gl.heightGround, 1);
+-        glUniform1f(gl.heightAlphaMin, BODY_MIN_ALPHA);
+-        const Vertex* base = s.vertices.data();
+-        glEnableClientState(GL_COLOR_ARRAY);
+-        glVertexPointer(2, GL_FLOAT, sizeof(Vertex), &base->x);
+-        glTexCoordPointer(2, GL_FLOAT, sizeof(Vertex), &base->u);
+-        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vertex), &base->r);
+-        const bool groundCoords = !s.groundCoords.empty();
+-        if(groundCoords)
+-        {
+-            glClientActiveTexture(GL_TEXTURE1);
+-            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+-            glTexCoordPointer(2, GL_FLOAT, 0, s.groundCoords.data());
+-            glClientActiveTexture(GL_TEXTURE0);
+-        }
+-        unsigned first = 0;
+-        for(const Run& run : runs)
+-        {
+-            // The pads of ships lie flat on the water
+-            if(!run.pad)
+-            {
+-                // The ground parts cast nothing here either
+-                const bool ground = run.ground && groundCoords;
+-                glUniform1f(gl.heightGroundOn, ground ? 1.f : 0.f);
+-                glActiveTexture(GL_TEXTURE1);
+-                glBindTexture(GL_TEXTURE_2D, ground ? run.ground : 0);
+-                glActiveTexture(GL_TEXTURE0);
+-                glBindTexture(GL_TEXTURE_2D, run.texture);
+-                glDrawArrays(GL_QUADS, static_cast<GLint>(first * QUAD_VERTICES),
+-                             static_cast<GLsizei>(run.count * QUAD_VERTICES));
+-            }
+-            first += run.count;
+-        }
+-        if(groundCoords)
+-        {
+-            glClientActiveTexture(GL_TEXTURE1);
+-            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+-            glClientActiveTexture(GL_TEXTURE0);
+-        }
+-        glActiveTexture(GL_TEXTURE1);
+-        glBindTexture(GL_TEXTURE_2D, 0);
+-        glActiveTexture(GL_TEXTURE0);
+-        glDisableClientState(GL_COLOR_ARRAY);
+-        glUseProgram(0);
+-        glPopAttrib();
+-    }
+-
+-    /// The visible sprites in the order drawn into the buffer of the shadow on the objects (getReceivedTexture), the
+-    /// front one over the back, reading the casters from heights (the height buffer or its blurred copy). Blend and
+-    /// alpha test are off. scale: screen pixels per pixel of the world.
+-    void drawReceived(State& s, const Params& p, const GLuint heights, const float scale)
+-    {
+-        Gl& gl = s.gl;
+-        const bool sorted = s.receiveSorted;
+-        {
+-            const frameProfile::Scope profileBuild(frameProfile::ShadowReceiveBuild);
+-            buildReceiveVertices(s, p, sorted);
+-        }
+-        const GLuint target = sorted ? gl.receivedDepthFbo.get() : gl.receivedShadowFbo.get();
+-        if(s.hasCover)
+-        {
+-            // The cover of the effects from the snapshot of the ground into the alpha, the colour cleared
+-            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.groundFbo.get());
+-            glBindTexture(GL_TEXTURE_2D, gl.receivedShadow.get());
+-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, gl.width, gl.height);
+-            glBindTexture(GL_TEXTURE_2D, 0);
+-            VIDEODRIVER.bindTexture(0);
+-            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, target);
+-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+-            clearBuffer(GL_COLOR_BUFFER_BIT);
+-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-        } else
+-        {
+-            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, target);
+-            clearBuffer(GL_COLOR_BUFFER_BIT);
+-        }
+-        s.hasReceived = true;
+-        if(s.receiveVertices.empty())
+-            return;
+-        if(sorted)
+-        {
+-            glPushAttrib(GL_DEPTH_BUFFER_BIT);
+-            glDepthMask(GL_TRUE);
+-            clearBuffer(GL_DEPTH_BUFFER_BIT);
+-            glEnable(GL_DEPTH_TEST);
+-            glDepthFunc(GL_LESS);
+-            glClientActiveTexture(GL_TEXTURE2);
+-            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+-            glTexCoordPointer(1, GL_FLOAT, 0, s.receiveDepths.data());
+-            glClientActiveTexture(GL_TEXTURE0);
+-        }
+-        // (the alpha keeps the cover of the effects)
+-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+-        constexpr float maxStep = 255.f;
+-        const float sunY = std::max(std::abs(frame::getSun().y), MIN_SUN_Y);
+-        glUseProgram(gl.receiveProgram.get());
+-        glUniform1i(gl.rcvTex, 0);
+-        glUniform1i(gl.rcvHeight, 1);
+-        glUniform1f(gl.rcvHeightScale, HEIGHT_UNIT * maxStep);
+-        glUniform1f(gl.rcvDarknessScale, COLOR_SCALE);
+-        // One texel of the screen upwards is 1 / (scale * sunY) of length, the steps of the buffer come on top
+-        glUniform1f(gl.rcvMargin, HEIGHT_SPREAD_TEXELS / (scale * sunY) + HEIGHT_UNIT);
+-        glUniform1f(gl.rcvRamp, getReceiveRamp());
+-        glUniform1f(gl.rcvDepthOn, sorted ? 1.f : 0.f);
+-        glActiveTexture(GL_TEXTURE1);
+-        glBindTexture(GL_TEXTURE_2D, heights);
+-        glActiveTexture(GL_TEXTURE0);
+-        const ReceiveVertex* base = s.receiveVertices.data();
+-        glVertexPointer(2, GL_FLOAT, sizeof(ReceiveVertex), &base->x);
+-        glTexCoordPointer(2, GL_FLOAT, sizeof(ReceiveVertex), &base->u);
+-        glClientActiveTexture(GL_TEXTURE1);
+-        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+-        glTexCoordPointer(4, GL_FLOAT, sizeof(ReceiveVertex), &base->landsX);
+-        glClientActiveTexture(GL_TEXTURE0);
+-        unsigned first = 0;
+-        for(const ReceiveRun& run : s.receiveRuns)
+-        {
+-            glUniform1f(gl.rcvAlphaMin, run.alphaMin);
+-            glBindTexture(GL_TEXTURE_2D, run.texture);
+-            glDrawArrays(GL_QUADS, static_cast<GLint>(first * QUAD_VERTICES),
+-                         static_cast<GLsizei>(run.count * QUAD_VERTICES));
+-            first += run.count;
+-        }
+-        glClientActiveTexture(GL_TEXTURE1);
+-        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+-        if(sorted)
+-        {
+-            glClientActiveTexture(GL_TEXTURE2);
+-            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+-            glPopAttrib();
+-        }
+-        glClientActiveTexture(GL_TEXTURE0);
+-        glActiveTexture(GL_TEXTURE1);
+-        glBindTexture(GL_TEXTURE_2D, 0);
+-        glActiveTexture(GL_TEXTURE0);
+-        glUseProgram(0);
+-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-    }
+-
+-    void renderShadows(State& s, const GLint* viewport)
+-    {
+-        Gl& gl = s.gl;
+-        Params p = getParams();
+-        p.strength *= s.farKeep;
+-        const int width = viewport[2], height = viewport[3];
+-        GLint prevFbo = 0;
+-        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
+-        std::array<GLfloat, 4> clearColor{};
+-        glGetFloatv(GL_COLOR_CLEAR_VALUE, clearColor.data());
+-        const bool scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
+-        const bool cull = glIsEnabled(GL_CULL_FACE) == GL_TRUE;
+-        glDisable(GL_CULL_FACE);
+-
+-        // 1. Silhouettes into the shadow buffer: r = darkness, g = darkness * relative height, maximum of all
+-        std::optional<frameProfile::Scope> step(std::in_place, frameProfile::ShadowBuild);
+-        std::vector<Run> runs;
+-        buildVertices(s, p, runs);
+-        step.reset();
+-        step.emplace(frameProfile::ShadowSharp);
+-        // The buildings into a buffer of their own if they have a blur of their own (their runs come last)
+-        const bool buildingBuffer = !runs.empty() && runs.back().ownBuffer && ensureBuildingTargets(gl);
+-        glDisable(GL_SCISSOR_TEST);
+-        glClearColor(0.f, 0.f, 0.f, 0.f);
+-        if(buildingBuffer)
+-        {
+-            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.buildingSharpFbo.get());
+-            glClear(GL_COLOR_BUFFER_BIT);
+-        }
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.sharpFbo.get());
+-        glClear(GL_COLOR_BUFFER_BIT);
+-        glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+-        if(scissor)
+-            glEnable(GL_SCISSOR_TEST);
+-        // The scale is set here: the terrain leaves its own (Modulate2x, or 1 with GL4ES) set
+-        GLfloat prevRgbScale = 1.f;
+-        glGetTexEnvfv(GL_TEXTURE_ENV, GL_RGB_SCALE, &prevRgbScale);
+-        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+-        glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, COLOR_SCALE);
+-        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_REPLACE);
+-        glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_PRIMARY_COLOR);
+-        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
+-        glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
+-        glAlphaFunc(GL_GREATER, BODY_MIN_ALPHA);
+-        glBlendEquation(GL_MAX);
+-        if(!s.vertices.empty())
+-        {
+-            const Vertex* base = s.vertices.data();
+-            glEnableClientState(GL_COLOR_ARRAY);
+-            glVertexPointer(2, GL_FLOAT, sizeof(Vertex), &base->x);
+-            glTexCoordPointer(2, GL_FLOAT, sizeof(Vertex), &base->u);
+-            glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vertex), &base->r);
+-            const bool groundUnit = !s.groundCoords.empty();
+-            if(groundUnit)
+-                setGroundUnit(s, true);
+-            unsigned first = 0;
+-            bool padTest = false;
+-            GLuint ground = 0;
+-            bool inBuildingBuffer = false;
+-            for(const Run& run : runs)
+-            {
+-                if(buildingBuffer && run.ownBuffer && !inBuildingBuffer)
+-                {
+-                    inBuildingBuffer = true;
+-                    gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.buildingSharpFbo.get());
+-                }
+-                if(run.pad != padTest)
+-                {
+-                    padTest = run.pad;
+-                    glAlphaFunc(GL_GREATER, padTest ? HULL_PAD_MIN_ALPHA : BODY_MIN_ALPHA);
+-                }
+-                if(groundUnit && run.ground != ground)
+-                {
+-                    ground = run.ground;
+-                    bindGround(ground);
+-                }
+-                glBindTexture(GL_TEXTURE_2D, run.texture);
+-                glDrawArrays(GL_QUADS, static_cast<GLint>(first * 4), static_cast<GLsizei>(run.count * 4));
+-                first += run.count;
+-            }
+-            if(groundUnit)
+-                setGroundUnit(s, false);
+-            glDisableClientState(GL_COLOR_ARRAY);
+-        }
+-        glBlendEquation(GL_FUNC_ADD);
+-        glAlphaFunc(GL_GREATER, 0.f);
+-        // Defaults as set by VideoDriverWrapper::Initialize and expected by TerrainRenderer (as captureMask::end)
+-        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+-        glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
+-        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_MODULATE);
+-        glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
+-        glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, prevRgbScale);
+-        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+-        // The silhouettes into the height buffer as well (the objects take on the shadows of the others)
+-        const bool receive = s.receiving && ensureReceive(gl);
+-        step.reset();
+-        step.emplace(frameProfile::ShadowHeights);
+-        if(receive)
+-            drawHeights(s, runs);
+-        step.reset();
+-        step.emplace(frameProfile::ShadowBlur);
+-
+-        // 2. Blur at half resolution (radius in world pixels, scaled to the screen)
+-        const float radius = BLUR_RADIUS * p.softness * worldScale(viewport);
+-        const bool soft = radius >= 1.f;
+-        const float buildingRadius = getBuildingBlurRadius() * worldScale(viewport);
+-        const bool buildingSoft = buildingBuffer && buildingRadius >= 1.f;
+-        // The casters over the objects as soft as their shadows on the ground
+-        const float heightRadius = std::max(soft ? radius : 0.f, buildingSoft ? buildingRadius : 0.f);
+-        const bool heightSoft = receive && heightRadius >= 1.f;
+-        glDisable(GL_BLEND);
+-        glDisable(GL_ALPHA_TEST);
+-        if(soft || buildingSoft || heightSoft)
+-        {
+-            glDisable(GL_SCISSOR_TEST);
+-            glViewport(0, 0, (width + 1) / 2, (height + 1) / 2);
+-            glUseProgram(gl.blurProgram.get());
+-            glUniform1i(gl.blurTex, 0);
+-            if(soft)
+-                blur(gl, gl.sharp.get(), gl.blurAFbo.get(), gl.blurA.get(), gl.blurBFbo.get(), radius, width, height);
+-            if(buildingSoft)
+-                blur(gl, gl.buildingSharp.get(), gl.buildingBlurAFbo.get(), gl.buildingBlurA.get(),
+-                     gl.buildingBlurBFbo.get(), buildingRadius, width, height);
+-            if(heightSoft)
+-                blur(gl, gl.casterHeight.get(), gl.heightBlurAFbo.get(), gl.heightBlurA.get(), gl.heightBlurBFbo.get(),
+-                     heightRadius, width, height);
+-            glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+-            if(scissor)
+-                glEnable(GL_SCISSOR_TEST);
+-        }
+-        // The shadow of the others on the visible pixels of the objects
+-        step.reset();
+-        step.emplace(frameProfile::ShadowReceived);
+-        if(receive)
+-            drawReceived(s, p, heightSoft ? gl.heightBlurB.get() : gl.casterHeight.get(), worldScale(viewport));
+-        step.reset();
+-        step.emplace(frameProfile::ShadowComposite);
+-
+-        // (after the received shadow: the objects keep it under the cover of the leaning trees)
+-        drawCover(s);
+-        // 3. The frame as it is now, 4. the shadows onto the pixels that are still ground
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+-        glBindTexture(GL_TEXTURE_2D, gl.frame.get());
+-        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+-        glUseProgram(gl.compositeProgram.get());
+-        glUniform1i(gl.compFrame, 0);
+-        glUniform1i(gl.compGround, 1);
+-        glUniform1i(gl.compSharp, 2);
+-        glUniform1i(gl.compSoft, 3);
+-        glUniform1f(gl.compSoftOn, soft ? 1.f : 0.f);
+-        glUniform2f(gl.compTexel, 1.f / static_cast<float>(width), 1.f / static_cast<float>(height));
+-        glUniform1f(gl.compPadEdge, HULL_PAD_EDGE);
+-        glUniform1f(gl.compBuildingOn, buildingBuffer ? 1.f : 0.f);
+-        glUniform1i(gl.compBuildingSharp, 4);
+-        glUniform1i(gl.compBuildingSoft, 5);
+-        glUniform1f(gl.compReceivedOn, receive ? 1.f : 0.f);
+-        glUniform1i(gl.compReceived, 6);
+-        if(receive)
+-        {
+-            glActiveTexture(GL_TEXTURE6);
+-            glBindTexture(GL_TEXTURE_2D, gl.receivedShadow.get());
+-        }
+-        if(buildingBuffer)
+-        {
+-            glActiveTexture(GL_TEXTURE4);
+-            glBindTexture(GL_TEXTURE_2D, gl.buildingSharp.get());
+-            glActiveTexture(GL_TEXTURE5);
+-            glBindTexture(GL_TEXTURE_2D, buildingSoft ? gl.buildingBlurB.get() : gl.buildingSharp.get());
+-        }
+-        glActiveTexture(GL_TEXTURE1);
+-        glBindTexture(GL_TEXTURE_2D, gl.ground.get());
+-        glActiveTexture(GL_TEXTURE2);
+-        glBindTexture(GL_TEXTURE_2D, gl.sharp.get());
+-        glActiveTexture(GL_TEXTURE3);
+-        glBindTexture(GL_TEXTURE_2D, soft ? gl.blurB.get() : gl.sharp.get());
+-        glActiveTexture(GL_TEXTURE0);
+-        drawFullScreen();
+-        glUseProgram(0);
+-        for(const GLenum unit :
+-            {GL_TEXTURE6, GL_TEXTURE5, GL_TEXTURE4, GL_TEXTURE3, GL_TEXTURE2, GL_TEXTURE1, GL_TEXTURE0})
+-        {
+-            glActiveTexture(unit);
+-            glBindTexture(GL_TEXTURE_2D, 0);
+-        }
+-        VIDEODRIVER.bindTexture(0);
+-        glEnable(GL_ALPHA_TEST);
+-        glEnable(GL_BLEND);
+-        if(cull)
+-            glEnable(GL_CULL_FACE);
+-    }
+ } // namespace
+ 
+-std::vector<int> getLowerEdges(const unsigned width, const unsigned height, const int originY,
+-                               const std::function<bool(unsigned x, unsigned y)>& isBody)
+-{
+-    std::vector<int> edges(width, NO_EDGE);
+-    for(unsigned x = 0; x < width; ++x)
+-    {
+-        for(unsigned y = height; y-- > 0;)
+-        {
+-            if(isBody(x, y))
+-            {
+-                edges[x] = originY - (static_cast<int>(y) + 1);
+-                break;
+-            }
+-        }
+-    }
+-    return edges;
+-}
+-
+ float getHullPad(float heightAboveFoot)
+ {
+     return std::clamp(1.f - heightAboveFoot / HULL_PAD_HEIGHT, 0.f, 1.f);
+@@ -2045,7 +574,7 @@ GLuint getReceivedTexture()
+ const effectBatch::Cover* getEffectCover()
+ {
+     const State& s = state();
+-    return s.active && !s.silent && s.hasCover ? &EFFECT_COVER : nullptr;
++    return s.active && !s.silent && s.hasCover ? &detail::effectCover() : nullptr;
+ }
+ 
+ RockScope::RockScope() : prevLength_(state().lengthScale), prevOn_(state().rockOn)
+diff --git a/libs/s25main/graphicsMod/CastShadow.internal.h b/libs/s25main/graphicsMod/CastShadow.internal.h
+new file mode 100644
+index 000000000..0389b5319
+--- /dev/null
++++ b/libs/s25main/graphicsMod/CastShadow.internal.h
+@@ -0,0 +1,302 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++// Internals of the cast shadows (graphicsMod::castShadow) shared by the files of the module: CastShadow.cpp (settings,
++// scopes and the sprites collected in a frame), CastShadowSilhouettes.cpp (the silhouettes into the shadow buffers),
++// CastShadowReceive.cpp (the shadows on the flat objects and on the objects) and CastShadowPasses.cpp (the GL objects
++// and the passes at the end of the objects). Private to these files.
++
++#include "Point.h"
++#include "graphicsMod/CastShadow.h"
++#include "graphicsMod/SpriteBatch.h"
++#include "graphicsMod/core/GlFramebuffer.h"
++#include "graphicsMod/core/GlHandle.h"
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <utility>
++#include <vector>
++
++class glSmartBitmap;
++
++namespace graphicsMod::castShadow::detail {
++
++/// The colours of the silhouettes carry the darkness divided by this, the texture environment of the silhouette
++/// pass multiplies it back (GL_RGB_SCALE): a darkness above 1 (black near the foot) is interpolated linearly along
++/// the silhouette and only clamped per pixel
++constexpr float COLOR_SCALE = 2.f;
++/// Length of the shadow (world pixels) per step of the height buffer (getReceiveRamp): 8 bits reach 510 pixels,
++/// the shadow of a tall building at four times the length
++constexpr float HEIGHT_UNIT = 2.f;
++
++/// Foot line of a body (Foot::Body) in rows above the origin of its bitmap, at the columns 0, BODY_STRIP, ...,
++/// width: the lower edge of the columns, at least the median over all columns (the front edge of a yard stands
++/// below the walls behind it), rising to the right at most BODY_FOOT_SLOPE. A wing further back casts from its own
++/// lower edge, not onto the ground in front of it.
++struct BodyFoot
++{
++    int width;
++    int raise;
++    std::vector<int> columns;
++    std::vector<float> raises;
++};
++
++/// One silhouette: the first quad of a sprite as it was drawn (vertices 0..3 = left top, left bottom, right bottom,
++/// right top), its texture and the foot it stands on
++struct Quad
++{
++    GLuint texture;
++    std::array<GLfloat, 8> v;
++    std::array<GLfloat, 8> tc;
++    GLfloat footX, footY;
++    /// Flat (the pad of a ship, collectPad): not sheared, darkness given
++    bool flat;
++    /// Length of the shadow relative to Params::length (a rock, getRockLength; a building, getBuildingLength)
++    float lengthScale = 1.f;
++    /// Darkness relative to Params::strength (a building, getBuildingStrength)
++    float strengthScale = 1.f;
++    /// Cast into the shadow buffer of the buildings (getBuildingBlurRadius above 0)
++    bool ownBuffer = false;
++    float darkness;
++    /// Stands on the lower edge of its body (Foot::Body): nothing below the foot in place
++    bool body;
++    /// Foot line of the body (footY is its median) and the foot of the origin it is measured from
++    std::shared_ptr<const BodyFoot> bodyFoot;
++    GLfloat originY;
++    /// The shadow bitmap of a ship (Foot::Hull): flat, only its rows at the waterline (getHullPad), soft
++    bool pad = false;
++    /// The shadow bitmap of an object lying on the ground (flatShadow): flat, all of it, darkness and softness
++    /// LYING_DARKNESS, LYING_SOFTNESS
++    bool lying = false;
++    /// Ground mask of the HD texture (0: none, texture coordinate * groundScale): its ground parts cast no shadow
++    GLuint ground = 0;
++    PointF groundScale = PointF(1.f, 1.f);
++    /// Collected under an OwnShadowScope: kept at its end only if its object drew a shadow bitmap on its foot
++    bool needsOwnShadow = false;
++    /// Alpha test of the sprite as drawn into the frame (getReceiveRamp)
++    GLfloat alphaMin = 0.f;
++    /// A rock (RockScope): the edge of its sprite takes the shadow too (ROCK_EDGE_MARK)
++    bool rock = false;
++    /// Share of the sprite in its pixels, a frame of a blend (BlendScope): it casts getBlendCast of it
++    float share = 1.f;
++};
++
++/// A vertex of a visible sprite in the receive pass (getReceiveRamp): where it is drawn, where the sun ray through
++/// it meets the ground, its height above its foot and the length of its shadow per pixel of height
++struct ReceiveVertex
++{
++    GLfloat x, y, u, v;
++    GLfloat landsX, landsY, height, length;
++};
++
++/// Visible sprites drawn together in the receive pass, in the order they were drawn into the frame
++struct ReceiveRun
++{
++    GLuint texture;
++    GLfloat alphaMin;
++    unsigned count;
++};
++
++/// Silhouettes drawn together: same texture, same kind (pads have another alpha test)
++struct Run
++{
++    GLuint texture;
++    bool pad;
++    GLuint ground;
++    bool ownBuffer;
++    unsigned count;
++};
++
++/// One sprite drawn by a flat object on the ground (Receiver): its vertices in State::receiver*
++struct ReceiverDraw
++{
++    GLuint texture;
++    GLfloat alphaMin;
++    GLint first;
++    GLsizei count;
++};
++
++/// Vertices of the first quad of a sprite: its body (a quad of its player color may follow)
++constexpr GLsizei QUAD_VERTICES = 4;
++
++struct Vertex
++{
++    GLfloat x, y, u, v;
++    GLubyte r, g, b, a;
++};
++
++struct Gl
++{
++    glFramebuffer::Functions fb;
++    bool tried = false;
++    gl::Program blurProgram, compositeProgram;
++    GLint blurTex = -1, blurStep = -1;
++    GLint compFrame = -1, compGround = -1, compSharp = -1, compSoft = -1, compSoftOn = -1, compTexel = -1,
++          compPadEdge = -1;
++    gl::Texture ground, frame, sharp, blurA, blurB;
++    gl::Framebuffer sharpFbo, blurAFbo, blurBFbo, groundFbo;
++    int width = 0, height = 0;
++    /// Shadow buffer of the buildings (getBuildingBlurRadius), made on first use in the size of the others
++    GLint compBuildingOn = -1, compBuildingSharp = -1, compBuildingSoft = -1;
++    gl::Texture buildingSharp, buildingBlurA, buildingBlurB;
++    gl::Framebuffer buildingSharpFbo, buildingBlurAFbo, buildingBlurBFbo;
++    int buildingWidth = 0, buildingHeight = 0;
++    /// The shadow on the objects (getReceiveRamp): programs built and buffers made on first use
++    bool receiveTried = false;
++    gl::Program heightProgram, receiveProgram;
++    GLint heightTex = -1, heightGround = -1, heightGroundOn = -1, heightAlphaMin = -1;
++    GLint rcvTex = -1, rcvAlphaMin = -1, rcvHeight = -1, rcvHeightScale = -1, rcvDarknessScale = -1, rcvMargin = -1,
++          rcvRamp = -1, rcvDepthOn = -1;
++    GLint compReceivedOn = -1, compReceived = -1;
++    /// casterHeight: per place the highest caster whose shadow ends there (r its length, g its darkness), kept by
++    /// the depth casterDepth; heightBlurB: the same blurred at half size
++    gl::Texture casterHeight, receivedShadow, heightBlurA, heightBlurB;
++    gl::Framebuffer casterHeightFbo, receivedShadowFbo, heightBlurAFbo, heightBlurBFbo;
++    /// receivedShadow with the depth buffer casterDepth (the visible sprites drawn sorted, in front by depth)
++    gl::Framebuffer receivedDepthFbo;
++    gl::Renderbuffer casterDepth;
++    int receiveWidth = 0, receiveHeight = 0;
++    /// The vertices of the cover pass (drawCover)
++    gl::Buffer coverBuffer;
++};
++
++struct State
++{
++    bool active = false;
++    /// Share of the darkness kept in the far view of this frame (frame::FrameContext::farViewKeep); at 0 the frame
++    /// is silent: the shadows of the original stay left out, nothing is collected or drawn
++    float farKeep = 1.f;
++    bool silent = false;
++    /// A Caster exists: sprites drawn now cast with this foot
++    bool casterOn = false;
++    DrawPoint casterFoot;
++    Foot casterStand = Foot::Origin;
++    /// A BodyScope exists: the sprites of this bitmap cast as under a Caster(bodyFoot, Foot::Body)
++    const glSmartBitmap* bodyImage = nullptr;
++    DrawPoint bodyFoot;
++    /// A FacadeScope exists: visible sprites behind the foot line of the body of this bitmap on this foot take on
++    /// the shadows of others as its wall
++    const glSmartBitmap* facadeImage = nullptr;
++    DrawPoint facadeFoot;
++    /// An OwnShadowScope exists: single bitmaps drawn now cast if their object draws a shadow bitmap on their foot.
++    /// ownShadowFirst: the first quad collected in it, ownShadowFeet: the feet of its shadow bitmaps.
++    bool ownShadowOn = false;
++    Foot ownShadowStand = Foot::Origin;
++    size_t ownShadowFirst = 0;
++    std::vector<Position> ownShadowFeet;
++    /// A Receiver exists: sprites drawn now are drawn into the snapshot of the ground as well
++    bool receiverOn = false;
++    std::vector<ReceiverDraw> receivers;
++    std::vector<GLfloat> receiverPos, receiverTexCoords;
++    std::vector<GLubyte> receiverColors;
++    /// The bodies of the trees leaning in the wind (addCover): their cover into the alpha of the snapshot of the
++    /// ground
++    std::vector<ReceiverDraw> covers;
++    std::vector<spriteBatch::Vertex> coverVertices, coverSorted;
++    std::vector<Quad> quads;
++    std::vector<Vertex> vertices;
++    /// Texture coordinates of the vertices in the ground mask of their quad (Quad::ground), empty without one
++    std::vector<GLfloat> groundCoords;
++    std::vector<unsigned> order, sorted;
++    std::vector<uint64_t> sortKeys;
++    /// Length of the shadows of the sprites drawn now relative to Params::length (a rock under a RockScope)
++    float lengthScale = 1.f;
++    /// Decoration under a DecoScope: its low sprites cast a longer shadow (getDecoLength, DECO_TALL)
++    bool decoOn = false;
++    /// Sprites under a RockScope
++    bool rockOn = false;
++    /// Share of the frame of a blend drawn now (BlendScope), 0 without one
++    float blendShare = 0.f;
++    /// Sprites under an Unshaded scope: drawn as they are
++    bool unshadedOn = false;
++    /// The objects take on the shadows of the others in this frame (getReceiveRamp): every visible sprite in the
++    /// order drawn, the vertices of the receive pass
++    bool receiving = false;
++    /// The receive pass of this frame draws sorted by texture (isReceiveSorted)
++    bool receiveSorted = false;
++    std::vector<Quad> seen;
++    std::vector<ReceiveVertex> receiveVertices;
++    std::vector<ReceiveRun> receiveRuns;
++    /// Drawn sorted (receiveBatch): per vertex of receiveVertices the depth of its sprite, the sprites sorted
++    std::vector<GLfloat> receiveDepths;
++    std::vector<unsigned> seenOrder;
++    /// getReceivedTexture holds the shadow on the objects of this frame
++    bool hasReceived = false;
++    /// The alpha of the snapshot of the ground takes on the effects of this frame (getEffectCover)
++    bool hasCover = false;
++    GLint coverPrevFbo = 0;
++    Gl gl;
++    Stats stats;
++};
++
++/// The state of the cast shadows; its GL objects go with the GL context
++State& state();
++void clearReceivers(State& s);
++
++// CastShadow.cpp
++
++/// Vertex and texture coordinate arrays of the sprite drawn now: from the sprite class, else asked from GL
++std::pair<const GLvoid*, const GLvoid*> spriteArrays(const frame::SpriteArrays* arrays);
++
++// CastShadowSilhouettes.cpp: the silhouettes into the shadow buffers
++
++/// Foot line of the body of a glSmartBitmap (Foot::Body), computed once per bitmap
++std::shared_ptr<const BodyFoot> bodyFoot(const glSmartBitmap& bmp);
++/// order: the indices of keys sorted by them, equal ones in the order of their index (as a stable sort): counting
++/// sort over the bytes of the key, the lowest byte first (sorted: room for the passes)
++void sortByKeys(const std::vector<uint64_t>& keys, uint64_t maxKey, std::vector<unsigned>& order,
++                std::vector<unsigned>& sorted);
++/// Vertices of all silhouettes, sorted by texture (runs of the same texture are drawn together)
++void buildVertices(State& s, const Params& p, std::vector<Run>& runs);
++/// The silhouettes (s.vertices in runs) into the shadow buffer of the others and, with buildingBuffer, the runs of the
++/// buildings into theirs: r = darkness, g = darkness * relative height, the maximum of all. Both are cleared first,
++/// the scissor test (on if scissor) is kept. Leaves the shadow buffer of the last run bound.
++void drawSilhouettes(const State& s, const std::vector<Run>& runs, bool buildingBuffer, bool scissor);
++
++// CastShadowReceive.cpp: the shadows on the flat objects (Receiver) and on the objects (getReceiveRamp)
++
++/// getEffectCover: the alpha of the effects into that of the snapshot of the ground (cleared when the objects began)
++const effectBatch::Cover& effectCover();
++/// Keeps a sprite whose vertex arrays are set now (draw.count of them) for drawReceivers
++void collectReceiver(State& s, ReceiverDraw draw, const frame::SpriteArrays* arrays);
++/// Draws the sprites of the flat objects into the snapshot of the ground, as they were drawn into the frame (same
++/// state, same order). A pixel the objects drew over later differs from the snapshot and stays without shadow, as
++/// if the fields had been drawn into it right away.
++void drawReceivers(State& s);
++/// The cover of the bodies of the trees leaning in the wind (addCover) into the alpha of the snapshot of the
++/// ground, over that of the effects: the composite lays the shadow on the ground behind their soft edges as behind
++/// the effects. One draw per texture: the cover of all bodies on a pixel is the same in every order. Leaves the
++/// alpha test and blending as they were.
++void drawCover(State& s);
++/// Programs and buffers of the shadow on the objects (getReceiveRamp) in the size of the others (ensureGl). False
++/// if they cannot be made (then only the ground takes the shadows).
++bool ensureReceive(Gl& gl);
++/// The silhouettes (s.vertices, runs as drawn into the shadow buffer) into the height buffer: per place the
++/// length of the shadow of the highest of them ending there and its darkness. Leaves the alpha test and blending
++/// off.
++void drawHeights(State& s, const std::vector<Run>& runs);
++/// The visible sprites in the order drawn into the buffer of the shadow on the objects (getReceivedTexture), the
++/// front one over the back, reading the casters from heights (the height buffer or its blurred copy). Blend and
++/// alpha test are off. scale: screen pixels per pixel of the world.
++void drawReceived(State& s, const Params& p, GLuint heights, float scale);
++
++// CastShadowPasses.cpp: the GL objects and the passes at the end of the objects
++
++/// An RGBA8 texture of this size, clamped at its edges, bound to the active unit
++gl::Texture makeTexture(int width, int height, GLint filter);
++/// A framebuffer drawing into texture, bound. Throws std::runtime_error if it is incomplete.
++gl::Framebuffer makeFramebuffer(const glFramebuffer::Functions& fb, GLuint texture);
++/// Programs, functions and buffers of the size of the current viewport. False if the driver lacks something
++/// (then the shadows of the original are drawn).
++bool ensureGl(int width, int height);
++/// Clears the colour buffer of the framebuffer bound now to 0, also outside the scissor box
++void clearBuffer(GLbitfield mask);
++/// The shadows of the objects collected in s onto the frame bound now (endObjects; viewport: that of the frame, the
++/// size of the buffers): the silhouettes into the shadow buffers, the height buffer and the shadow on the objects,
++/// the blur, the cover of the effects, then the composite onto the pixels that are still ground
++void renderShadows(State& s, const GLint* viewport);
++} // namespace graphicsMod::castShadow::detail
+diff --git a/libs/s25main/graphicsMod/CastShadowPasses.cpp b/libs/s25main/graphicsMod/CastShadowPasses.cpp
+new file mode 100644
+index 000000000..85e801a60
+--- /dev/null
++++ b/libs/s25main/graphicsMod/CastShadowPasses.cpp
+@@ -0,0 +1,375 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/CastShadow.internal.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "s25util/Log.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <optional>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace graphicsMod::castShadow::detail {
++
++namespace {
++    // Full screen passes, position in clip space
++    const graphicsMod::glsl::Source VERTEX_SHADER("light/CastShadow.vert.glsl");
++
++    // 9 taps of a Gaussian with linear sampling, one direction
++    const graphicsMod::glsl::Source BLUR_SHADER("light/CastShadow.blur.frag.glsl");
++
++    // uFrame: the frame after the objects, uGround: the frame before them (terrain and roads), uSharp: the silhouettes
++    // (r darkness, g darkness * relative height, b darkness of the pads of ships, ROCK_EDGE_MARK of rocks), uSoft: the
++    // same blurred. Only pixels the objects left untouched get the shadow; near the foot it is sharp, towards the far
++    // end the blurred one. In the pad of a ship and in the shadow of a rock, the outermost pixels of an object next to
++    // the ground (its soft edge, partly ground) get a share (HULL_PAD_EDGE): else they stay as a bright seam between
++    // the object and its shadow.
++    const graphicsMod::glsl::Source COMPOSITE_SHADER("light/CastShadow.composite.frag.glsl");
++
++    gl::Program link(const char* fragment, const char* name)
++    {
++        return graphicsMod::glProgram::build(VERTEX_SHADER, fragment, "cast shadow shader (vertex)",
++                                             std::string("cast shadow shader (") + name + ")",
++                                             std::string("cast shadow shader (link ") + name + ")");
++    }
++
++    void deleteTargets(Gl& gl)
++    {
++        for(gl::Framebuffer* fbo :
++            {&gl.sharpFbo, &gl.blurAFbo, &gl.blurBFbo, &gl.groundFbo, &gl.buildingSharpFbo, &gl.buildingBlurAFbo,
++             &gl.buildingBlurBFbo, &gl.casterHeightFbo, &gl.receivedShadowFbo, &gl.receivedDepthFbo, &gl.heightBlurAFbo,
++             &gl.heightBlurBFbo})
++            fbo->reset();
++        for(gl::Texture* texture :
++            {&gl.ground, &gl.frame, &gl.sharp, &gl.blurA, &gl.blurB, &gl.buildingSharp, &gl.buildingBlurA,
++             &gl.buildingBlurB, &gl.casterHeight, &gl.receivedShadow, &gl.heightBlurA, &gl.heightBlurB})
++            texture->reset();
++        gl.casterDepth.reset();
++        gl.width = gl.height = 0;
++        gl.buildingWidth = gl.buildingHeight = 0;
++        gl.receiveWidth = gl.receiveHeight = 0;
++    }
++
++    /// The shadow buffer of the buildings in the size of the others (ensureGl). False if it cannot be made (then the
++    /// buildings cast into the buffer of the others).
++    bool ensureBuildingTargets(Gl& gl)
++    {
++        if(gl.buildingWidth == gl.width && gl.buildingHeight == gl.height)
++            return true;
++        GLint prevFbo = 0;
++        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++        try
++        {
++            const int halfW = (gl.width + 1) / 2, halfH = (gl.height + 1) / 2;
++            gl.buildingSharp = makeTexture(gl.width, gl.height, GL_LINEAR);
++            gl.buildingBlurA = makeTexture(halfW, halfH, GL_LINEAR);
++            gl.buildingBlurB = makeTexture(halfW, halfH, GL_LINEAR);
++            gl.buildingSharpFbo = makeFramebuffer(gl.fb, gl.buildingSharp.get());
++            gl.buildingBlurAFbo = makeFramebuffer(gl.fb, gl.buildingBlurA.get());
++            gl.buildingBlurBFbo = makeFramebuffer(gl.fb, gl.buildingBlurB.get());
++            gl.buildingWidth = gl.width;
++            gl.buildingHeight = gl.height;
++        } catch(const std::exception& e)
++        {
++            LOG.write("Cast shadows: the buildings cast with the blur of the others: %1%\n") % e.what();
++            gl.buildingWidth = gl.buildingHeight = 0;
++        }
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++        glBindTexture(GL_TEXTURE_2D, 0);
++        VIDEODRIVER.bindTexture(0);
++        return gl.buildingWidth == gl.width && gl.buildingHeight == gl.height;
++    }
++
++    void drawFullScreen()
++    {
++        static const std::array<GLfloat, 8> pos = {-1.f, -1.f, 1.f, -1.f, 1.f, 1.f, -1.f, 1.f};
++        static const std::array<GLfloat, 8> uv = {0.f, 0.f, 1.f, 0.f, 1.f, 1.f, 0.f, 1.f};
++        glVertexPointer(2, GL_FLOAT, 0, pos.data());
++        glTexCoordPointer(2, GL_FLOAT, 0, uv.data());
++        glDrawArrays(GL_QUADS, 0, 4);
++    }
++
++    /// Screen pixels per pixel of the world (zoom and GUI scale) from the projection
++    float worldScale(const GLint* viewport)
++    {
++        std::array<GLfloat, 16> projection{};
++        glGetFloatv(GL_PROJECTION_MATRIX, projection.data());
++        const float scale = std::abs(projection[0]) * static_cast<float>(viewport[2]) / 2.f;
++        return scale > 0.f ? scale : 1.f;
++    }
++
++    /// Blurs the shadow buffer source (full size width x height) into targetB at half size, the blur program and
++    /// the half viewport set: horizontally into targetA, then vertically
++    void blur(Gl& gl, const GLuint source, const GLuint fboA, const GLuint targetA, const GLuint fboB,
++              const float radius, const int width, const int height)
++    {
++        // The 9 taps reach about 3.5 steps
++        const float step = std::max(radius / 3.5f, 1.f);
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, fboA);
++        glBindTexture(GL_TEXTURE_2D, source);
++        glUniform2f(gl.blurStep, step / static_cast<float>(width), 0.f);
++        drawFullScreen();
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, fboB);
++        glBindTexture(GL_TEXTURE_2D, targetA);
++        glUniform2f(gl.blurStep, 0.f, step / static_cast<float>(height));
++        drawFullScreen();
++    }
++
++    /// The shadow buffers blurred in a frame (blurBuffers); the composite reads the sharp one of the others
++    struct Softness
++    {
++        /// The silhouettes of all but the buildings: gl.blurB
++        bool shadows;
++        /// The silhouettes of the buildings (getBuildingBlurRadius): gl.buildingBlurB
++        bool buildings;
++        /// The height buffer (getReceiveRamp): gl.heightBlurB
++        bool heights;
++    };
++
++    /// 2. Blurs the shadow buffers at half resolution (radius in world pixels, scaled to the screen by scale) and
++    /// leaves blending and the alpha test off. buildingBuffer: the buildings cast into a buffer of their own, receive:
++    /// the height buffer is drawn.
++    Softness blurBuffers(Gl& gl, const GLint* viewport, const Params& p, const float scale, const bool buildingBuffer,
++                         const bool receive, const bool scissor)
++    {
++        const int width = viewport[2], height = viewport[3];
++        Softness soft{};
++        const float radius = BLUR_RADIUS * p.softness * scale;
++        soft.shadows = radius >= 1.f;
++        const float buildingRadius = getBuildingBlurRadius() * scale;
++        soft.buildings = buildingBuffer && buildingRadius >= 1.f;
++        // The casters over the objects as soft as their shadows on the ground
++        const float heightRadius = std::max(soft.shadows ? radius : 0.f, soft.buildings ? buildingRadius : 0.f);
++        soft.heights = receive && heightRadius >= 1.f;
++        glDisable(GL_BLEND);
++        glDisable(GL_ALPHA_TEST);
++        if(soft.shadows || soft.buildings || soft.heights)
++        {
++            glDisable(GL_SCISSOR_TEST);
++            glViewport(0, 0, (width + 1) / 2, (height + 1) / 2);
++            glUseProgram(gl.blurProgram.get());
++            glUniform1i(gl.blurTex, 0);
++            if(soft.shadows)
++                blur(gl, gl.sharp.get(), gl.blurAFbo.get(), gl.blurA.get(), gl.blurBFbo.get(), radius, width, height);
++            if(soft.buildings)
++                blur(gl, gl.buildingSharp.get(), gl.buildingBlurAFbo.get(), gl.buildingBlurA.get(),
++                     gl.buildingBlurBFbo.get(), buildingRadius, width, height);
++            if(soft.heights)
++                blur(gl, gl.casterHeight.get(), gl.heightBlurAFbo.get(), gl.heightBlurA.get(), gl.heightBlurBFbo.get(),
++                     heightRadius, width, height);
++            glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
++            if(scissor)
++                glEnable(GL_SCISSOR_TEST);
++        }
++        return soft;
++    }
++
++    /// 3. The frame as it is now (width x height, the framebuffer of the frame bound), 4. the shadows onto the pixels
++    /// that are still ground
++    void drawComposite(const Gl& gl, const int width, const int height, const Softness& soft, const bool buildingBuffer,
++                       const bool receive)
++    {
++        glBindTexture(GL_TEXTURE_2D, gl.frame.get());
++        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
++        glUseProgram(gl.compositeProgram.get());
++        glUniform1i(gl.compFrame, 0);
++        glUniform1i(gl.compGround, 1);
++        glUniform1i(gl.compSharp, 2);
++        glUniform1i(gl.compSoft, 3);
++        glUniform1f(gl.compSoftOn, soft.shadows ? 1.f : 0.f);
++        glUniform2f(gl.compTexel, 1.f / static_cast<float>(width), 1.f / static_cast<float>(height));
++        glUniform1f(gl.compPadEdge, HULL_PAD_EDGE);
++        glUniform1f(gl.compBuildingOn, buildingBuffer ? 1.f : 0.f);
++        glUniform1i(gl.compBuildingSharp, 4);
++        glUniform1i(gl.compBuildingSoft, 5);
++        glUniform1f(gl.compReceivedOn, receive ? 1.f : 0.f);
++        glUniform1i(gl.compReceived, 6);
++        if(receive)
++        {
++            glActiveTexture(GL_TEXTURE6);
++            glBindTexture(GL_TEXTURE_2D, gl.receivedShadow.get());
++        }
++        if(buildingBuffer)
++        {
++            glActiveTexture(GL_TEXTURE4);
++            glBindTexture(GL_TEXTURE_2D, gl.buildingSharp.get());
++            glActiveTexture(GL_TEXTURE5);
++            glBindTexture(GL_TEXTURE_2D, soft.buildings ? gl.buildingBlurB.get() : gl.buildingSharp.get());
++        }
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, gl.ground.get());
++        glActiveTexture(GL_TEXTURE2);
++        glBindTexture(GL_TEXTURE_2D, gl.sharp.get());
++        glActiveTexture(GL_TEXTURE3);
++        glBindTexture(GL_TEXTURE_2D, soft.shadows ? gl.blurB.get() : gl.sharp.get());
++        glActiveTexture(GL_TEXTURE0);
++        drawFullScreen();
++        glUseProgram(0);
++        for(const GLenum unit :
++            {GL_TEXTURE6, GL_TEXTURE5, GL_TEXTURE4, GL_TEXTURE3, GL_TEXTURE2, GL_TEXTURE1, GL_TEXTURE0})
++        {
++            glActiveTexture(unit);
++            glBindTexture(GL_TEXTURE_2D, 0);
++        }
++        VIDEODRIVER.bindTexture(0);
++    }
++} // namespace
++
++gl::Texture makeTexture(int width, int height, GLint filter)
++{
++    gl::Texture tex;
++    tex.create();
++    glBindTexture(GL_TEXTURE_2D, tex.get());
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    return tex;
++}
++
++gl::Framebuffer makeFramebuffer(const glFramebuffer::Functions& fb, GLuint texture)
++{
++    gl::Framebuffer fbo;
++    fbo.create(fb);
++    fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, fbo.get());
++    fb.framebufferTexture2D(glFramebuffer::FRAMEBUFFER, glFramebuffer::COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++    if(!fb.isComplete("cast shadow"))
++        throw std::runtime_error("cast shadow: framebuffer incomplete");
++    return fbo;
++}
++
++bool ensureGl(int width, int height)
++{
++    Gl& gl = state().gl;
++    if(reg::isFailed(reg::Key::cast_shadow))
++        return false;
++    try
++    {
++        if(!gl.tried)
++        {
++            gl.tried = true;
++            graphicsMod::fallback::require(glCreateShader && glUseProgram && glBlendEquation && glActiveTexture
++                                             && glGetPointerv,
++                                           "OpenGL 2.0 functions are missing");
++            graphicsMod::fallback::require(gl.fb.load(graphicsMod::glContext::getProcLoader()),
++                                           "no framebuffer objects");
++            gl.blurProgram = link(BLUR_SHADER, "blur");
++            gl.blurTex = glGetUniformLocation(gl.blurProgram.get(), "uTex");
++            gl.blurStep = glGetUniformLocation(gl.blurProgram.get(), "uStep");
++            gl.compositeProgram = link(COMPOSITE_SHADER, "composite");
++            gl.compFrame = glGetUniformLocation(gl.compositeProgram.get(), "uFrame");
++            gl.compGround = glGetUniformLocation(gl.compositeProgram.get(), "uGround");
++            gl.compSharp = glGetUniformLocation(gl.compositeProgram.get(), "uSharp");
++            gl.compSoft = glGetUniformLocation(gl.compositeProgram.get(), "uSoft");
++            gl.compSoftOn = glGetUniformLocation(gl.compositeProgram.get(), "uSoftOn");
++            gl.compTexel = glGetUniformLocation(gl.compositeProgram.get(), "uTexel");
++            gl.compPadEdge = glGetUniformLocation(gl.compositeProgram.get(), "uPadEdge");
++            gl.compBuildingOn = glGetUniformLocation(gl.compositeProgram.get(), "uBuildingOn");
++            gl.compBuildingSharp = glGetUniformLocation(gl.compositeProgram.get(), "uBuildingSharp");
++            gl.compBuildingSoft = glGetUniformLocation(gl.compositeProgram.get(), "uBuildingSoft");
++            gl.compReceivedOn = glGetUniformLocation(gl.compositeProgram.get(), "uReceivedOn");
++            gl.compReceived = glGetUniformLocation(gl.compositeProgram.get(), "uReceived");
++        }
++        if(gl.width != width || gl.height != height)
++        {
++            GLint prevFbo = 0;
++            glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++            deleteTargets(gl);
++            const int halfW = (width + 1) / 2, halfH = (height + 1) / 2;
++            gl.ground = makeTexture(width, height, GL_NEAREST);
++            gl.frame = makeTexture(width, height, GL_NEAREST);
++            gl.sharp = makeTexture(width, height, GL_LINEAR);
++            gl.blurA = makeTexture(halfW, halfH, GL_LINEAR);
++            gl.blurB = makeTexture(halfW, halfH, GL_LINEAR);
++            gl.sharpFbo = makeFramebuffer(gl.fb, gl.sharp.get());
++            gl.blurAFbo = makeFramebuffer(gl.fb, gl.blurA.get());
++            gl.blurBFbo = makeFramebuffer(gl.fb, gl.blurB.get());
++            gl.groundFbo = makeFramebuffer(gl.fb, gl.ground.get());
++            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++            glBindTexture(GL_TEXTURE_2D, 0);
++            VIDEODRIVER.bindTexture(0);
++            gl.width = width;
++            gl.height = height;
++        }
++        return true;
++    } catch(const std::exception& e)
++    {
++        reg::fail(reg::Key::cast_shadow, e.what());
++        LOG.write("Cast shadows are not available, drawing the shadows of the original: %1%\n") % e.what();
++        return false;
++    }
++}
++
++void clearBuffer(const GLbitfield mask)
++{
++    const bool scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
++    glDisable(GL_SCISSOR_TEST);
++    std::array<GLfloat, 4> clearColor{};
++    glGetFloatv(GL_COLOR_CLEAR_VALUE, clearColor.data());
++    glClearColor(0.f, 0.f, 0.f, 0.f);
++    glClear(mask);
++    glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
++    if(scissor)
++        glEnable(GL_SCISSOR_TEST);
++}
++
++void renderShadows(State& s, const GLint* viewport)
++{
++    Gl& gl = s.gl;
++    Params p = getParams();
++    p.strength *= s.farKeep;
++    GLint prevFbo = 0;
++    glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++    const bool scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
++    const bool cull = glIsEnabled(GL_CULL_FACE) == GL_TRUE;
++    glDisable(GL_CULL_FACE);
++
++    // 1. Silhouettes into the shadow buffer: r = darkness, g = darkness * relative height, maximum of all
++    std::optional<frameProfile::Scope> step(std::in_place, frameProfile::ShadowBuild);
++    std::vector<Run> runs;
++    buildVertices(s, p, runs);
++    step.reset();
++    step.emplace(frameProfile::ShadowSharp);
++    // The buildings into a buffer of their own if they have a blur of their own (their runs come last)
++    const bool buildingBuffer = !runs.empty() && runs.back().ownBuffer && ensureBuildingTargets(gl);
++    drawSilhouettes(s, runs, buildingBuffer, scissor);
++    // The silhouettes into the height buffer as well (the objects take on the shadows of the others)
++    const bool receive = s.receiving && ensureReceive(gl);
++    step.reset();
++    step.emplace(frameProfile::ShadowHeights);
++    if(receive)
++        drawHeights(s, runs);
++    step.reset();
++    step.emplace(frameProfile::ShadowBlur);
++
++    const float scale = worldScale(viewport);
++    const Softness soft = blurBuffers(gl, viewport, p, scale, buildingBuffer, receive, scissor);
++    // The shadow of the others on the visible pixels of the objects
++    step.reset();
++    step.emplace(frameProfile::ShadowReceived);
++    if(receive)
++        drawReceived(s, p, soft.heights ? gl.heightBlurB.get() : gl.casterHeight.get(), scale);
++    step.reset();
++    step.emplace(frameProfile::ShadowComposite);
++
++    // (after the received shadow: the objects keep it under the cover of the leaning trees)
++    drawCover(s);
++    gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++    drawComposite(gl, viewport[2], viewport[3], soft, buildingBuffer, receive);
++    glEnable(GL_ALPHA_TEST);
++    glEnable(GL_BLEND);
++    if(cull)
++        glEnable(GL_CULL_FACE);
++}
++} // namespace graphicsMod::castShadow::detail
+diff --git a/libs/s25main/graphicsMod/CastShadowReceive.cpp b/libs/s25main/graphicsMod/CastShadowReceive.cpp
+new file mode 100644
+index 000000000..46800f864
+--- /dev/null
++++ b/libs/s25main/graphicsMod/CastShadowReceive.cpp
+@@ -0,0 +1,518 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/CastShadow.internal.h"
++#include "graphicsMod/EffectBatch.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/StreamArrays.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "s25util/Log.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <numeric>
++#include <stdexcept>
++#include <tuple>
++#include <vector>
++
++namespace graphicsMod::castShadow::detail {
++
++namespace {
++    /// Texels of the height buffer around the place a point casts onto whose own silhouette may be higher (the
++    /// maximum within a texel and the linear sampling)
++    constexpr float HEIGHT_SPREAD_TEXELS = 2.f;
++    /// Smallest vertical component of the sun the spread is computed with (a sun from the side shears along the rows)
++    constexpr float MIN_SUN_Y = 0.05f;
++
++    // The silhouettes into the height buffer: the length of the shadow of each of their points, the maximum of all
++    const graphicsMod::glsl::Source HEIGHT_VERTEX_SHADER("light/CastShadow.height.vert.glsl");
++    const graphicsMod::glsl::Source HEIGHT_SHADER("light/CastShadow.height.frag.glsl");
++
++    // The visible sprites in the order drawn: per pixel the shadow of the other objects on it
++    const graphicsMod::glsl::Source RECEIVE_VERTEX_SHADER("light/CastShadow.receive.vert.glsl");
++    const graphicsMod::glsl::Source RECEIVE_SHADER("light/CastShadow.receive.frag.glsl");
++
++    // getEffectCover: the alpha of the effects into that of the snapshot of the ground (cleared when the objects began)
++    void bindCover()
++    {
++        State& s = state();
++        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &s.coverPrevFbo);
++        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.groundFbo.get());
++        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
++    }
++    void blendCover() { glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
++    void unbindCover()
++    {
++        const State& s = state();
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(s.coverPrevFbo));
++    }
++    constexpr effectBatch::Cover EFFECT_COVER = {bindCover, blendCover, unbindCover};
++
++    /// Appends the vertices of a visible sprite for the receive pass: the rows above its foot (per strip of the foot
++    /// line of a body) with the place their sun ray meets the ground as the silhouette is sheared, the rows below it
++    /// in place at the height 0
++    void addSeen(std::vector<ReceiveVertex>& out, const Quad& q, const Params& p, const frame::Sun& sun)
++    {
++        const float left = q.v[0], right = q.v[4], top = q.v[1], bottom = q.v[3];
++        const float height = bottom - top;
++        if(height <= 0.f)
++            return;
++        const float u0 = q.tc[0], u1 = q.tc[4];
++        const float vTop = q.tc[1], vBottom = q.tc[3];
++        const float length = p.length * q.lengthScale;
++        const auto vertex = [&](float t, float y, float footY) {
++            const float x = left + (right - left) * t;
++            const float h = std::max(footY - y, 0.f);
++            return ReceiveVertex{x,
++                                 y,
++                                 u0 + (u1 - u0) * t,
++                                 vTop + (vBottom - vTop) * (y - top) / height,
++                                 x + sun.x * length * h,
++                                 y < footY ? footY - sun.y * length * h : y,
++                                 h,
++                                 length};
++        };
++        // A strip from t0 to t1 standing on footY0..footY1: above the line and below it
++        const auto strip = [&](float t0, float t1, float footY0, float footY1) {
++            const float upper0 = std::min(top, footY0), upper1 = std::min(top, footY1);
++            if(upper0 < footY0 || upper1 < footY1)
++                out.insert(out.end(), {vertex(t0, upper0, footY0), vertex(t0, footY0, footY0),
++                                       vertex(t1, footY1, footY1), vertex(t1, upper1, footY1)});
++            const float lower0 = std::clamp(footY0, top, bottom), lower1 = std::clamp(footY1, top, bottom);
++            if(lower0 < bottom || lower1 < bottom)
++                out.insert(out.end(), {vertex(t0, lower0, footY0), vertex(t0, bottom, footY0),
++                                       vertex(t1, bottom, footY1), vertex(t1, lower1, footY1)});
++        };
++        if(!q.bodyFoot)
++        {
++            strip(0.f, 1.f, q.footY, q.footY);
++            return;
++        }
++        const BodyFoot& foot = *q.bodyFoot;
++        const auto t = [&foot](size_t i) {
++            return static_cast<float>(foot.columns[i]) / static_cast<float>(foot.width);
++        };
++        const auto footY = [&](size_t i) { return std::min(q.originY - foot.raises[i], bottom); };
++        for(size_t point = 0; point + 1 < foot.columns.size(); ++point)
++            strip(t(point), t(point + 1), footY(point), footY(point + 1));
++    }
++
++    /// Vertices of the visible sprites in the order drawn, runs of the same texture and alpha test drawn together
++    void buildReceiveVertices(State& s, const Params& p, const bool sorted)
++    {
++        s.receiveVertices.clear();
++        s.receiveRuns.clear();
++        s.receiveDepths.clear();
++        // Sorted: by texture and alpha test, the later sprite in front of the earlier by its depth
++        if(sorted)
++        {
++            s.sortKeys.resize(s.seen.size());
++            uint64_t maxKey = 0;
++            for(size_t i = 0; i < s.seen.size(); i++)
++            {
++                s.sortKeys[i] = (static_cast<uint64_t>(s.seen[i].texture) << 8u) | toByte(s.seen[i].alphaMin);
++                maxKey = std::max(maxKey, s.sortKeys[i]);
++            }
++            sortByKeys(s.sortKeys, maxKey, s.seenOrder, s.sorted);
++        } else
++        {
++            s.seenOrder.resize(s.seen.size());
++            std::iota(s.seenOrder.begin(), s.seenOrder.end(), 0u);
++        }
++        const auto count = static_cast<float>(s.seen.size() + 1);
++        const frame::Sun sun = frame::getSun();
++        for(const unsigned i : s.seenOrder)
++        {
++            const Quad& q = s.seen[i];
++            const size_t before = s.receiveVertices.size();
++            addSeen(s.receiveVertices, q, p, sun);
++            if(sorted)
++                s.receiveDepths.resize(s.receiveVertices.size(), 1.f - static_cast<float>(i + 1) / count);
++            const auto added = static_cast<unsigned>((s.receiveVertices.size() - before) / QUAD_VERTICES);
++            if(!added)
++                continue;
++            if(s.receiveRuns.empty() || s.receiveRuns.back().texture != q.texture
++               || s.receiveRuns.back().alphaMin != q.alphaMin)
++                s.receiveRuns.push_back(ReceiveRun{q.texture, q.alphaMin, added});
++            else
++                s.receiveRuns.back().count += added;
++        }
++    }
++} // namespace
++
++const effectBatch::Cover& effectCover()
++{
++    return EFFECT_COVER;
++}
++
++void collectReceiver(State& s, ReceiverDraw draw, const frame::SpriteArrays* arrays)
++{
++    const auto [vp, tp] = spriteArrays(arrays);
++    if(!vp || !tp || draw.count <= 0 || s.silent)
++        return;
++    const auto n = static_cast<size_t>(draw.count);
++    draw.first = static_cast<GLint>(s.receiverPos.size() / 2);
++    s.receivers.push_back(draw);
++    const auto* pos = static_cast<const GLfloat*>(vp);
++    const auto* tc = static_cast<const GLfloat*>(tp);
++    s.receiverPos.insert(s.receiverPos.end(), pos, pos + 2 * n);
++    s.receiverTexCoords.insert(s.receiverTexCoords.end(), tc, tc + 2 * n);
++    const bool given = arrays && arrays->vertices && arrays->texCoords;
++    const GLvoid* cp = nullptr;
++    if(given)
++        cp = arrays->colors;
++    else if(glIsEnabled(GL_COLOR_ARRAY) == GL_TRUE)
++    {
++        GLvoid* p = nullptr;
++        glGetPointerv(GL_COLOR_ARRAY_POINTER, &p);
++        cp = p;
++    }
++    if(cp)
++    {
++        const auto* colors = static_cast<const GLubyte*>(cp);
++        s.receiverColors.insert(s.receiverColors.end(), colors, colors + 4 * n);
++    } else
++    {
++        std::array<GLubyte, 4> color{};
++        if(given)
++            color = arrays->color;
++        else
++        {
++            std::array<GLfloat, 4> current{};
++            glGetFloatv(GL_CURRENT_COLOR, current.data());
++            std::transform(current.begin(), current.end(), color.begin(), toByte);
++        }
++        for(size_t i = 0; i < n; ++i)
++            s.receiverColors.insert(s.receiverColors.end(), color.begin(), color.end());
++    }
++}
++
++void drawReceivers(State& s)
++{
++    if(s.receivers.empty())
++        return;
++    Gl& gl = s.gl;
++    GLint prevFbo = 0;
++    glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++    gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.groundFbo.get());
++    // (its alpha keeps the cover of the effects)
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
++    glEnableClientState(GL_COLOR_ARRAY);
++    glVertexPointer(2, GL_FLOAT, 0, s.receiverPos.data());
++    glTexCoordPointer(2, GL_FLOAT, 0, s.receiverTexCoords.data());
++    glColorPointer(4, GL_UNSIGNED_BYTE, 0, s.receiverColors.data());
++    for(const ReceiverDraw& d : s.receivers)
++    {
++        glBindTexture(GL_TEXTURE_2D, d.texture);
++        glAlphaFunc(GL_GREATER, d.alphaMin);
++        glDrawArrays(GL_QUADS, d.first, d.count);
++    }
++    glAlphaFunc(GL_GREATER, 0.f);
++    glDisableClientState(GL_COLOR_ARRAY);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++    glBindTexture(GL_TEXTURE_2D, 0);
++    VIDEODRIVER.bindTexture(0);
++}
++
++void drawCover(State& s)
++{
++    if(s.covers.empty())
++        return;
++    std::sort(s.covers.begin(), s.covers.end(), [](const ReceiverDraw& a, const ReceiverDraw& b) {
++        return std::tie(a.texture, a.alphaMin, a.first) < std::tie(b.texture, b.alphaMin, b.first);
++    });
++    s.coverSorted.clear();
++    for(const ReceiverDraw& d : s.covers)
++        s.coverSorted.insert(s.coverSorted.end(), s.coverVertices.begin() + d.first,
++                             s.coverVertices.begin() + d.first + d.count);
++    Gl& gl = s.gl;
++    GLint prevFbo = 0;
++    glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++    const bool blend = glIsEnabled(GL_BLEND) == GL_TRUE;
++    const bool alphaTest = glIsEnabled(GL_ALPHA_TEST) == GL_TRUE;
++    gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.groundFbo.get());
++    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
++    glEnable(GL_BLEND);
++    glEnable(GL_ALPHA_TEST);
++    blendCover();
++    glEnableClientState(GL_COLOR_ARRAY);
++    // (the trees were collected by the sprite batch: there are buffer objects)
++    if(!gl.coverBuffer.isValid())
++        gl.coverBuffer.create();
++    glBindBuffer(GL_ARRAY_BUFFER, gl.coverBuffer.get());
++    streamArrays::bufferData(GL_ARRAY_BUFFER, s.coverSorted.size() * sizeof(spriteBatch::Vertex), s.coverSorted.data(),
++                             GL_STREAM_DRAW);
++    const auto offset = [](const size_t bytes) { return reinterpret_cast<const GLvoid*>(bytes); };
++    constexpr GLsizei stride = sizeof(spriteBatch::Vertex);
++    glVertexPointer(2, GL_FLOAT, stride, offset(offsetof(spriteBatch::Vertex, x)));
++    glTexCoordPointer(2, GL_FLOAT, stride, offset(offsetof(spriteBatch::Vertex, u)));
++    glColorPointer(4, GL_UNSIGNED_BYTE, stride, offset(offsetof(spriteBatch::Vertex, color)));
++    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    GLint first = 0;
++    for(auto it = s.covers.begin(); it != s.covers.end();)
++    {
++        GLsizei count = 0;
++        const ReceiverDraw& d = *it;
++        for(; it != s.covers.end() && it->texture == d.texture && it->alphaMin == d.alphaMin; ++it) //-V550
++            count += it->count;
++        glBindTexture(GL_TEXTURE_2D, d.texture);
++        // (with the soft edge they are drawn with, spriteBatch::bindSoftEdge)
++        glAlphaFunc(GL_GREATER, spriteBatch::bindSoftEdge(d.alphaMin) ? 0.f : d.alphaMin);
++        glDrawArrays(GL_QUADS, first, count);
++        first += count;
++    }
++    spriteBatch::unbindSoftEdge();
++    glDisableClientState(GL_COLOR_ARRAY);
++    glAlphaFunc(GL_GREATER, 0.f);
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    if(!blend)
++        glDisable(GL_BLEND);
++    if(!alphaTest)
++        glDisable(GL_ALPHA_TEST);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    VIDEODRIVER.bindTexture(0);
++    gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++}
++
++bool ensureReceive(Gl& gl)
++{
++    if(!gl.receiveTried)
++    {
++        gl.receiveTried = true;
++        try
++        {
++            gl.heightProgram =
++              graphicsMod::glProgram::build(HEIGHT_VERTEX_SHADER, HEIGHT_SHADER, "cast shadow shader (height vertex)",
++                                            "cast shadow shader (height)", "cast shadow shader (link height)");
++            GLuint program = gl.heightProgram.get();
++            gl.heightTex = glGetUniformLocation(program, "uTex");
++            gl.heightGround = glGetUniformLocation(program, "uGround");
++            gl.heightGroundOn = glGetUniformLocation(program, "uGroundOn");
++            gl.heightAlphaMin = glGetUniformLocation(program, "uAlphaMin");
++            gl.receiveProgram = graphicsMod::glProgram::build(
++              RECEIVE_VERTEX_SHADER, RECEIVE_SHADER, "cast shadow shader (receive vertex)",
++              "cast shadow shader (receive)", "cast shadow shader (link receive)");
++            program = gl.receiveProgram.get();
++            gl.rcvTex = glGetUniformLocation(program, "uTex");
++            gl.rcvAlphaMin = glGetUniformLocation(program, "uAlphaMin");
++            gl.rcvHeight = glGetUniformLocation(program, "uHeight");
++            gl.rcvHeightScale = glGetUniformLocation(program, "uHeightScale");
++            gl.rcvMargin = glGetUniformLocation(program, "uMargin");
++            gl.rcvRamp = glGetUniformLocation(program, "uRamp");
++            gl.rcvDarknessScale = glGetUniformLocation(program, "uDarknessScale");
++            gl.rcvDepthOn = glGetUniformLocation(program, "uDepthOn");
++        } catch(const std::exception& e)
++        {
++            gl.heightProgram.reset();
++            gl.receiveProgram.reset();
++            LOG.write("Cast shadows: the objects take on no shadows of others: %1%\n") % e.what();
++        }
++    }
++    if(!gl.heightProgram.isValid() || !gl.receiveProgram.isValid())
++        return false;
++    if(gl.receiveWidth == gl.width && gl.receiveHeight == gl.height)
++        return true;
++    GLint prevFbo = 0;
++    glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++    try
++    {
++        gl.casterHeight = makeTexture(gl.width, gl.height, GL_LINEAR);
++        gl.receivedShadow = makeTexture(gl.width, gl.height, GL_NEAREST);
++        gl.heightBlurA = makeTexture((gl.width + 1) / 2, (gl.height + 1) / 2, GL_LINEAR);
++        gl.heightBlurB = makeTexture((gl.width + 1) / 2, (gl.height + 1) / 2, GL_LINEAR);
++        gl.receivedShadowFbo = makeFramebuffer(gl.fb, gl.receivedShadow.get());
++        gl.heightBlurAFbo = makeFramebuffer(gl.fb, gl.heightBlurA.get());
++        gl.heightBlurBFbo = makeFramebuffer(gl.fb, gl.heightBlurB.get());
++        gl.casterHeightFbo = makeFramebuffer(gl.fb, gl.casterHeight.get());
++        if(!gl.casterDepth.isValid())
++            gl.casterDepth.create(gl.fb);
++        gl.fb.bindRenderbuffer(glFramebuffer::RENDERBUFFER, gl.casterDepth.get());
++        gl.fb.renderbufferStorage(glFramebuffer::RENDERBUFFER, GL_DEPTH_COMPONENT24, gl.width, gl.height);
++        gl.fb.bindRenderbuffer(glFramebuffer::RENDERBUFFER, 0);
++        gl.fb.framebufferRenderbuffer(glFramebuffer::FRAMEBUFFER, glFramebuffer::DEPTH_ATTACHMENT,
++                                      glFramebuffer::RENDERBUFFER, gl.casterDepth.get());
++        if(!gl.fb.isComplete("cast shadow height"))
++            throw std::runtime_error("cast shadow: height buffer incomplete");
++        gl.receivedDepthFbo = makeFramebuffer(gl.fb, gl.receivedShadow.get());
++        gl.fb.framebufferRenderbuffer(glFramebuffer::FRAMEBUFFER, glFramebuffer::DEPTH_ATTACHMENT,
++                                      glFramebuffer::RENDERBUFFER, gl.casterDepth.get());
++        if(!gl.fb.isComplete("cast shadow received"))
++            throw std::runtime_error("cast shadow: buffer of the received shadow incomplete");
++        gl.receiveWidth = gl.width;
++        gl.receiveHeight = gl.height;
++    } catch(const std::exception& e)
++    {
++        LOG.write("Cast shadows: the objects take on no shadows of others: %1%\n") % e.what();
++        gl.receiveWidth = gl.receiveHeight = 0;
++    }
++    gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++    glBindTexture(GL_TEXTURE_2D, 0);
++    VIDEODRIVER.bindTexture(0);
++    return gl.receiveWidth == gl.width && gl.receiveHeight == gl.height;
++}
++
++void drawHeights(State& s, const std::vector<Run>& runs)
++{
++    Gl& gl = s.gl;
++    gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.casterHeightFbo.get());
++    glDisable(GL_ALPHA_TEST);
++    glDisable(GL_BLEND);
++    glPushAttrib(GL_DEPTH_BUFFER_BIT);
++    glDepthMask(GL_TRUE);
++    clearBuffer(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++    if(s.vertices.empty())
++    {
++        glPopAttrib();
++        return;
++    }
++    // The highest caster wins (its depth is 1 - its length), its darkness comes with it
++    glEnable(GL_DEPTH_TEST);
++    glDepthFunc(GL_LESS);
++    glUseProgram(gl.heightProgram.get());
++    glUniform1i(gl.heightTex, 0);
++    glUniform1i(gl.heightGround, 1);
++    glUniform1f(gl.heightAlphaMin, BODY_MIN_ALPHA);
++    const Vertex* base = s.vertices.data();
++    glEnableClientState(GL_COLOR_ARRAY);
++    glVertexPointer(2, GL_FLOAT, sizeof(Vertex), &base->x);
++    glTexCoordPointer(2, GL_FLOAT, sizeof(Vertex), &base->u);
++    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vertex), &base->r);
++    const bool groundCoords = !s.groundCoords.empty();
++    if(groundCoords)
++    {
++        glClientActiveTexture(GL_TEXTURE1);
++        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++        glTexCoordPointer(2, GL_FLOAT, 0, s.groundCoords.data());
++        glClientActiveTexture(GL_TEXTURE0);
++    }
++    unsigned first = 0;
++    for(const Run& run : runs)
++    {
++        // The pads of ships lie flat on the water
++        if(!run.pad)
++        {
++            // The ground parts cast nothing here either
++            const bool ground = run.ground && groundCoords;
++            glUniform1f(gl.heightGroundOn, ground ? 1.f : 0.f);
++            glActiveTexture(GL_TEXTURE1);
++            glBindTexture(GL_TEXTURE_2D, ground ? run.ground : 0);
++            glActiveTexture(GL_TEXTURE0);
++            glBindTexture(GL_TEXTURE_2D, run.texture);
++            glDrawArrays(GL_QUADS, static_cast<GLint>(first * QUAD_VERTICES),
++                         static_cast<GLsizei>(run.count * QUAD_VERTICES));
++        }
++        first += run.count;
++    }
++    if(groundCoords)
++    {
++        glClientActiveTexture(GL_TEXTURE1);
++        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++        glClientActiveTexture(GL_TEXTURE0);
++    }
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glActiveTexture(GL_TEXTURE0);
++    glDisableClientState(GL_COLOR_ARRAY);
++    glUseProgram(0);
++    glPopAttrib();
++}
++
++void drawReceived(State& s, const Params& p, const GLuint heights, const float scale)
++{
++    Gl& gl = s.gl;
++    const bool sorted = s.receiveSorted;
++    {
++        const frameProfile::Scope profileBuild(frameProfile::ShadowReceiveBuild);
++        buildReceiveVertices(s, p, sorted);
++    }
++    const GLuint target = sorted ? gl.receivedDepthFbo.get() : gl.receivedShadowFbo.get();
++    if(s.hasCover)
++    {
++        // The cover of the effects from the snapshot of the ground into the alpha, the colour cleared
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.groundFbo.get());
++        glBindTexture(GL_TEXTURE_2D, gl.receivedShadow.get());
++        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, gl.width, gl.height);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        VIDEODRIVER.bindTexture(0);
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, target);
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
++        clearBuffer(GL_COLOR_BUFFER_BIT);
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    } else
++    {
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, target);
++        clearBuffer(GL_COLOR_BUFFER_BIT);
++    }
++    s.hasReceived = true;
++    if(s.receiveVertices.empty())
++        return;
++    if(sorted)
++    {
++        glPushAttrib(GL_DEPTH_BUFFER_BIT);
++        glDepthMask(GL_TRUE);
++        clearBuffer(GL_DEPTH_BUFFER_BIT);
++        glEnable(GL_DEPTH_TEST);
++        glDepthFunc(GL_LESS);
++        glClientActiveTexture(GL_TEXTURE2);
++        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++        glTexCoordPointer(1, GL_FLOAT, 0, s.receiveDepths.data());
++        glClientActiveTexture(GL_TEXTURE0);
++    }
++    // (the alpha keeps the cover of the effects)
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
++    constexpr float maxStep = 255.f;
++    const float sunY = std::max(std::abs(frame::getSun().y), MIN_SUN_Y);
++    glUseProgram(gl.receiveProgram.get());
++    glUniform1i(gl.rcvTex, 0);
++    glUniform1i(gl.rcvHeight, 1);
++    glUniform1f(gl.rcvHeightScale, HEIGHT_UNIT * maxStep);
++    glUniform1f(gl.rcvDarknessScale, COLOR_SCALE);
++    // One texel of the screen upwards is 1 / (scale * sunY) of length, the steps of the buffer come on top
++    glUniform1f(gl.rcvMargin, HEIGHT_SPREAD_TEXELS / (scale * sunY) + HEIGHT_UNIT);
++    glUniform1f(gl.rcvRamp, getReceiveRamp());
++    glUniform1f(gl.rcvDepthOn, sorted ? 1.f : 0.f);
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, heights);
++    glActiveTexture(GL_TEXTURE0);
++    const ReceiveVertex* base = s.receiveVertices.data();
++    glVertexPointer(2, GL_FLOAT, sizeof(ReceiveVertex), &base->x);
++    glTexCoordPointer(2, GL_FLOAT, sizeof(ReceiveVertex), &base->u);
++    glClientActiveTexture(GL_TEXTURE1);
++    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    glTexCoordPointer(4, GL_FLOAT, sizeof(ReceiveVertex), &base->landsX);
++    glClientActiveTexture(GL_TEXTURE0);
++    unsigned first = 0;
++    for(const ReceiveRun& run : s.receiveRuns)
++    {
++        glUniform1f(gl.rcvAlphaMin, run.alphaMin);
++        glBindTexture(GL_TEXTURE_2D, run.texture);
++        glDrawArrays(GL_QUADS, static_cast<GLint>(first * QUAD_VERTICES),
++                     static_cast<GLsizei>(run.count * QUAD_VERTICES));
++        first += run.count;
++    }
++    glClientActiveTexture(GL_TEXTURE1);
++    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++    if(sorted)
++    {
++        glClientActiveTexture(GL_TEXTURE2);
++        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++        glPopAttrib();
++    }
++    glClientActiveTexture(GL_TEXTURE0);
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glActiveTexture(GL_TEXTURE0);
++    glUseProgram(0);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++}
++
++} // namespace graphicsMod::castShadow::detail
+diff --git a/libs/s25main/graphicsMod/CastShadowSilhouettes.cpp b/libs/s25main/graphicsMod/CastShadowSilhouettes.cpp
+new file mode 100644
+index 000000000..0f5f4822d
+--- /dev/null
++++ b/libs/s25main/graphicsMod/CastShadowSilhouettes.cpp
+@@ -0,0 +1,467 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/CastShadow.internal.h"
++#include "ogl/glBitmapItem.h"
++#include "ogl/glSmartBitmap.h"
++#include "libsiedler2/PixelBufferBGRA.h"
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <numeric>
++#include <unordered_map>
++#include <vector>
++
++namespace graphicsMod::castShadow::detail {
++
++namespace {
++    /// Height (sprite pixels) over which a shadow fades at least: low objects (figures, fields) keep their darkness
++    constexpr float MIN_FADE_HEIGHT = 40.f;
++    /// Columns (sprite pixels) between two points of the foot line of a body (Foot::Body)
++    constexpr int BODY_STRIP = 4;
++
++    /// Steepest rise to the right (rows per column) of the foot line of a body: a little above that of the edges of
++    /// the ground in the isometric view (1/2). Eaves overhanging the right wall end much higher than it, but do not
++    /// stand on the ground there: their shadow would start next to them instead of further right on the ground (the
++    /// shadow falls to the right, that of eaves on the left lies under the body).
++    constexpr float BODY_FOOT_SLOPE = 0.6f;
++
++    /// Foot line of the body of a glSmartBitmap (bodyFoot), with what it was computed from: the address of a bitmap may
++    /// be reused by another one after the caches of the loader were filled again
++    struct BodyEdge
++    {
++        const void* firstItem;
++        size_t numItems;
++        Position origin;
++        Extent size;
++        std::shared_ptr<const BodyFoot> foot;
++    };
++
++    std::unordered_map<const glSmartBitmap*, BodyEdge>& bodyEdges()
++    {
++        static std::unordered_map<const glSmartBitmap*, BodyEdge> edges;
++        return edges;
++    }
++
++    /// Every texel above the alpha of the baked shadow is part of the body
++    std::shared_ptr<const BodyFoot> computeBodyFoot(const glSmartBitmap& bmp)
++    {
++        auto foot = std::make_shared<BodyFoot>();
++        const Extent size = bmp.getSize();
++        foot->width = static_cast<int>(size.x);
++        foot->raise = 0;
++        if(size.x == 0 || size.y == 0)
++            return foot;
++        const auto width = static_cast<uint16_t>(size.x), height = static_cast<uint16_t>(size.y);
++        libsiedler2::PixelBufferBGRA buffer(width, height);
++        bmp.drawTo(buffer);
++        // The baked shadow has alpha 0x40
++        const auto isBody = [&](unsigned x, unsigned y) { return buffer.get(x, y).getAlpha() > 0x40; };
++        const std::vector<int> columnRaises = getLowerEdges(width, height, bmp.getOrigin().y, isBody);
++        std::vector<int> raises;
++        raises.reserve(width);
++        for(const int raise : columnRaises)
++        {
++            if(raise != NO_EDGE)
++                raises.push_back(raise);
++        }
++        if(!raises.empty())
++        {
++            auto median = raises.begin() + raises.size() / 2;
++            std::nth_element(raises.begin(), median, raises.end());
++            foot->raise = std::max(*median, 0);
++        }
++        // Lower edge per column, at least the median, then rising to the right at most BODY_FOOT_SLOPE
++        std::vector<float> line(width);
++        for(uint16_t x = 0; x < width; ++x)
++            line[x] = static_cast<float>(std::max(columnRaises[x], foot->raise));
++        for(uint16_t x = 1; x < width; ++x)
++            line[x] = std::min(line[x], line[x - 1] + BODY_FOOT_SLOPE);
++        // Points of the line: the highest of the columns around them (the strips between them lie on their columns)
++        for(int column = 0;; column = std::min(column + BODY_STRIP, foot->width))
++        {
++            float raise = line[std::min(column, foot->width - 1)];
++            for(int x = std::max(column - BODY_STRIP / 2, 0); x < std::min(column + BODY_STRIP / 2, foot->width); ++x)
++                raise = std::max(raise, line[x]);
++            foot->columns.push_back(column);
++            foot->raises.push_back(raise);
++            if(column == foot->width)
++                break;
++        }
++        return foot;
++    }
++
++    /// Alpha of the vertex colour of a silhouette: the length of its shadow (world pixels) in the height buffer
++    GLubyte lengthByte(float length)
++    {
++        constexpr float maxStep = 255.f;
++        return toByte(length / (HEIGHT_UNIT * maxStep));
++    }
++
++    /// Appends the vertices of a quad of the silhouette: rows from y0 to y1 (y0 < y1) of the sprite quad q
++    void addPart(std::vector<Vertex>& out, const Quad& q, const Params& p, float y0, float y1)
++    {
++        const float left = q.v[0], right = q.v[4], top = q.v[1], bottom = q.v[3];
++        const float height = bottom - top;
++        if(height <= 0.f || y1 <= y0)
++            return;
++        const float u0 = q.tc[0], u1 = q.tc[4];
++        const float vTop = q.tc[1], vBottom = q.tc[3];
++        const float fadeHeight = std::max(q.footY - top, MIN_FADE_HEIGHT);
++        const frame::Sun sun = frame::getSun();
++        const float shearX = sun.x * p.length * q.lengthScale, shearY = sun.y * p.length * q.lengthScale;
++        // Corner rows: y and texture v
++        const std::array<float, 2> ys = {y0, y1};
++        std::array<Vertex, 4> corners;
++        for(unsigned row = 0; row < 2; ++row)
++        {
++            const float y = ys[row];
++            const float texV = vTop + (vBottom - vTop) * (y - top) / height;
++            float h = q.footY - y;
++            float darkness;
++            float farShare;
++            if(q.flat)
++            {
++                h = 0.f;
++                darkness = q.lying ? p.strength * q.strengthScale * LYING_DARKNESS : q.darkness;
++                farShare = q.lying ? LYING_SOFTNESS : 0.f;
++            } else
++            {
++                h = std::max(h, 0.f);
++                farShare = std::min(h / fadeHeight, 1.f);
++                darkness = p.strength * q.strengthScale * (1.f - p.fade * farShare) * getBlendCast(q.share);
++            }
++            const float yOut = q.flat || y >= q.footY ? y : q.footY - shearY * h;
++            const float dx = q.flat ? 0.f : shearX * h;
++            const GLubyte r = toByte(darkness / COLOR_SCALE), g = toByte(darkness * farShare / COLOR_SCALE);
++            const GLubyte a = lengthByte(h * p.length * q.lengthScale);
++            const GLubyte b = q.rock ? ROCK_EDGE_MARK : 0;
++            // left, right
++            corners[row == 0 ? 0 : 1] = Vertex{left + dx, yOut, u0, texV, r, g, b, a};
++            corners[row == 0 ? 3 : 2] = Vertex{right + dx, yOut, u1, texV, r, g, b, a};
++        }
++        out.insert(out.end(), corners.begin(), corners.end());
++    }
++
++    /// Appends the vertices of a body standing on its foot line (Quad::bodyFoot): per strip of BODY_STRIP columns the
++    /// rows above the line, sheared from it. Neighbouring strips share their corners, the silhouette has no gaps.
++    void addBody(std::vector<Vertex>& out, const Quad& q, const Params& p)
++    {
++        const BodyFoot& foot = *q.bodyFoot;
++        const float left = q.v[0], right = q.v[4], top = q.v[1], bottom = q.v[3];
++        const float height = bottom - top;
++        if(height <= 0.f || foot.width <= 0)
++            return;
++        const float u0 = q.tc[0], u1 = q.tc[4];
++        const float vTop = q.tc[1], vBottom = q.tc[3];
++        const float fadeHeight = std::max(q.footY - top, MIN_FADE_HEIGHT);
++        const frame::Sun sun = frame::getSun();
++        const float shearX = sun.x * p.length * q.lengthScale, shearY = sun.y * p.length * q.lengthScale;
++        const auto corner = [&](size_t point, bool upper) {
++            const float t = static_cast<float>(foot.columns[point]) / static_cast<float>(foot.width);
++            const float footY = std::min(q.originY - foot.raises[point], bottom);
++            const float y = upper ? std::min(top, footY) : footY;
++            const float h = footY - y;
++            const float farShare = std::min(h / fadeHeight, 1.f);
++            const float darkness = p.strength * q.strengthScale * (1.f - p.fade * farShare);
++            const GLubyte r = toByte(darkness / COLOR_SCALE), g = toByte(darkness * farShare / COLOR_SCALE);
++            return Vertex{left + (right - left) * t + shearX * h,
++                          footY - shearY * h,
++                          u0 + (u1 - u0) * t,
++                          vTop + (vBottom - vTop) * (y - top) / height,
++                          r,
++                          g,
++                          0,
++                          lengthByte(h * p.length * q.lengthScale)};
++        };
++        if(foot.columns.size() < 2)
++            return;
++        // Neighbouring strips share their corners: each computed once
++        Vertex leftTop = corner(0, true), leftBottom = corner(0, false);
++        for(size_t point = 0; point + 1 < foot.columns.size(); ++point)
++        {
++            const Vertex rightTop = corner(point + 1, true), rightBottom = corner(point + 1, false);
++            // left top, left bottom, right bottom, right top
++            out.insert(out.end(), {leftTop, leftBottom, rightBottom, rightTop});
++            leftTop = rightTop;
++            leftBottom = rightBottom;
++        }
++    }
++
++    /// Appends the vertices of the pad of a ship (Quad::pad): the rows of its shadow bitmap from HULL_PAD_HEIGHT above
++    /// the foot down, flat, the darkness fading upwards (getHullPad), soft (relative height 1: the blurred buffer)
++    void addPad(std::vector<Vertex>& out, const Quad& q, const Params& p)
++    {
++        const float left = q.v[0], right = q.v[4], top = q.v[1], bottom = q.v[3];
++        const float height = bottom - top;
++        const float y0 = std::max(top, q.footY - HULL_PAD_HEIGHT);
++        if(height <= 0.f || bottom <= y0)
++            return;
++        const float u0 = q.tc[0], u1 = q.tc[4];
++        const float vTop = q.tc[1], vBottom = q.tc[3];
++        const auto row = [&](float y) {
++            const float darkness = p.strength * HULL_PAD_DARKNESS * getHullPad(q.footY - y);
++            const GLubyte shade = toByte(darkness / COLOR_SCALE);
++            const float texV = vTop + (vBottom - vTop) * (y - top) / height;
++            return std::array<Vertex, 2>{Vertex{left, y, u0, texV, shade, shade, shade, 255},
++                                         Vertex{right, y, u1, texV, shade, shade, shade, 255}};
++        };
++        // Rows: start of the pad, the foot (where the fading ends), the bottom of the bitmap
++        std::array<float, 3> ys = {y0, std::clamp(q.footY, y0, bottom), bottom};
++        for(unsigned i = 0; i + 1 < ys.size(); ++i)
++        {
++            if(ys[i + 1] <= ys[i])
++                continue;
++            const auto upper = row(ys[i]), lower = row(ys[i + 1]);
++            // left top, left bottom, right bottom, right top
++            out.insert(out.end(), {upper[0], lower[0], lower[1], upper[1]});
++        }
++    }
++
++    /// s.order: the indices of the quads sorted by buffer (those of the buildings last), texture and pad, quads of
++    /// equal ones in the order they were collected (as a stable sort): counting sort over the bytes of the key, the
++    /// lowest byte first
++    void sortQuads(State& s)
++    {
++        const size_t n = s.quads.size();
++        s.sortKeys.resize(n);
++        uint64_t maxKey = 0;
++        for(size_t i = 0; i < n; i++)
++        {
++            const Quad& q = s.quads[i];
++            s.sortKeys[i] = (static_cast<uint64_t>(q.ownBuffer ? 1u : 0u) << 63u)
++                            | (static_cast<uint64_t>(q.texture) << 1u) | (q.pad ? 1u : 0u);
++            maxKey = std::max(maxKey, s.sortKeys[i]);
++        }
++        sortByKeys(s.sortKeys, maxKey, s.order, s.sorted);
++    }
++
++    /// The second texture unit of the silhouette pass: the darkness times 1 - the ground mask of the texel, so the
++    /// ground parts add nothing to the maximum. Its texture coordinates are State::groundCoords.
++    void setGroundUnit(const State& s, const bool on)
++    {
++        glActiveTexture(GL_TEXTURE1);
++        glClientActiveTexture(GL_TEXTURE1);
++        if(on)
++        {
++            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
++            glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
++            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_PREVIOUS);
++            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_TEXTURE);
++            glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_ONE_MINUS_SRC_COLOR);
++            glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
++            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_PREVIOUS);
++            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++            glTexCoordPointer(2, GL_FLOAT, 0, s.groundCoords.data());
++        } else
++        {
++            // Defaults of the texture environment
++            glDisable(GL_TEXTURE_2D);
++            glBindTexture(GL_TEXTURE_2D, 0);
++            glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
++            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
++            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_PREVIOUS);
++            glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
++            glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_MODULATE);
++            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
++            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
++            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++        }
++        glClientActiveTexture(GL_TEXTURE0);
++        glActiveTexture(GL_TEXTURE0);
++    }
++
++    /// Binds the ground mask of a run to the unit of setGroundUnit (0: none, the unit passes the darkness on)
++    void bindGround(const GLuint ground)
++    {
++        glActiveTexture(GL_TEXTURE1);
++        if(ground)
++        {
++            glEnable(GL_TEXTURE_2D);
++            glBindTexture(GL_TEXTURE_2D, ground);
++        } else
++            glDisable(GL_TEXTURE_2D);
++        glActiveTexture(GL_TEXTURE0);
++    }
++} // namespace
++
++std::shared_ptr<const BodyFoot> bodyFoot(const glSmartBitmap& bmp)
++{
++    const std::vector<glBitmapItem>& items = bmp.getItems();
++    const void* firstItem = items.empty() ? nullptr : items.front().bmp;
++    BodyEdge& edge = bodyEdges()[&bmp];
++    if(!edge.foot || edge.firstItem != firstItem || edge.numItems != items.size() || edge.origin != bmp.getOrigin()
++       || edge.size != bmp.getSize())
++        edge = BodyEdge{firstItem, items.size(), bmp.getOrigin(), bmp.getSize(), computeBodyFoot(bmp)};
++    return edge.foot;
++}
++
++void sortByKeys(const std::vector<uint64_t>& keys, const uint64_t maxKey, std::vector<unsigned>& order,
++                std::vector<unsigned>& sorted)
++{
++    const size_t n = keys.size();
++    order.resize(n);
++    std::iota(order.begin(), order.end(), 0u);
++    sorted.resize(n);
++    for(unsigned shift = 0; shift < 64 && (maxKey >> shift) != 0; shift += 8)
++    {
++        std::array<size_t, 257> start{};
++        for(const unsigned i : order)
++            start[((keys[i] >> shift) & 0xFF) + 1]++;
++        for(size_t b = 1; b < start.size(); b++)
++            start[b] += start[b - 1];
++        for(const unsigned i : order)
++            sorted[start[(keys[i] >> shift) & 0xFF]++] = i;
++        order.swap(sorted);
++    }
++}
++
++void buildVertices(State& s, const Params& p, std::vector<Run>& runs)
++{
++    sortQuads(s);
++    s.vertices.clear();
++    s.vertices.reserve(s.quads.size() * 8);
++    s.groundCoords.clear();
++    const bool withGround = std::any_of(s.quads.begin(), s.quads.end(), [](const Quad& q) { return q.ground; });
++    runs.clear();
++    for(const unsigned i : s.order)
++    {
++        const Quad& q = s.quads[i];
++        const float top = q.v[1], bottom = q.v[3];
++        const size_t before = s.vertices.size();
++        if(q.pad)
++            addPad(s.vertices, q, p);
++        else if(q.bodyFoot)
++            addBody(s.vertices, q, p);
++        else if(q.flat || (q.footY <= top && !q.body))
++            addPart(s.vertices, q, p, top, bottom);
++        else
++        {
++            // Above the foot: sheared; below it: where it is (hidden by the sprite, it only darkens soft edges),
++            // except for a body standing on its lower edge (the ground between its parts stays lit)
++            addPart(s.vertices, q, p, top, std::min(q.footY, bottom));
++            if(q.footY < bottom && !q.body)
++                addPart(s.vertices, q, p, std::max(q.footY, top), bottom);
++        }
++        const auto added = static_cast<unsigned>((s.vertices.size() - before) / 4);
++        if(!added)
++            continue;
++        if(withGround)
++        {
++            for(size_t v = before; v < s.vertices.size(); ++v)
++            {
++                s.groundCoords.push_back(s.vertices[v].u * q.groundScale.x);
++                s.groundCoords.push_back(s.vertices[v].v * q.groundScale.y);
++            }
++        }
++        if(runs.empty() || runs.back().texture != q.texture || runs.back().pad != q.pad
++           || runs.back().ground != q.ground || runs.back().ownBuffer != q.ownBuffer)
++            runs.push_back(Run{q.texture, q.pad, q.ground, q.ownBuffer, added});
++        else
++            runs.back().count += added;
++    }
++}
++
++void drawSilhouettes(const State& s, const std::vector<Run>& runs, const bool buildingBuffer, const bool scissor)
++{
++    const Gl& gl = s.gl;
++    std::array<GLfloat, 4> clearColor{};
++    glGetFloatv(GL_COLOR_CLEAR_VALUE, clearColor.data());
++    glDisable(GL_SCISSOR_TEST);
++    glClearColor(0.f, 0.f, 0.f, 0.f);
++    if(buildingBuffer)
++    {
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.buildingSharpFbo.get());
++        glClear(GL_COLOR_BUFFER_BIT);
++    }
++    gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.sharpFbo.get());
++    glClear(GL_COLOR_BUFFER_BIT);
++    glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
++    if(scissor)
++        glEnable(GL_SCISSOR_TEST);
++    // The scale is set here: the terrain leaves its own (Modulate2x, or 1 with GL4ES) set
++    GLfloat prevRgbScale = 1.f;
++    glGetTexEnvfv(GL_TEXTURE_ENV, GL_RGB_SCALE, &prevRgbScale);
++    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
++    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, COLOR_SCALE);
++    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_REPLACE);
++    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_PRIMARY_COLOR);
++    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
++    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
++    glAlphaFunc(GL_GREATER, BODY_MIN_ALPHA);
++    glBlendEquation(GL_MAX);
++    if(!s.vertices.empty())
++    {
++        const Vertex* base = s.vertices.data();
++        glEnableClientState(GL_COLOR_ARRAY);
++        glVertexPointer(2, GL_FLOAT, sizeof(Vertex), &base->x);
++        glTexCoordPointer(2, GL_FLOAT, sizeof(Vertex), &base->u);
++        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vertex), &base->r);
++        const bool groundUnit = !s.groundCoords.empty();
++        if(groundUnit)
++            setGroundUnit(s, true);
++        unsigned first = 0;
++        bool padTest = false;
++        GLuint ground = 0;
++        bool inBuildingBuffer = false;
++        for(const Run& run : runs)
++        {
++            if(buildingBuffer && run.ownBuffer && !inBuildingBuffer)
++            {
++                inBuildingBuffer = true;
++                gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.buildingSharpFbo.get());
++            }
++            if(run.pad != padTest)
++            {
++                padTest = run.pad;
++                glAlphaFunc(GL_GREATER, padTest ? HULL_PAD_MIN_ALPHA : BODY_MIN_ALPHA);
++            }
++            if(groundUnit && run.ground != ground)
++            {
++                ground = run.ground;
++                bindGround(ground);
++            }
++            glBindTexture(GL_TEXTURE_2D, run.texture);
++            glDrawArrays(GL_QUADS, static_cast<GLint>(first * 4), static_cast<GLsizei>(run.count * 4));
++            first += run.count;
++        }
++        if(groundUnit)
++            setGroundUnit(s, false);
++        glDisableClientState(GL_COLOR_ARRAY);
++    }
++    glBlendEquation(GL_FUNC_ADD);
++    glAlphaFunc(GL_GREATER, 0.f);
++    // Defaults as set by VideoDriverWrapper::Initialize and expected by TerrainRenderer (as captureMask::end)
++    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
++    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
++    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_MODULATE);
++    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
++    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, prevRgbScale);
++    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
++}
++} // namespace graphicsMod::castShadow::detail
++
++namespace graphicsMod::castShadow {
++
++std::vector<int> getLowerEdges(const unsigned width, const unsigned height, const int originY,
++                               const std::function<bool(unsigned x, unsigned y)>& isBody)
++{
++    std::vector<int> edges(width, NO_EDGE);
++    for(unsigned x = 0; x < width; ++x)
++    {
++        for(unsigned y = height; y-- > 0;)
++        {
++            if(isBody(x, y))
++            {
++                edges[x] = originY - (static_cast<int>(y) + 1);
++                break;
++            }
++        }
++    }
++    return edges;
++}
++
++} // namespace graphicsMod::castShadow

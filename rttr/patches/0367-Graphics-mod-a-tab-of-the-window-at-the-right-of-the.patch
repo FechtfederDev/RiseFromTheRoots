@@ -1,0 +1,526 @@
+From b3846adc46527f74944608de4983fe455197de8f Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 367/677] Graphics mod: a tab of the window at the right of the
+ goods and roads view sets the distribution of the goods
+
+---
+ .../farview/FarViewDistribution.cpp           | 300 ++++++++++++++++++
+ .../graphicsMod/farview/FarViewDistribution.h |  78 +++++
+ .../graphicsMod/farview/FarViewSidePanel.cpp  |  11 +-
+ .../graphicsMod/farview/FarViewSidePanel.h    |   8 +-
+ .../graphicsMod/languages/graphicsMod.pot     |   4 +
+ libs/s25main/graphicsMod/languages/rttr-de.po |   4 +
+ 6 files changed, 401 insertions(+), 4 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewDistribution.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewDistribution.h
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewDistribution.cpp b/libs/s25main/graphicsMod/farview/FarViewDistribution.cpp
+new file mode 100644
+index 000000000..82e303704
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewDistribution.cpp
+@@ -0,0 +1,300 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewDistribution.h"
++#include "AddonHelperFunctions.h"
++#include "CollisionDetection.h"
++#include "GamePlayer.h"
++#include "LeatherLoader.h"
++#include "Loader.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "factories/GameCommandFactory.h"
++#include "graphicsMod/farview/FarViewGoodsPanel.h"
++#include "graphicsMod/farview/FarViewSidePanel.h"
++#include "graphicsMod/ui/UiPainter.h"
++#include "graphicsMod/ui/UiTokens.h"
++#include "mygettext/mygettext.h"
++#include "network/GameClient.h"
++#include "ogl/FontStyle.h"
++#include "world/GameWorld.h"
++#include "gameData/BuildingConsts.h"
++#include "gameData/GoodConsts.h"
++#include <algorithm>
++#include <string>
++
++namespace graphicsMod::farView::distribution {
++
++namespace {
++    namespace tok = uiTokens;
++
++    /// A field of a group: its picture as large as in the window of the goods and a little air around it
++    constexpr int GROUP_BOX_SIZE = 30;
++    constexpr int PICTURE_SIZE = 26;
++    constexpr int HEADING_HEIGHT = 22;
++    /// Space between the fields of the groups and the name of the chosen one, and under that name
++    constexpr int GAP = 4;
++    constexpr int ROW_HEIGHT = 24;
++    /// The bar at the right of a row: room for the longest name of a building in German at its left
++    constexpr int BAR_WIDTH = 100;
++    constexpr int BAR_HEIGHT = 10;
++    /// A bar takes the mouse this far off its ends, so its ends are easy to set
++    constexpr int BAR_GRIP = 6;
++
++    /// The chosen group and the bar dragged now with its value: shown state of the interface, nothing of the game
++    unsigned chosenGroup_ = 0;
++    std::optional<unsigned> dragEntry_;
++    uint8_t dragValue_ = 0;
++
++    std::vector<Group> getGroupsFor(const GamePlayer& player)
++    {
++        return getGroups(makeIsUnusedBuilding(player.getGameWorld().getGGS()));
++    }
++
++    unsigned getChosenGroup(const std::vector<Group>& groups)
++    {
++        return groups.empty() ? 0 : std::min(chosenGroup_, static_cast<unsigned>(groups.size() - 1));
++    }
++
++    unsigned getNumEntries(const std::vector<Group>& groups)
++    {
++        return groups.empty() ? 0 : static_cast<unsigned>(groups[getChosenGroup(groups)].entries.size());
++    }
++
++    Layout getLayoutFor(const std::vector<Group>& groups, const Rect& content)
++    {
++        return getLayout(content, static_cast<unsigned>(groups.size()), getNumEntries(groups));
++    }
++
++    /// The picture of a group, as the distribution window shows it
++    ITexture* getPicture(const GoodType good)
++    {
++        switch(good)
++        {
++            case GoodType::Fish: return LOADER.getTextureN("io", 80);
++            case GoodType::Grain: return LOADER.getTextureN("io", 90);
++            case GoodType::Iron: return LOADER.getTextureN("io", 81);
++            case GoodType::Coal: return LOADER.getTextureN("io", 91);
++            case GoodType::Wood: return LOADER.getTextureN("io", 89);
++            case GoodType::Boards: return LOADER.getTextureN("io", 82);
++            case GoodType::Water: return LOADER.getTextureN("io", 92);
++            case GoodType::Ham:
++                return LOADER.getTextureN("leather_bobs",
++                                          leatheraddon::bobIndex[leatheraddon::BobType::DistributionOfPigsIcon]);
++            default: return nullptr;
++        }
++    }
++
++    /// The names of the distribution window: the fish stand for all food, the headquarters for the construction sites
++    std::string getGroupName(const GoodType good)
++    {
++        return good == GoodType::Fish ? _("Foodstuff") : _(WARE_NAMES[good]);
++    }
++    std::string getEntryName(const unsigned index)
++    {
++        const BuildingType type = std::get<1>(distributionMap[index]);
++        return type == BuildingType::Headquarters ? _("Construction") : _(BUILDING_NAMES[type]);
++    }
++
++    using goodsPanel::getCentreY;
++    using goodsPanel::ROW_TEXT_SIZE;
++
++    void drawGroupBox(const Rect& box, const GoodType good, const bool isChosen)
++    {
++        const uiPainter::RectF r = uiPainter::toRectF(box).grown(-1.f);
++        if(isChosen)
++        {
++            uiPainter::fillRoundRect(r, tok::RADIUS, tok::ACCENT_SOFT);
++            uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, tok::ORNAMENT);
++        }
++        if(ITexture* texture = getPicture(good))
++        {
++            const Position centre(box.left + GROUP_BOX_SIZE / 2, getCentreY(box));
++            goodsPanel::drawPicture(*texture, Rect(centre - Position(PICTURE_SIZE / 2, PICTURE_SIZE / 2),
++                                                   Extent(PICTURE_SIZE, PICTURE_SIZE)));
++        }
++    }
++
++    /// A bar filled up to the value, in the colour of the choice while it is dragged or under the mouse
++    void drawBar(const Rect& bar, const uint8_t value, const bool isActive)
++    {
++        const uiPainter::RectF r = uiPainter::toRectF(bar);
++        uiPainter::fillRoundRect(r, tok::RADIUS_SMALL, tok::SURFACE_RAISED);
++        if(value > 0)
++        {
++            uiPainter::RectF filled = r;
++            filled.right = r.left + (r.right - r.left) * static_cast<float>(value) / MAX_VALUE;
++            uiPainter::fillRoundRect(filled, tok::RADIUS_SMALL, isActive ? tok::ACCENT : tok::ORNAMENT);
++        }
++        uiPainter::strokeRoundRect(r, tok::RADIUS_SMALL, tok::LINE_WIDTH, isActive ? tok::ACCENT : tok::LINE);
++    }
++} // namespace
++
++std::vector<Group> getGroups(const std::function<bool(BuildingType)>& isUnused)
++{
++    std::vector<Group> groups;
++    for(unsigned index = 0; index < distributionMap.size(); ++index)
++    {
++        const GoodType good = std::get<0>(distributionMap[index]);
++        if(groups.empty() || groups.back().good != good)
++            groups.push_back(Group{good, {}});
++        if(!isUnused(std::get<1>(distributionMap[index])))
++            groups.back().entries.push_back(index);
++    }
++    std::erase_if(groups, [](const Group& group) { return group.entries.size() <= 1u; });
++    return groups;
++}
++
++unsigned getHeight(const unsigned mostEntries)
++{
++    return GROUP_BOX_SIZE + GAP + HEADING_HEIGHT + GAP + mostEntries * ROW_HEIGHT;
++}
++
++Layout getLayout(const Rect& content, const unsigned numGroups, const unsigned numEntries)
++{
++    Layout layout;
++    const int width = static_cast<int>(content.getSize().x);
++    const int boxWidth =
++      numGroups == 0 ? GROUP_BOX_SIZE : std::min(GROUP_BOX_SIZE, width / static_cast<int>(numGroups));
++    for(unsigned i = 0; i < numGroups; ++i)
++    {
++        layout.groupBoxes.push_back(
++          Rect(Position(content.left + static_cast<int>(i) * boxWidth, content.top), Extent(boxWidth, GROUP_BOX_SIZE)));
++    }
++    int y = content.top + GROUP_BOX_SIZE + GAP;
++    layout.heading = Rect(Position(content.left, y), Extent(width, HEADING_HEIGHT));
++    y += HEADING_HEIGHT + GAP;
++    for(unsigned i = 0; i < numEntries; ++i, y += ROW_HEIGHT)
++    {
++        layout.rows.push_back(Rect(Position(content.left, y), Extent(width, ROW_HEIGHT)));
++        layout.bars.push_back(Rect(Position(content.right - BAR_GRIP - BAR_WIDTH, y + (ROW_HEIGHT - BAR_HEIGHT) / 2),
++                                   Extent(BAR_WIDTH, BAR_HEIGHT)));
++    }
++    return layout;
++}
++
++std::optional<unsigned> getGroupAt(const Layout& layout, const Position& pos)
++{
++    for(unsigned i = 0; i < layout.groupBoxes.size(); ++i)
++    {
++        if(isPointInRect(pos, layout.groupBoxes[i]))
++            return i;
++    }
++    return std::nullopt;
++}
++
++std::optional<unsigned> getBarAt(const Layout& layout, const Position& pos)
++{
++    for(unsigned i = 0; i < layout.rows.size(); ++i)
++    {
++        const Rect& bar = layout.bars[i];
++        if(isPointInRect(pos, layout.rows[i]) && pos.x >= bar.left - BAR_GRIP && pos.x < bar.right + BAR_GRIP)
++            return i;
++    }
++    return std::nullopt;
++}
++
++uint8_t getValueAt(const Rect& bar, const int x)
++{
++    const int width = std::max(1, static_cast<int>(bar.getSize().x));
++    const int value = ((x - bar.left) * MAX_VALUE + width / 2) / width;
++    return static_cast<uint8_t>(std::clamp(value, 0, static_cast<int>(MAX_VALUE)));
++}
++
++bool change(GameCommandFactory& factory, Distributions& current, const unsigned index, const uint8_t value)
++{
++    RTTR_Assert(index < current.size());
++    if(current[index] == value)
++        return false;
++    Distributions changed = current;
++    changed[index] = value;
++    if(!factory.ChangeDistribution(changed))
++        return false;
++    current = changed;
++    return true;
++}
++
++unsigned getHeight(const GamePlayer& player)
++{
++    unsigned mostEntries = 0;
++    for(const Group& group : getGroupsFor(player))
++        mostEntries = std::max(mostEntries, static_cast<unsigned>(group.entries.size()));
++    return getHeight(mostEntries);
++}
++
++void cancelDrag()
++{
++    dragEntry_.reset();
++}
++
++void draw(const GamePlayer& player, const Rect& content)
++{
++    // The release may have gone to another window
++    if(dragEntry_ && !VIDEODRIVER.isLeftDown())
++        cancelDrag();
++    const std::vector<Group> groups = getGroupsFor(player);
++    if(groups.empty())
++        return;
++    const unsigned chosen = getChosenGroup(groups);
++    const Layout layout = getLayoutFor(groups, content);
++    for(unsigned i = 0; i < groups.size(); ++i)
++        drawGroupBox(layout.groupBoxes[i], groups[i].good, i == chosen);
++    goodsPanel::drawHeadingLine(layout.heading, getGroupName(groups[chosen].good), false);
++    const std::optional<unsigned> hovered =
++      sidePanel::canChange(player) ? getBarAt(layout, VIDEODRIVER.getMousePos()) : std::nullopt;
++    const Distributions& current = GAMECLIENT.visual_settings.distribution;
++    for(unsigned i = 0; i < layout.rows.size(); ++i)
++    {
++        const unsigned index = groups[chosen].entries[i];
++        const bool isDragged = dragEntry_ == index;
++        const Rect& row = layout.rows[i];
++        goodsPanel::drawText(uiFont::Face::Text, ROW_TEXT_SIZE, DrawPoint(row.left, getCentreY(row)),
++                             getEntryName(index), FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT);
++        drawBar(layout.bars[i], isDragged ? dragValue_ : current[index], isDragged || (!dragEntry_ && hovered == i));
++    }
++}
++
++bool onLeftDown(const Position& pos, const GamePlayer& player, const Rect& content)
++{
++    const std::vector<Group> groups = getGroupsFor(player);
++    const Layout layout = getLayoutFor(groups, content);
++    if(const std::optional<unsigned> group = getGroupAt(layout, pos))
++    {
++        chosenGroup_ = *group;
++        cancelDrag();
++        return true;
++    }
++    const std::optional<unsigned> bar = getBarAt(layout, pos);
++    if(!bar || !sidePanel::canChange(player))
++        return false;
++    dragEntry_ = groups[getChosenGroup(groups)].entries[*bar];
++    dragValue_ = getValueAt(layout.bars[*bar], pos.x);
++    return true;
++}
++
++bool onMouseMove(const Position& pos, const GamePlayer& player, const Rect& content)
++{
++    if(!dragEntry_)
++        return false;
++    const std::vector<Group> groups = getGroupsFor(player);
++    const Layout layout = getLayoutFor(groups, content);
++    const std::vector<unsigned>& entries = groups[getChosenGroup(groups)].entries;
++    const auto it = std::find(entries.begin(), entries.end(), *dragEntry_);
++    if(it != entries.end())
++        dragValue_ = getValueAt(layout.bars[static_cast<size_t>(it - entries.begin())], pos.x);
++    return true;
++}
++
++bool onLeftUp(const Position& pos, const GamePlayer& player, const Rect& content)
++{
++    if(!dragEntry_)
++        return false;
++    onMouseMove(pos, player, content);
++    const unsigned index = *dragEntry_;
++    cancelDrag();
++    if(sidePanel::canChange(player))
++        change(GAMECLIENT, GAMECLIENT.visual_settings.distribution, index, dragValue_);
++    return true;
++}
++
++} // namespace graphicsMod::farView::distribution
+diff --git a/libs/s25main/graphicsMod/farview/FarViewDistribution.h b/libs/s25main/graphicsMod/farview/FarViewDistribution.h
+new file mode 100644
+index 000000000..57799fdbb
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewDistribution.h
+@@ -0,0 +1,78 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "Rect.h"
++#include "gameTypes/BuildingType.h"
++#include "gameTypes/GoodTypes.h"
++#include "gameTypes/SettingsTypes.h"
++#include <cstdint>
++#include <functional>
++#include <optional>
++#include <vector>
++
++class GameCommandFactory;
++class GamePlayer;
++
++/// The distribution of the goods as a tab of the window at the right (FarViewSidePanel): the groups of goods of the
++/// distribution window (iwDistribution) as pictures, and for the chosen group a bar per building that takes the good.
++/// A bar is set with the mouse; its release sends the new distribution with the same game command as the distribution
++/// window (GameCommandFactory::ChangeDistribution), so the game, the network and the replay see nothing else.
++namespace graphicsMod::farView::distribution {
++
++/// The highest value of a bar, as in the distribution window
++constexpr uint8_t MAX_VALUE = 10;
++
++/// A group of the distribution window: a good and the places of its buildings in distributionMap
++struct Group
++{
++    GoodType good;
++    std::vector<unsigned> entries;
++};
++/// The groups as the distribution window makes them: in the order of distributionMap, without the buildings that are
++/// not used in the game and without groups left with a single building
++std::vector<Group> getGroups(const std::function<bool(BuildingType)>& isUnused);
++
++/// Where the parts of the tab stand on the screen, in pixels of the interface
++struct Layout
++{
++    /// One field per group with its picture, side by side
++    std::vector<Rect> groupBoxes;
++    /// The name of the chosen group
++    Rect heading;
++    /// One row per building of the chosen group, from the top down, each with its bar at the right
++    std::vector<Rect> rows;
++    std::vector<Rect> bars;
++};
++/// The height of the tab for groups of at most mostEntries buildings
++unsigned getHeight(unsigned mostEntries);
++/// The tab with numGroups groups and numEntries buildings in the chosen group in the room for the content of the window
++Layout getLayout(const Rect& content, unsigned numGroups, unsigned numEntries);
++/// The group whose field is at pos, if any
++std::optional<unsigned> getGroupAt(const Layout& layout, const Position& pos);
++/// The bar at pos (a little wider than it is drawn, so it is easy to hit), if any
++std::optional<unsigned> getBarAt(const Layout& layout, const Position& pos);
++/// The value the bar gets for the mouse at x: 0 at its left end, MAX_VALUE at its right end
++uint8_t getValueAt(const Rect& bar, int x);
++
++/// Sets the building on place `index` of distributionMap to value: if that changes the distribution, sends the new one
++/// through factory and keeps it in current when the command is taken. True if a command was sent.
++bool change(GameCommandFactory& factory, Distributions& current, unsigned index, uint8_t value);
++
++/// The height of the tab for player
++unsigned getHeight(const GamePlayer& player);
++/// Lets go of the dragged bar without sending anything
++void cancelDrag();
++/// Draws the tab in the room for the content of the window at the right
++void draw(const GamePlayer& player, const Rect& content);
++/// Chooses the group or begins to drag the bar the press hits; true if it hits one of them
++bool onLeftDown(const Position& pos, const GamePlayer& player, const Rect& content);
++/// Moves the dragged bar; true while one is dragged
++bool onMouseMove(const Position& pos, const GamePlayer& player, const Rect& content);
++/// Sets the dragged bar and sends the new distribution for the own player (not in a replay); true if one was dragged
++bool onLeftUp(const Position& pos, const GamePlayer& player, const Rect& content);
++
++} // namespace graphicsMod::farView::distribution
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp b/libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp
+index 1628d4c95..a2ad3e08b 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp
+@@ -6,6 +6,7 @@
+ #include "CollisionDetection.h"
+ #include "GamePlayer.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/farview/FarViewDistribution.h"
+ #include "graphicsMod/farview/FarViewGoodsPanel.h"
+ #include "graphicsMod/farview/FarViewTransportOrder.h"
+ #include "mygettext/mygettext.h"
+@@ -32,13 +33,16 @@ namespace {
+         switch(tab)
+         {
+             case Tab::Transport: return _("Transport");
++            case Tab::Distribution: return _("Distribution");
+         }
+         return {};
+     }
+ 
+     unsigned getContentHeight(const GamePlayer& player)
+     {
+-        return transportOrder::getHeight(transportOrder::getNumEntries(player));
++        // (as high as the highest tab, so the window keeps its place when the tab changes)
++        return std::max(transportOrder::getHeight(transportOrder::getNumEntries(player)),
++                        distribution::getHeight(player));
+     }
+ 
+     Layout getLayoutFor(const GamePlayer& player)
+@@ -85,6 +89,7 @@ void setTab(const Tab tab)
+ {
+     tab_ = tab;
+     transportOrder::cancelDrag();
++    distribution::cancelDrag();
+ }
+ 
+ bool isShown()
+@@ -108,6 +113,7 @@ void draw(const GamePlayer& player)
+     switch(tab_)
+     {
+         case Tab::Transport: transportOrder::draw(player, layout.content); break;
++        case Tab::Distribution: distribution::draw(player, layout.content); break;
+     }
+ }
+ 
+@@ -126,6 +132,7 @@ bool onLeftDown(const Position& pos, const GamePlayer& player)
+     switch(tab_)
+     {
+         case Tab::Transport: transportOrder::onLeftDown(pos, player, layout.content); break;
++        case Tab::Distribution: distribution::onLeftDown(pos, player, layout.content); break;
+     }
+     return true;
+ }
+@@ -138,6 +145,7 @@ bool onMouseMove(const Position& pos, const GamePlayer& player)
+     switch(tab_)
+     {
+         case Tab::Transport: return transportOrder::onMouseMove(pos, player, layout.content);
++        case Tab::Distribution: return distribution::onMouseMove(pos, player, layout.content);
+     }
+     return false;
+ }
+@@ -150,6 +158,7 @@ bool onLeftUp(const Position& pos, const GamePlayer& player)
+     switch(tab_)
+     {
+         case Tab::Transport: return transportOrder::onLeftUp(pos, player, layout.content);
++        case Tab::Distribution: return distribution::onLeftUp(pos, player, layout.content);
+     }
+     return false;
+ }
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSidePanel.h b/libs/s25main/graphicsMod/farview/FarViewSidePanel.h
+index 74c3a6454..7a757e7fc 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSidePanel.h
++++ b/libs/s25main/graphicsMod/farview/FarViewSidePanel.h
+@@ -14,15 +14,17 @@ class GamePlayer;
+ 
+ /// The window at the right of the goods and roads view as a plan, floating off the right edge of the screen as the
+ /// window of the goods (FarViewGoodsPanel) floats off the left one. Its tabs show the settings of the economy that go
+-/// with the view: the transport order (FarViewTransportOrder). Other views may add their own tabs to it.
++/// with the view: the transport order (FarViewTransportOrder) and the distribution of the goods (FarViewDistribution).
++/// Other views may add their own tabs to it.
+ namespace graphicsMod::farView::sidePanel {
+ 
+ /// The tabs of the window
+ enum class Tab : uint8_t
+ {
+-    Transport
++    Transport,
++    Distribution
+ };
+-constexpr unsigned NUM_TABS = 1;
++constexpr unsigned NUM_TABS = 2;
+ 
+ /// A tab with its name at the top of the window
+ struct TabBox
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 32ad02480..2d0469580 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2706,3 +2706,7 @@ msgstr ""
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Work areas (percent)"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp
++msgid "Distribution"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index ae5166c55..8e895ef60 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2706,3 +2706,7 @@ msgstr "Ansicht Betriebe als Plan: Deckkraft der Arbeitsbereiche der gewählten
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Work areas (percent)"
+ msgstr "Arbeitsbereiche (Prozent)"
++
++#: libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp
++msgid "Distribution"
++msgstr "Verteilung"

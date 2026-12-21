@@ -1,0 +1,157 @@
+From 577a08a6a6daabe9ccc013be9745c117f83108b4 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 047/677] Graphics mod: anisotropic filtering of the HD ground
+ textures
+
+---
+ libs/s25main/graphicsMod/terrain/HdGround.cpp | 21 ++++++++-
+ libs/s25main/graphicsMod/terrain/HdGround.h   |  2 +-
+ tests/s25Main/simple/testHdGround.cpp         | 43 +++++++++++++++++++
+ 3 files changed, 64 insertions(+), 2 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.cpp b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+index 1b364b10b..479e779d7 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.cpp
++++ b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+@@ -61,7 +61,25 @@ namespace {
+ 
+     bool isPowerOfTwo(unsigned value) { return value != 0u && (value & (value - 1u)) == 0u; }
+ 
+-    /// Upload with mipmaps, repeating and filtered linearly
++    /// Names of EXT_texture_filter_anisotropic (core since OpenGL 4.6, not in the loader of OpenGL 2.1)
++    constexpr GLenum TEXTURE_MAX_ANISOTROPY = 0x84FE;
++    constexpr GLenum MAX_TEXTURE_MAX_ANISOTROPY = 0x84FF;
++    /// Anisotropy of the filtering: the ground plane is seen shortened by sqrt(3) in y, the textures have blades of a
++    /// few texels that would blur with the mipmap of the shorter direction
++    constexpr float ANISOTROPY = 4.f;
++
++    /// Anisotropic filtering of the bound texture, if the driver has it
++    void setAnisotropy()
++    {
++        if(!glContext::hasExtension("GL_EXT_texture_filter_anisotropic")
++           && !glContext::hasExtension("GL_ARB_texture_filter_anisotropic"))
++            return;
++        GLfloat maxAnisotropy = 1.f;
++        glGetFloatv(MAX_TEXTURE_MAX_ANISOTROPY, &maxAnisotropy);
++        glTexParameterf(GL_TEXTURE_2D, TEXTURE_MAX_ANISOTROPY, std::min(ANISOTROPY, maxAnisotropy));
++    }
++
++    /// Upload with mipmaps, repeating and filtered linearly (anisotropic if available)
+     gl::Texture upload(const Image& image)
+     {
+         gl::Texture texture;
+@@ -71,6 +89,7 @@ namespace {
+         glBindTexture(GL_TEXTURE_2D, texture.get());
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        setAnisotropy();
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+         glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.h b/libs/s25main/graphicsMod/terrain/HdGround.h
+index c656c0856..1e5946413 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.h
++++ b/libs/s25main/graphicsMod/terrain/HdGround.h
+@@ -63,7 +63,7 @@ bool isValidSize(unsigned width, unsigned height);
+ /// Mean color (RGB 0..1) of an image
+ std::array<float, 3> getMeanColor(const Image& image);
+ 
+-/// Texture of a terrain, uploaded with mipmaps
++/// Texture of a terrain, uploaded with mipmaps and anisotropic filtering where the driver has it
+ struct Tile
+ {
+     unsigned texture = 0;
+diff --git a/tests/s25Main/simple/testHdGround.cpp b/tests/s25Main/simple/testHdGround.cpp
+index 3a77d0543..cbd790115 100644
+--- a/tests/s25Main/simple/testHdGround.cpp
++++ b/tests/s25Main/simple/testHdGround.cpp
+@@ -160,6 +160,9 @@ struct FakeTextureGl
+ {
+     static GLuint nextName;
+     static std::vector<GLuint> deleted;
++    static std::string extensions;
++    /// Anisotropy set per texture parameter call (0x84FE)
++    static std::vector<GLfloat> anisotropy;
+ 
+     static void APIENTRY gen(GLsizei n, GLuint* names)
+     {
+@@ -171,9 +174,21 @@ struct FakeTextureGl
+     static void APIENTRY parameter(GLenum, GLenum, GLint) {}
+     static void APIENTRY image(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) {}
+     static void APIENTRY getInteger(GLenum, GLint* value) { *value = 0; }
++    static void APIENTRY getFloat(GLenum, GLfloat* value) { *value = 16.f; }
++    static void APIENTRY parameterFloat(GLenum, GLenum name, GLfloat value)
++    {
++        if(name == 0x84FE)
++            anisotropy.push_back(value);
++    }
++    static const GLubyte* APIENTRY getString(GLenum name)
++    {
++        return reinterpret_cast<const GLubyte*>(name == GL_EXTENSIONS ? extensions.c_str() : "");
++    }
+ };
+ GLuint FakeTextureGl::nextName = 0;
+ std::vector<GLuint> FakeTextureGl::deleted;
++std::string FakeTextureGl::extensions;
++std::vector<GLfloat> FakeTextureGl::anisotropy;
+ 
+ /// The fake driver in the glad pointers (in a context of its own), the real ones back and no package after the test
+ struct FakeTextureGlFixture
+@@ -184,6 +199,9 @@ struct FakeTextureGlFixture
+     PFNGLTEXPARAMETERIPROC texParameteri = glad_glTexParameteri;
+     PFNGLTEXIMAGE2DPROC texImage2D = glad_glTexImage2D;
+     PFNGLGETINTEGERVPROC getIntegerv = glad_glGetIntegerv;
++    PFNGLGETFLOATVPROC getFloatv = glad_glGetFloatv;
++    PFNGLTEXPARAMETERFPROC texParameterf = glad_glTexParameterf;
++    PFNGLGETSTRINGPROC getString = glad_glGetString;
+ 
+     FakeTextureGlFixture()
+     {
+@@ -193,7 +211,12 @@ struct FakeTextureGlFixture
+         glad_glTexParameteri = &FakeTextureGl::parameter;
+         glad_glTexImage2D = &FakeTextureGl::image;
+         glad_glGetIntegerv = &FakeTextureGl::getInteger;
++        glad_glGetFloatv = &FakeTextureGl::getFloat;
++        glad_glTexParameterf = &FakeTextureGl::parameterFloat;
++        glad_glGetString = &FakeTextureGl::getString;
+         FakeTextureGl::deleted.clear();
++        FakeTextureGl::anisotropy.clear();
++        FakeTextureGl::extensions.clear();
+         graphicsMod::glContext::created();
+     }
+     ~FakeTextureGlFixture()
+@@ -206,6 +229,9 @@ struct FakeTextureGlFixture
+         glad_glTexParameteri = texParameteri;
+         glad_glTexImage2D = texImage2D;
+         glad_glGetIntegerv = getIntegerv;
++        glad_glGetFloatv = getFloatv;
++        glad_glTexParameterf = texParameterf;
++        glad_glGetString = getString;
+     }
+ 
+     /// Images by file name: "<edge>.png" gives a gray square of that edge, other names fail
+@@ -262,6 +288,23 @@ BOOST_FIXTURE_TEST_CASE(SwitchingThePackageReadsItsGround, FakeTextureGlFixture)
+     BOOST_TEST(!hdg::find("gl_steppe"));
+ }
+ 
++BOOST_FIXTURE_TEST_CASE(TexturesAreFilteredAnisotropicallyWhereTheDriverCan, FakeTextureGlFixture)
++{
++    const rttr::test::TmpFolder tmp;
++    const bfs::path dirA = tmp.get() / "a", dirB = tmp.get() / "b";
++    writePackage(dirA, R"([{"terrain": "gl_meadow1", "datei": "512.png"}])");
++    writePackage(dirB, R"([{"terrain": "gl_meadow2", "datei": "512.png"}])");
++    hdg::sync(dirA.string(), decode);
++    BOOST_TEST(FakeTextureGl::anisotropy.empty());
++
++    FakeTextureGl::extensions = "GL_ARB_texture_rg GL_EXT_texture_filter_anisotropic";
++    hdg::sync(dirB.string(), decode);
++    BOOST_TEST_REQUIRE(FakeTextureGl::anisotropy.size() == 1u);
++    // (more than the shortening of the ground plane, less than the driver allows)
++    BOOST_TEST(FakeTextureGl::anisotropy[0] > 1.8f);
++    BOOST_TEST(FakeTextureGl::anisotropy[0] < 16.f);
++}
++
+ BOOST_AUTO_TEST_CASE(GlslIsPartOfTheTerrainShader)
+ {
+     const glslTest::Interface glsl = glslTest::parse(hdg::getGlsl());

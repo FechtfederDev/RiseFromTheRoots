@@ -1,0 +1,1125 @@
+From 30dbc43f849629cbe688b8642ea2b116fb798595 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 380/677] Graphics mod: the military view as a plan like a map
+ table: a circle engraved in bronze under each own military building pulses by
+ the power of its troops on the clock of the pulses of the workshops, a grid
+ of hexagons follows the ground, the own border is strong and those of others
+ dashed, the military buildings and catapults of enemies seen now bear one
+ plain mark, the reach of a catapult can be the line of a front, and the
+ symbols of the ranks grow with a near zoom (prototype)
+
+---
+ libs/s25main/graphicsMod/WorldViewHook.cpp    |   9 +-
+ .../graphicsMod/farview/FarViewGame.cpp       |  54 ++++
+ .../s25main/graphicsMod/farview/FarViewGame.h |  15 +
+ .../graphicsMod/farview/FarViewMapTable.cpp   | 180 +++++++++++
+ .../graphicsMod/farview/FarViewMapTable.h     |  80 +++++
+ .../farview/FarViewMilitaryPlan.cpp           |  25 +-
+ .../graphicsMod/farview/FarViewMilitaryPlan.h |   7 +-
+ .../graphicsMod/farview/FarViewOverlay.cpp    |  12 +-
+ .../graphicsMod/farview/FarViewOverlay.glsl   | 280 +++++++++++++++++-
+ .../graphicsMod/farview/FarViewOverlay.h      |   3 +-
+ .../graphicsMod/farview/FarViewRenderer.h     |   9 +-
+ .../maplook/MapLook.blueprint.glsl            |   5 +-
+ .../maplook/MapLook.colour.frag.glsl          |   2 +-
+ libs/s25main/graphicsMod/maplook/MapLook.cpp  |  24 +-
+ libs/s25main/graphicsMod/maplook/MapLook.h    |   9 +-
+ 15 files changed, 693 insertions(+), 21 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewMapTable.h
+
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index 4ce53232e..bc81f71f6 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -10,6 +10,7 @@
+ #include "graphicsMod/ViewVisibility.h"
+ #include "graphicsMod/farview/FarViewGame.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
++#include "graphicsMod/farview/FarViewMapTable.h"
+ #include "graphicsMod/farview/FarViewMilitaryPlan.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewWorkshops.h"
+@@ -65,6 +66,8 @@ bool DrawScope::beginObjects()
+     farView::goods::beginFrame();
+     farView::militaryPlan::beginFrame();
+     farView::workshops::beginFrame(frame::current(), view_);
++    farView::observeGround(view_.getWorld(), view_.getViewer().getTerrainRenderer(), view_.getFirstPt(),
++                           view_.getLastPt());
+     // The views of the far view add the spots of the buildings round the drawn nodes (their glow reaches in)
+     if(drawObjects)
+         farView::observeSurroundings(frame::current(), view_.getWorld(), view_.getViewer().getTerrainRenderer(),
+@@ -163,8 +166,12 @@ StoneScope::StoneScope(const GameWorldBase& world, const MapPoint pt, const Draw
+     if(owner == 0)
+         return;
+     const Position half = getHalfWayToNeighbour(world, pt, bPos);
++    const mapLook::BorderLine line =
++      farView::mapTable::isDashedBorder(farView::mapTable::getParams(), context.world.viewer->getPlayerId(), owner) ?
++        mapLook::BorderLine::Dashed :
++        mapLook::BorderLine::Solid;
+     mapLook::addStone(context, static_cast<float>(foot.x), static_cast<float>(foot.y), static_cast<float>(half.x),
+-                      static_cast<float>(half.y), world.getPlayer(owner - 1).color);
++                      static_cast<float>(half.y), world.getPlayer(owner - 1).color, line);
+ }
+ 
+ } // namespace graphicsMod::worldViewHook
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index c8f74e171..eb74b78f0 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -20,6 +20,8 @@
+ #include "graphicsMod/farview/FarViewBlueprint.h"
+ #include "graphicsMod/farview/FarViewEconomy.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
++#include "graphicsMod/farview/FarViewMapTable.h"
++#include "graphicsMod/farview/FarViewMilitary.h"
+ #include "graphicsMod/farview/FarViewMilitaryPlan.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
+@@ -40,6 +42,8 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <optional>
++#include <utility>
+ #include <vector>
+ 
+ namespace graphicsMod::farView {
+@@ -198,6 +202,17 @@ namespace {
+         if(object.getGOT() != GO_Type::NobMilitary && object.getGOT() != GO_Type::NobUsual)
+             return;
+         const auto& building = static_cast<const noBaseBuilding&>(object);
++        const unsigned viewerId = context.world.viewer->getPlayerId();
++        // Of the buildings of others only the mark of an enemy, never their light, band or troops
++        if(!isOwnLand(viewerId, building.getPlayer() + 1u))
++        {
++            const std::optional<Spot> mark = getEnemyMark(
++              world, mapTable::getParams(), viewerId, context.world.viewer->getVisibility(building.getPos()), building,
++              PointF(static_cast<float>(pos.x), static_cast<float>(pos.y)));
++            if(mark)
++                overlay::add(*mark);
++            return;
++        }
+         if(!militaryPlan::isHighlighted(context.world.viewer->getPlayerId(), building.getPlayer(),
+                                         building.getBuildingType(), getSoldiers(building), militaryPlan::getChoice()))
+             return;
+@@ -205,6 +220,7 @@ namespace {
+         if(object.getGOT() == GO_Type::NobMilitary)
+         {
+             facts = getMilitaryFacts(static_cast<const nobMilitary&>(object));
++            facts.pulsePhase = mapTable::getPulsePhase(object.getObjId(), getMilitaryStrength(facts.soldiersByRank));
+             militaryPlan::addTroops(PointF(static_cast<float>(pos.x),
+                                            static_cast<float>(pos.y) - militaryPlan::getTopHeight(building.getSize())),
+                                     facts.soldiersByRank);
+@@ -223,6 +239,44 @@ namespace {
+     }
+ } // namespace
+ 
++std::optional<Spot> getEnemyMark(const GameWorldBase& world, const mapTable::Params& params, const unsigned viewerId,
++                                 const Visibility visibility, const noBaseBuilding& building, const PointF& foot)
++{
++    const unsigned char owner = building.getPlayer();
++    const bool isMilitary =
++      building.getGOT() == GO_Type::NobMilitary || building.getBuildingType() == BuildingType::Catapult;
++    const bool isEnemy = isMilitary && !isOwnLand(viewerId, owner + 1u) && !world.getPlayer(viewerId).isAlly(owner);
++    if(!mapTable::marksEnemy(params, isEnemy, visibility))
++        return std::nullopt;
++    return mapTable::getEnemyMark(params, foot.x, foot.y, world.getPlayer(owner).color);
++}
++
++void observeGround(const GameWorldBase& world, const TerrainRenderer& terrainRenderer, const Position& firstPt,
++                   const Position& lastPt)
++{
++    if(!mapTable::needsGround(mapTable::getParams()))
++    {
++        mapTable::setGround(0, 0, 0, {});
++        return;
++    }
++    // (a node more on each side: the cells of the grid at the edge reach into the triangles beyond)
++    const int firstX = firstPt.x - 1, firstY = firstPt.y - 1;
++    const auto columns = static_cast<unsigned>(lastPt.x - firstPt.x + 3);
++    const auto rows = static_cast<unsigned>(lastPt.y - firstPt.y + 3);
++    std::vector<uint8_t> altitudes;
++    altitudes.reserve(static_cast<size_t>(columns) * rows);
++    for(unsigned y = 0; y < rows; y++)
++    {
++        for(unsigned x = 0; x < columns; x++)
++        {
++            const MapPoint pt =
++              terrainRenderer.convertCoords(Position(firstX + static_cast<int>(x), firstY + static_cast<int>(y)));
++            altitudes.push_back(world.getNode(pt).altitude);
++        }
++    }
++    mapTable::setGround(firstX, firstY, columns, std::move(altitudes));
++}
++
+ bool isHighlightedBuilding(const unsigned viewerId, const noBase& object)
+ {
+     // (called for every object drawn: the cheap tests first)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.h b/libs/s25main/graphicsMod/farview/FarViewGame.h
+index 5fa16cac2..920be9043 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.h
+@@ -7,6 +7,7 @@
+ #include "DrawPoint.h"
+ #include "Point.h"
+ #include "graphicsMod/SpriteHook.h"
++#include "graphicsMod/farview/FarViewMapTable.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include <cstdint>
+ #include <optional>
+@@ -17,7 +18,9 @@ namespace captureMask {
+ enum class Layer : uint8_t;
+ }
+ class noBase;
++class noBaseBuilding;
+ class TerrainRenderer;
++enum class Visibility : uint8_t;
+ namespace graphicsMod::frame {
+ struct FrameContext;
+ }
+@@ -118,6 +121,18 @@ void observeObject(const frame::FrameContext& context, const GameWorldBase& worl
+ /// too, else a glow comes and goes at the edge of the drawn nodes when the map scrolls. The ring is as wide as the
+ /// reach of the glow of the view shown; no view, no ring. offset is the one of the world view (as for DrawPoint of a
+ /// node).
++/// The mark of an enemy for a building of another player at foot (world pixels): a military building or catapult of a
++/// player the viewer is not allied with, where the viewer sees it now (visibility of its node), while the map table
++/// shows the marks (mapTable::marksEnemy). The same mark for every such building, nothing of its troops; never a light,
++/// a band or the troops of a building of another player.
++std::optional<Spot> getEnemyMark(const GameWorldBase& world, const mapTable::Params& params, unsigned viewerId,
++                                 Visibility visibility, const noBaseBuilding& building, const PointF& foot);
++
++/// The grid of the map table follows the ground: the altitudes of the nodes the world view draws ([firstPt, lastPt],
++/// a node more round them) for the frame (mapTable::setGround), none while the grid is not shown
++void observeGround(const GameWorldBase& world, const TerrainRenderer& terrainRenderer, const Position& firstPt,
++                   const Position& lastPt);
++
+ void observeSurroundings(const frame::FrameContext& context, const GameWorldBase& world,
+                          const TerrainRenderer& terrainRenderer, const DrawPoint& offset, const Position& firstPt,
+                          const Position& lastPt);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp b/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
+new file mode 100644
+index 000000000..f980997c4
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
+@@ -0,0 +1,180 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewMapTable.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/farview/FarViewMilitaryPlan.h"
++#include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/farview/FarViewOverlay.h"
++#include "graphicsMod/farview/FarViewWorkshops.h"
++#include "gameTypes/MapTypes.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++namespace graphicsMod::farView::mapTable {
++
++namespace {
++    constexpr float MS_PER_SECOND = 1000.f;
++    /// The light of the borders on the map table: the own one strong (the dashes of others take less of it, see
++    /// mapLook::BorderLine)
++    constexpr float BORDER_GAIN = 2.2f;
++    /// The phase as the fraction of the radius stays below a whole pixel
++    constexpr float PHASE_SHARE = 0.999f;
++
++    /// The mark of an enemy is as wide as the circle under the weakest own building, a node and a fifth (in world
++    /// pixels), and sits as high over the foot
++    constexpr float ENEMY_MARK_RADIUS = 1.2f * NODE_WIDTH;
++    constexpr float ENEMY_MARK_UP = 6.f;
++    /// Texture unit of the altitudes of the ground in the colour pass of the map look (it binds 0 to 2)
++    constexpr int GROUND_UNIT = 3;
++
++    /// The altitudes of the nodes of this frame for the grid and their texture
++    struct Ground
++    {
++        int firstX = 0, firstY = 0;
++        unsigned columns = 0;
++        std::vector<uint8_t> altitudes;
++        gl::Texture texture;
++    };
++    Ground& ground()
++    {
++        static Ground g;
++        return g;
++    }
++
++    workshops::PulseClock& clock()
++    {
++        static workshops::PulseClock pulses;
++        return pulses;
++    }
++} // namespace
++
++Params getParams()
++{
++    return Params{showsMilitaryPlan() && reg::value(reg::Key::far_view_military_table) > 0,
++                  static_cast<float>(reg::value(reg::Key::far_view_military_rune_percent)) / 100.f,
++                  static_cast<float>(reg::value(reg::Key::far_view_military_rune_slow_ms)) / MS_PER_SECOND,
++                  static_cast<float>(reg::value(reg::Key::far_view_military_rune_fast_ms)) / MS_PER_SECOND,
++                  static_cast<float>(reg::value(reg::Key::far_view_military_grid_percent)) / 100.f,
++                  static_cast<unsigned>(reg::value(reg::Key::far_view_military_grid_nodes)),
++                  reg::value(reg::Key::far_view_military_borders) > 0,
++                  static_cast<float>(reg::value(reg::Key::far_view_military_enemy_percent)) / 100.f};
++}
++
++bool hasRuneCircle(const Params& params)
++{
++    return params.isShown && params.rune > 0.f;
++}
++
++float getLoopSeconds(const Params& params, const float power)
++{
++    const float p = std::clamp(power, 0.f, 1.f);
++    return params.slowestSeconds + ((params.fastestSeconds - params.slowestSeconds) * p);
++}
++
++bool isDashedBorder(const Params& params, const unsigned viewerId, const unsigned ownerPlusOne)
++{
++    return params.isShown && params.hasBorders && !isOwnLand(viewerId, ownerPlusOne);
++}
++
++float getBorderGain(const Params& params)
++{
++    return params.isShown && params.hasBorders ? BORDER_GAIN : 1.f;
++}
++
++float getPulsePhase(const unsigned objId, const float power)
++{
++    const Params p = getParams();
++    if(!hasRuneCircle(p))
++        return 0.f;
++    return static_cast<float>(clock().getPhase(objId, std::max(getLoopSeconds(p, power), 0.1f), overlay::getSeconds()));
++}
++
++void forgetPulses()
++{
++    clock().forget(overlay::getSeconds());
++}
++
++float packRadiusAndPhase(const float radiusPx, const float phase)
++{
++    return std::floor(radiusPx) + (std::clamp(phase, 0.f, 1.f) * PHASE_SHARE);
++}
++
++bool marksEnemy(const Params& params, const bool isEnemy, const Visibility visibility)
++{
++    return isEnemy && params.isShown && params.enemies > 0.f && visibility == Visibility::Visible;
++}
++
++Spot getEnemyMark(const Params& params, const float x, const float y, const unsigned color)
++{
++    return Spot{x, y - ENEMY_MARK_UP, ENEMY_MARK_RADIUS, params.enemies, color, SpotKind::EnemyMark};
++}
++
++bool needsGround(const Params& params)
++{
++    return params.isShown && params.grid > 0.f;
++}
++
++void setGround(const int firstX, const int firstY, const unsigned columns, std::vector<uint8_t> altitudes)
++{
++    RTTR_Assert(columns > 0u || altitudes.empty());
++    RTTR_Assert(altitudes.empty() || altitudes.size() % columns == 0u);
++    Ground& g = ground();
++    g.firstX = firstX;
++    g.firstY = firstY;
++    g.columns = columns;
++    g.altitudes = std::move(altitudes);
++}
++
++namespace {
++    /// Uploads the altitudes of the frame into the texture of the ground, false without any
++    bool uploadGround(Ground& g)
++    {
++        if(g.altitudes.empty())
++            return false;
++        if(!g.texture.isValid())
++            g.texture.create();
++        glActiveTexture(GL_TEXTURE0 + GROUND_UNIT);
++        glBindTexture(GL_TEXTURE_2D, g.texture.get());
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, static_cast<GLsizei>(g.columns),
++                     static_cast<GLsizei>(g.altitudes.size() / g.columns), 0, GL_LUMINANCE, GL_UNSIGNED_BYTE,
++                     g.altitudes.data());
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++        glActiveTexture(GL_TEXTURE0);
++        return true;
++    }
++} // namespace
++
++void upload(const unsigned program)
++{
++    const Params p = getParams();
++    const float rune = hasRuneCircle(p) ? p.rune * militaryPlan::getParams().glow : 0.f;
++    glUniform1f(glGetUniformLocation(program, "fvRune"), rune);
++    glUniform1f(glGetUniformLocation(program, "bpBorderGain"), getBorderGain(p));
++    glUniform2f(glGetUniformLocation(program, "fvGrid"), p.isShown ? p.grid : 0.f, static_cast<float>(p.gridNodes));
++    Ground& g = ground();
++    const bool hasGround = needsGround(p) && uploadGround(g);
++    glUniform1i(glGetUniformLocation(program, "fvGround"), GROUND_UNIT);
++    glUniform4f(glGetUniformLocation(program, "fvGroundArea"), static_cast<float>(g.firstX),
++                static_cast<float>(g.firstY), hasGround ? static_cast<float>(g.columns) : 0.f,
++                hasGround ? static_cast<float>(g.altitudes.size() / g.columns) : 0.f);
++}
++
++void unbind()
++{
++    glActiveTexture(GL_TEXTURE0 + GROUND_UNIT);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glActiveTexture(GL_TEXTURE0);
++}
++
++} // namespace graphicsMod::farView::mapTable
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMapTable.h b/libs/s25main/graphicsMod/farview/FarViewMapTable.h
+new file mode 100644
+index 000000000..6e6bc2471
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewMapTable.h
+@@ -0,0 +1,80 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/farview/FarViewRenderer.h"
++#include <cstdint>
++#include <vector>
++
++enum class Visibility : uint8_t;
++
++/// The military view as a map table (register far_view_military_table, a part of the military view as a plan): under
++/// each own military building a circle like one engraved in bronze pulses by the power of its troops (a ring with
++/// ticks, a light running round it, a wave of light from the middle and sparks rising), the stronger the faster and
++/// the brighter. A grid of hexagons lies on the ground, a cell round a node as the triangles of the terrain meet at it.
++/// The own border is strong, those of others where the viewer sees them are dashes. The military buildings and
++/// catapults of enemies the viewer sees now bear one plain mark in the colour of their owner.
++///
++/// Display only: the power is that of the own buildings the military view as a plan reads already; of an enemy the mark
++/// tells only what the map shows anyway, a building where the viewer sees it, nothing of its troops.
++namespace graphicsMod::farView::mapTable {
++
++/// The values of the settings in their units
++struct Params
++{
++    bool isShown;            ///< "far_view_military_table" in the military view as a plan
++    float rune;              ///< "far_view_military_rune_percent" as a share, 0 the plain light of the plan
++    float slowestSeconds;    ///< "far_view_military_rune_slow_ms" in seconds: the loop of a single private
++    float fastestSeconds;    ///< "far_view_military_rune_fast_ms" in seconds: the loop at the full power
++    float grid = 0.f;        ///< "far_view_military_grid_percent" as a share: opacity of the lines of the grid
++    unsigned gridNodes = 1;  ///< "far_view_military_grid_nodes": nodes across a cell of the grid
++    bool hasBorders = false; ///< "far_view_military_borders": the own border strong, those of others dashed
++    float enemies = 0.f;     ///< "far_view_military_enemy_percent" as a share: opacity of the mark of an enemy
++};
++/// The values of the settings; isShown only while the military view as a plan is shown
++Params getParams();
++
++/// The circle is drawn under the military buildings (shown and a share above 0)
++bool hasRuneCircle(const Params& params);
++
++/// Seconds of a loop of the circle of a building of a power from 0 to 1: from the slowest to the fastest, the stronger
++/// the faster
++float getLoopSeconds(const Params& params, float power);
++
++/// The border of a player (ownerPlusOne, as the boundary stones keep it) is dashed for the viewer: that of every other
++/// player while the borders of the map table are shown. The own one is solid and its light stronger (getBorderGain).
++bool isDashedBorder(const Params& params, unsigned viewerId, unsigned ownerPlusOne);
++/// The light of the borders on the plan times this: more while the borders of the map table are shown, else 1
++float getBorderGain(const Params& params);
++
++/// The phase (cycles, 0 to 1) of the pulse of the circle of the military building with this id at the time of the
++/// views: the clock of the pulses of the workshops (workshops::PulseClock), its period getLoopSeconds of the power, so
++/// a change of the troops changes the speed of the pulse, never its phase
++float getPulsePhase(unsigned objId, float power);
++/// Forgets the pulses of buildings not seen for a while (a new frame starts)
++void forgetPulses();
++/// The radius of a circle in whole pixels with the phase of its pulse as the fraction (SpotKind::RuneCircle)
++float packRadiusAndPhase(float radiusPx, float phase);
++
++/// A military building or catapult of a player the viewer is not allied with (isEnemy) bears the mark of an enemy:
++/// while the map table and its marks are shown and only where the viewer sees the building now, never in the fog of
++/// war (there the map shows what it saw last)
++bool marksEnemy(const Params& params, bool isEnemy, Visibility visibility);
++/// The mark of an enemy under the building whose foot is at (x, y) in world pixels, in the colour of its owner
++/// (0xAARRGGBB): the same for every building, whatever its type or its troops
++Spot getEnemyMark(const Params& params, float x, float y, unsigned color);
++
++/// The grid follows the ground: the grid is shown (the map table and a share above 0)
++bool needsGround(const Params& params);
++/// The altitudes of the nodes for the grid of this frame, rows of columns nodes from the node (firstX, firstY) as the
++/// world view counts them (beyond the edge of the map as it repeats); empty for none, the grid then lies flat
++void setGround(int firstX, int firstY, unsigned columns, std::vector<uint8_t> altitudes);
++
++/// Sets the uniforms of the map table in the colour program (bound) of the map look, every frame
++void upload(unsigned program);
++/// Unbinds the texture of the ground after the colour pass drew
++void unbind();
++
++} // namespace graphicsMod::farView::mapTable
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp
+index 47af19f6b..d421b7b14 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp
+@@ -6,6 +6,7 @@
+ #include "Loader.h"
+ #include "RTTR_Assert.h"
+ #include "graphicsMod/Register.h"
++#include "graphicsMod/farview/FarViewMapTable.h"
+ #include "graphicsMod/farview/FarViewMilitary.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/frame/FrameContext.h"
+@@ -25,6 +26,8 @@ namespace {
+     constexpr float GLOW_LEAST_SHARE = 0.3f;
+     constexpr float GLOW_FULL_SHARE = 0.8f;
+     constexpr unsigned GLOW_COLOR = 0xFFFFFFFF;
++    /// The circle of the map table: pale bronze, engraved light on the slate
++    constexpr unsigned RUNE_COLOR = 0xFFF2D49A;
+     /// The light rises from the ground round the foot (a little above it: the middle of the base)
+     constexpr float GLOW_UP = 6.f;
+     /// The band of a catapult: brick red, it is the reach of danger
+@@ -39,6 +42,9 @@ namespace {
+     /// Pixels of the screen between two symbols of the troops and between the row of them and the building below
+     constexpr float SYMBOL_GAP_PX = 1.f;
+     constexpr float SYMBOL_LIFT_PX = 6.f;
++    /// Near the symbols grow with the world: from the zoom where a pixel of a bitmap is this many pixels of the world
++    /// in the size of the window (zoom 1), further out they keep the size of the window
++    constexpr float SYMBOL_WORLD_PX = 1.f;
+ 
+     struct Troops
+     {
+@@ -56,7 +62,8 @@ Params getParams()
+ {
+     const auto share = [](const reg::Key key) { return static_cast<float>(reg::value(key)) / 100.f; };
+     return Params{share(reg::Key::far_view_military_glow_percent), share(reg::Key::far_view_military_band_percent),
+-                  share(reg::Key::far_view_military_troops_percent)};
++                  share(reg::Key::far_view_military_troops_percent), mapTable::hasRuneCircle(mapTable::getParams()),
++                  reg::value(reg::Key::far_view_military_band_rim) > 0};
+ }
+ 
+ bool isMilitaryType(const BuildingType type)
+@@ -118,12 +125,18 @@ std::vector<Spot> PlanRenderer::getSpots(const BuildingFacts& building) const
+             const float power = getMilitaryStrength(building.soldiersByRank);
+             if(power <= 0.f || params_.glow <= 0.f)
+                 return {};
+-            return {Spot{building.x, building.y - GLOW_UP, (GLOW_LEAST_NODES + GLOW_GROWTH_NODES * power) * NODE_WIDTH,
++            const float radius = (GLOW_LEAST_NODES + GLOW_GROWTH_NODES * power) * NODE_WIDTH;
++            if(params_.hasRuneCircle)
++                return {Spot{building.x, building.y - GLOW_UP,
++                             mapTable::packRadiusAndPhase(radius, building.pulsePhase), power, RUNE_COLOR,
++                             SpotKind::RuneCircle}};
++            return {Spot{building.x, building.y - GLOW_UP, radius,
+                          params_.glow * (GLOW_LEAST_SHARE + ((GLOW_FULL_SHARE - GLOW_LEAST_SHARE) * power)),
+                          GLOW_COLOR}};
+         }
+         case BuildingFacts::Kind::Catapult:
+-            return {Spot{building.x, building.y, CATAPULT_REACH_NODES, params_.band, BAND_COLOR, SpotKind::Band}};
++            return {Spot{building.x, building.y, CATAPULT_REACH_NODES, params_.band, BAND_COLOR,
++                         params_.hasBandRim ? SpotKind::BandRim : SpotKind::Band}};
+         case BuildingFacts::Kind::Production:
+         case BuildingFacts::Kind::Chain: break;
+     }
+@@ -160,6 +173,7 @@ std::vector<SymbolPlace> getSymbolPlaces(const PointF& top, const std::array<uns
+ void beginFrame()
+ {
+     frameTroops().clear();
++    mapTable::forgetPulses();
+ }
+ 
+ float getTopHeight(const BuildingQuality size)
+@@ -187,8 +201,9 @@ void drawTroops(const frame::FrameContext& context)
+     const float scale = getParams().troopsScale;
+     if(!showsMilitaryPlan() || frameTroops().empty() || scale <= 0.f || !mapLook::isGlowing(context))
+         return;
+-    // The symbols keep the size of the window of a building: one pixel of a bitmap is scale pixels of the interface
+-    const float perPixel = scale / context.world.zoom;
++    // The symbols keep the size of the window of a building (one pixel of a bitmap is scale pixels of the interface),
++    // near they grow with the world
++    const float perPixel = scale * std::max(1.f / context.world.zoom, SYMBOL_WORLD_PX);
+     std::array<glArchivItem_Bitmap*, NUM_RANKS> bitmaps{};
+     for(unsigned rank = 0; rank < NUM_RANKS; rank++)
+         bitmaps[rank] = LOADER.getMapImage(RANK_TEXTURE + rank);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h
+index 045ec7b08..236194881 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h
+@@ -34,6 +34,10 @@ struct Params
+     float glow;        ///< "far_view_military_glow_percent" as a share
+     float band;        ///< "far_view_military_band_percent" as a share
+     float troopsScale; ///< "far_view_military_troops_percent" as a share of the size of the symbols
++    /// The light under a building is the circle of the map table (FarViewMapTable), its strength the power
++    bool hasRuneCircle = false;
++    /// "far_view_military_band_rim": the reach of a catapult is a rim (SpotKind::BandRim), not an even band
++    bool hasBandRim = false;
+ };
+ Params getParams();
+ 
+@@ -70,7 +74,8 @@ bool isHighlighted(unsigned viewerId, unsigned ownerId, BuildingType type,
+                    const std::array<unsigned, NUM_RANKS>& soldiersByRank, const Choice& choice);
+ 
+ /// The spots of the military view as a plan: a white light on the ground under a military building, the stronger and
+-/// wider the more power its troops have (getMilitaryStrength), and the band of the reach of a catapult
++/// wider the more power its troops have (getMilitaryStrength), or the circle of the map table of that size with the
++/// power as its strength, and the band of the reach of a catapult
+ class PlanRenderer final : public Renderer
+ {
+ public:
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp b/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+index fc738f20a..ef324bcdf 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+@@ -6,6 +6,7 @@
+ #include "graphicsMod/GameTime.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/DevConfig.h"
++#include "network/GameClient.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+ #include <chrono>
+@@ -32,8 +33,15 @@ double getSeconds()
+ {
+     using Clock = std::chrono::steady_clock;
+     static const Clock::time_point start = Clock::now();
+-    return devConfig::isReproducible() ? gameTime::getSeconds() :
+-                                         std::chrono::duration<double>(Clock::now() - start).count();
++    if(!devConfig::isReproducible())
++        return std::chrono::duration<double>(Clock::now() - start).count();
++    // (the time into the game frame is fixed while the frames are reproducible: a clip of the pulses runs smoothly
++    // between the game frames)
++    const auto length = GAMECLIENT.getGFLength();
++    const double share = length.count() > 0 ? static_cast<double>(GAMECLIENT.getFrameTime().count())
++                                                / static_cast<double>(length.count()) :
++                                              0.;
++    return gameTime::getSeconds(GAMECLIENT.getGFNumber(), share);
+ }
+ 
+ Params getParams()
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+index 75cf33875..2c73f0b4a 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+@@ -8,7 +8,9 @@
+ // on
+ // the ground (radius in pixels), 1 lines of the strength (radius = reach in nodes), 2 an aura of the reach (nodes),
+ // 3 a mark that shines over everything (pixels), 4 an even band of a reach with a fixed edge (radius in nodes as the
+-// game counts them, strength the opacity inside of the edge).
++// game counts them, strength the opacity inside of the edge), 5 a band whose fill lies on the water only, 6 the circle of
++// the map table (radius in pixels, strength the power), 7 a band as 4 without its fill: a strong edge with a glow
++// inwards, 8 the mark of an enemy on the map table (radius in pixels, strength its opacity).
+ #ifndef GRAPHICS_MOD_FAR_VIEW_OVERLAY_GLSL
+ #define GRAPHICS_MOD_FAR_VIEW_OVERLAY_GLSL
+ 
+@@ -68,6 +70,18 @@ float fvReach(vec2 d, out vec2 g)
+ // Width of the fixed edge of a band in pixels of the screen, and its opacity
+ const float FV_BAND_EDGE_PX = 2.0;
+ const float FV_BAND_EDGE_ALPHA = 0.85;
++// A band as a rim like the line of a front on a map of war: a strong outer line, a thin inner line, ticks across
++// between them every FV_BAND_RIM_TICK_PX, and a glow inwards from the inner line falling to a third over
++// FV_BAND_RIM_GLOW_PX at FV_BAND_RIM_GLOW_GAIN times the opacity of the band (pixels of the screen, more when near)
++const float FV_BAND_RIM_EDGE_PX = 2.5;
++const float FV_BAND_RIM_EDGE_ALPHA = 0.95;
++const float FV_BAND_RIM_INNER_PX = 8.0;
++const float FV_BAND_RIM_INNER_ALPHA = 0.8;
++const float FV_BAND_RIM_TICK_PX = 9.0;
++const float FV_BAND_RIM_TICK_ALPHA = 0.7;
++const float FV_BAND_RIM_GLOW_PX = 14.0;
++const float FV_BAND_RIM_GLOW_GAIN = 1.5;
++const float FV_BAND_RIM_LINE = 0.9;
+ 
+ // Distance in nodes as the game counts it (World::CalcDistance, FarViewOverlay::getNodeDistance), a hexagon flat at the
+ // top and the bottom; px the pixels of the map per node across its edge there
+@@ -81,12 +95,231 @@ float fvNodes(vec2 d, out float px)
+     return max(rows, across);
+ }
+ 
++// The circle of the map table (FarViewMapTable): share of its light (0 none)
++uniform float fvRune;
++
++const float FV_TAU = 6.2831853;
++// The circle lies on the ground: its height is half its width, as the rows of the nodes are half as high as wide
++const float FV_RUNE_FLAT = 2.0;
++// Radius of the outer and the inner ring as shares of the radius of the light, the ticks between them (and every
++// FV_RUNE_LONG_EVERY a long one, the four quarters as on the cross of a surveyor)
++const float FV_RUNE_RING = 0.80;
++const float FV_RUNE_INNER = 0.64;
++const float FV_RUNE_TICKS = 24.0;
++const float FV_RUNE_LONG_EVERY = 6.0;
++const float FV_RUNE_LONG_OUT = 0.10;
++// The ring of the ticks turns a quarter in a loop (so the long ticks meet again at the end of it), the light on the
++// ring once in a loop with a tail of this share of a turn
++const float FV_RUNE_TURN = 0.25;
++const float FV_RUNE_TAIL = 0.16;
++// The wave of light runs from the middle to the ring in this share of a loop, then the ring flashes and fades
++const float FV_RUNE_WAVE = 0.55;
++const float FV_RUNE_FLASH_FADE = 5.0;
++// Brightness of a single private and at the full power, share of the soft light on the ground under it
++const float FV_RUNE_LEAST = 0.45;
++const float FV_RUNE_GROUND = 0.55;
++// Sparks: most per circle (the weakest has FV_RUNE_SPARKS_LEAST), how high they rise in pixels of the map, seconds
++// of the life of one
++const int FV_RUNE_SPARKS = 5;
++const float FV_RUNE_SPARKS_LEAST = 2.0;
++const float FV_RUNE_RISE = 46.0;
++const float FV_RUNE_SPARK_S = 3.0;
++// The engraved lines are this many pixels of the map wide, at least a pixel of the screen
++const float FV_RUNE_LINE = 0.9;
++
++// The grid of the map table (FarViewMapTable): opacity of its lines (0 none), nodes across a cell
++uniform vec2 fvGrid;
++// A cell of the grid round a node is the hexagon whose corners are the middles of the six triangles of the terrain at
++// the node, pointed at the top: 56 pixels wide, two thirds of a row high at the corners. In a space with the height
++// stretched by FV_GRID_STRETCH the cells are regular.
++const float FV_GRID_STRETCH = 1.7320508;
++const vec3 FV_GRID_COLOUR = vec3(0.62, 0.72, 0.82);
++// The altitudes of the nodes under the grid (FarViewMapTable): a texel per node, red the altitude / 255; the area is
++// (x, y of its first node as the world view counts them, columns, rows), without columns the grid lies flat
++uniform sampler2D fvGround;
++uniform vec4 fvGroundArea;
++// A node is TR_W pixels of the map from the next in its row, a row TR_H below the other, every other row half a node
++// aside; the altitude lifts a node HEIGHT_FACTOR pixels each, flat land has FV_FLAT_ALTITUDE
++const float FV_NODE_PX = 56.0;
++const float FV_ROW_PX = 28.0;
++const float FV_HEIGHT_PX = 5.0;
++const float FV_FLAT_ALTITUDE = 10.0;
++// Steps to find the ground a pixel shows, each going this share of the way (less than all of it, so that a steep
++// slope does not swing to and fro)
++const int FV_GROUND_STEPS = 5;
++const float FV_GROUND_STEP = 0.75;
++
++float fvNodeAltitude(vec2 node)
++{
++    vec2 uv = (node - fvGroundArea.xy + 0.5) / fvGroundArea.zw;
++    return texture2D(fvGround, uv).r * 255.0;
++}
++
++// The altitude of the ground at the point p of the flat map (the rows without their altitudes), as the triangles of the
++// terrain lie between their nodes. In units skewed by the half node between the rows the nodes of a row and of the
++// next are a square, split along one diagonal or the other.
++float fvGroundAltitude(vec2 p)
++{
++    float row = floor(p.y / FV_ROW_PX);
++    float t = p.y / FV_ROW_PX - row;
++    float isOdd = mod(row, 2.0);
++    // (the next row lies half a node to the right of an even row, to the left of an odd one)
++    float aside = 0.5 - isOdd;
++    float u = p.x / FV_NODE_PX - isOdd * 0.5 - t * aside;
++    float i = floor(u);
++    float f = u - i;
++    float h00 = fvNodeAltitude(vec2(i, row));
++    float h10 = fvNodeAltitude(vec2(i + 1.0, row));
++    float h01 = fvNodeAltitude(vec2(i, row + 1.0));
++    float h11 = fvNodeAltitude(vec2(i + 1.0, row + 1.0));
++    if(aside > 0.0)
++    {
++        if(f + t <= 1.0)
++            return h00 + f * (h10 - h00) + t * (h01 - h00);
++        return h11 + (1.0 - f) * (h01 - h11) + (1.0 - t) * (h10 - h11);
++    }
++    if(f >= t)
++        return h00 + f * (h10 - h00) + t * (h11 - h10);
++    return h00 + t * (h01 - h00) + f * (h11 - h01);
++}
++
++// The point of the flat map whose ground the pixel w of the map shows: the ground is drawn higher by its altitude, so
++// the point lies that far below w
++vec2 fvGroundPoint(vec2 w)
++{
++    vec2 p = vec2(w.x, w.y + FV_FLAT_ALTITUDE * FV_HEIGHT_PX);
++    if(fvGroundArea.z <= 0.0)
++        return p;
++    for(int i = 0; i < FV_GROUND_STEPS; i++)
++        p.y += FV_GROUND_STEP * (w.y + fvGroundAltitude(p) * FV_HEIGHT_PX - p.y);
++    return p;
++}
++
++// Opacity of the line of the grid at the point flat of the flat map (fvGroundPoint), screenPx the pixels of the map
++// per pixel of the screen
++float fvGridLine(vec2 flat, float screenPx)
++{
++    float nodes = max(fvGrid.y, 1.0);
++    vec2 p = vec2(flat.x, flat.y * FV_GRID_STRETCH) / nodes;
++    // Centres every 56 pixels along a row and every other row, the rows between them half a cell aside
++    vec2 cell = vec2(56.0, 56.0 * FV_GRID_STRETCH);
++    vec2 a = mod(p, cell) - cell * 0.5;
++    vec2 b = mod(p - cell * 0.5, cell) - cell * 0.5;
++    vec2 g = dot(a, a) < dot(b, b) ? a : b;
++    vec2 q = abs(g);
++    // Distance to the edge across its normal; the normal in pixels of the map is longer as the height is stretched
++    vec2 slanted = vec2(0.5, 0.8660254);
++    float side = dot(q, slanted);
++    float edge = 28.0 - max(q.x, side);
++    float perMap = q.x >= side ? 1.0 : length(vec2(slanted.x, slanted.y * FV_GRID_STRETCH));
++    float px = edge * nodes / perMap / screenPx;
++    return fvGrid.x * (1.0 - smoothstep(0.3, 1.1, px));
++}
++
+ // Layer over: premultiplied top over the layers below
+ vec4 fvOver(vec4 below, vec3 colour, float alpha)
+ {
+     return vec4(colour * alpha + below.rgb * (1.0 - alpha), alpha + below.a * (1.0 - alpha));
+ }
+ 
++// The circle of the map table at the offset d from its middle, a the spot (radius in whole pixels with the phase of
++// the pulse as the fraction in z, power in w), seed its own place of the sparks, screenPx the pixels of the map per
++// pixel of the screen
++void fvRuneCircle(vec2 d, vec4 a, vec3 colour, float seed, float screenPx, inout vec4 ink, inout vec3 add,
++                  inout vec3 mark)
++{
++    float radius = floor(a.z);
++    float phase = fract(a.z);
++    float power = clamp(a.w, 0.0, 1.0);
++    float bright = fvRune * mix(FV_RUNE_LEAST, 1.0, power);
++    vec2 e = vec2(d.x, d.y * FV_RUNE_FLAT);
++    float r = length(e);
++    // (pixels of the screen per unit of r: the circle is flat, across it a unit is shorter)
++    float slope = r > 1e-3 ? length(vec2(e.x, e.y * FV_RUNE_FLAT)) / r : 1.0;
++    // (pixels of the screen per unit of r divided by the width of a line: the lines grow with the zoom)
++    float line = max(1.0, FV_RUNE_LINE / screenPx);
++    float perPx = 1.0 / (slope * screenPx * line);
++    float ringR = radius * FV_RUNE_RING;
++    float innerR = radius * FV_RUNE_INNER;
++    float turn = atan(e.y, e.x) / FV_TAU;
++
++    // Soft light on the ground, breathing with the wave
++    float rr = r * r / (radius * radius);
++    float wave = phase < FV_RUNE_WAVE ? phase / FV_RUNE_WAVE : 1.0;
++    float flash = phase < FV_RUNE_WAVE ? 0.0 : exp(-(phase - FV_RUNE_WAVE) * FV_RUNE_FLASH_FADE);
++    if(rr < 1.0)
++    {
++        float f = (1.0 - rr) * (1.0 - rr);
++        add = max(add, colour * bright * FV_RUNE_GROUND * f * (0.7 + 0.3 * (flash + (1.0 - wave))));
++    }
++    // The wave of light from the middle to the ring
++    if(phase < FV_RUNE_WAVE)
++    {
++        float front = (r - ringR * wave) / (radius * 0.07);
++        add = max(add, colour * bright * exp(-front * front) * (1.0 - wave * 0.6));
++    }
++    // Engraved rings and the turning ticks between them
++    float ringA = 1.0 - smoothstep(0.6, 1.6, abs(r - ringR) * perPx);
++    float innerA = 1.0 - smoothstep(0.3, 1.1, abs(r - innerR) * perPx);
++    float tickTurn = (turn - phase * FV_RUNE_TURN) * FV_RUNE_TICKS;
++    float tick = floor(tickTurn + 0.5);
++    float tickPx = abs(tickTurn - tick) / FV_RUNE_TICKS * FV_TAU * r / (screenPx * line);
++    bool isLong = mod(tick, FV_RUNE_LONG_EVERY) < 0.5;
++    float from = isLong ? innerR : mix(innerR, ringR, 0.4);
++    float to = isLong ? ringR + radius * FV_RUNE_LONG_OUT : ringR;
++    float tickA = (1.0 - smoothstep(0.6, 1.5, tickPx)) * step(from, r) * step(r, to);
++    // (a stud at the end of each long tick, as the stones of a surveyor mark the quarters)
++    float studPx = length(vec2(tickPx, (r - to) * perPx));
++    float studA = isLong ? 1.0 - smoothstep(1.2, 2.4, studPx) : 0.0;
++    float lines = max(max(ringA, studA), max(innerA * 0.75, tickA * 0.9));
++    float linesA = min(fvRune, 1.0) * mix(0.55, 0.95, power) * (1.0 + 0.5 * flash);
++    ink = fvOver(ink, colour, clamp(lines * linesA, 0.0, 1.0));
++    // The ring glows a little, the light running round it with its tail behind it more
++    float behind = fract(phase - turn);
++    float ringPx = abs(r - ringR) * perPx;
++    float halo = 1.0 - smoothstep(0.0, 6.0, ringPx);
++    float near = 1.0 - smoothstep(0.0, 3.0, ringPx);
++    add = max(add, colour * bright
++                     * (halo * (0.25 + 0.5 * flash) + exp(-behind / FV_RUNE_TAIL) * near * 1.2 + ringA * flash * 0.8));
++    // Sparks rising from the ring, a new place in every loop of their own
++    float sparks = mix(FV_RUNE_SPARKS_LEAST, float(FV_RUNE_SPARKS), power);
++    for(int k = 0; k < FV_RUNE_SPARKS; k++)
++    {
++        float own = fvHash(vec2(seed * 97.0, float(k) * 13.0));
++        float life = fvTime / FV_RUNE_SPARK_S + own;
++        float t = fract(life);
++        float at = fvHash(vec2(floor(life), own * 31.0 + seed)) * FV_TAU;
++        vec2 start = vec2(cos(at), sin(at) / FV_RUNE_FLAT) * ringR;
++        vec2 spark = start + vec2(sin(t * 5.0 + own * 6.0) * 3.0, -t * FV_RUNE_RISE);
++        float px = length(d - spark) / (screenPx * line);
++        float sparkA = (1.0 - smoothstep(0.5, 1.6, px)) * sin(3.14159265 * t) * clamp(sparks - float(k), 0.0, 1.0);
++        mark = max(mark, colour * bright * sparkA);
++    }
++}
++
++// The mark of an enemy on the map table at the offset d from its middle, a the spot (radius in pixels, opacity in w):
++// a ring engraved on the ground in the colour of its owner with a tick pointing in at each quarter and a faint wash
++// inside. It never moves and is the same for every building.
++const float FV_ENEMY_TICK = 0.3;
++const float FV_ENEMY_WASH = 0.16;
++void fvEnemyMark(vec2 d, vec4 a, vec3 colour, float screenPx, inout vec4 ink)
++{
++    vec2 e = vec2(d.x, d.y * FV_RUNE_FLAT);
++    float r = length(e);
++    float radius = a.z;
++    float line = max(1.0, FV_RUNE_LINE / screenPx);
++    float slope = r > 1e-3 ? length(vec2(e.x, e.y * FV_RUNE_FLAT)) / r : 1.0;
++    float perPx = 1.0 / (slope * screenPx * line);
++    float ringA = 1.0 - smoothstep(0.7, 1.7, abs(r - radius) * perPx);
++    // (a tick along the axis it lies on: across it the distance to the axis)
++    float across = abs(e.x) > abs(e.y) ? abs(d.y) : abs(d.x);
++    float tickA = (1.0 - smoothstep(0.5, 1.4, across / (screenPx * line))) * step(radius * (1.0 - FV_ENEMY_TICK), r)
++                  * step(r, radius);
++    float wash = 1.0 - smoothstep(radius - screenPx * line, radius, r);
++    ink = fvOver(ink, colour, wash * FV_ENEMY_WASH * a.w);
++    ink = fvOver(ink, colour, max(ringA, tickA) * a.w);
++}
++
+ // The overlay at the pixel w of the map with the share of water there: ink (premultiplied colour, opacity) laid over the
+ // ground, add the light added onto it, mark the light of the marks added onto everything
+ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+@@ -94,6 +327,8 @@ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+     ink = vec4(0.0);
+     add = vec3(0.0);
+     mark = vec3(0.0);
++    if(fvGrid.x > 0.0)
++        ink = fvOver(ink, FV_GRID_COLOUR, fvGridLine(fvGroundPoint(w), abs(planScale.x)));
+     float edge = fvP.x;
+     // Aura: sum and maximum of the fields, the power of the strongest and the mean by field
+     float fSum = 0.0, fMax = 0.0, pWeighted = 0.0, pMax = 0.0;
+@@ -102,7 +337,7 @@ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+     vec2 nearGrad = vec2(0.0);
+     // Bands: the signed distance of the union of all to their edge in pixels of the map (positive inside), the colour and
+     // opacity of the one reaching farthest
+-    float bandSd = -1e9, bandFill = 0.0, bandOnWater = 0.0;
++    float bandSd = -1e9, bandFill = 0.0, bandOnWater = 0.0, bandRim = 0.0;
+     vec3 bandColour = vec3(0.0);
+     for(int i = 0; i < FV_MAX; i++)
+     {
+@@ -112,6 +347,20 @@ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+         vec4 b = fvB[i];
+         vec2 d = w - a.xy;
+         int kind = int(b.w + 0.5);
++        if(kind == 6)
++        {
++            if(abs(d.x) > a.z * 1.1 || d.y > a.z * 0.6 || d.y < -(a.z * 0.6 + FV_RUNE_RISE + 4.0))
++                continue;
++            fvRuneCircle(d, a, b.rgb, fvHash(a.xy), abs(planScale.x), ink, add, mark);
++            continue;
++        }
++        if(kind == 8)
++        {
++            if(abs(d.x) > a.z + 4.0 * abs(planScale.x) || abs(d.y) > a.z * 0.5 + 4.0 * abs(planScale.x))
++                continue;
++            fvEnemyMark(d, a, b.rgb, abs(planScale.x), ink);
++            continue;
++        }
+         if(kind == 0 || kind == 3)
+         {
+             float rr = dot(d, d) / (a.z * a.z);
+@@ -127,7 +376,7 @@ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+         }
+         if(abs(d.x) > 80.0 * a.z || abs(d.y) > 40.0 * a.z)
+             continue;
+-        if(kind == 4 || kind == 5)
++        if(kind == 4 || kind == 5 || kind == 7)
+         {
+             float px;
+             float sd = (a.z - fvNodes(d, px)) * px;
+@@ -137,6 +386,7 @@ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+                 bandFill = a.w;
+                 bandColour = b.rgb;
+                 bandOnWater = kind == 5 ? 1.0 : 0.0;
++                bandRim = kind == 7 ? 1.0 : 0.0;
+             }
+             continue;
+         }
+@@ -162,9 +412,27 @@ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+     if(bandSd > -2.0 * screenPx)
+     {
+         float inside = smoothstep(-screenPx, screenPx, bandSd);
+-        float rimA = inside * (1.0 - smoothstep(FV_BAND_EDGE_PX * screenPx, (FV_BAND_EDGE_PX + 1.0) * screenPx, bandSd));
+-        ink = fvOver(ink, bandColour, bandFill * inside * mix(1.0, water, bandOnWater));
+-        ink = fvOver(ink, bandColour, FV_BAND_EDGE_ALPHA * rimA);
++        if(bandRim > 0.5)
++        {
++            // (in pixels of the screen times the width of a line, which grows when near)
++            float unit = screenPx * max(1.0, FV_BAND_RIM_LINE / screenPx);
++            float s = bandSd / unit;
++            float outerA = inside * (1.0 - smoothstep(FV_BAND_RIM_EDGE_PX, FV_BAND_RIM_EDGE_PX + 1.0, s));
++            float innerA = 1.0 - smoothstep(0.5, 1.2, abs(s - FV_BAND_RIM_INNER_PX));
++            float along = fract(w.x / (unit * FV_BAND_RIM_TICK_PX));
++            float tickA = (1.0 - smoothstep(0.12, 0.22, abs(along - 0.5)))
++                          * step(FV_BAND_RIM_EDGE_PX, s) * step(s, FV_BAND_RIM_INNER_PX);
++            float glowA = step(FV_BAND_RIM_INNER_PX, s) * exp(-1.0986 * (s - FV_BAND_RIM_INNER_PX) / FV_BAND_RIM_GLOW_PX);
++            ink = fvOver(ink, bandColour, min(bandFill * FV_BAND_RIM_GLOW_GAIN, 1.0) * glowA);
++            ink = fvOver(ink, bandColour, max(FV_BAND_RIM_TICK_ALPHA * tickA, FV_BAND_RIM_INNER_ALPHA * innerA));
++            ink = fvOver(ink, bandColour, FV_BAND_RIM_EDGE_ALPHA * outerA);
++        } else
++        {
++            float rimA = inside
++                         * (1.0 - smoothstep(FV_BAND_EDGE_PX * screenPx, (FV_BAND_EDGE_PX + 1.0) * screenPx, bandSd));
++            ink = fvOver(ink, bandColour, bandFill * inside * mix(1.0, water, bandOnWater));
++            ink = fvOver(ink, bandColour, FV_BAND_EDGE_ALPHA * rimA);
++        }
+     }
+     // (the derivatives are taken for every pixel, outside of the branches)
+     float merge = fvP.w;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.h b/libs/s25main/graphicsMod/farview/FarViewOverlay.h
+index 8ca2082a9..0a5b4ce38 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.h
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.h
+@@ -27,7 +27,8 @@ struct Params
+ };
+ Params getParams();
+ 
+-/// Seconds the views animate by: the game time while the frames are reproducible, else the time since the first call
++/// Seconds the views animate by: the game time with the time into the game frame while the frames are reproducible,
++/// else the time since the first call
+ double getSeconds();
+ 
+ /// A new frame of objects starts: the spots of the frame before are gone
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRenderer.h b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+index 7fac0f00c..603d199f0 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRenderer.h
++++ b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+@@ -44,6 +44,8 @@ struct BuildingFacts
+     unsigned color = 0;
+     std::array<unsigned, NUM_RANKS> soldiersByRank{};
+     bool coinsAccepted = false;
++    /// Phase of the pulse of the building in cycles (0 to 1), from the clock of its view (mapTable::getPulsePhase)
++    float pulsePhase = 0.f;
+     /// Reach of the land of the building in nodes as the game gives it (fixed per type, not by the soldiers)
+     unsigned reachNodes = 8;
+     /// Productivity in per cent as the window of the building shows it (0 to 100)
+@@ -63,7 +65,12 @@ enum class SpotKind : unsigned
+     Aura,  ///< an aura of the reach with a bright edge, on the ground only (radius in nodes)
+     Mark,  ///< a small mark that shines over the building too (radius in world pixels)
+     Band,  ///< an even band of a reach with a fixed edge, on the ground only (radius in nodes as the game counts them)
+-    WaterBand ///< a band as Band whose fill lies on the water only, its edge everywhere
++    WaterBand,  ///< a band as Band whose fill lies on the water only, its edge everywhere
++    RuneCircle, ///< the pulsing circle of the map table on the ground (radius in whole world pixels, its fraction the
++                ///< phase of the pulse, strength the power)
++    BandRim,    ///< a band as Band without its fill: a strong edge with a glow inwards (strength that of the glow)
++    EnemyMark   ///< the mark of the map table under a military building of an enemy (radius in world pixels, strength
++                ///< its opacity)
+ };
+ 
+ /// A mark of a view on the map, drawn by the overlay of the far view (FarViewOverlay): centre in world pixels, radius
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.blueprint.glsl b/libs/s25main/graphicsMod/maplook/MapLook.blueprint.glsl
+index 922c873fe..ced045af6 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.blueprint.glsl
++++ b/libs/s25main/graphicsMod/maplook/MapLook.blueprint.glsl
+@@ -25,6 +25,9 @@ uniform float bpCopper;
+ uniform float bpPulse;
+ // The highlighted buildings have a golden outline and the outline of the toned objects (1) or none (0)
+ uniform float bpHighlightOutline;
++// The light of the borders times this (FarViewMapTable: more on the map table, where the own border is strong and
++// the borders of others are dashes, else 1)
++uniform float bpBorderGain;
+ 
+ // ---- Ground ----
+ // Slate blue of the land from its darkest to its brightest tone, and the brightness of the world that spans them
+@@ -122,7 +125,7 @@ vec3 blueprintPlan(vec2 uv, vec3 rgb, vec4 covered, vec3 glowLit)
+     float shore = clamp(abs(around * 0.25 - water) * 2.0, 0.0, 1.0) * (1.0 - object);
+     ground = mix(ground, SHORE_COLOUR, shore * SHORE_SHARE);
+     ground = mix(ground, ROAD_BODY_COLOUR, covered.g * ROAD_BODY_SHARE * (1.0 - object));
+-    ground += glowLit * BORDER_LIGHT;
++    ground += glowLit * BORDER_LIGHT * bpBorderGain;
+ 
+     // Objects: the brightness on the ramp over the ground at the opacity of the setting
+     float tone = clamp((luma - OBJECT_LUMA_LOW) / (OBJECT_LUMA_HIGH - OBJECT_LUMA_LOW), 0.0, 1.0);
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl b/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
+index 8a29e3ef0..182026ee9 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
++++ b/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
+@@ -73,7 +73,7 @@ void main()
+         result = clamp(rgb + light, 0.0, 1.0);
+     else
+         result = clamp(grey + (rgb - grey) * keep + shift + light, 0.0, 1.0);
+-    if(fvCount > 0)
++    if(fvCount > 0 || fvGrid.x > 0.0)
+     {
+         vec4 ink;
+         vec3 add;
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.cpp b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+index 42329b02a..810face39 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.cpp
++++ b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+@@ -16,6 +16,7 @@
+ #include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/core/MathHelpers.h"
+ #include "graphicsMod/farview/FarViewBlueprint.h"
++#include "graphicsMod/farview/FarViewMapTable.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
+ #include "graphicsMod/frame/FrameContext.h"
+@@ -52,6 +53,11 @@ namespace {
+     /// Radius of the light of the roads in world pixels while it follows their traffic: half that of the band of a
+     /// border, so the borders read as the stronger lines
+     constexpr float TRAFFIC_ROAD_LIGHT_RADIUS = STONE_RADIUS / 2.f;
++    /// A dashed border: share of the step between two nodes a dash covers (without the round ends of its light), its
++    /// width and its strength as shares of those of a stone
++    constexpr float DASH_SHARE = 0.4f;
++    constexpr float DASH_RADIUS_SHARE = 0.7f;
++    constexpr float DASH_GLOW_SHARE = 0.8f;
+     /// Saturation from which a pixel can be in the colour of a player, fully from the second
+     constexpr float PLAYER_FROM_SATURATION = 0.3f;
+     constexpr float PLAYER_FULL_SATURATION = 0.5f;
+@@ -782,6 +788,7 @@ namespace {
+         glUniform2fv(g.planOrigin, 1, plan.origin.data());
+         glUniform2fv(g.planScale, 1, plan.scale.data());
+         farView::overlay::upload(g.program.get(), s.mapOffset);
++        farView::mapTable::upload(g.program.get());
+         if(plan.style == Style::Blueprint)
+             farView::blueprint::upload(g.program.get());
+         glBegin(GL_QUADS);
+@@ -791,6 +798,7 @@ namespace {
+         glVertex2f(-1.f, 1.f);
+         glEnd();
+         glUseProgram(0);
++        farView::mapTable::unbind();
+         glActiveTexture(GL_TEXTURE2);
+         glBindTexture(GL_TEXTURE_2D, 0);
+         glActiveTexture(GL_TEXTURE1);
+@@ -974,8 +982,22 @@ void endObjects()
+ }
+ 
+ void addStone(const frame::FrameContext& context, const float x, const float y, const float dx, const float dy,
+-              const unsigned color)
++              const unsigned color, const BorderLine line)
+ {
++    if(line == BorderLine::Dashed)
++    {
++        // A dash in the middle of a step, none on the nodes; not a part of the band (its corners are not rounded)
++        if(dx == 0.f && dy == 0.f)
++            return;
++        addLight(context, Light{.x = x,
++                                .y = y,
++                                .dx = dx * DASH_SHARE,
++                                .dy = dy * DASH_SHARE,
++                                .radius = STONE_RADIUS * DASH_RADIUS_SHARE,
++                                .strength = STONE_GLOW * DASH_GLOW_SHARE,
++                                .color = color});
++        return;
++    }
+     addLight(context, Light{.x = x,
+                             .y = y,
+                             .dx = dx,
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.h b/libs/s25main/graphicsMod/maplook/MapLook.h
+index 3e67ccd2f..a6158c02d 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.h
++++ b/libs/s25main/graphicsMod/maplook/MapLook.h
+@@ -144,9 +144,16 @@ bool isGlowing(const frame::FrameContext& context);
+ /// The colours of the far view are shown in this frame: the roads and the objects that keep their colours are
+ /// collected
+ bool isColouring(const frame::FrameContext& context);
++/// How the glow of a border runs: a solid band, or dashes, one in the middle of each step between two nodes
++enum class BorderLine
++{
++    Solid,
++    Dashed
++};
+ /// A boundary stone with its foot at (x, y) of a player with color is drawn (only on visible nodes). A stone between
+ /// two nodes glows along the border from one to the other: (dx, dy) from its foot to one of them, 0 on a node.
+-void addStone(const frame::FrameContext& context, float x, float y, float dx, float dy, unsigned color);
++void addStone(const frame::FrameContext& context, float x, float y, float dx, float dy, unsigned color,
++              BorderLine line = BorderLine::Solid);
+ /// A flag with its foot at (x, y) of a player with color is drawn
+ void addFlag(const frame::FrameContext& context, float x, float y, unsigned color);
+ /// Lights collected in this frame

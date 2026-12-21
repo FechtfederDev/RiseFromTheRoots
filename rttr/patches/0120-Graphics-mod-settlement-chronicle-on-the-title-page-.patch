@@ -1,0 +1,1034 @@
+From 0f2b79b7c0de8430d9a44f408e4b305c8e2d8d5f Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 120/677] Graphics mod: settlement chronicle on the title page
+ (prototype)
+
+---
+ .../graphicsMod/chronicle/Chronicle.cpp       | 268 ++++++++++++
+ .../s25main/graphicsMod/chronicle/Chronicle.h |  78 ++++
+ .../graphicsMod/chronicle/ChronicleMenu.cpp   | 397 ++++++++++++++++++
+ .../graphicsMod/chronicle/ChronicleMenu.h     |  37 ++
+ .../chronicle/ChronicleOutline.cpp            | 152 +++++++
+ .../graphicsMod/chronicle/ChronicleOutline.h  |  27 ++
+ libs/s25main/graphicsMod/main/switches.inc    |   6 +
+ 7 files changed, 965 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/chronicle/Chronicle.cpp
+ create mode 100644 libs/s25main/graphicsMod/chronicle/Chronicle.h
+ create mode 100644 libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp
+ create mode 100644 libs/s25main/graphicsMod/chronicle/ChronicleMenu.h
+ create mode 100644 libs/s25main/graphicsMod/chronicle/ChronicleOutline.cpp
+ create mode 100644 libs/s25main/graphicsMod/chronicle/ChronicleOutline.h
+
+diff --git a/libs/s25main/graphicsMod/chronicle/Chronicle.cpp b/libs/s25main/graphicsMod/chronicle/Chronicle.cpp
+new file mode 100644
+index 000000000..dfba4c5d9
+--- /dev/null
++++ b/libs/s25main/graphicsMod/chronicle/Chronicle.cpp
+@@ -0,0 +1,268 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/chronicle/Chronicle.h"
++#include "enum_cast.hpp"
++#include "helpers/MaxEnumValue.h"
++#include "gameData/MapConsts.h"
++#include "gameData/NationConsts.h"
++#include <algorithm>
++#include <istream>
++#include <map>
++#include <sstream>
++#include <string>
++
++namespace graphicsMod::chronicle {
++
++namespace {
++    constexpr const char* HEADER = "rttr-chronicle 1";
++    /// A carrier moves at most this far between two samples (pixels of the world), else it is another one
++    constexpr float MAX_CARRIER_STEP = 4.f * TR_W;
++
++    class Parser
++    {
++    public:
++        std::optional<Chronicle> run(std::istream& in)
++        {
++            std::string line;
++            if(!std::getline(in, line) || line != HEADER)
++                return std::nullopt;
++            while(std::getline(in, line))
++            {
++                std::istringstream fields(line);
++                std::string kind;
++                if(!(fields >> kind))
++                    continue;
++                if(!readRecord(kind, fields))
++                    return std::nullopt;
++            }
++            if(chronicle_.mapSize.x == 0)
++                return std::nullopt;
++            return std::move(chronicle_);
++        }
++
++    private:
++        bool readRecord(const std::string& kind, std::istringstream& fields)
++        {
++            if(kind == "map")
++                return static_cast<bool>(fields >> chronicle_.mapSize.x >> chronicle_.mapSize.y);
++            if(chronicle_.mapSize.x == 0)
++                return false;
++            if(kind == "player")
++                return readPlayer(fields);
++            if(kind == "end")
++                return static_cast<bool>(fields >> chronicle_.endGf);
++            if(kind == "b")
++                return readBuilding(fields);
++            if(kind == "f")
++                return readFlag(fields);
++            if(kind == "r")
++                return readRoad(fields);
++            if(kind == "border")
++                return readSample(fields, chronicle_.borders);
++            if(kind == "carriers")
++                return readSample(fields, chronicle_.carriers);
++            return true;
++        }
++
++        unsigned getIndex(MapPoint pt) const { return (pt.y * chronicle_.mapSize.x) + pt.x; }
++
++        bool readPoint(std::istringstream& fields, MapPoint& pt) const
++        {
++            unsigned x, y;
++            if(!(fields >> x >> y) || x >= chronicle_.mapSize.x || y >= chronicle_.mapSize.y)
++                return false;
++            pt = MapPoint(x, y);
++            return true;
++        }
++        /// The remaining fields as points; false if there is something else
++        bool readPoints(std::istringstream& fields, std::vector<MapPoint>& points) const
++        {
++            MapPoint pt;
++            while(readPoint(fields, pt))
++                points.push_back(pt);
++            return fields.eof();
++        }
++
++        bool readPlayer(std::istringstream& fields)
++        {
++            unsigned index;
++            std::string nation;
++            int hqX, hqY;
++            if(!(fields >> index >> nation >> std::hex >> chronicle_.color >> std::dec >> hqX >> hqY))
++                return false;
++            const auto it = std::find_if(NationNames.begin(), NationNames.end(),
++                                         [&nation](const char* name) { return nation == name; });
++            if(it == NationNames.end())
++                return false;
++            chronicle_.nation = static_cast<Nation>(it - NationNames.begin());
++            if(hqX >= 0 && hqY >= 0)
++                chronicle_.hq = MapPoint(hqX, hqY);
++            return true;
++        }
++
++        bool readBuilding(std::istringstream& fields)
++        {
++            unsigned gf, type;
++            MapPoint pt;
++            std::string state;
++            if(!(fields >> gf) || !readPoint(fields, pt) || !(fields >> type >> state)
++               || type >= helpers::NumEnumValues_v<BuildingType>)
++                return false;
++            const auto open = openBuildings_.find(getIndex(pt));
++            Building* current = open == openBuildings_.end() ? nullptr : &chronicle_.buildings[open->second];
++            if(state == "s" || state == "d")
++            {
++                const bool isDoneSite =
++                  state == "d" && current && current->doneGf == NEVER && rttr::enumCast(current->type) == type;
++                if(isDoneSite)
++                {
++                    current->doneGf = gf;
++                    return true;
++                }
++                if(current)
++                    current->goneGf = gf;
++                Building building{pt, static_cast<BuildingType>(type), gf};
++                if(state == "d")
++                    building.doneGf = gf;
++                openBuildings_[getIndex(pt)] = chronicle_.buildings.size();
++                chronicle_.buildings.push_back(building);
++                return true;
++            }
++            if(state != "g")
++                return false;
++            if(current)
++            {
++                current->goneGf = gf;
++                openBuildings_.erase(open);
++            }
++            return true;
++        }
++
++        bool readFlag(std::istringstream& fields)
++        {
++            unsigned gf;
++            MapPoint pt;
++            std::string state;
++            if(!(fields >> gf) || !readPoint(fields, pt) || !(fields >> state))
++                return false;
++            const auto open = openFlags_.find(getIndex(pt));
++            if(open != openFlags_.end())
++            {
++                chronicle_.flags[open->second].goneGf = gf;
++                openFlags_.erase(open);
++            }
++            if(state == "+")
++            {
++                openFlags_[getIndex(pt)] = chronicle_.flags.size();
++                chronicle_.flags.push_back({pt, gf});
++                return true;
++            }
++            return state == "-";
++        }
++
++        bool readRoad(std::istringstream& fields)
++        {
++            unsigned gf, id;
++            std::string state;
++            if(!(fields >> gf >> state >> id))
++                return false;
++            if(state == "-")
++            {
++                const auto it = openRoads_.find(id);
++                if(it != openRoads_.end())
++                {
++                    chronicle_.roads[it->second].goneGf = gf;
++                    openRoads_.erase(it);
++                }
++                return true;
++            }
++            Road road;
++            road.builtGf = gf;
++            if(state != "+" || !readPoints(fields, road.points) || road.points.size() < 2)
++                return false;
++            openRoads_[id] = chronicle_.roads.size();
++            chronicle_.roads.push_back(std::move(road));
++            return true;
++        }
++
++        bool readSample(std::istringstream& fields, std::vector<Sample>& samples) const
++        {
++            Sample sample;
++            if(!(fields >> sample.gf) || (!samples.empty() && sample.gf < samples.back().gf)
++               || !readPoints(fields, sample.points))
++                return false;
++            samples.push_back(std::move(sample));
++            return true;
++        }
++
++        Chronicle chronicle_;
++        /// Index of what stands at a point or has an id now
++        std::map<unsigned, size_t> openBuildings_, openFlags_;
++        std::map<unsigned, size_t> openRoads_;
++    };
++
++    float getDistanceSq(const PointF& a, const PointF& b)
++    {
++        const float dx = a.x - b.x, dy = a.y - b.y;
++        return (dx * dx) + (dy * dy);
++    }
++} // namespace
++
++std::optional<Chronicle> parse(std::istream& in)
++{
++    return Parser().run(in);
++}
++
++const Sample* findSample(const std::vector<Sample>& samples, unsigned gf)
++{
++    const auto after =
++      std::upper_bound(samples.begin(), samples.end(), gf, [](unsigned g, const Sample& s) { return g < s.gf; });
++    return after == samples.begin() ? nullptr : &*std::prev(after);
++}
++
++PointF getWorldPos(MapPoint pt)
++{
++    const float rowShift = (pt.y & 1) ? TR_W / 2.f : 0.f;
++    return PointF(static_cast<float>(pt.x * TR_W) + rowShift, static_cast<float>(pt.y * TR_H));
++}
++
++std::vector<PointF> getCarriers(const Chronicle& chronicle, float gf)
++{
++    const auto frame = static_cast<unsigned>(std::max(gf, 0.f));
++    const Sample* before = findSample(chronicle.carriers, frame);
++    if(!before)
++        return {};
++    std::vector<PointF> result;
++    result.reserve(before->points.size());
++    const Sample* after = before + 1;
++    const bool hasAfter = after != chronicle.carriers.data() + chronicle.carriers.size() && after->gf > before->gf;
++    const float t =
++      hasAfter ?
++        std::clamp((gf - static_cast<float>(before->gf)) / static_cast<float>(after->gf - before->gf), 0.f, 1.f) :
++        0.f;
++    for(const MapPoint pt : before->points)
++    {
++        const PointF from = getWorldPos(pt);
++        PointF to = from;
++        if(hasAfter)
++        {
++            float best = MAX_CARRIER_STEP * MAX_CARRIER_STEP;
++            for(const MapPoint next : after->points)
++            {
++                const PointF pos = getWorldPos(next);
++                const float distance = getDistanceSq(from, pos);
++                if(distance < best)
++                {
++                    best = distance;
++                    to = pos;
++                }
++            }
++        }
++        result.emplace_back(from.x + ((to.x - from.x) * t), from.y + ((to.y - from.y) * t));
++    }
++    return result;
++}
++
++} // namespace graphicsMod::chronicle
+diff --git a/libs/s25main/graphicsMod/chronicle/Chronicle.h b/libs/s25main/graphicsMod/chronicle/Chronicle.h
+new file mode 100644
+index 000000000..653508bda
+--- /dev/null
++++ b/libs/s25main/graphicsMod/chronicle/Chronicle.h
+@@ -0,0 +1,78 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "gameTypes/BuildingType.h"
++#include "gameTypes/MapCoordinates.h"
++#include "gameTypes/Nation.h"
++#include <iosfwd>
++#include <limits>
++#include <optional>
++#include <vector>
++
++/// The course of a game as the settlement of one player grew: buildings, flags and roads with the game frames they
++/// appeared and vanished, the border and the carriers sampled at intervals. Written from a replay by the capture mode
++/// (data/RTTR/chronicles/README.md), drawn on the title page of the main menu.
++namespace graphicsMod::chronicle {
++
++/// Game frame of something that never happens
++constexpr unsigned NEVER = std::numeric_limits<unsigned>::max();
++
++struct Building
++{
++    MapPoint pos;
++    BuildingType type;
++    /// Placed as a building site (0 for buildings there from the start), finished, gone
++    unsigned siteGf = 0, doneGf = NEVER, goneGf = NEVER;
++};
++struct Flag
++{
++    MapPoint pos;
++    unsigned placedGf = 0, goneGf = NEVER;
++};
++struct Road
++{
++    /// From one flag to the other end
++    std::vector<MapPoint> points;
++    unsigned builtGf = 0, goneGf = NEVER;
++};
++/// Points sampled at a game frame (border, carriers)
++struct Sample
++{
++    unsigned gf = 0;
++    std::vector<MapPoint> points;
++};
++
++struct Chronicle
++{
++    MapExtent mapSize;
++    Nation nation = Nation::Romans;
++    /// Colour of the player, 0xRRGGBB
++    unsigned color = 0;
++    MapPoint hq;
++    /// Last game frame
++    unsigned endGf = 0;
++    std::vector<Building> buildings;
++    std::vector<Flag> flags;
++    std::vector<Road> roads;
++    /// Ordered by game frame
++    std::vector<Sample> borders, carriers;
++};
++
++/// The chronicle in the text format, nothing if it is not one or broken. Records of other kinds are skipped.
++std::optional<Chronicle> parse(std::istream& in);
++
++/// The sample in effect at the game frame (the last one up to it), nullptr before the first
++const Sample* findSample(const std::vector<Sample>& samples, unsigned gf);
++
++/// Position of a node in pixels of the world, as the game draws it without heights (odd rows half a triangle right)
++PointF getWorldPos(MapPoint pt);
++
++/// The carriers at a game frame in pixels of the world: each one of the sample before moves towards the nearest one
++/// of the sample after (not further than a few nodes, else it stays)
++std::vector<PointF> getCarriers(const Chronicle& chronicle, float gf);
++
++} // namespace graphicsMod::chronicle
+diff --git a/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp b/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp
+new file mode 100644
+index 000000000..24c070449
+--- /dev/null
++++ b/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp
+@@ -0,0 +1,397 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/chronicle/ChronicleMenu.h"
++#include "ListDir.h"
++#include "Loader.h"
++#include "RttrConfig.h"
++#include "enum_cast.hpp"
++#include "files.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/chronicle/ChronicleOutline.h"
++#include "graphicsMod/core/DevConfig.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/ui/UiMenus.h"
++#include "graphicsMod/ui/UiTokens.h"
++#include "helpers/EnumArray.h"
++#include "helpers/EnumRange.h"
++#include "gameData/BuildingConsts.h"
++#include "gameData/MapConsts.h"
++#include "gameData/NationConsts.h"
++#include "libsiedler2/Archiv.h"
++#include "libsiedler2/ArchivItem_BitmapBase.h"
++#include "libsiedler2/ColorBGRA.h"
++#include "s25util/strAlgos.h"
++#include <boost/nowide/fstream.hpp>
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <optional>
++
++namespace graphicsMod::chronicleMenu {
++
++namespace {
++    namespace tok = uiTokens;
++    using chronicle::Chronicle;
++    using uiPainter::RectF;
++    using uiPainter::Segment;
++
++    // Course of a cycle in seconds
++    constexpr float TEMPLE_DELAY = 0.15f;
++    constexpr float TEMPLE_TRACE = 2.4f;
++    constexpr float TEMPLE_HOLD = 2.f;
++    constexpr float TEMPLE_FADE = 1.f;
++    constexpr float CHRONICLE_FADE_IN = 0.5f;
++    constexpr float CHRONICLE_DURATION = 60.f;
++    constexpr float CHRONICLE_HOLD = 4.f;
++    constexpr float CHRONICLE_FADE = 2.5f;
++
++    /// Same room as the plan of the temple (parts of the desktop)
++    constexpr float ROOM_LEFT = 0.47f;
++    constexpr float ROOM_RIGHT = 0.96f;
++    constexpr float ROOM_TOP = 0.25f;
++    constexpr float ROOM_BOTTOM = 0.84f;
++    /// Free nodes around the largest extent of the border
++    constexpr float MARGIN_NODES = 2.f;
++
++    /// Parts of the course of the chronicle a road needs to grow, an outline to be traced and something gone to fade
++    constexpr float GROW = 0.02f;
++    constexpr float TRACE = 0.03f;
++    constexpr float FADE = 0.02f;
++    /// Opacities as in the plan of the temple: finished buildings like its outline, sites like its construction lines
++    constexpr float BUILDING_ALPHA = 0.6f;
++    constexpr float SITE_ALPHA = 0.3f;
++    constexpr float ROAD_ALPHA = 0.45f;
++    constexpr float FLAG_ALPHA = 0.7f;
++    constexpr float BORDER_ALPHA = 0.8f;
++    constexpr float CARRIER_ALPHA = 0.85f;
++    /// Sizes in pixels of the world
++    constexpr float FLAG_HEIGHT = 14.f;
++    /// Simplification of the outlines of the buildings (pixels of the graphics)
++    constexpr float OUTLINE_TOLERANCE = 1.5f;
++    /// First picture of the buildings in the nation archives, five per building type (as Loader::getBuildingTex)
++    constexpr unsigned BUILDING_PICTURES = 250;
++    constexpr unsigned PICTURES_PER_BUILDING = 5;
++
++    float clamp01(float v) { return std::clamp(v, 0.f, 1.f); }
++
++    /// Outline of a building around its node in pixels of the world, empty if the graphics are missing
++    using Outlines = helpers::EnumArray<std::vector<PointF>, BuildingType>;
++
++    /// The opaque pixels of the buildings of the nation in the local S2 files (only the original nations)
++    Outlines loadOutlines(Nation nation)
++    {
++        Outlines outlines;
++        if(rttr::enumCast(nation) >= NUM_NATIVE_NATIONS)
++            return outlines;
++        const auto fileName = s25util::toUpper(std::string(NationNames[nation], 0, 3) + "_Z.LST");
++        libsiedler2::Archiv archive;
++        if(!LOADER.load(archive, RTTRCONFIG.expandPath(s25::folders::mbob) / fileName, LOADER.getPaletteN("pal5")))
++            return outlines;
++        for(const auto type : helpers::enumRange<BuildingType>())
++        {
++            // The charburner has its own archive: drawn as a house
++            if(type == BuildingType::Charburner)
++                continue;
++            const auto* bmp = dynamic_cast<const libsiedler2::ArchivItem_BitmapBase*>(
++              archive.get(BUILDING_PICTURES + rttr::enumCast(type) * PICTURES_PER_BUILDING));
++            if(!bmp || bmp->getWidth() == 0 || bmp->getHeight() == 0)
++                continue;
++            chronicle::Mask mask;
++            mask.width = bmp->getWidth();
++            mask.height = bmp->getHeight();
++            mask.pixels.resize(mask.width * mask.height);
++            for(unsigned y = 0; y < mask.height; ++y)
++                for(unsigned x = 0; x < mask.width; ++x)
++                    mask.pixels[y * mask.width + x] = bmp->getPixel(x, y).getAlpha() != 0;
++            std::vector<PointF> outline = chronicle::traceOutline(mask, OUTLINE_TOLERANCE);
++            const PointF origin(bmp->getNx(), bmp->getNy());
++            for(PointF& pt : outline)
++                pt -= origin;
++            outlines[type] = std::move(outline);
++        }
++        return outlines;
++    }
++
++    /// A house as a sign for a building without graphics: wider for larger buildings
++    std::vector<PointF> getHouse(BuildingType type)
++    {
++        float width = 30.f;
++        switch(BUILDING_SIZE[type])
++        {
++            case BuildingQuality::Hut: width = 24.f; break;
++            case BuildingQuality::Mine: width = 28.f; break;
++            case BuildingQuality::Castle:
++            case BuildingQuality::Harbor: width = 44.f; break;
++            default: break;
++        }
++        const float half = width / 2.f, wall = width * 0.6f, roof = width * 0.45f;
++        return {PointF(-half, 0.f), PointF(-half, -wall), PointF(0.f, -wall - roof), PointF(half, -wall),
++                PointF(half, 0.f)};
++    }
++
++    /// Fits pixels of the world into the room
++    struct Fit
++    {
++        float left = 0.f, top = 0.f, size = 1.f;
++        RectF world{0.f, 0.f, 0.f, 0.f};
++
++        PointF operator()(PointF pt) const
++        {
++            return PointF(left + ((pt.x - world.left) * size), top + ((pt.y - world.top) * size));
++        }
++    };
++
++    Fit getFit(const Chronicle& c, const RectF& room)
++    {
++        RectF world(1e9f, 1e9f, -1e9f, -1e9f);
++        for(const chronicle::Sample& s : c.borders)
++            for(const MapPoint pt : s.points)
++            {
++                const PointF p = chronicle::getWorldPos(pt);
++                world = RectF(std::min(world.left, p.x), std::min(world.top, p.y), std::max(world.right, p.x),
++                              std::max(world.bottom, p.y));
++            }
++        if(world.left > world.right)
++        {
++            const PointF hq = chronicle::getWorldPos(c.hq);
++            world = RectF(hq.x, hq.y, hq.x, hq.y);
++        }
++        world = RectF(world.left - (MARGIN_NODES * TR_W), world.top - (MARGIN_NODES * TR_H * 2.f),
++                      world.right + (MARGIN_NODES * TR_W), world.bottom + (MARGIN_NODES * TR_H));
++        Fit fit;
++        fit.world = world;
++        fit.size = std::min(room.getWidth() / world.getWidth(), room.getHeight() / world.getHeight());
++        fit.left = (room.left + room.right - (world.getWidth() * fit.size)) / 2.f;
++        fit.top = (room.top + room.bottom - (world.getHeight() * fit.size)) / 2.f;
++        return fit;
++    }
++
++    /// Part of a polyline from its start, as long as the part of its length
++    void addPolyline(std::vector<Segment>& out, const std::vector<PointF>& pts, float part, bool isClosed, float width,
++                     tok::Rgba color)
++    {
++        if(pts.size() < 2 || part <= 0.f || color.a == 0)
++            return;
++        const size_t numEdges = isClosed ? pts.size() : pts.size() - 1;
++        float total = 0.f;
++        for(size_t i = 0; i < numEdges; ++i)
++        {
++            const PointF d = pts[(i + 1) % pts.size()] - pts[i];
++            total += std::hypot(d.x, d.y);
++        }
++        float remaining = clamp01(part) * total;
++        for(size_t i = 0; i < numEdges && remaining > 0.f; ++i)
++        {
++            const PointF a = pts[i], b = pts[(i + 1) % pts.size()];
++            const float length = std::hypot(b.x - a.x, b.y - a.y);
++            const float share = length > 0.f ? std::min(1.f, remaining / length) : 1.f;
++            remaining -= length;
++            out.push_back(Segment{a, a + (b - a) * share, width, color});
++        }
++    }
++
++    struct State
++    {
++        bool isLoaded = false;
++        std::vector<Chronicle> chronicles;
++        std::vector<Outlines> outlines;
++        unsigned current = 0;
++        std::optional<std::chrono::steady_clock::time_point> start;
++        unsigned cycle = 0;
++    };
++    State& state()
++    {
++        static State s;
++        return s;
++    }
++
++    void load(State& s)
++    {
++        s.isLoaded = true;
++        for(const auto& path : listDir(RTTRCONFIG.expandPath(s25::folders::chronicles), "chronicle"))
++        {
++            boost::nowide::ifstream in(path);
++            if(std::optional<Chronicle> c = chronicle::parse(in))
++            {
++                s.outlines.push_back(loadOutlines(c->nation));
++                s.chronicles.push_back(std::move(*c));
++            }
++        }
++    }
++
++    bool isEnabled()
++    {
++        static const reg::Entry* const entry = reg::find("ui_menu_chronicle");
++        return entry && reg::value(reg::keyOf(*entry)) != 0;
++    }
++
++    /// Fixed point of the cycle in per cent for still frames, 0 if it runs
++    int getStill()
++    {
++        static const reg::Entry* const entry = reg::find("ui_menu_chronicle_at");
++        return entry ? reg::value(reg::keyOf(*entry)) : 0;
++    }
++
++    std::vector<Segment> makeSegments(const Chronicle& c, const Outlines& outlines, float gf, const RectF& room,
++                                      float alpha, float scale)
++    {
++        std::vector<Segment> out;
++        if(alpha <= 0.f)
++            return out;
++        const Fit fit = getFit(c, room);
++        const float pixel = std::max(1.f, std::round(tok::LINE_WIDTH * scale)) / scale;
++        const float course = std::max(1.f, static_cast<float>(c.endGf));
++        // Part of the course since a game frame (0 before it)
++        const auto since = [&](unsigned startGf) {
++            return startGf == chronicle::NEVER || gf < static_cast<float>(startGf) ?
++                     -1.f :
++                     (gf - static_cast<float>(startGf)) / course;
++        };
++        // Opacity of something gone at a game frame: fading out
++        const auto stay = [&](unsigned goneGf) {
++            const float gone = since(goneGf);
++            return gone < 0.f ? 1.f : 1.f - clamp01(gone / FADE);
++        };
++
++        // The border, dotted
++        if(const chronicle::Sample* border = chronicle::findSample(c.borders, static_cast<unsigned>(gf)))
++        {
++            const tok::Rgba color = tok::withAlpha(tok::ACCENT, BORDER_ALPHA * alpha);
++            for(const MapPoint pt : border->points)
++            {
++                const PointF p = fit(chronicle::getWorldPos(pt));
++                out.push_back(Segment{p, p, pixel * 2.f, color});
++            }
++        }
++
++        // Roads grow from their start flag
++        for(const chronicle::Road& road : c.roads)
++        {
++            const float built = since(road.builtGf);
++            if(built < 0.f)
++                continue;
++            std::vector<PointF> pts;
++            pts.reserve(road.points.size());
++            for(const MapPoint pt : road.points)
++                pts.push_back(fit(chronicle::getWorldPos(pt)));
++            addPolyline(out, pts, built / GROW, false, pixel,
++                        tok::withAlpha(tok::ORNAMENT, ROAD_ALPHA * stay(road.goneGf) * alpha));
++        }
++
++        // Flags as short poles
++        for(const chronicle::Flag& flag : c.flags)
++        {
++            if(since(flag.placedGf) < 0.f)
++                continue;
++            const PointF p = fit(chronicle::getWorldPos(flag.pos));
++            out.push_back(Segment{p, PointF(p.x, p.y - (FLAG_HEIGHT * fit.size)), pixel,
++                                  tok::withAlpha(tok::ORNAMENT, FLAG_ALPHA * stay(flag.goneGf) * alpha)});
++        }
++
++        // Buildings: the outline traced when the site is placed, stronger when finished
++        for(const chronicle::Building& b : c.buildings)
++        {
++            const float placed = b.siteGf == 0 ? 1.f : since(b.siteGf);
++            if(placed < 0.f)
++                continue;
++            const std::vector<PointF>& outline = outlines[b.type].empty() ? getHouse(b.type) : outlines[b.type];
++            const PointF origin = chronicle::getWorldPos(b.pos);
++            std::vector<PointF> pts;
++            pts.reserve(outline.size());
++            for(const PointF& pt : outline)
++                pts.push_back(fit(origin + pt));
++            const bool isDone = since(b.doneGf) >= 0.f;
++            const float buildingAlpha = (isDone ? BUILDING_ALPHA : SITE_ALPHA) * stay(b.goneGf) * alpha;
++            addPolyline(out, pts, b.siteGf == 0 ? 1.f : placed / TRACE, !outlines[b.type].empty(), pixel,
++                        tok::withAlpha(tok::ORNAMENT, buildingAlpha));
++        }
++
++        // Carriers as points
++        const tok::Rgba carrier = tok::withAlpha(tok::TEXT, CARRIER_ALPHA * alpha);
++        for(const PointF& pt : chronicle::getCarriers(c, gf))
++        {
++            const PointF p = fit(pt);
++            out.push_back(Segment{p, p, pixel * 2.f, carrier});
++        }
++        return out;
++    }
++} // namespace
++
++float getCycleSeconds()
++{
++    return TEMPLE_DELAY + TEMPLE_TRACE + TEMPLE_HOLD + TEMPLE_FADE + CHRONICLE_DURATION + CHRONICLE_HOLD
++           + CHRONICLE_FADE;
++}
++
++Phase getPhase(float seconds)
++{
++    Phase p;
++    float t = std::fmod(std::max(0.f, seconds), getCycleSeconds());
++    if(t < TEMPLE_DELAY + TEMPLE_TRACE + TEMPLE_HOLD + TEMPLE_FADE)
++    {
++        p.templeProgress = math::smoothstep(0.f, 1.f, (t - TEMPLE_DELAY) / TEMPLE_TRACE);
++        p.templeAlpha = 1.f - clamp01((t - TEMPLE_DELAY - TEMPLE_TRACE - TEMPLE_HOLD) / TEMPLE_FADE);
++        return p;
++    }
++    t -= TEMPLE_DELAY + TEMPLE_TRACE + TEMPLE_HOLD + TEMPLE_FADE;
++    p.chronicleProgress = clamp01(t / CHRONICLE_DURATION);
++    p.chronicleAlpha =
++      clamp01(t / CHRONICLE_FADE_IN) * (1.f - clamp01((t - CHRONICLE_DURATION - CHRONICLE_HOLD) / CHRONICLE_FADE));
++    return p;
++}
++
++std::vector<Segment> getSegments(const Chronicle& chronicle, float gf, const RectF& room, float alpha, float scale)
++{
++    return makeSegments(chronicle, Outlines{}, gf, room, alpha, scale);
++}
++
++bool draw(const RectF& desktop, float alpha)
++{
++    if(!isEnabled())
++        return false;
++    State& s = state();
++    if(!s.isLoaded)
++        load(s);
++    if(s.chronicles.empty())
++        return false;
++
++    // Seconds into the cycle: fixed for still frames, the whole chronicle for reproducible frames
++    const int still = getStill();
++    float seconds;
++    if(still > 0)
++        seconds = getCycleSeconds() * static_cast<float>(still) / 100.f;
++    else if(devConfig::isReproducible())
++        seconds = getCycleSeconds() - CHRONICLE_HOLD - CHRONICLE_FADE;
++    else
++    {
++        const auto now = std::chrono::steady_clock::now();
++        if(!s.start)
++            s.start = now;
++        seconds = std::chrono::duration<float>(now - *s.start).count();
++        // A new chronicle for each cycle
++        const auto cycle = static_cast<unsigned>(seconds / getCycleSeconds());
++        if(cycle != s.cycle)
++        {
++            s.cycle = cycle;
++            s.current = (s.current + 1) % s.chronicles.size();
++        }
++    }
++
++    const Phase phase = getPhase(seconds);
++    if(phase.templeAlpha > 0.f)
++        uiMenus::drawPlan(desktop, phase.templeProgress, phase.templeAlpha * alpha);
++    if(phase.chronicleAlpha > 0.f)
++    {
++        const RectF room(
++          desktop.left + (desktop.getWidth() * ROOM_LEFT), desktop.top + (desktop.getHeight() * ROOM_TOP),
++          desktop.left + (desktop.getWidth() * ROOM_RIGHT), desktop.top + (desktop.getHeight() * ROOM_BOTTOM));
++        const Chronicle& c = s.chronicles[s.current];
++        uiPainter::lines(makeSegments(c, s.outlines[s.current], phase.chronicleProgress * static_cast<float>(c.endGf),
++                                      room, phase.chronicleAlpha * alpha, uiPainter::getScale()));
++    }
++    return true;
++}
++
++} // namespace graphicsMod::chronicleMenu
+diff --git a/libs/s25main/graphicsMod/chronicle/ChronicleMenu.h b/libs/s25main/graphicsMod/chronicle/ChronicleMenu.h
+new file mode 100644
+index 000000000..9724b8861
+--- /dev/null
++++ b/libs/s25main/graphicsMod/chronicle/ChronicleMenu.h
+@@ -0,0 +1,37 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/chronicle/Chronicle.h"
++#include "graphicsMod/ui/UiPainter.h"
++#include <vector>
++
++/// The title page of the main menu as a chronicle (switch ui_menu_chronicle): after the plan of the temple has been
++/// traced, the settlement of a recorded game grows in its place in a minute, drawn like the plan (buildings as
++/// outlines, roads, the border dotted, carriers as points), fades and the cycle begins anew.
++namespace graphicsMod::chronicleMenu {
++
++/// Length of one cycle: the temple traced and held, the chronicle drawn and held, both faded
++float getCycleSeconds();
++
++/// What one cycle shows at a time in it (seconds since its start)
++struct Phase
++{
++    /// Part of the temple traced (0..1) and its opacity
++    float templeProgress = 0.f, templeAlpha = 0.f;
++    /// Game frame of the chronicle (as a part 0..1 of its course) and its opacity
++    float chronicleProgress = 0.f, chronicleAlpha = 0.f;
++};
++Phase getPhase(float seconds);
++
++/// The lines of the chronicle at a game frame, fitted into the room (screen coordinates)
++std::vector<uiPainter::Segment> getSegments(const chronicle::Chronicle& chronicle, float gf,
++                                            const uiPainter::RectF& room, float alpha, float scale);
++
++/// Draws the title page as a chronicle into the room of the plan of the desktop; false if the switch is off or there is
++/// no chronicle (the plan is drawn as before)
++bool draw(const uiPainter::RectF& desktop, float alpha);
++
++} // namespace graphicsMod::chronicleMenu
+diff --git a/libs/s25main/graphicsMod/chronicle/ChronicleOutline.cpp b/libs/s25main/graphicsMod/chronicle/ChronicleOutline.cpp
+new file mode 100644
+index 000000000..0f7a02f68
+--- /dev/null
++++ b/libs/s25main/graphicsMod/chronicle/ChronicleOutline.cpp
+@@ -0,0 +1,152 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/chronicle/ChronicleOutline.h"
++#include <array>
++#include <cmath>
++
++namespace graphicsMod::chronicle {
++
++namespace {
++    /// Steps along the edges of the pixels, clockwise on the screen (y down): right, down, left, up
++    constexpr std::array<Position, 4> STEPS = {Position(1, 0), Position(0, 1), Position(-1, 0), Position(0, -1)};
++    /// The pixels ahead of a corner, right and left of the direction of the walk, as offsets from the corner
++    constexpr std::array<Position, 4> AHEAD_RIGHT = {Position(0, 0), Position(-1, 0), Position(-1, -1),
++                                                     Position(0, -1)};
++    constexpr std::array<Position, 4> AHEAD_LEFT = {Position(0, -1), Position(0, 0), Position(-1, 0), Position(-1, -1)};
++
++    /// Label of the largest 4-connected area per pixel: true inside it
++    Mask getLargestArea(const Mask& mask)
++    {
++        std::vector<int> labels(mask.pixels.size(), -1);
++        std::vector<unsigned> sizes;
++        std::vector<Position> todo;
++        for(unsigned start = 0; start < mask.pixels.size(); start++)
++        {
++            if(!mask.pixels[start] || labels[start] >= 0)
++                continue;
++            const auto label = static_cast<int>(sizes.size());
++            sizes.push_back(0);
++            labels[start] = label;
++            todo.emplace_back(start % mask.width, start / mask.width);
++            while(!todo.empty())
++            {
++                const Position pt = todo.back();
++                todo.pop_back();
++                sizes.back()++;
++                for(const Position step : STEPS)
++                {
++                    const Position next = pt + step;
++                    if(!mask.isSet(next.x, next.y))
++                        continue;
++                    int& nextLabel = labels[(next.y * mask.width) + next.x];
++                    if(nextLabel < 0)
++                    {
++                        nextLabel = label;
++                        todo.push_back(next);
++                    }
++                }
++            }
++        }
++        Mask largest{mask.width, mask.height, std::vector<bool>(mask.pixels.size(), false)};
++        if(sizes.empty())
++            return largest;
++        const auto best = static_cast<int>(std::max_element(sizes.begin(), sizes.end()) - sizes.begin());
++        for(unsigned i = 0; i < labels.size(); i++)
++            largest.pixels[i] = labels[i] == best;
++        return largest;
++    }
++
++    /// Corners where the walk around the area turns, starting at the top left corner of its first pixel
++    std::vector<PointF> walkAround(const Mask& area)
++    {
++        const auto first =
++          static_cast<unsigned>(std::find(area.pixels.begin(), area.pixels.end(), true) - area.pixels.begin());
++        const Position start(first % area.width, first / area.width);
++        Position corner = start;
++        unsigned dir = 0;
++        std::vector<PointF> corners;
++        do
++        {
++            corner += STEPS[dir];
++            const Position left = corner + AHEAD_LEFT[dir], right = corner + AHEAD_RIGHT[dir];
++            unsigned next = dir;
++            if(area.isSet(left.x, left.y))
++                next = (dir + 3) % 4;
++            else if(!area.isSet(right.x, right.y))
++                next = (dir + 1) % 4;
++            if(next != dir)
++                corners.emplace_back(static_cast<float>(corner.x), static_cast<float>(corner.y));
++            dir = next;
++        } while(corner != start || dir != 0);
++        return corners;
++    }
++
++    float getDistanceToSegment(const PointF& p, const PointF& a, const PointF& b)
++    {
++        const PointF ab = b - a, ap = p - a;
++        const float lengthSq = (ab.x * ab.x) + (ab.y * ab.y);
++        const float t = lengthSq > 0.f ? std::clamp(((ap.x * ab.x) + (ap.y * ab.y)) / lengthSq, 0.f, 1.f) : 0.f;
++        const PointF d = ap - (ab * t);
++        return std::sqrt((d.x * d.x) + (d.y * d.y));
++    }
++
++    /// Douglas-Peucker: the points of [first, last] that stay, without first and last
++    void simplify(const std::vector<PointF>& points, size_t first, size_t last, float tolerance,
++                  std::vector<PointF>& out)
++    {
++        float farthest = 0.f;
++        size_t index = first;
++        for(size_t i = first + 1; i < last; i++)
++        {
++            const float distance = getDistanceToSegment(points[i], points[first], points[last]);
++            if(distance > farthest)
++            {
++                farthest = distance;
++                index = i;
++            }
++        }
++        if(farthest <= tolerance)
++            return;
++        simplify(points, first, index, tolerance, out);
++        out.push_back(points[index]);
++        simplify(points, index, last, tolerance, out);
++    }
++} // namespace
++
++bool Mask::isSet(int x, int y) const
++{
++    return x >= 0 && y >= 0 && static_cast<unsigned>(x) < width && static_cast<unsigned>(y) < height
++           && pixels[(y * width) + x];
++}
++
++std::vector<PointF> traceOutline(const Mask& mask, float tolerance)
++{
++    const Mask area = getLargestArea(mask);
++    if(std::find(area.pixels.begin(), area.pixels.end(), true) == area.pixels.end())
++        return {};
++    const std::vector<PointF> corners = walkAround(area);
++    // Split the closed walk at the corner farthest from the first one, simplify both halves
++    size_t farthest = 0;
++    float farthestDistance = 0.f;
++    for(size_t i = 1; i < corners.size(); i++)
++    {
++        const PointF d = corners[i] - corners[0];
++        const float distance = (d.x * d.x) + (d.y * d.y);
++        if(distance > farthestDistance)
++        {
++            farthestDistance = distance;
++            farthest = i;
++        }
++    }
++    std::vector<PointF> closed = corners;
++    closed.push_back(corners.front());
++    std::vector<PointF> outline{corners.front()};
++    simplify(closed, 0, farthest, tolerance, outline);
++    outline.push_back(corners[farthest]);
++    simplify(closed, farthest, closed.size() - 1, tolerance, outline);
++    return outline;
++}
++
++} // namespace graphicsMod::chronicle
+diff --git a/libs/s25main/graphicsMod/chronicle/ChronicleOutline.h b/libs/s25main/graphicsMod/chronicle/ChronicleOutline.h
+new file mode 100644
+index 000000000..a0cc6c327
+--- /dev/null
++++ b/libs/s25main/graphicsMod/chronicle/ChronicleOutline.h
+@@ -0,0 +1,27 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include <vector>
++
++/// Outlines of the buildings of the chronicle, made from the opaque pixels of their graphics
++namespace graphicsMod::chronicle {
++
++/// Opaque pixels of a picture, row by row
++struct Mask
++{
++    unsigned width = 0, height = 0;
++    std::vector<bool> pixels;
++
++    bool isSet(int x, int y) const;
++};
++
++/// Outer outline of the largest 4-connected area of the mask as a closed polygon through pixel corners (clockwise on
++/// the screen, the last point joins the first), simplified so no corner of the exact outline lies further away from it
++/// than the tolerance (pixels). Empty for an empty mask.
++std::vector<PointF> traceOutline(const Mask& mask, float tolerance);
++
++} // namespace graphicsMod::chronicle
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index ba6f4e346..7a1ee96ca 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -18,6 +18,12 @@ GM_SWITCH(new_look, Main, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-
+ GM_SWITCH(ui_theme, Main, true, true, 0, 1, 0x03, 0, 1, Stages, Accepted, "2026-11-07",
+           gettext_noop("Top level"), "", gettext_noop("New interface"), "",
+           gettext_noop("New interface (0 off, 1 Roman plan)"))
++GM_SWITCH(ui_menu_chronicle, Main, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-11-08",
++          gettext_noop("Top level"), "", gettext_noop("Settlement chronicle"), "ui_theme",
++          gettext_noop("Main menu: a recorded settlement grows after the temple (0 off, 1 on)"))
++GM_SWITCH(ui_menu_chronicle_at, Main, false, false, 0, 100, 0, 0, 0, Internal, Prototype, "2026-11-08",
++          gettext_noop("Top level"), "", gettext_noop("Settlement chronicle still"), "ui_menu_chronicle",
++          gettext_noop("Main menu chronicle: still at this part of its cycle (per cent, 0 runs)"))
+ GM_SWITCH(smooth_zoom, Main, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-11-08",
+           gettext_noop("Top level"), "", gettext_noop("Smooth wheel zoom"), "",
+           gettext_noop("Smooth wheel zoom (0 off, 1 on: quick ticks zoom faster, the view glides)"))

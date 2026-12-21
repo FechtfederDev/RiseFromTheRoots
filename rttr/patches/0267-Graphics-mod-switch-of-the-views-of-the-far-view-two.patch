@@ -1,0 +1,438 @@
+From 72e1d99ff91f445ba48a8933269dc02826401be1 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 267/677] Graphics mod: switch of the views of the far view,
+ two arrows with the name at the top and the key A, calls only the mode
+ (prototype)
+
+---
+ libs/s25main/desktops/dskGameInterface.cpp    |  12 ++
+ .../graphicsMod/farview/FarViewSwitcher.cpp   | 127 ++++++++++++++++++
+ .../graphicsMod/farview/FarViewSwitcher.h     |  53 ++++++++
+ .../graphicsMod/languages/graphicsMod.pot     |  16 +--
+ libs/s25main/graphicsMod/languages/rttr-de.po |  32 ++---
+ libs/s25main/graphicsMod/main/switches.inc    |   8 +-
+ tests/s25Main/UI/testModSettings.cpp          |   8 +-
+ .../simple/testGraphicsModSettings.cpp        |   4 -
+ 8 files changed, 224 insertions(+), 36 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+
+diff --git a/libs/s25main/desktops/dskGameInterface.cpp b/libs/s25main/desktops/dskGameInterface.cpp
+index 6d29f1877..a89561af9 100644
+--- a/libs/s25main/desktops/dskGameInterface.cpp
++++ b/libs/s25main/desktops/dskGameInterface.cpp
+@@ -28,6 +28,7 @@
+ #include "graphicsMod/ModKeys.h"
+ #include "graphicsMod/NewLook.h"
+ #include "graphicsMod/SwitchNotice.h"
++#include "graphicsMod/farview/FarViewSwitcher.h"
+ #include "graphicsMod/ui/UiTheme.h"
+ #include "graphicsMod/zoom/HoldZoom.h"
+ #include "graphicsMod/zoom/SmoothZoom.h"
+@@ -518,6 +519,8 @@ void dskGameInterface::msgPaintAfter()
+         iconPos -= DrawPoint(magnifierImg->getWidth() + 4, 0);
+     }
+ 
++    // The switch between the views of the far view
++    graphicsMod::farView::switcher::draw();
+     // Last, above the windows: short notice after a key of the graphics mod
+     graphicsMod::switchNotice::draw();
+ }
+@@ -738,6 +741,8 @@ bool dskGameInterface::contextClick(const MouseCoords& mc)
+ 
+ bool dskGameInterface::msgLeftDown(const MouseCoords& mc)
+ {
++    if(graphicsMod::farView::switcher::onClick(mc.pos))
++        return true;
+     const glArchivItem_Bitmap& imgButtonBar = *LOADER.getImageN("resource", 29);
+     const auto btOrig = DrawPoint(VIDEODRIVER.getRenderSize().x / 2 - imgButtonBar.getWidth() / 2,
+                                   VIDEODRIVER.getRenderSize().y - imgButtonBar.getHeight())
+@@ -849,6 +854,13 @@ bool dskGameInterface::msgKeyDown(const KeyEvent& ke)
+         return true;
+     }
+ 
++    // Key of the views of the far view
++    if(graphicsMod::farView::switcher::onKeyDown(ke))
++    {
++        cheatCommandTracker_.onKeyEvent(KeyEvent(KeyType::Invalid));
++        return true;
++    }
++
+     // Zoom keys of the graphics mod (Page Up/Down), only while they are switched on
+     if(const auto keyTarget = graphicsMod::holdZoom::onKeyDown(ke, gwv.getCurrentTargetZoomFactor(),
+                                                                ZOOM_FACTORS.front(), ZOOM_FACTORS.back()))
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+new file mode 100644
+index 000000000..02ad4c5e6
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+@@ -0,0 +1,127 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewSwitcher.h"
++#include "CollisionDetection.h"
++#include "Loader.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/maplook/MapLook.h"
++#include "graphicsMod/ui/UiPainter.h"
++#include "graphicsMod/ui/UiTokens.h"
++#include "mygettext/mygettext.h"
++#include "ogl/FontStyle.h"
++#include "ogl/glFont.h"
++#include "s25util/colors.h"
++
++namespace graphicsMod::farView::switcher {
++
++namespace {
++    namespace tok = uiTokens;
++    constexpr int ARROW_SIZE = 28;
++    constexpr int LABEL_WIDTH = 150;
++    constexpr int TOP_GAP = 8;
++
++    /// Name of a view for the player (translated)
++    std::string getViewName(const View view)
++    {
++        switch(view)
++        {
++            case View::Off: return _("Off");
++            case View::Transport: return _("Goods and roads");
++            case View::Military: return _("Military");
++            case View::Economy: return _("Workshops");
++        }
++        return {};
++    }
++
++    uiPainter::RectF toRect(const Rect& rect)
++    {
++        return uiPainter::toRectF(rect);
++    }
++
++    /// A chevron pointing left (direction -1) or right (1) in the rectangle
++    void drawArrow(const Rect& rect, const int direction)
++    {
++        const uiPainter::RectF r = toRect(rect);
++        uiPainter::fillRoundRect(r, tok::RADIUS, tok::BAR);
++        uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, tok::ORNAMENT);
++        const float cx = (r.left + r.right) / 2.f, cy = (r.top + r.bottom) / 2.f;
++        const float tip = cx + 4.f * static_cast<float>(direction), back = cx - 4.f * static_cast<float>(direction);
++        uiPainter::line(back, cy - 7.f, tip, cy, 2.f, tok::ORNAMENT);
++        uiPainter::line(tip, cy, back, cy + 7.f, 2.f, tok::ORNAMENT);
++    }
++} // namespace
++
++Layout getLayout(const unsigned screenWidth)
++{
++    const int left = (static_cast<int>(screenWidth) - (2 * ARROW_SIZE + LABEL_WIDTH)) / 2;
++    const Extent arrow(ARROW_SIZE, ARROW_SIZE);
++    return Layout{Rect(Position(left, TOP_GAP), arrow),
++                  Rect(Position(left + ARROW_SIZE, TOP_GAP), Extent(LABEL_WIDTH, ARROW_SIZE)),
++                  Rect(Position(left + ARROW_SIZE + LABEL_WIDTH, TOP_GAP), arrow)};
++}
++
++Hit getHit(const Layout& layout, const Position& pos)
++{
++    if(isPointInRect(pos, layout.previous))
++        return Hit::Previous;
++    if(isPointInRect(pos, layout.next))
++        return Hit::Next;
++    return Hit::None;
++}
++
++std::string getLabel()
++{
++    return getViewName(current());
++}
++
++bool isShown()
++{
++    return mapLook::isGlowing(frame::current());
++}
++
++void draw()
++{
++    if(!isShown())
++        return;
++    const Layout layout = getLayout(VIDEODRIVER.getRenderSize().x);
++    const uiPainter::RectF label = toRect(layout.label);
++    uiPainter::fillRoundRect(label, tok::RADIUS, tok::BAR);
++    uiPainter::strokeRoundRect(label, tok::RADIUS, tok::LINE_WIDTH, tok::ORNAMENT_FAINT);
++    drawArrow(layout.previous, -1);
++    drawArrow(layout.next, 1);
++    NormalFont->draw(layout.label.getOrigin() + DrawPoint(layout.label.getSize() / 2u), getLabel(),
++                     FontStyle::CENTER | FontStyle::VCENTER, tok::toArgb(tok::TEXT));
++}
++
++bool onClick(const Position& pos)
++{
++    if(!isShown())
++        return false;
++    switch(getHit(getLayout(VIDEODRIVER.getRenderSize().x), pos))
++    {
++        case Hit::Previous: previous(); return true;
++        case Hit::Next: next(); return true;
++        case Hit::None: break;
++    }
++    return false;
++}
++
++bool onKeyDown(const KeyEvent& ke)
++{
++    if(!isShown() || ke.kt != KeyType::Char || ke.ctrl || ke.alt)
++        return false;
++    if(ke.c != KEY && ke.c != U'A')
++        return false;
++    // (Shift gives the capital letter)
++    if(ke.shift || ke.c == U'A')
++        previous();
++    else
++        next();
++    return true;
++}
++
++} // namespace graphicsMod::farView::switcher
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.h b/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+new file mode 100644
+index 000000000..c2a374513
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+@@ -0,0 +1,53 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "Rect.h"
++#include "driver/KeyEvent.h"
++#include <string>
++
++namespace graphicsMod::farView::switcher {
++
++/// The way the player switches between the views: two arrows with the name of the view between them at the top of the
++/// game screen while the far view is shown, and a key. It only calls farView::next and farView::previous
++/// (FarViewMode) and knows nothing of what a view draws, so the way of switching can change without touching them.
++
++/// The key that switches on to the next view (with Shift: back to the one before)
++constexpr char32_t KEY = 'a';
++
++/// Where the parts stand on the screen, in pixels of the interface
++struct Layout
++{
++    Rect previous, label, next;
++};
++
++enum class Hit
++{
++    None,
++    Previous,
++    Next
++};
++
++/// The parts for a screen of this width, centred at the top
++Layout getLayout(unsigned screenWidth);
++/// What a click at pos hits
++Hit getHit(const Layout& layout, const Position& pos);
++
++/// Name of the view shown now in the language of the game
++std::string getLabel();
++
++/// True while the switcher is shown: in the far view of the map look
++bool isShown();
++
++/// dskGameInterface::msgPaintAfter: draws the switcher if it is shown
++void draw();
++/// dskGameInterface::msgLeftDown: switches if the click hits an arrow (true if so, the click is used up)
++bool onClick(const Position& pos);
++/// dskGameInterface::msgKeyDown: switches on the key (true if so). Does nothing while the switcher is not shown, so
++/// the key goes on to the game as without the mod.
++bool onKeyDown(const KeyEvent& ke);
++
++} // namespace graphicsMod::farView::switcher
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index ecac67171..f5ca8712c 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2065,7 +2065,7 @@ msgid "Far view"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "View of the map far out (0 off, 1 transport, 2 military, 3 economy)"
++msgid "View of the map far out (0 off, 1 goods and roads, 2 military, 3 workshops)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+@@ -2077,11 +2077,11 @@ msgid "Military view: reach of the strength of a building in nodes (2 to 12)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Far view economy radius"
++msgid "Far view workshops radius"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Economy view: radius of the spot under a building in nodes (1 to 8)"
++msgid "Workshops view: radius of the spot under a building in nodes (1 to 8)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+@@ -2089,7 +2089,7 @@ msgid "Far view opacity"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Military and economy view: opacity in tens of per cent (1 to 10)"
++msgid "Military and workshops view: opacity in tens of per cent (1 to 10)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+@@ -2101,17 +2101,17 @@ msgid "Views of the far map with the switch at the top (0 off: the far map as wi
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Map only"
++msgid "Military"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Transport"
++msgid "Off"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Military"
++msgid "Goods and roads"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Economy"
++msgid "Workshops"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 2f13887a4..ccbd96104 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2065,8 +2065,8 @@ msgid "Far view"
+ msgstr "Weitzoom-Ansicht"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "View of the map far out (0 off, 1 transport, 2 military, 3 economy)"
+-msgstr "Ansicht der Karte weit draußen (0 aus, 1 Transport, 2 Militär, 3 Wirtschaft)"
++msgid "View of the map far out (0 off, 1 goods and roads, 2 military, 3 workshops)"
++msgstr "Ansicht der Karte weit draußen (0 aus, 1 Waren und Wege, 2 Militär, 3 Betriebe)"
+ 
+ #: libs/s25main/graphicsMod/farview
+ msgid "Far view military radius"
+@@ -2077,20 +2077,20 @@ msgid "Military view: reach of the strength of a building in nodes (2 to 12)"
+ msgstr "Ansicht Militär: Reichweite der Stärke eines Gebäudes in Knoten (2 bis 12)"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Far view economy radius"
+-msgstr "Weitzoom-Ansicht Wirtschaft, Radius"
++msgid "Far view workshops radius"
++msgstr "Weitzoom-Ansicht Betriebe, Radius"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Economy view: radius of the spot under a building in nodes (1 to 8)"
+-msgstr "Ansicht Wirtschaft: Radius des Flecks unter einem Gebäude in Knoten (1 bis 8)"
++msgid "Workshops view: radius of the spot under a building in nodes (1 to 8)"
++msgstr "Ansicht Betriebe: Radius des Flecks unter einem Gebäude in Knoten (1 bis 8)"
+ 
+ #: libs/s25main/graphicsMod/farview
+ msgid "Far view opacity"
+ msgstr "Weitzoom-Ansicht Deckkraft"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Military and economy view: opacity in tens of per cent (1 to 10)"
+-msgstr "Ansicht Militär und Wirtschaft: Deckkraft in Zehnteln (1 bis 10)"
++msgid "Military and workshops view: opacity in tens of per cent (1 to 10)"
++msgstr "Ansicht Militär und Betriebe: Deckkraft in Zehnteln (1 bis 10)"
+ 
+ #: libs/s25main/graphicsMod/farview
+ msgid "Views of the far map"
+@@ -2101,17 +2101,17 @@ msgid "Views of the far map with the switch at the top (0 off: the far map as wi
+ msgstr "Ansichten der Weitzoom-Karte mit dem Umschalter oben (0 aus: die Karte wie ohne Ansichten, 1 an)"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Map only"
+-msgstr "Nur Karte"
++msgid "Military"
++msgstr "Militär"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Transport"
+-msgstr "Transport"
++msgid "Off"
++msgstr "Aus"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Military"
+-msgstr "Militär"
++msgid "Goods and roads"
++msgstr "Waren und Wege"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Economy"
+-msgstr "Wirtschaft"
++msgid "Workshops"
++msgstr "Betriebe"
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index 8706c1cff..95e9eceda 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -126,13 +126,13 @@ GM_SWITCH(map_look_roads_smooth, Main, false, true, 0, 2, 0x07, 1, 1, Stages, Ac
+           gettext_noop("Light of the roads in the map look (0 with corners, 1 bends as the soft roads, 2 round)"))
+ GM_SWITCH(far_view_mode, Main, false, true, 0, 3, 0x0F, 1, 1, Stages, Prototype, "2026-11-22",
+           gettext_noop("Top level"), "", gettext_noop("Far view"), "map_look",
+-          gettext_noop("View of the map far out (0 off, 1 transport, 2 military, 3 economy)"))
++          gettext_noop("View of the map far out (0 off, 1 goods and roads, 2 military, 3 workshops)"))
+ GM_SWITCH(far_view_heat_radius, Main, false, true, 2, 12, 0x1FFC, 6, 6, Stages, Prototype, "2026-11-22",
+           gettext_noop("Top level"), "", gettext_noop("Far view military radius"), "far_view_mode",
+           gettext_noop("Military view: reach of the strength of a building in nodes (2 to 12)"))
+ GM_SWITCH(far_view_spot_radius, Main, false, true, 1, 8, 0x1FE, 3, 3, Stages, Prototype, "2026-11-22",
+-          gettext_noop("Top level"), "", gettext_noop("Far view economy radius"), "far_view_mode",
+-          gettext_noop("Economy view: radius of the spot under a building in nodes (1 to 8)"))
++          gettext_noop("Top level"), "", gettext_noop("Far view workshops radius"), "far_view_mode",
++          gettext_noop("Workshops view: radius of the spot under a building in nodes (1 to 8)"))
+ GM_SWITCH(far_view_opacity, Main, false, true, 1, 10, 0x7FE, 7, 7, Stages, Prototype, "2026-11-22",
+           gettext_noop("Top level"), "", gettext_noop("Far view opacity"), "far_view_mode",
+-          gettext_noop("Military and economy view: opacity in tens of per cent (1 to 10)"))
++          gettext_noop("Military and workshops view: opacity in tens of per cent (1 to 10)"))
+diff --git a/tests/s25Main/UI/testModSettings.cpp b/tests/s25Main/UI/testModSettings.cpp
+index db83b36d0..937501c6d 100644
+--- a/tests/s25Main/UI/testModSettings.cpp
++++ b/tests/s25Main/UI/testModSettings.cpp
+@@ -175,10 +175,10 @@ BOOST_AUTO_TEST_CASE(PagesAreForThePlayersTheSingleSwitchesOnlyInTheDeveloperMen
+         BOOST_TEST(hasText(page, "Game options"));
+         BOOST_TEST(getTabNames(page).empty());
+         // The interface and two switches of the zoom, each on or off
+-        BOOST_TEST(
+-          getRowNames(page)
+-            == (std::vector<std::string>{"New interface", "Far zoom display", "Exponential wheel acceleration"}),
+-          boost::test_tools::per_element());
++        BOOST_TEST(getRowNames(page)
++                     == (std::vector<std::string>{"New interface", "Far zoom display", "Exponential wheel acceleration",
++                                                  "Views of the far map"}),
++                   boost::test_tools::per_element());
+         for(const std::string& row : getRowNames(page))
+             BOOST_TEST(getRow(page, row).getCtrls<ctrlTextButton>().size() == 2u);
+         BOOST_TEST(!hasButton(page, "Set switches..."));
+diff --git a/tests/s25Main/simple/testGraphicsModSettings.cpp b/tests/s25Main/simple/testGraphicsModSettings.cpp
+index bdbb6b6fd..4118a8a38 100644
+--- a/tests/s25Main/simple/testGraphicsModSettings.cpp
++++ b/tests/s25Main/simple/testGraphicsModSettings.cpp
+@@ -343,10 +343,6 @@ BOOST_AUTO_TEST_CASE(OldSettingsOfTheUserLoadTheSameValues)
+                                                                                  {"map_look_exponent", 7, 7},
+                                                                                  {"map_look_roads", 3, 3},
+                                                                                  {"map_look_roads_smooth", 1, 1},
+-                                                                                 {"far_view_mode", 1, 1},
+-                                                                                 {"far_view_heat_radius", 6, 6},
+-                                                                                 {"far_view_spot_radius", 3, 3},
+-                                                                                 {"far_view_opacity", 7, 7},
+                                                                                  {"hold_zoom", 0, 0},
+                                                                                  {"hold_zoom_speed", 1, 1},
+                                                                                  {"look_fade", 1, 1},

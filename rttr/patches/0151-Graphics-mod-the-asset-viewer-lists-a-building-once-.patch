@@ -1,0 +1,665 @@
+From 9cd080c5164fbd2a573f9df6db29ef2fd2d8908a Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 151/677] Graphics mod: the asset viewer lists a building once
+ for both seasons (prototype)
+
+The list of the asset viewer had an entry for each season of a building, named by the ids of the catalog. Now a
+building of a people is one entry named as in the game ("Romans - Barracks", the names of the people and of the
+building translated). Opened, it shows the finished building of the winter, then each other state (construction,
+door, standing still) of the summer, followed by that of the winter only where the winter looks different. Whether it
+does is found when the list is made: the same image or an image with the same pixels in the original archives
+(Pictures::isSameOriginal), so it holds for every people and for files that change.
+
+makeEntries takes the comparison and gives the parts with their state and season (ListPart).
+---
+ libs/s25main/desktops/dskAssetViewer.cpp      |  70 +++++++++--
+ libs/s25main/desktops/dskAssetViewer.h        |   5 +-
+ .../graphicsMod/assetViewer/AssetIndex.cpp    | 111 ++++++++++++++----
+ .../graphicsMod/assetViewer/AssetIndex.h      |  33 +++++-
+ .../graphicsMod/assetViewer/AssetPictures.cpp |  19 +++
+ .../graphicsMod/assetViewer/AssetPictures.h   |   3 +
+ .../graphicsMod/languages/graphicsMod.pot     |  15 +++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  15 +++
+ tests/s25Main/UI/testReturnToFuture.cpp       |  51 +++++++-
+ tests/s25Main/simple/testAssetIndex.cpp       |  68 ++++++++++-
+ 10 files changed, 341 insertions(+), 49 deletions(-)
+
+diff --git a/libs/s25main/desktops/dskAssetViewer.cpp b/libs/s25main/desktops/dskAssetViewer.cpp
+index 2209be1e3..5e35fb9e7 100644
+--- a/libs/s25main/desktops/dskAssetViewer.cpp
++++ b/libs/s25main/desktops/dskAssetViewer.cpp
+@@ -14,13 +14,17 @@
+ #include "dskReturnToFuture.h"
+ #include "graphicsMod/ui/UiTheme.h"
+ #include "hd/HdPackages.h"
++#include "helpers/EnumRange.h"
+ #include "helpers/containerUtils.h"
+ #include "helpers/format.hpp"
+ #include "ogl/FontStyle.h"
+ #include "ogl/glArchivItem_Bitmap.h"
++#include "gameTypes/BuildingType.h"
++#include "gameData/BuildingConsts.h"
+ #include "s25util/colors.h"
+ #include <boost/filesystem/path.hpp>
+ #include <array>
++#include <cctype>
+ #include <mygettext/mygettext.h>
+ #include <string>
+ #include <vector>
+@@ -95,6 +99,9 @@ constexpr const char* PART_INDENT = "   ";
+ constexpr std::array<std::pair<const char*, const char*>, 3> PART_NAMES{{{"rohbau", gettext_noop("Under construction")},
+                                                                          {"tuer", gettext_noop("Door")},
+                                                                          {"steht", gettext_noop("Standing still")}}};
++/// Names of buildings in the catalog that differ from BUILDING_NAMES by more than spaces and case
++constexpr std::array<std::pair<const char*, BuildingType>, 1> BUILDING_ALIASES{
++  {{"DonkeyBreeder", BuildingType::DonkeyBreeder}}};
+ 
+ const char* getStatusName(av::Status status)
+ {
+@@ -134,11 +141,47 @@ std::string getName(const std::string& id, const av::Group& group)
+     return id.compare(0, prefix.size(), prefix) == 0 ? id.substr(prefix.size()) : id;
+ }
+ 
+-std::string getPartName(const av::Group& part)
++/// The name in lower case without spaces
++std::string getComparable(const std::string& name)
+ {
+-    const std::string state = av::getState(part);
+-    const auto it = helpers::findIf(PART_NAMES, [&state](const auto& name) { return state == name.first; });
+-    return PART_INDENT + (it == PART_NAMES.end() ? state : std::string(_(it->second)));
++    std::string result;
++    for(const char c : name)
++    {
++        if(c != ' ')
++            result += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++    }
++    return result;
++}
++
++/// Name of a building of the catalog in the language of the game, as it is if the game does not know it
++std::string getBuildingName(const std::string& building)
++{
++    const auto alias = helpers::findIf(BUILDING_ALIASES, [&building](const auto& a) { return building == a.first; });
++    if(alias != BUILDING_ALIASES.end())
++        return _(BUILDING_NAMES[alias->second]);
++    const std::string comparable = getComparable(building);
++    for(const auto type : helpers::enumRange<BuildingType>())
++    {
++        if(*BUILDING_NAMES[type] && getComparable(BUILDING_NAMES[type]) == comparable)
++            return _(BUILDING_NAMES[type]);
++    }
++    return building;
++}
++
++std::string getEntryName(const av::ListEntry& entry)
++{
++    if(entry.building.empty())
++        return getName(entry.id, *entry.group);
++    return helpers::format(_("%1% - %2%"), _(entry.people), getBuildingName(entry.building));
++}
++
++std::string getPartName(const av::ListPart& part)
++{
++    if(part.isWinter && part.state == av::FINISHED_STATE)
++        return PART_INDENT + std::string(_("Winter"));
++    const auto it = helpers::findIf(PART_NAMES, [&part](const auto& name) { return part.state == name.first; });
++    const std::string name = it == PART_NAMES.end() ? part.state : std::string(_(it->second));
++    return PART_INDENT + (part.isWinter ? helpers::format(_("%1% (winter)"), name) : name);
+ }
+ 
+ } // namespace
+@@ -338,7 +381,7 @@ void dskAssetViewer::msgTableSelectItem(const unsigned ctrl_id, const std::optio
+     {
+         const RowKey key = getRowKey(*selection);
+         const av::ListEntry& entry = entries_[key.entryIdx];
+-        group = key.partIdx ? entry.parts[*key.partIdx] : entry.group;
++        group = key.partIdx ? entry.parts[*key.partIdx].group : entry.group;
+     }
+     isSelectedAgain_ = group && group == group_;
+     group_ = group;
+@@ -388,7 +431,8 @@ std::optional<unsigned> dskAssetViewer::findRow(const av::Group& group) const
+     {
+         if(entries_[i].group == &group)
+             return findRow(RowKey{i, std::nullopt});
+-        const auto partIdx = helpers::indexOf(entries_[i].parts, &group);
++        const auto partIdx =
++          helpers::indexOfIf(entries_[i].parts, [&group](const av::ListPart& part) { return part.group == &group; });
+         if(partIdx >= 0)
+             return findRow(RowKey{i, static_cast<unsigned>(partIdx)});
+     }
+@@ -398,12 +442,12 @@ std::optional<unsigned> dskAssetViewer::findRow(const av::Group& group) const
+ std::vector<std::string> dskAssetViewer::makeRow(const RowKey& key) const
+ {
+     const av::ListEntry& entry = entries_[key.entryIdx];
+-    const av::Group& group = key.partIdx ? *entry.parts[*key.partIdx] : *entry.group;
++    const av::Group& group = key.partIdx ? *entry.parts[*key.partIdx].group : *entry.group;
+     std::string mark;
+     if(!key.partIdx && !entry.parts.empty())
+         mark = openEntryIdx_ == key.entryIdx ? OPEN_MARK : CLOSED_MARK;
+     const std::optional<av::PackageView> view = getView();
+-    return {mark, key.partIdx ? getPartName(group) : getName(entry.id, group),
++    return {mark, key.partIdx ? getPartName(entry.parts[*key.partIdx]) : getEntryName(entry),
+             view ? _(getStatusName(view->getStatus(group))) : "", std::to_string(key.entryIdx),
+             key.partIdx ? std::to_string(*key.partIdx) : ""};
+ }
+@@ -477,7 +521,9 @@ void dskAssetViewer::fillGroups()
+         std::optional<std::string> wantedPeople;
+         if(people && *people > 0u)
+             wantedPeople = people_[*people - 1u];
+-        entries_ = av::makeEntries(av::filterGroups(*catalog_, catalog_->categories[*category].id, wantedPeople));
++        entries_ = av::makeEntries(
++          av::filterGroups(*catalog_, catalog_->categories[*category].id, wantedPeople),
++          [this](const av::Group& group, const av::Group& other) { return pictures_.isSameOriginal(group, other); });
+     }
+     for(unsigned i = 0; i < entries_.size(); ++i)
+         table->addRow(makeRow(RowKey{i, std::nullopt}));
+@@ -485,8 +531,10 @@ void dskAssetViewer::fillGroups()
+     if(!keptRow && keptGroup)
+     {
+         // A part of an entry: open it
+-        const auto entryIdx = helpers::indexOfIf(
+-          entries_, [keptGroup](const av::ListEntry& entry) { return helpers::contains(entry.parts, keptGroup); });
++        const auto entryIdx = helpers::indexOfIf(entries_, [keptGroup](const av::ListEntry& entry) {
++            return helpers::containsIf(entry.parts,
++                                        [keptGroup](const av::ListPart& part) { return part.group == keptGroup; });
++        });
+         if(entryIdx >= 0)
+         {
+             openEntry(static_cast<unsigned>(entryIdx));
+diff --git a/libs/s25main/desktops/dskAssetViewer.h b/libs/s25main/desktops/dskAssetViewer.h
+index 57caf4ad6..bbbe48990 100644
+--- a/libs/s25main/desktops/dskAssetViewer.h
++++ b/libs/s25main/desktops/dskAssetViewer.h
+@@ -19,8 +19,9 @@ struct PackageInfo;
+ /// the HD packages and the sets only for viewing that the list of sets names. For the chosen set it lists the graphics
+ /// of the catalog by category and people, marks which of them the set has (converted, crafted, missing) and shows the
+ /// original beside the version of the set with what is known of how it was made (model, prompt, seed, method); a
+-/// missing version is marked as not converted. A building is one entry of the list, a click on it opens its other
+-/// states (construction, door) below it and closes those of another building, a click on it again closes them. Only
++/// missing version is marked as not converted. A building of a people is one entry of the list for both seasons, named
++/// as in the game; a click on it opens its winter and its other states (construction, door) below it, the winter of a
++/// state only where it looks different, and closes those of another building; a click on it again closes them. Only
+ /// shows files, nothing is made or changed. Offered while the theme of the interface is.
+ class dskAssetViewer : public Desktop
+ {
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp b/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
+index 88f915749..e7c01443a 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
++++ b/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
+@@ -3,8 +3,11 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/assetViewer/AssetIndex.h"
++#include "RTTR_Assert.h"
+ #include "helpers/containerUtils.h"
+ #include "s25util/Log.h"
++#include <boost/algorithm/string/classification.hpp>
++#include <boost/algorithm/string/split.hpp>
+ #include <boost/filesystem/operations.hpp>
+ #include <boost/property_tree/json_parser.hpp>
+ #include <boost/property_tree/ptree.hpp>
+@@ -20,14 +23,35 @@ namespace graphicsMod::assetViewer {
+ namespace {
+     /// Version of both files this reader understands
+     constexpr unsigned FORMAT_VERSION = 1;
+-    /// State of a finished building in the ids of the catalog, the other states of the building are its parts
+-    constexpr const char* FINISHED_STATE = "fertig";
+ 
+-    /// Id of the group without its state, empty if the id has a single part
+-    std::string getObjectId(const Group& group)
++    /// Seasons of a building in the ids of the catalog (category/people/season/building/state)
++    constexpr const char* SUMMER = "sommer";
++    constexpr const char* WINTER = "winter";
++
++    /// What makes a group part of a building
++    struct BuildingId
++    {
++        /// The id without the season and the state, the same for all groups of the building; empty if the id has a
++        /// single part
++        std::string key;
++        /// Name of the building in the catalog, empty if the id names no season
++        std::string name;
++        bool isWinter = false;
++    };
++
++    BuildingId getBuildingId(const Group& group)
+     {
+-        const auto pos = group.id.rfind('/');
+-        return pos == std::string::npos ? std::string() : group.id.substr(0, pos);
++        std::vector<std::string> parts;
++        boost::split(parts, group.id, boost::is_any_of("/"));
++        BuildingId id;
++        if(parts.size() == 5 && (parts[2] == SUMMER || parts[2] == WINTER))
++        {
++            id.key = parts[0] + "/" + parts[1] + "/" + parts[3];
++            id.name = parts[3];
++            id.isWinter = parts[2] == WINTER;
++        } else if(parts.size() > 1)
++            id.key = group.id.substr(0, group.id.rfind('/'));
++        return id;
+     }
+ 
+     ptree readFile(const bfs::path& file)
+@@ -220,31 +244,72 @@ std::vector<std::string> getPeople(const Catalog& catalog, const std::string& ca
+     return result;
+ }
+ 
+-std::vector<ListEntry> makeEntries(const std::vector<const Group*>& groups)
++std::vector<ListEntry> makeEntries(const std::vector<const Group*>& groups, const IsSamePicture& isSame)
+ {
+-    std::vector<ListEntry> entries;
+-    std::map<std::string, unsigned> buildingEntries;
++    struct Building
++    {
++        std::optional<unsigned> entryIdx;
++        /// The groups of each season by their state, in the order of the catalog
++        std::vector<const Group*> summer, winter;
++    };
++    std::map<std::string, Building> buildings;
+     for(const Group* group : groups)
+     {
+-        if(getState(*group) == FINISHED_STATE && !getObjectId(*group).empty())
+-            buildingEntries.emplace(getObjectId(*group), 0u);
++        const BuildingId id = getBuildingId(*group);
++        if(getState(*group) == FINISHED_STATE && !id.key.empty())
++            buildings.emplace(id.key, Building{});
+     }
+-    std::vector<const Group*> parts;
++    // An entry for each building where its first finished group is, the other groups in their place
++    std::vector<ListEntry> entries;
+     for(const Group* group : groups)
+     {
+-        const std::string objectId = getObjectId(*group);
+-        const auto building = buildingEntries.find(objectId);
+-        if(building == buildingEntries.end())
+-            entries.push_back(ListEntry{group->id, group, {}});
+-        else if(getState(*group) == FINISHED_STATE)
++        const BuildingId id = getBuildingId(*group);
++        const auto building = buildings.find(id.key);
++        if(building == buildings.end())
++        {
++            entries.push_back(ListEntry{group->id, group, {}, {}, {}});
++            continue;
++        }
++        if(getState(*group) == FINISHED_STATE && !building->second.entryIdx)
+         {
+-            building->second = static_cast<unsigned>(entries.size());
+-            entries.push_back(ListEntry{objectId, group, {}});
+-        } else
+-            parts.push_back(group);
++            building->second.entryIdx = static_cast<unsigned>(entries.size());
++            entries.push_back(ListEntry{id.key, group, {}, group->people, id.name});
++        }
++        (id.isWinter ? building->second.winter : building->second.summer).push_back(group);
++    }
++    for(const auto& idAndBuilding : buildings)
++    {
++        const Building& building = idAndBuilding.second;
++        RTTR_Assert(building.entryIdx);
++        ListEntry& entry = entries[*building.entryIdx];
++        const auto findState = [](const std::vector<const Group*>& season, const std::string& state) -> const Group* {
++            const auto it = std::find_if(season.begin(), season.end(),
++                                         [&state](const Group* group) { return getState(*group) == state; });
++            return it == season.end() ? nullptr : *it;
++        };
++        const Group* summerFinished = findState(building.summer, FINISHED_STATE);
++        const Group* winterFinished = findState(building.winter, FINISHED_STATE);
++        entry.group = summerFinished ? summerFinished : winterFinished;
++        if(summerFinished && winterFinished)
++            entry.parts.push_back(ListPart{winterFinished, FINISHED_STATE, true});
++        for(const Group* summer : building.summer)
++        {
++            const std::string state = getState(*summer);
++            if(state == FINISHED_STATE)
++                continue;
++            entry.parts.push_back(ListPart{summer, state, false});
++            const Group* winter = findState(building.winter, state);
++            if(winter && !isSame(*summer, *winter))
++                entry.parts.push_back(ListPart{winter, state, true});
++        }
++        // States only in the winter, or of a building only of the winter
++        for(const Group* winter : building.winter)
++        {
++            const std::string state = getState(*winter);
++            if(winter != entry.group && state != FINISHED_STATE && !findState(building.summer, state))
++                entry.parts.push_back(ListPart{winter, state, summerFinished != nullptr});
++        }
+     }
+-    for(const Group* part : parts)
+-        entries[buildingEntries.at(getObjectId(*part))].parts.push_back(part);
+     return entries;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetIndex.h b/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
+index e42cad3ee..677f5371d 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
++++ b/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <boost/filesystem/path.hpp>
++#include <functional>
+ #include <map>
+ #include <optional>
+ #include <string>
+@@ -140,19 +141,39 @@ std::vector<const Group*> filterGroups(const Catalog& catalog, const std::string
+ /// The people of the groups of the category, sorted, without the empty one
+ std::vector<std::string> getPeople(const Catalog& catalog, const std::string& category);
+ 
++/// State of a finished building in the ids of the catalog, the other states of the building are its parts
++constexpr const char* FINISHED_STATE = "fertig";
++
++/// A part of an entry of the list: another state or the winter of a building
++struct ListPart
++{
++    const Group* group;
++    /// State of the group, the last part of its id
++    std::string state;
++    /// The group is of the winter
++    bool isWinter = false;
++};
++
+ /// An entry of the list of graphics: a group with the groups that are parts of it
+ struct ListEntry
+ {
+-    /// Id of what the entry shows: the id of the group, for a finished building without its state
++    /// Id of what the entry shows: the id of the group, for a building its category, people and name
+     std::string id;
+     const Group* group;
+-    /// The other states of a finished building, like its construction and its door, in their order
+-    std::vector<const Group*> parts;
++    /// The winter and the other states of a building, in the order of makeEntries
++    std::vector<ListPart> parts;
++    /// People and name of a building in the catalog, empty for another group
++    std::string people, building;
+ };
+ 
+-/// The groups as entries of the list in their order: a finished building with the other states of the same building as
+-/// its parts, every other group as an entry of its own
+-std::vector<ListEntry> makeEntries(const std::vector<const Group*>& groups);
++/// Whether two groups show the same pictures
++using IsSamePicture = std::function<bool(const Group&, const Group&)>;
++
++/// The groups as entries of the list in their order. A building is one entry for its seasons: the finished building
++/// of the summer (of the only season it has) with as its parts the finished building of the winter, then every other
++/// state of the summer, each followed by that of the winter if the winter looks different (isSame). Every other group
++/// is an entry of its own.
++std::vector<ListEntry> makeEntries(const std::vector<const Group*>& groups, const IsSamePicture& isSame);
+ /// State of the group, the last part of its id
+ std::string getState(const Group& group);
+ 
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetPictures.cpp b/libs/s25main/graphicsMod/assetViewer/AssetPictures.cpp
+index 7860e7d24..90a682683 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetPictures.cpp
++++ b/libs/s25main/graphicsMod/assetViewer/AssetPictures.cpp
+@@ -78,6 +78,25 @@ glArchivItem_BitmapBase* Pictures::getOriginal(const ImageId& id)
+     return getImage(id, true);
+ }
+ 
++bool Pictures::isSameOriginal(const Group& group, const Group& other)
++{
++    if(group.images.size() != other.images.size())
++        return false;
++    for(unsigned i = 0; i < group.images.size(); ++i)
++    {
++        if(group.images[i] == other.images[i])
++            continue;
++        const glArchivItem_BitmapBase* image = getOriginal(group.images[i]);
++        const glArchivItem_BitmapBase* otherImage = getOriginal(other.images[i]);
++        if(!image || !otherImage || image->getWidth() != otherImage->getWidth()
++           || image->getHeight() != otherImage->getHeight() || image->getNx() != otherImage->getNx()
++           || image->getNy() != otherImage->getNy() || image->getFormat() != otherImage->getFormat()
++           || image->getPixelData() != otherImage->getPixelData())
++            return false;
++    }
++    return true;
++}
++
+ glArchivItem_BitmapBase* Pictures::getFromFile(const ImageId& id)
+ {
+     return getImage(id, false);
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetPictures.h b/libs/s25main/graphicsMod/assetViewer/AssetPictures.h
+index 44045c571..b27e968e9 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetPictures.h
++++ b/libs/s25main/graphicsMod/assetViewer/AssetPictures.h
+@@ -44,6 +44,9 @@ public:
+     glArchivItem_BitmapBase* getFromFile(const ImageId& id);
+     /// Number of entries of such a file, 0 if it cannot be read
+     unsigned getNumImagesInFile(const std::string& file);
++    /// The groups show the same original pictures: each image the same one or one with the same pixels. False if one
++    /// cannot be loaded.
++    bool isSameOriginal(const Group& group, const Group& other);
+ 
+ private:
+     /// The archive loaded once, nullptr if it cannot be loaded; a resource of the game through the loader
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 050950ac8..296a26b3a 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -1260,6 +1260,21 @@ msgstr ""
+ msgid "Standing still"
+ msgstr ""
+ 
++#. Part of a building in the list of the asset viewer: the finished building in the winter
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Winter"
++msgstr ""
++
++#. Part of a building in the list of the asset viewer: %1% is the state (construction, door) in the winter
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "%1% (winter)"
++msgstr ""
++
++#. Building in the list of the asset viewer: %1% is the people, %2% the building
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "%1% - %2%"
++msgstr ""
++
+ #. Page of the interface and the extensions of the play (zoom) in the workshop
+ #: libs/s25main/desktops/dskModSettings.cpp
+ #: libs/s25main/desktops/dskReturnToFuture.cpp
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 1de25f0e2..7b6202e67 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -1260,6 +1260,21 @@ msgstr "Tür"
+ msgid "Standing still"
+ msgstr "Stillstand"
+ 
++#. Part of a building in the list of the asset viewer: the finished building in the winter
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Winter"
++msgstr "Winter"
++
++#. Part of a building in the list of the asset viewer: %1% is the state (construction, door) in the winter
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "%1% (winter)"
++msgstr "%1% (Winter)"
++
++#. Building in the list of the asset viewer: %1% is the people, %2% the building
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "%1% - %2%"
++msgstr "%1% – %2%"
++
+ #. Page of the interface and the extensions of the play (zoom) in the workshop
+ #: libs/s25main/desktops/dskModSettings.cpp
+ #: libs/s25main/desktops/dskReturnToFuture.cpp
+diff --git a/tests/s25Main/UI/testReturnToFuture.cpp b/tests/s25Main/UI/testReturnToFuture.cpp
+index 309bbf8f7..93bbdaf0f 100644
+--- a/tests/s25Main/UI/testReturnToFuture.cpp
++++ b/tests/s25Main/UI/testReturnToFuture.cpp
+@@ -18,6 +18,8 @@
+ #include "hd/HdAssets.h"
+ #include "hd/HdPackages.h"
+ #include "uiHelper/uiHelpers.hpp"
++#include "gameTypes/BuildingType.h"
++#include "gameData/BuildingConsts.h"
+ #include "rttr/test/LogAccessor.hpp"
+ #include "rttr/test/TmpFolder.hpp"
+ #include <boost/filesystem/operations.hpp>
+@@ -25,6 +27,7 @@
+ #include <boost/test/unit_test.hpp>
+ #include <algorithm>
+ #include <memory>
++#include <mygettext/mygettext.h>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -343,8 +346,8 @@ BOOST_AUTO_TEST_CASE(BuildingOpensItsPartsBelowIt)
+         static_cast<Window&>(desktop).msgTableLeftButton(table.getID(), table.getSelection());
+     };
+     using Texts = std::vector<std::string>;
+-    const std::string mill = "Romans/sommer/Mill";
+-    const std::string well = "Africans/sommer/Well";
++    const std::string mill = "Romans - Mill";
++    const std::string well = "Africans - Well";
+     const std::string flag = "gruen/Truppenfahne";
+ 
+     // Each building once, with the status of the finished one
+@@ -397,6 +400,50 @@ BOOST_AUTO_TEST_CASE(BuildingOpensItsPartsBelowIt)
+     logAcc.clearLog();
+ }
+ 
++BOOST_AUTO_TEST_CASE(BuildingShowsItsWinterAndTheStatesWhoseWinterLooksDifferent)
++{
++    // The construction of the winter is the same image as that of the summer, the door another one
++    boost::nowide::ofstream((dir / av::CATALOG_FILE).string()) << R"({"version": 1,
++        "kategorien": [{"id": "gebaeude", "titel": "Buildings"}],
++        "archive": ["<RTTR_GAME>/DATA/MBOB/AFR_Z.LST"],
++        "gruppen": [
++          {"id": "gebaeude/Romans/sommer/Tannery/fertig", "kategorie": "gebaeude", "volk": "Romans",
++           "bilder": [[0, 250]]},
++          {"id": "gebaeude/Romans/sommer/Tannery/rohbau", "kategorie": "gebaeude", "volk": "Romans",
++           "bilder": [[0, 251]]},
++          {"id": "gebaeude/Romans/sommer/Tannery/tuer", "kategorie": "gebaeude", "volk": "Romans",
++           "bilder": [[0, 252]]},
++          {"id": "gebaeude/Romans/winter/Tannery/fertig", "kategorie": "gebaeude", "volk": "Romans",
++           "bilder": [[0, 260]]},
++          {"id": "gebaeude/Romans/winter/Tannery/rohbau", "kategorie": "gebaeude", "volk": "Romans",
++           "bilder": [[0, 251]]},
++          {"id": "gebaeude/Romans/winter/Tannery/tuer", "kategorie": "gebaeude", "volk": "Romans",
++           "bilder": [[0, 262]]},
++          {"id": "gebaeude/Romans/winter/DonkeyBreeder/fertig", "kategorie": "gebaeude", "volk": "Romans",
++           "bilder": [[0, 270]]}]})";
++    BOOST_TEST_REQUIRE(isLoaded);
++    dskAssetViewer desktop;
++    ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
++    using Texts = std::vector<std::string>;
++    // One entry per people and building, named as in the game (the catalog names the donkey breeding otherwise)
++    const std::string donkeys = std::string("Romans - ") + _(BUILDING_NAMES[BuildingType::DonkeyBreeder]);
++    BOOST_TEST(getColumn(table, 1) == (Texts{"Romans - Tannery", donkeys}), boost::test_tools::per_element());
++    table.setSelection(0u);
++    static_cast<Window&>(desktop).msgTableLeftButton(table.getID(), table.getSelection());
++    BOOST_TEST(
++      getColumn(table, 1)
++        == (Texts{"Romans - Tannery", "   Winter", "   Under construction", "   Door", "   Door (winter)", donkeys}),
++      boost::test_tools::per_element());
++    // The summer is the entry itself, the winter its first part
++    const ctrlMultiline& info = *desktop.getCtrls<ctrlMultiline>().front();
++    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/sommer/Tannery/fertig, AFR_Z.LST 250");
++    table.setSelection(1u);
++    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/winter/Tannery/fertig, AFR_Z.LST 260");
++    table.setSelection(4u);
++    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/winter/Tannery/tuer, AFR_Z.LST 262");
++    logAcc.clearLog();
++}
++
+ BOOST_AUTO_TEST_CASE(WithoutCatalogTheListIsEmpty)
+ {
+     bfs::remove(dir / av::CATALOG_FILE);
+diff --git a/tests/s25Main/simple/testAssetIndex.cpp b/tests/s25Main/simple/testAssetIndex.cpp
+index 7f528ff3f..e9ecf6f6a 100644
+--- a/tests/s25Main/simple/testAssetIndex.cpp
++++ b/tests/s25Main/simple/testAssetIndex.cpp
+@@ -10,6 +10,7 @@
+ #include <boost/test/unit_test.hpp>
+ #include <helpers/optional_io.h>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ namespace av = graphicsMod::assetViewer;
+@@ -236,20 +237,77 @@ BOOST_AUTO_TEST_CASE(FinishedBuildingHasItsOtherStatesAsParts)
+     std::vector<const av::Group*> pointers;
+     for(const av::Group& group : groups)
+         pointers.push_back(&group);
+-    const std::vector<av::ListEntry> entries = av::makeEntries(pointers);
++    const std::vector<av::ListEntry> entries =
++      av::makeEntries(pointers, [](const av::Group&, const av::Group&) { return false; });
+     // In the order of the finished buildings and the other groups, a part before its building included
+     BOOST_TEST_REQUIRE(entries.size() == 4u);
+-    BOOST_TEST(entries[0].id == "gebaeude/Romans/sommer/Mill");
++    BOOST_TEST(entries[0].id == "gebaeude/Romans/Mill");
+     BOOST_TEST(entries[0].group == &groups[1]);
+-    BOOST_TEST((entries[0].parts == std::vector<const av::Group*>{&groups[2], &groups[3]}));
+-    BOOST_TEST(entries[1].id == "gebaeude/Africans/sommer/Well");
+-    BOOST_TEST((entries[1].parts == std::vector<const av::Group*>{&groups[0]}));
++    BOOST_TEST(entries[0].people == "Romans");
++    BOOST_TEST(entries[0].building == "Mill");
++    BOOST_TEST_REQUIRE(entries[0].parts.size() == 2u);
++    BOOST_TEST(entries[0].parts[0].group == &groups[2]);
++    BOOST_TEST(entries[0].parts[0].state == "rohbau");
++    BOOST_TEST(!entries[0].parts[0].isWinter);
++    BOOST_TEST(entries[0].parts[1].group == &groups[3]);
++    BOOST_TEST(entries[1].id == "gebaeude/Africans/Well");
++    BOOST_TEST_REQUIRE(entries[1].parts.size() == 1u);
++    BOOST_TEST(entries[1].parts[0].group == &groups[0]);
+     // A state without a finished building stays an entry of its own
+     BOOST_TEST(entries[2].id == "gebaeude/Romans/sommer/Harbor/feuer");
+     BOOST_TEST(entries[2].parts.empty());
++    BOOST_TEST(entries[2].building.empty());
+     BOOST_TEST(entries[3].group == &groups[6]);
+     BOOST_TEST(av::getState(groups[2]) == "rohbau");
+     BOOST_TEST(av::getState(av::Group{"gebaeude", "gebaeude", "", {}}) == "gebaeude");
+ }
+ 
++BOOST_AUTO_TEST_CASE(BuildingIsOneEntryForBothSeasonsTheWinterOnlyWhereItLooksDifferent)
++{
++    const std::vector<av::Group> groups{{"gebaeude/Romans/sommer/Mill/fertig", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/sommer/Mill/rohbau", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/sommer/Mill/tuer", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/sommer/Mill/steht", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/winter/Mill/fertig", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/winter/Mill/rohbau", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/winter/Mill/tuer", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/winter/Mill/steht", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/winter/Well/fertig", "gebaeude", "Romans", {}},
++                                        {"gebaeude/Romans/winter/Well/rohbau", "gebaeude", "Romans", {}}};
++    std::vector<const av::Group*> pointers;
++    for(const av::Group& group : groups)
++        pointers.push_back(&group);
++    // The construction and the mill standing still look the same in both seasons, the doors not
++    std::vector<std::pair<std::string, std::string>> compared;
++    const std::vector<av::ListEntry> entries =
++      av::makeEntries(pointers, [&compared](const av::Group& group, const av::Group& other) {
++          compared.emplace_back(group.id, other.id);
++          return av::getState(group) != "tuer";
++      });
++    BOOST_TEST_REQUIRE(entries.size() == 2u);
++    const av::ListEntry& mill = entries[0];
++    BOOST_TEST(mill.id == "gebaeude/Romans/Mill");
++    // The entry shows the summer, its parts the winter, then each state with its winter if that differs
++    BOOST_TEST(mill.group == &groups[0]);
++    const std::vector<std::pair<const av::Group*, bool>> expected{
++      {&groups[4], true}, {&groups[1], false}, {&groups[2], false}, {&groups[6], true}, {&groups[3], false}};
++    BOOST_TEST_REQUIRE(mill.parts.size() == expected.size());
++    for(unsigned i = 0; i < expected.size(); ++i)
++    {
++        BOOST_TEST(mill.parts[i].group == expected[i].first);
++        BOOST_TEST(mill.parts[i].isWinter == expected[i].second);
++    }
++    BOOST_TEST(mill.parts[0].state == av::FINISHED_STATE);
++    // Only a state of both seasons is compared, summer with winter
++    BOOST_TEST(compared.size() == 3u);
++    BOOST_TEST(compared[0].first == groups[1].id);
++    BOOST_TEST(compared[0].second == groups[5].id);
++    // A building only of the winter shows it, its parts are no winter of another season
++    const av::ListEntry& well = entries[1];
++    BOOST_TEST(well.group == &groups[8]);
++    BOOST_TEST_REQUIRE(well.parts.size() == 1u);
++    BOOST_TEST(well.parts[0].group == &groups[9]);
++    BOOST_TEST(!well.parts[0].isWinter);
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

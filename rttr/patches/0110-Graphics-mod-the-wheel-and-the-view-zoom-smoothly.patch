@@ -1,0 +1,834 @@
+From 0ef52433d8e5493903684df5c65bd8d675693a99 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 110/677] Graphics mod: the wheel and the view zoom smoothly
+
+The wheel of the game interface asks the smooth zoom for its target
+(dskGameInterface::WheelZoom), the view the zoom of the frame on its way
+to the target (GameWorldView::SetNextZoomFactor through the world view
+hook). Both fall back to the original step and animation while the switch
+smooth_zoom is off or the new look is hidden. The zoom levels of the keys
+stay the same, the view glides to them as well.
+
+Tests: soft growth of quick ticks up to the largest step, smaller single
+ticks in the near zoom, the first ticks per zoom level against the step
+without the near share, events at once as one tick, change of
+direction, pause, symmetry, snap only
+for a single tick, ticks across the range, the same exponential and eased
+glide at 30, 60 and 144 frames per second, soft start of the eased glide,
+no overshoot while following quick ticks.
+---
+ extras/videoDrivers/SDL2/VideoSDL2.cpp        |   3 +
+ libs/driver/include/driver/MouseCoords.h      |   2 +
+ libs/s25main/CMakeLists.txt                   |   1 +
+ libs/s25main/desktops/dskGameInterface.cpp    |  17 +-
+ libs/s25main/desktops/dskGameInterface.h      |   3 +-
+ libs/s25main/graphicsMod/WorldViewHook.h      |   5 +
+ .../graphicsMod/languages/graphicsMod.pot     |  48 ++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  48 ++
+ libs/s25main/world/GameWorldView.cpp          |   9 +
+ tests/s25Main/simple/testSmoothZoom.cpp       | 531 ++++++++++++++++++
+ 10 files changed, 661 insertions(+), 6 deletions(-)
+ create mode 100644 tests/s25Main/simple/testSmoothZoom.cpp
+
+diff --git a/extras/videoDrivers/SDL2/VideoSDL2.cpp b/extras/videoDrivers/SDL2/VideoSDL2.cpp
+index 2bc3811fc..8e80f44b9 100644
+--- a/extras/videoDrivers/SDL2/VideoSDL2.cpp
++++ b/extras/videoDrivers/SDL2/VideoSDL2.cpp
+@@ -463,6 +463,8 @@ bool VideoSDL2::messageLoop()
+                 break;
+             case SDL_MOUSEWHEEL:
+             {
++                // Several events of a fast turn are often read in one frame: the time of the event keeps their gaps
++                mouse_xy.time = ev.wheel.timestamp;
+                 int y = ev.wheel.y;
+                 if(ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
+                     y = -y;
+@@ -520,6 +522,7 @@ bool VideoSDL2::messageLoop()
+             {
+                 if(std::fabs(ev.mgesture.dDist) > 0.001)
+                 {
++                    mouse_xy.time = ev.mgesture.timestamp;
+                     if(ev.mgesture.dDist > 0)
+                         CallBack->msgWheelUp(mouse_xy);
+                     else
+diff --git a/libs/driver/include/driver/MouseCoords.h b/libs/driver/include/driver/MouseCoords.h
+index 4f96f6d2d..4e382d2a8 100644
+--- a/libs/driver/include/driver/MouseCoords.h
++++ b/libs/driver/include/driver/MouseCoords.h
+@@ -19,6 +19,8 @@ struct MouseCoords
+     bool mdown = false;        /// middle button down
+     bool dbl_click = false;    /// double-click (left button)
+     unsigned num_tfingers = 0; /// Count of fingers currently on touchscreen
++    /// Time of the event in milliseconds of the driver's clock (GetTickCount), 0 if the driver does not tell it
++    unsigned time = 0;
+ };
+ 
+ /// Maximum interval between two clicks to be considered a double-click (in milliseconds)
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index 249b0ee72..f55f0f99f 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -80,6 +80,7 @@ AddDirectory(graphicsMod/maplook)
+ AddDirectory(graphicsMod/terrain)
+ AddDirectory(graphicsMod/ui)
+ AddDirectory(graphicsMod/water)
++AddDirectory(graphicsMod/zoom)
+ AddDirectory(hd)
+ AddDirectory(helpers)
+ AddDirectory(ingameWindows)
+diff --git a/libs/s25main/desktops/dskGameInterface.cpp b/libs/s25main/desktops/dskGameInterface.cpp
+index b0a84b7da..124212ef7 100644
+--- a/libs/s25main/desktops/dskGameInterface.cpp
++++ b/libs/s25main/desktops/dskGameInterface.cpp
+@@ -29,6 +29,7 @@
+ #include "graphicsMod/NewLook.h"
+ #include "graphicsMod/SwitchNotice.h"
+ #include "graphicsMod/ui/UiTheme.h"
++#include "graphicsMod/zoom/SmoothZoom.h"
+ #include "helpers/format.hpp"
+ #include "helpers/strUtils.h"
+ #include "helpers/toString.h"
+@@ -998,19 +999,25 @@ bool dskGameInterface::msgKeyDown(const KeyEvent& ke)
+     return false;
+ }
+ 
+-bool dskGameInterface::msgWheelUp(const MouseCoords&)
++bool dskGameInterface::msgWheelUp(const MouseCoords& mc)
+ {
+-    wheelZoom(ZOOM_WHEEL_INCREMENT);
++    wheelZoom(ZOOM_WHEEL_INCREMENT, mc.time);
+     return true;
+ }
+-bool dskGameInterface::msgWheelDown(const MouseCoords&)
++bool dskGameInterface::msgWheelDown(const MouseCoords& mc)
+ {
+-    wheelZoom(-ZOOM_WHEEL_INCREMENT);
++    wheelZoom(-ZOOM_WHEEL_INCREMENT, mc.time);
+     return true;
+ }
+ 
+-void dskGameInterface::wheelZoom(const float step)
++void dskGameInterface::wheelZoom(const float step, const unsigned eventTime)
+ {
++    if(const auto smoothTarget = graphicsMod::smoothZoom::getWheelTarget(
++         gwv.getCurrentTargetZoomFactor(), step > 0, ZOOM_FACTORS.front(), ZOOM_FACTORS.back(), eventTime))
++    {
++        gwv.setZoomFactor(*smoothTarget);
++        return;
++    }
+     auto targetZoomFactor = gwv.getCurrentTargetZoomFactor() * (1 + step);
+     targetZoomFactor = std::clamp(targetZoomFactor, ZOOM_FACTORS.front(), ZOOM_FACTORS.back());
+     if(targetZoomFactor > 1 - ZOOM_WHEEL_INCREMENT && targetZoomFactor < 1 + ZOOM_WHEEL_INCREMENT)
+diff --git a/libs/s25main/desktops/dskGameInterface.h b/libs/s25main/desktops/dskGameInterface.h
+index a6168cc10..5f12297b7 100644
+--- a/libs/s25main/desktops/dskGameInterface.h
++++ b/libs/s25main/desktops/dskGameInterface.h
+@@ -135,7 +135,8 @@ protected:
+ 
+     bool msgWheelUp(const MouseCoords& mc) override;
+     bool msgWheelDown(const MouseCoords& mc) override;
+-    void wheelZoom(float step);
++    /// eventTime: MouseCoords::time of the event of the wheel
++    void wheelZoom(float step, unsigned eventTime);
+ 
+     void msgWindowClosed(IngameWindow& wnd) override;
+ 
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.h b/libs/s25main/graphicsMod/WorldViewHook.h
+index a9d5c94b5..d507a3651 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.h
++++ b/libs/s25main/graphicsMod/WorldViewHook.h
+@@ -8,6 +8,7 @@
+ #include "graphicsMod/ObjectHook.h"
+ #include "graphicsMod/WorldLook.h"
+ #include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/zoom/SmoothZoom.h"
+ #include "hd/HdAssets.h"
+ #include "gameTypes/FoWNode.h"
+ #include "gameTypes/MapCoordinates.h"
+@@ -84,6 +85,10 @@ private:
+     objectHook::StoneScope scope_;
+ };
+ 
++/// GameWorldView::setNextZoomFactor: the zoom of this frame on the way to the target of the view while the smooth zoom
++/// is active (graphicsMod::smoothZoom), nothing for the original animation
++using smoothZoom::getNextZoom;
++
+ using objectHook::BorderScope;
+ using objectHook::CatapultScope;
+ using objectHook::FigureScope;
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 02176ec8d..e257aa13f 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -413,6 +413,54 @@ msgstr ""
+ msgid "New interface (0 off, 1 Roman plan)"
+ msgstr ""
+ 
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom (0 off, 1 on: quick ticks zoom faster, the view glides)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Wheel zoom step"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom: step of a single tick up to zoom 1 (0 to 4: 5, 6, 7, 8, 10 percent)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Wheel zoom speed-up"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom: largest step of quick ticks (0 none, 1 to 3: 15, 22, 30 percent)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Wheel zoom glide"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom: glide of the view (0 short, 1 medium, 2 long, 3 very long)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Wheel zoom near step"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom: single tick at zoom 3 in percent of the step (0 to 3: 100, 80, 60, 45)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Wheel zoom soft start"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom: start of the glide (0 at once, 1 soft)"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/NewLook.cpp
+ #: libs/s25main/graphicsMod/main/switches.inc
+ msgid "New look"
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 6d2130e2b..1fea2120b 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -413,6 +413,54 @@ msgstr "Neue Oberfläche"
+ msgid "New interface (0 off, 1 Roman plan)"
+ msgstr "Neue Oberfläche (0 aus, 1 Bauplan römisch)"
+ 
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom"
++msgstr "Weicher Mausrad-Zoom"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom (0 off, 1 on: quick ticks zoom faster, the view glides)"
++msgstr "Weicher Mausrad-Zoom (0 aus, 1 an: schnelle Rasten zoomen schneller, die Ansicht gleitet)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Wheel zoom step"
++msgstr "Mausrad-Zoom: Schritt"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom: step of a single tick up to zoom 1 (0 to 4: 5, 6, 7, 8, 10 percent)"
++msgstr "Weicher Mausrad-Zoom: Schritt einer einzelnen Raste bis Zoom 1 (0 bis 4: 5, 6, 7, 8, 10 Prozent)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Wheel zoom speed-up"
++msgstr "Mausrad-Zoom: Beschleunigung"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom: largest step of quick ticks (0 none, 1 to 3: 15, 22, 30 percent)"
++msgstr "Weicher Mausrad-Zoom: größter Schritt schneller Rasten (0 keine, 1 bis 3: 15, 22, 30 Prozent)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Wheel zoom glide"
++msgstr "Mausrad-Zoom: Gleiten"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom: glide of the view (0 short, 1 medium, 2 long, 3 very long)"
++msgstr "Weicher Mausrad-Zoom: Gleiten der Ansicht (0 kurz, 1 mittel, 2 lang, 3 sehr lang)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Wheel zoom near step"
++msgstr "Mausrad-Zoom: Schritt nah"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom: single tick at zoom 3 in percent of the step (0 to 3: 100, 80, 60, 45)"
++msgstr "Weicher Mausrad-Zoom: einzelne Raste bei Zoom 3 in Prozent des Schritts (0 bis 3: 100, 80, 60, 45)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Wheel zoom soft start"
++msgstr "Mausrad-Zoom: sanfter Anlauf"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Smooth wheel zoom: start of the glide (0 at once, 1 soft)"
++msgstr "Weicher Mausrad-Zoom: Anlauf des Gleitens (0 sofort, 1 sanft)"
++
+ #: libs/s25main/graphicsMod/NewLook.cpp
+ #: libs/s25main/graphicsMod/main/switches.inc
+ msgid "New look"
+diff --git a/libs/s25main/world/GameWorldView.cpp b/libs/s25main/world/GameWorldView.cpp
+index bdfdc9d64..95fdb9984 100644
+--- a/libs/s25main/world/GameWorldView.cpp
++++ b/libs/s25main/world/GameWorldView.cpp
+@@ -69,6 +69,15 @@ void GameWorldView::setNextZoomFactor()
+     if(zoomFactor_ == targetZoomFactor_) // == with float is ok here, is explicitly set in last step //-V550
+         return;
+ 
++    if(const auto smoothZoom = graphicsMod::worldViewHook::getNextZoom(zoomFactor_, targetZoomFactor_))
++    {
++        zoomFactor_ = *smoothZoom;
++        zoomSpeed_ = 0;
++        updateEffectiveZoomFactor();
++        calcFxLx();
++        return;
++    }
++
+     float remainingZoomDiff = targetZoomFactor_ - zoomFactor_;
+ 
+     if(std::abs(remainingZoomDiff) <= 0.5 * zoomSpeed_ * zoomSpeed_ / ZOOM_ACCELERATION)
+diff --git a/tests/s25Main/simple/testSmoothZoom.cpp b/tests/s25Main/simple/testSmoothZoom.cpp
+new file mode 100644
+index 000000000..358325409
+--- /dev/null
++++ b/tests/s25Main/simple/testSmoothZoom.cpp
+@@ -0,0 +1,531 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/zoom/SmoothZoom.h"
++#include "gameData/GuiConsts.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <functional>
++#include <iomanip>
++#include <memory>
++#include <sstream>
++#include <vector>
++
++namespace sz = graphicsMod::smoothZoom;
++namespace reg = graphicsMod::reg;
++
++namespace {
++constexpr std::array KEYS = {reg::Key::smooth_zoom,       reg::Key::smooth_zoom_step, reg::Key::smooth_zoom_speedup,
++                             reg::Key::smooth_zoom_glide, reg::Key::smooth_zoom_near, reg::Key::smooth_zoom_ease};
++/// All switches of the smooth zoom at their defaults before and after each test
++struct Defaults
++{
++    Defaults() { reset(); }
++    ~Defaults() { reset(); }
++    static void reset()
++    {
++        for(const reg::Key key : KEYS)
++            reg::set(key, reg::entry(key).defaultValue);
++    }
++};
++
++const float MIN_ZOOM = ZOOM_FACTORS.front();
++const float MAX_ZOOM = ZOOM_FACTORS.back();
++/// Time between two quick ticks of the wheel (a fast turn of the wheel) and between two slow ones
++constexpr double QUICK_GAP_S = 0.05;
++constexpr double SLOW_GAP_S = 0.5;
++
++/// Relative steps of numTicks ticks in one direction from startZoom (in: > 0), gapS seconds apart, without clamping
++std::vector<float> getSteps(unsigned numTicks, double gapS, bool zoomIn = true, float startZoom = 1.f,
++                            const sz::Params& params = sz::getParams())
++{
++    sz::WheelMomentum wheel;
++    std::vector<float> steps;
++    float zoom = startZoom;
++    for(unsigned i = 0; i < numTicks; i++)
++    {
++        const float next = wheel.tick(zoom, zoomIn, i * gapS, params, 0.01f, 100.f);
++        steps.push_back(zoomIn ? next / zoom - 1.f : zoom / next - 1.f);
++        zoom = next;
++    }
++    return steps;
++}
++
++/// Change of the zoom in percent points by each of numTicks quick ticks from startZoom inside the range of the game
++std::vector<float> getPoints(unsigned numTicks, bool zoomIn, float startZoom, const sz::Params& params)
++{
++    sz::WheelMomentum wheel;
++    std::vector<float> points;
++    float zoom = startZoom;
++    for(unsigned i = 0; i < numTicks; i++)
++    {
++        const float next = wheel.tick(zoom, zoomIn, i * QUICK_GAP_S, params, MIN_ZOOM, MAX_ZOOM);
++        points.push_back(std::abs(next - zoom) * 100.f);
++        zoom = next;
++    }
++    return points;
++}
++
++/// Ticks of the wheel from the smallest to the largest zoom with the smooth zoom, gapS seconds apart
++unsigned getTicksAcrossRange(double gapS)
++{
++    const sz::Params params = sz::getParams();
++    sz::WheelMomentum wheel;
++    float zoom = MIN_ZOOM;
++    unsigned ticks = 0;
++    for(; zoom < MAX_ZOOM; ticks++)
++        zoom = wheel.tick(zoom, true, ticks * gapS, params, MIN_ZOOM, MAX_ZOOM);
++    return ticks;
++}
++
++/// The same for the wheel of the original (dskGameInterface::wheelZoom: 3 % of the target, snap to 100 %)
++unsigned getOriginalTicksAcrossRange()
++{
++    float zoom = MIN_ZOOM;
++    unsigned ticks = 0;
++    for(; zoom < MAX_ZOOM; ticks++)
++    {
++        zoom = std::clamp(zoom * (1 + ZOOM_WHEEL_INCREMENT), MIN_ZOOM, MAX_ZOOM);
++        if(zoom > 1 - ZOOM_WHEEL_INCREMENT && zoom < 1 + ZOOM_WHEEL_INCREMENT)
++            zoom = 1.f;
++    }
++    return ticks;
++}
++
++/// A glide frame by frame: the zoom after dtS seconds from current towards target
++using GlideStep = std::function<float(float current, float target, double dtS)>;
++
++/// Zoom of a glide from MIN_ZOOM to MAX_ZOOM at the given frame rate, sampled every sampleS seconds
++std::vector<float> getGlide(const GlideStep& step, unsigned framesPerS, double sampleS, unsigned numSamples)
++{
++    const unsigned framesPerSample = static_cast<unsigned>(std::lround(sampleS * framesPerS));
++    float zoom = MIN_ZOOM;
++    std::vector<float> samples;
++    for(unsigned i = 0; i < numSamples; i++)
++    {
++        for(unsigned frame = 0; frame < framesPerSample; frame++)
++            zoom = step(zoom, MAX_ZOOM, 1. / framesPerS);
++        samples.push_back(zoom);
++    }
++    return samples;
++}
++
++GlideStep exponential(double halfLifeS)
++{
++    return [halfLifeS](float current, float target, double dtS) { return sz::glide(current, target, dtS, halfLifeS); };
++}
++
++GlideStep eased(double halfLifeS)
++{
++    auto glide = std::make_shared<sz::EasedGlide>();
++    return [glide, halfLifeS](float current, float target, double dtS) {
++        return glide->next(current, target, dtS, halfLifeS);
++    };
++}
++
++void testSameAtEveryFrameRate(const GlideStep& at30Step, const GlideStep& at60Step, const GlideStep& at144Step)
++{
++    // Samples every 1/6 s: a whole number of frames at 30, 60 and 144 frames per second
++    constexpr double SAMPLE_S = 1. / 6.;
++    constexpr unsigned NUM_SAMPLES = 9;
++    const std::vector<float> at30 = getGlide(at30Step, 30, SAMPLE_S, NUM_SAMPLES);
++    const std::vector<float> at60 = getGlide(at60Step, 60, SAMPLE_S, NUM_SAMPLES);
++    const std::vector<float> at144 = getGlide(at144Step, 144, SAMPLE_S, NUM_SAMPLES);
++    for(unsigned i = 0; i < NUM_SAMPLES; i++)
++    {
++        BOOST_TEST_MESSAGE("t=" << (i + 1) * SAMPLE_S << " s: zoom " << at30[i] << " / " << at60[i] << " / "
++                                << at144[i]);
++        BOOST_TEST(std::log(at30[i]) == std::log(at60[i]), boost::test_tools::tolerance(2e-3f));
++        BOOST_TEST(std::log(at144[i]) == std::log(at60[i]), boost::test_tools::tolerance(2e-3f));
++    }
++    // It arrives exactly at the target within 1.5 s at every rate
++    BOOST_TEST(at30.back() == MAX_ZOOM);
++    BOOST_TEST(at60.back() == MAX_ZOOM);
++    BOOST_TEST(at144.back() == MAX_ZOOM);
++}
++
++/// Zoom after ticks in from 100 % at the given times (seconds) with the current stages; *run: the run at the end
++float getZoomAfter(const std::vector<double>& timesS, unsigned* run = nullptr)
++{
++    const sz::Params params = sz::getParams();
++    sz::WheelMomentum wheel;
++    float zoom = 1.f;
++    for(const double timeS : timesS)
++        zoom = wheel.tick(zoom, true, timeS, params, 0.01f, 100.f);
++    if(run)
++        *run = wheel.getRun();
++    return zoom;
++}
++
++/// Time at which the game reads an event of timeS: the start of the next frame of frameS, after a frame that takes
++/// hitchS from hitchAtS on
++double getReadTime(double timeS, double frameS, double hitchAtS = 1e9, double hitchS = 0.)
++{
++    if(timeS >= hitchAtS && timeS < hitchAtS + hitchS)
++        return hitchAtS + hitchS;
++    const double offsetS = timeS >= hitchAtS + hitchS ? hitchAtS + hitchS : 0.;
++    return offsetS + (std::floor((timeS - offsetS) / frameS) + 1.) * frameS;
++}
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(SmoothZoomSuite, Defaults)
++
++BOOST_AUTO_TEST_CASE(OffByDefault)
++{
++    BOOST_TEST(reg::entry(reg::Key::smooth_zoom).defaultValue == 0);
++    BOOST_TEST(!sz::isActive());
++    BOOST_TEST(!sz::getWheelTarget(1.f, true, MIN_ZOOM, MAX_ZOOM));
++    BOOST_TEST(!sz::getNextZoom(1.f, 2.f));
++    // Without the new look shown (no package in the tests) the switch alone does not change the original either
++    reg::set(reg::Key::smooth_zoom, 1);
++    BOOST_TEST(!sz::isActive());
++    BOOST_TEST(!sz::getNextZoom(1.f, 2.f));
++}
++
++BOOST_AUTO_TEST_CASE(StagesGiveTheSteps)
++{
++    const sz::Params params = sz::getParams();
++    BOOST_TEST(params.baseStep == 0.07f);
++    BOOST_TEST(params.maxStep == 0.22f);
++    BOOST_TEST(params.nearStepShare == 0.6f);
++    BOOST_TEST(params.halfLifeS == 0.07);
++    BOOST_TEST(params.isEased);
++    // No speed-up: the largest step is the base step; levels beyond the highest are clamped
++    const sz::Params noSpeedup = sz::getParams(sz::Levels{4, 0, 0, 0, 0});
++    BOOST_TEST(noSpeedup.maxStep == noSpeedup.baseStep);
++    BOOST_TEST(noSpeedup.nearStepShare == 1.f);
++    BOOST_TEST(!noSpeedup.isEased);
++    const sz::Params beyond = sz::getParams(sz::Levels{99, 99, 99, 99, 99});
++    const sz::Params highest = sz::getParams(sz::Levels{sz::MAX_STEP_LEVEL, sz::MAX_SPEEDUP_LEVEL, sz::MAX_GLIDE_LEVEL,
++                                                        sz::MAX_NEAR_LEVEL, sz::MAX_EASE_LEVEL});
++    BOOST_TEST(beyond.baseStep == highest.baseStep);
++    BOOST_TEST(beyond.maxStep == highest.maxStep);
++    BOOST_TEST(beyond.halfLifeS == highest.halfLifeS);
++    BOOST_TEST(beyond.nearStepShare == highest.nearStepShare);
++    BOOST_TEST(beyond.isEased == highest.isEased);
++}
++
++BOOST_AUTO_TEST_CASE(QuickTicksGrowTheStepSoftly)
++{
++    // The ramp alone: the same single step at every zoom
++    reg::set(reg::Key::smooth_zoom_near, 0);
++    const sz::Params params = sz::getParams();
++    const auto tol = boost::test_tools::tolerance(1e-4f);
++    // A single tick: the base step
++    const std::vector<float> one = getSteps(1, QUICK_GAP_S);
++    BOOST_TEST(one[0] == params.baseStep, tol);
++    // Quick ticks: growing, the second one only a little, the largest step after RAMP_TICKS more, staying there
++    const std::vector<float> ten = getSteps(10, QUICK_GAP_S);
++    BOOST_TEST(ten[0] == params.baseStep, tol);
++    BOOST_TEST(ten[1] > ten[0]);
++    BOOST_TEST(ten[1] <= ten[0] * 1.25f);
++    for(unsigned i = 1; i < ten.size(); i++)
++        BOOST_TEST(ten[i] >= ten[i - 1] * (1.f - 1e-5f));
++    BOOST_TEST(ten[sz::RAMP_TICKS - 1] < params.maxStep);
++    for(unsigned i = sz::RAMP_TICKS; i < ten.size(); i++)
++        BOOST_TEST(ten[i] == params.maxStep, tol);
++    // The growth itself starts softly: the second growth is larger than the first
++    BOOST_TEST(ten[2] / ten[1] > ten[1] / ten[0]);
++    // Zooming out: the same steps
++    const std::vector<float> tenOut = getSteps(10, QUICK_GAP_S, false);
++    for(unsigned i = 0; i < ten.size(); i++)
++        BOOST_TEST(tenOut[i] == ten[i], tol);
++    // Slow ticks: always the base step
++    for(const float step : getSteps(10, SLOW_GAP_S))
++        BOOST_TEST(step == params.baseStep, tol);
++}
++
++BOOST_AUTO_TEST_CASE(SingleTicksAreSmallerInTheNearZoom)
++{
++    const sz::Params params = sz::getParams();
++    const auto tol = boost::test_tools::tolerance(1e-4f);
++    const float baseLog = std::log1p(params.baseStep);
++    const auto singleLog = [&params](float zoom, bool zoomIn) {
++        return std::log1p(getSteps(1, SLOW_GAP_S, zoomIn, zoom, params)[0]);
++    };
++    // Up to 100 %: the base step in both directions (the tick in from 100 % already ends in the near zoom)
++    for(const float zoom : {0.5f, 0.75f, 0.9f})
++    {
++        BOOST_TEST(singleLog(zoom, true) == baseLog, tol);
++        BOOST_TEST(singleLog(zoom, false) == baseLog, tol);
++    }
++    BOOST_TEST(singleLog(1.f, false) == baseLog, tol);
++    // From NEAR_ZOOM on: the near share of it
++    for(const float zoom : {sz::NEAR_ZOOM * 1.1f, sz::NEAR_ZOOM * 2.f})
++    {
++        BOOST_TEST(singleLog(zoom, true) == params.nearStepShare * baseLog, tol);
++        BOOST_TEST(singleLog(zoom, false) == params.nearStepShare * baseLog, tol);
++    }
++    // In between: shrinking with the zoom
++    float last = baseLog;
++    for(const float zoom : {1.f, 1.25f, 1.5f, 2.f, 2.5f, 3.f})
++    {
++        const float step = singleLog(zoom, true);
++        BOOST_TEST(step < last);
++        BOOST_TEST(step >= params.nearStepShare * baseLog * (1.f - 1e-4f));
++        last = step;
++    }
++    // Stage 0: the same step at every zoom
++    const sz::Params flat = sz::getParams(sz::Levels{2, 2, 1, 0, 1});
++    BOOST_TEST(std::log1p(getSteps(1, SLOW_GAP_S, false, 3.f, flat)[0]) == baseLog, tol);
++}
++
++BOOST_AUTO_TEST_CASE(FirstTicksPerZoom)
++{
++    // The stages the steps were tuned with: 5 % base step, 22 % largest step; near stage 0 is the step of before
++    const sz::Params params = sz::getParams(sz::Levels{0, 2, 1, 2, 1});
++    const sz::Params flat = sz::getParams(sz::Levels{0, 2, 1, 0, 1});
++    constexpr unsigned NUM_TICKS = sz::RAMP_TICKS + 1;
++    std::ostringstream table;
++    table << std::fixed << std::setprecision(1) << "zoom %  dir  first tick (pts, near 0)  quick ticks 1.." << NUM_TICKS
++          << " (pts)\n";
++    for(const float zoom : ZOOM_FACTORS)
++    {
++        for(const bool zoomIn : {true, false})
++        {
++            if((zoomIn && zoom >= MAX_ZOOM) || (!zoomIn && zoom <= MIN_ZOOM))
++                continue;
++            const std::vector<float> points = getPoints(NUM_TICKS, zoomIn, zoom, params);
++            const float flatFirst = getPoints(1, zoomIn, zoom, flat)[0];
++            table << std::setw(6) << zoom * 100.f << (zoomIn ? "  in " : "  out") << std::setw(8) << points[0] << " ("
++                  << flatFirst << ")         ";
++            for(const float p : points)
++                table << " " << p;
++            table << "\n";
++            // Up to 100 %: as before (the tick in from 100 % a little smaller), beyond 100 % smaller
++            if(zoom < 1.f || (zoom == 1.f && !zoomIn))
++                BOOST_TEST(points[0] == flatFirst, boost::test_tools::tolerance(1e-3f));
++            else if(zoom == 1.f)
++                BOOST_TEST(points[0] >= 0.95f * flatFirst);
++            else
++                BOOST_TEST(points[0] < flatFirst);
++        }
++    }
++    BOOST_TEST_MESSAGE(table.str());
++    // At 300 %: the first tick out about 3 % (before 5 %: from 300 to 285 %)
++    const std::vector<float> fromNear = getPoints(NUM_TICKS, false, MAX_ZOOM, params);
++    BOOST_TEST(fromNear[0] < 10.f);
++    BOOST_TEST(getPoints(1, false, MAX_ZOOM, flat)[0] > 14.f);
++    // Turning on: the step grows softly to the largest one also from the near zoom
++    BOOST_TEST(fromNear[1] < 1.25f * fromNear[0]);
++    BOOST_TEST(getSteps(NUM_TICKS, QUICK_GAP_S, false, MAX_ZOOM, params).back() == params.maxStep,
++               boost::test_tools::tolerance(1e-4f));
++}
++
++BOOST_AUTO_TEST_CASE(ChangeOfDirectionOrPauseStartsAgain)
++{
++    const sz::Params params = sz::getParams();
++    sz::WheelMomentum wheel;
++    float zoom = 1.5f;
++    for(unsigned i = 0; i < 5; i++)
++        zoom = wheel.tick(zoom, true, i * QUICK_GAP_S, params, MIN_ZOOM, 100.f);
++    BOOST_TEST(wheel.getRun() == 4u);
++    // The other direction: a single tick again
++    const float back = wheel.tick(zoom, false, 5 * QUICK_GAP_S, params, MIN_ZOOM, 100.f);
++    BOOST_TEST(wheel.getRun() == 0u);
++    sz::WheelMomentum single;
++    BOOST_TEST(back == single.tick(zoom, false, 0., params, MIN_ZOOM, 100.f));
++    // Longer than a quick tick after the last one: a single tick again
++    wheel.tick(back, false, 6 * QUICK_GAP_S, params, MIN_ZOOM, MAX_ZOOM);
++    BOOST_TEST(wheel.getRun() == 1u);
++    wheel.tick(back, false, 6 * QUICK_GAP_S + sz::QUICK_TICK_S * 1.5, params, MIN_ZOOM, MAX_ZOOM);
++    BOOST_TEST(wheel.getRun() == 0u);
++}
++
++BOOST_AUTO_TEST_CASE(EventsAtOnceAreOneTick)
++{
++    const sz::Params params = sz::getParams();
++    // A press of a button bound to the wheel that sends five events within a few milliseconds: one single tick
++    constexpr unsigned NUM_EVENTS = 5;
++    constexpr double EVENT_GAP_S = 0.002;
++    sz::WheelMomentum burst;
++    float zoom = MAX_ZOOM;
++    for(unsigned i = 0; i < NUM_EVENTS; i++)
++        zoom = burst.tick(zoom, false, i * EVENT_GAP_S, params, MIN_ZOOM, MAX_ZOOM);
++    sz::WheelMomentum single;
++    BOOST_TEST(zoom == single.tick(MAX_ZOOM, false, 0., params, MIN_ZOOM, MAX_ZOOM));
++    BOOST_TEST(burst.getRun() == 0u);
++    // The next press shortly after: a quick tick, growing only a little
++    const float next = burst.tick(zoom, false, sz::QUICK_TICK_S / 2, params, MIN_ZOOM, MAX_ZOOM);
++    BOOST_TEST(burst.getRun() == 1u);
++    BOOST_TEST(std::log(zoom / next) < 1.3f * std::log(MAX_ZOOM / zoom));
++    // Events a frame apart are ticks of their own, also the other direction at once
++    sz::WheelMomentum frames;
++    const float first = frames.tick(1.5f, true, 0., params, MIN_ZOOM, MAX_ZOOM);
++    BOOST_TEST(frames.tick(first, true, sz::NOMINAL_FRAME_S, params, MIN_ZOOM, MAX_ZOOM) > first);
++    BOOST_TEST(frames.tick(first, false, sz::NOMINAL_FRAME_S + EVENT_GAP_S, params, MIN_ZOOM, MAX_ZOOM) < first);
++}
++
++BOOST_AUTO_TEST_CASE(TicksReadInOneFrameKeepTheGapsOfTheirEvents)
++{
++    // Stages with 5 % base step and 22 % largest step
++    reg::set(reg::Key::smooth_zoom_step, 0);
++    reg::set(reg::Key::smooth_zoom_speedup, 2);
++    // A fast turn of the wheel: 12 notches 14 ms apart, the game reads its events at the start of each frame at 60
++    // frames per second
++    constexpr unsigned NUM_NOTCHES = 12;
++    std::vector<double> eventTimes, readTimes;
++    for(unsigned i = 0; i < NUM_NOTCHES; i++)
++    {
++        eventTimes.push_back(0.5 + i * 0.014);
++        readTimes.push_back(getReadTime(eventTimes.back(), sz::NOMINAL_FRAME_S));
++    }
++    // With the time of reading two notches in one frame are one tick: the turn zooms less and speeds up later
++    unsigned eventRun = 0, readRun = 0;
++    const float byEvents = getZoomAfter(eventTimes, &eventRun);
++    const float byReading = getZoomAfter(readTimes, &readRun);
++    BOOST_TEST_MESSAGE("12 notches: zoom " << byEvents << " by the times of the events, " << byReading
++                                           << " by the times of reading");
++    BOOST_TEST(eventRun == NUM_NOTCHES - 1);
++    BOOST_TEST(readRun < eventRun);
++    BOOST_TEST(std::log(byReading) < 0.85f * std::log(byEvents));
++    // By the times of the events the third notch is already larger than a single one by more than a third
++    const std::vector<float> steps = getSteps(3, 0.014, true, 1.f);
++    BOOST_TEST(steps[2] > 1.33f * steps[0]);
++    // A long frame in the middle of a turn (the game reads 300 ms later): by the time of reading the speed-up starts
++    // again, by the times of the events it goes on
++    std::vector<double> hitchTimes;
++    for(const double timeS : eventTimes)
++        hitchTimes.push_back(getReadTime(timeS, sz::NOMINAL_FRAME_S, eventTimes[4], 0.3));
++    unsigned hitchRun = 0;
++    getZoomAfter(hitchTimes, &hitchRun);
++    BOOST_TEST(hitchRun == 0u);
++}
++
++BOOST_AUTO_TEST_CASE(SingleTicksAreSymmetricAndClamped)
++{
++    const sz::Params params = sz::getParams();
++    sz::WheelMomentum wheel;
++    double timeS = 0.;
++    // A tick in and a tick out cancel at every zoom, also across NEAR_ZOOM
++    for(const float start : {0.6f, 0.8f, 1.5f, 2.5f, 2.95f, 4.f})
++    {
++        const float in = wheel.tick(start, true, timeS, params, 0.01f, 100.f);
++        const float out = wheel.tick(in, false, timeS + SLOW_GAP_S, params, 0.01f, 100.f);
++        BOOST_TEST(out == start, boost::test_tools::tolerance(1e-5f));
++        timeS += 2 * SLOW_GAP_S;
++    }
++    BOOST_TEST(wheel.tick(MAX_ZOOM, true, timeS, params, MIN_ZOOM, MAX_ZOOM) == MAX_ZOOM);
++    BOOST_TEST(wheel.tick(MIN_ZOOM, false, timeS + SLOW_GAP_S, params, MIN_ZOOM, MAX_ZOOM) == MIN_ZOOM);
++}
++
++BOOST_AUTO_TEST_CASE(OnlyASingleTickSnapsTo100)
++{
++    const sz::Params params = sz::getParams();
++    sz::WheelMomentum wheel;
++    // A single tick ending within half its step of 100 %: exactly 100 %
++    BOOST_TEST(wheel.tick(0.95f, true, 0., params, MIN_ZOOM, MAX_ZOOM) == 1.f);
++    BOOST_TEST(wheel.tick(1.09f, false, SLOW_GAP_S, params, MIN_ZOOM, MAX_ZOOM) == 1.f);
++    // Further away it does not
++    BOOST_TEST(wheel.tick(0.85f, true, 2 * SLOW_GAP_S, params, MIN_ZOOM, MAX_ZOOM) != 1.f);
++    // Scrolling quickly through 100 % does not stop there
++    float zoom = 0.75f;
++    for(unsigned i = 0; i < 6; i++)
++    {
++        zoom = wheel.tick(zoom, true, 10. + i * QUICK_GAP_S, params, MIN_ZOOM, MAX_ZOOM);
++        if(i > 0)
++            BOOST_TEST(zoom != 1.f);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(FewerTicksAcrossTheRange)
++{
++    const unsigned original = getOriginalTicksAcrossRange();
++    const unsigned slow = getTicksAcrossRange(SLOW_GAP_S);
++    const unsigned quick = getTicksAcrossRange(QUICK_GAP_S);
++    BOOST_TEST_MESSAGE("Ticks from zoom 0.5 to 3: original " << original << ", single ticks " << slow
++                                                             << ", quick ticks " << quick);
++    BOOST_TEST(original >= 55u);
++    BOOST_TEST(slow <= original * 3 / 5);
++    BOOST_TEST(quick <= 12u);
++    // A single tick still changes little: not more than the base step
++    BOOST_TEST(getSteps(1, SLOW_GAP_S)[0] <= 0.1f);
++}
++
++BOOST_AUTO_TEST_CASE(GlideIsTheSameAtEveryFrameRate)
++{
++    const double halfLifeS = sz::getParams().halfLifeS;
++    testSameAtEveryFrameRate(exponential(halfLifeS), exponential(halfLifeS), exponential(halfLifeS));
++    testSameAtEveryFrameRate(eased(halfLifeS), eased(halfLifeS), eased(halfLifeS));
++}
++
++BOOST_AUTO_TEST_CASE(GlideHalvesTheWayPerHalfLifeWithoutOvershoot)
++{
++    const double halfLifeS = sz::getParams().halfLifeS;
++    // One half life: half of the way in the logarithm of the zoom (zoom 1 to 4: at 2)
++    BOOST_TEST(sz::glide(1.f, 4.f, halfLifeS, halfLifeS) == 2.f, boost::test_tools::tolerance(1e-4f));
++    BOOST_TEST(sz::glide(4.f, 1.f, halfLifeS, halfLifeS) == 2.f, boost::test_tools::tolerance(1e-4f));
++    // Frame by frame: towards the target, never beyond it, no step longer than the remaining way
++    float zoom = 3.f;
++    for(unsigned frame = 0; frame < 200 && zoom != MIN_ZOOM; frame++)
++    {
++        const float next = sz::glide(zoom, MIN_ZOOM, sz::NOMINAL_FRAME_S, halfLifeS);
++        BOOST_TEST(next <= zoom);
++        BOOST_TEST(next >= MIN_ZOOM);
++        zoom = next;
++    }
++    BOOST_TEST(zoom == MIN_ZOOM);
++    // Close to the target: exactly the target
++    BOOST_TEST(sz::glide(1.f + sz::END_LOG_DIFF / 2, 1.f, 0., halfLifeS) == 1.f);
++    // A long pause of the frames: no step past the target
++    BOOST_TEST(sz::glide(1.f, 2.f, 10., halfLifeS) == 2.f);
++}
++
++BOOST_AUTO_TEST_CASE(EasedGlideSetsOffSoftly)
++{
++    const double halfLifeS = sz::getParams().halfLifeS;
++    // From rest: half of the way after one half life like the exponential glide (zoom 1 to 4: at 2)
++    sz::EasedGlide glide;
++    BOOST_TEST(glide.next(1.f, 4.f, halfLifeS, halfLifeS) == 2.f, boost::test_tools::tolerance(1e-4f));
++    // The first frame of a tick at 300 % moves less than half as far as the exponential glide
++    const float target = 2.9f;
++    sz::EasedGlide fromRest;
++    const float easedFirst = fromRest.next(MAX_ZOOM, target, sz::NOMINAL_FRAME_S, halfLifeS);
++    const float exponentialFirst = sz::glide(MAX_ZOOM, target, sz::NOMINAL_FRAME_S, halfLifeS);
++    BOOST_TEST(easedFirst < MAX_ZOOM);
++    BOOST_TEST(MAX_ZOOM - easedFirst < 0.5f * (MAX_ZOOM - exponentialFirst));
++    // Then it gets faster: the second frame moves further than the first
++    const float easedSecond = fromRest.next(easedFirst, target, sz::NOMINAL_FRAME_S, halfLifeS);
++    BOOST_TEST(easedFirst - easedSecond > MAX_ZOOM - easedFirst);
++    // A zoom it did not give (the view was set elsewhere) starts at rest again
++    sz::EasedGlide fresh;
++    const float restart = fromRest.next(2.95f, target, sz::NOMINAL_FRAME_S, halfLifeS);
++    BOOST_TEST(restart == fresh.next(2.95f, target, sz::NOMINAL_FRAME_S, halfLifeS));
++}
++
++BOOST_AUTO_TEST_CASE(EasedGlideFollowsTheTicksWithoutOvershoot)
++{
++    const sz::Params params = sz::getParams();
++    sz::WheelMomentum wheel;
++    sz::EasedGlide glide;
++    float target = MAX_ZOOM;
++    float zoom = MAX_ZOOM;
++    float lowest = zoom;
++    // Six quick ticks out, then three in, a tick every three frames, then the glide ends
++    constexpr unsigned TICKS_OUT = 6;
++    constexpr unsigned TICKS = TICKS_OUT + 3;
++    constexpr unsigned FRAMES_PER_TICK = 3;
++    for(unsigned frame = 0; frame < 120; frame++)
++    {
++        if(frame % FRAMES_PER_TICK == 0 && frame / FRAMES_PER_TICK < TICKS)
++        {
++            const unsigned tick = frame / FRAMES_PER_TICK;
++            target = wheel.tick(target, tick >= TICKS_OUT, frame * sz::NOMINAL_FRAME_S, params, MIN_ZOOM, MAX_ZOOM);
++        }
++        const float before = zoom;
++        zoom = glide.next(zoom, target, sz::NOMINAL_FRAME_S, params.halfLifeS);
++        // Never past the target: on the same side of it or on it
++        BOOST_TEST(((before > target) == (zoom > target) || zoom == target));
++        lowest = std::min(lowest, zoom);
++    }
++    BOOST_TEST(zoom == target);
++    BOOST_TEST(lowest >= MIN_ZOOM);
++    // A long pause of the frames: exactly on the target, at rest
++    BOOST_TEST(glide.next(1.f, 2.f, 10., params.halfLifeS) == 2.f);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

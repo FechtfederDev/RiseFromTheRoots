@@ -1,0 +1,201 @@
+From dcc61c49dae1365b9a2b6df7f956ec22bc96472e Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 058/677] Graphics mod: HD ground on the edges of the terrains
+
+---
+ .../s25main/graphicsMod/TerrainHookGround.cpp | 31 ++++-----
+ libs/s25main/graphicsMod/TerrainSurface.cpp   |  5 +-
+ libs/s25main/graphicsMod/TerrainSurface.h     |  3 +-
+ .../graphicsMod/terrain/TerrainKinds.h        | 25 +++++++
+ tests/s25Main/simple/testTerrainKinds.cpp     | 66 +++++++++++++++++++
+ 5 files changed, 110 insertions(+), 20 deletions(-)
+ create mode 100644 tests/s25Main/simple/testTerrainKinds.cpp
+
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index 49f5e08ee..8ae268943 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -366,23 +366,20 @@ void TerrainHook::Ground::openScope(std::optional<terrainSurface::DrawScope>& te
+ void TerrainHook::Ground::openEdgeScope(std::optional<terrainSurface::DrawScope>& terrain,
+                                         MapIdx<MapEdgeType> edge) const
+ {
+-    // Edges of land, mountains and snow with the variation of the terrain surface shader
+-    if(const TerrainSurfaceData* surface = surface_)
+-    {
+-        const MapView& desc = view_;
+-        for(unsigned i = 0; i < view_.getNumTerrains(); i++)
+-        {
+-            const MapIdx<MapTerrain> t(i);
+-            if(desc.get(t).edgeType == edge && surface->materials[t.value])
+-            {
+-                // (the edge textures of the cobble ground get its tone and scorch, not the contrast and the relief)
+-                terrain.emplace(frame(), *surface->materials[t.value], period_, textureColorDivisor_, true,
+-                                surface->details[t.value], std::array<float, 2>{{0.f, 0.f}}, terrainMountain::Look(),
+-                                surface->lavaGround[t.value]);
+-                break;
+-            }
+-        }
+-    }
++    // Edges of land, mountains and snow with the variation of the terrain surface shader and the HD ground
++    const TerrainSurfaceData* surface = surface_;
++    if(!surface)
++        return;
++    const auto look = terrainKinds::getEdgeLook(
++      view_, edge, [surface](MapIdx<MapTerrain> t) { return surface->materials[t.value].has_value(); },
++      [this](MapIdx<MapTerrain> t) { return getHdPaint(t) != nullptr; });
++    if(!look)
++        return;
++    const MapIdx<MapTerrain> t = look->terrain;
++    // (the edge textures of the cobble ground get its tone and scorch, not the contrast and the relief)
++    terrain.emplace(frame(), *surface->materials[t.value], period_, textureColorDivisor_, true,
++                    surface->details[t.value], std::array<float, 2>{{0.f, 0.f}}, terrainMountain::Look(),
++                    surface->lavaGround[t.value], nullptr, look->isHd ? getHdPaint(t) : nullptr);
+ }
+ 
+ namespace {
+diff --git a/libs/s25main/graphicsMod/TerrainSurface.cpp b/libs/s25main/graphicsMod/TerrainSurface.cpp
+index c0294f653..438788f4c 100644
+--- a/libs/s25main/graphicsMod/TerrainSurface.cpp
++++ b/libs/s25main/graphicsMod/TerrainSurface.cpp
+@@ -661,8 +661,9 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, Material m
+         for(unsigned i = 0; i < 4; i++)
+             lattice[4 * k + i] = static_cast<float>(NOISE_LAYERS[k].lattice[i]);
+     }
+-    // (the HD ground texture replaces what the looks below paint on the original texture)
+-    const bool isHd = hd && hd->tile && !edges;
++    // (the HD ground texture replaces what the looks below paint on the original texture; on the edges it takes the
++    // place of their colors, their shape stays)
++    const bool isHd = hd && hd->tile;
+     if(isHd)
+     {
+         detail = terrainDetail::Kind::None;
+diff --git a/libs/s25main/graphicsMod/TerrainSurface.h b/libs/s25main/graphicsMod/TerrainSurface.h
+index 15f290b3a..620392f66 100644
+--- a/libs/s25main/graphicsMod/TerrainSurface.h
++++ b/libs/s25main/graphicsMod/TerrainSurface.h
+@@ -290,7 +290,8 @@ public:
+     /// lavaGround: the terrain is the cobble ground at the lava (terrainLavaGround). meadow: the palette of the
+     /// mountain meadow if the terrain is it (terrainMountainMeadow; nullptr: not this terrain). hd: the HD ground
+     /// texture of the terrain (hdGround; nullptr: its original texture): it replaces the texture and the looks above
+-    /// that change it (fine detail, snow, cobble ground, mountain meadow), not on edges
++    /// that change it (fine detail, snow, cobble ground, mountain meadow); on edges the colors, the alpha of the edge
++    /// texture keeps their shape
+     DrawScope(const graphicsMod::frame::FrameContext& context, Material material, const std::array<float, 2>& periodPx,
+               float shadeScale, bool edges = false, terrainDetail::Kind detail = terrainDetail::Kind::None,
+               const std::array<float, 2>& textureExtent = std::array<float, 2>{{0.f, 0.f}},
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainKinds.h b/libs/s25main/graphicsMod/terrain/TerrainKinds.h
+index 921e593f6..06ee0aef0 100644
+--- a/libs/s25main/graphicsMod/terrain/TerrainKinds.h
++++ b/libs/s25main/graphicsMod/terrain/TerrainKinds.h
+@@ -6,6 +6,7 @@
+ 
+ #include "graphicsMod/LavaSurface.h"
+ #include "graphicsMod/terrain/MapView.h"
++#include <optional>
+ #include <vector>
+ 
+ namespace graphicsMod {
+@@ -85,6 +86,30 @@ namespace terrainKinds {
+         }
+         return sandy;
+     }
++
++    /// What the edges of an edge type are drawn with: the first of its terrains that is drawn (isDrawn), and its HD
++    /// ground only if every drawn terrain of the edge type has one (hasHd). The edges of an edge type are drawn
++    /// together, without knowing which of its terrains they belong to: an HD ground on the edge of a terrain without
++    /// one would show the wrong ground.
++    struct EdgeLook
++    {
++        MapIdx<MapTerrain> terrain;
++        bool isHd = false;
++    };
++    template<class IsDrawn, class HasHd>
++    std::optional<EdgeLook> getEdgeLook(const MapView& desc, MapIdx<MapEdgeType> edge, IsDrawn isDrawn, HasHd hasHd)
++    {
++        std::optional<EdgeLook> look;
++        for(const auto t : desc.terrainIndices())
++        {
++            if(desc.get(t).edgeType != edge || !isDrawn(t))
++                continue;
++            if(!look)
++                look = EdgeLook{.terrain = t, .isHd = true};
++            look->isHd = look->isHd && hasHd(t);
++        }
++        return look;
++    }
+ } // namespace terrainKinds
+ 
+ } // namespace graphicsMod
+diff --git a/tests/s25Main/simple/testTerrainKinds.cpp b/tests/s25Main/simple/testTerrainKinds.cpp
+new file mode 100644
+index 000000000..ac4dd3c79
+--- /dev/null
++++ b/tests/s25Main/simple/testTerrainKinds.cpp
+@@ -0,0 +1,66 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/terrain/TerrainKinds.h"
++#include <boost/test/unit_test.hpp>
++#include <set>
++
++using graphicsMod::MapEdgeType;
++using graphicsMod::MapIdx;
++using graphicsMod::MapTerrain;
++using graphicsMod::MapView;
++using graphicsMod::terrainKinds::getEdgeLook;
++
++namespace {
++using Terrain = MapIdx<MapTerrain>;
++using Edge = MapIdx<MapEdgeType>;
++
++/// Terrains with these edge types, in this order
++MapView makeView(const std::vector<uint8_t>& edgeTypes)
++{
++    MapView view;
++    for(const uint8_t edge : edgeTypes)
++    {
++        MapTerrain terrain;
++        terrain.edgeType = Edge(edge);
++        view.terrains.push_back(terrain);
++    }
++    return view;
++}
++
++auto isIn(const std::set<uint8_t>& terrains)
++{
++    return [terrains](Terrain t) { return terrains.count(t.value) > 0; };
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(TerrainKindsSuite)
++
++/// The edges of an edge type take the first drawn terrain of it, its HD ground only when every drawn terrain of the
++/// edge type has one; terrains not drawn count for neither
++BOOST_AUTO_TEST_CASE(EdgesTakeTheHdGroundOnlyWhenAllTheirTerrainsHaveIt)
++{
++    const MapView view = makeView({0, 1, 0, 0});
++    const auto all = isIn({0, 1, 2, 3});
++
++    const auto withHd = getEdgeLook(view, Edge(0), isIn({0, 1, 2}), isIn({0, 2}));
++    BOOST_TEST_REQUIRE(withHd.has_value());
++    BOOST_TEST(withHd->terrain.value == 0u);
++    BOOST_TEST(withHd->isHd);
++
++    const auto oneWithout = getEdgeLook(view, Edge(0), all, isIn({0, 2}));
++    BOOST_TEST_REQUIRE(oneWithout.has_value());
++    BOOST_TEST(oneWithout->terrain.value == 0u);
++    BOOST_TEST(!oneWithout->isHd);
++
++    const auto firstNotDrawn = getEdgeLook(view, Edge(0), isIn({2, 3}), isIn({2, 3}));
++    BOOST_TEST_REQUIRE(firstNotDrawn.has_value());
++    BOOST_TEST(firstNotDrawn->terrain.value == 2u);
++    BOOST_TEST(firstNotDrawn->isHd);
++
++    BOOST_TEST(!getEdgeLook(view, Edge(2), all, all).has_value());
++    BOOST_TEST(!getEdgeLook(view, Edge(1), isIn({0, 2}), all).has_value());
++}
++
++BOOST_AUTO_TEST_SUITE_END()

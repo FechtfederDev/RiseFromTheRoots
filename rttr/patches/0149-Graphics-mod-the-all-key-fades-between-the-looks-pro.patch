@@ -1,0 +1,1363 @@
+From ab97fc4c48a3c6150d6319ce684f4aea01694d39 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 149/677] Graphics mod: the all key fades between the looks
+ (prototype)
+
+---
+ libs/s25main/CMakeLists.txt                   |   1 +
+ libs/s25main/CaptureControl.cpp               |   6 +-
+ libs/s25main/WindowManager.cpp                |   6 +-
+ libs/s25main/graphicsMod/ModKeys.cpp          |  14 +-
+ libs/s25main/graphicsMod/ModKeys.h            |   4 +
+ libs/s25main/graphicsMod/core/DevConfig.cpp   |   1 +
+ libs/s25main/graphicsMod/core/DevConfig.h     |   3 +
+ .../s25main/graphicsMod/core/FrameProfile.cpp |  17 +-
+ libs/s25main/graphicsMod/core/FrameProfile.h  |   4 +
+ libs/s25main/graphicsMod/fade/LookFade.cpp    | 535 ++++++++++++++++++
+ .../graphicsMod/fade/LookFade.frag.glsl       |  20 +
+ libs/s25main/graphicsMod/fade/LookFade.h      |  99 ++++
+ .../graphicsMod/fade/LookFadeBlur.frag.glsl   |  24 +
+ .../graphicsMod/fade/LookFadeDown.frag.glsl   |  26 +
+ .../graphicsMod/languages/graphicsMod.pot     |  24 +
+ libs/s25main/graphicsMod/languages/rttr-de.po |  24 +
+ libs/s25main/graphicsMod/main/switches.inc    |   9 +
+ .../simple/testGraphicsModMenuItems.cpp       |   4 +-
+ .../simple/testGraphicsModSettings.cpp        |   3 +
+ tests/s25Main/simple/testLookFade.cpp         | 251 ++++++++
+ 20 files changed, 1069 insertions(+), 6 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/fade/LookFade.cpp
+ create mode 100644 libs/s25main/graphicsMod/fade/LookFade.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/fade/LookFade.h
+ create mode 100644 libs/s25main/graphicsMod/fade/LookFadeBlur.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/fade/LookFadeDown.frag.glsl
+ create mode 100644 tests/s25Main/simple/testLookFade.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index 9c9dd4e5e..26b72620c 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -78,6 +78,7 @@ AddDirectory(graphicsMod/assetViewer)
+ AddDirectory(graphicsMod/borderband)
+ AddDirectory(graphicsMod/chronicle)
+ AddDirectory(graphicsMod/clouds)
++AddDirectory(graphicsMod/fade)
+ AddDirectory(graphicsMod/frame)
+ AddDirectory(graphicsMod/maplook)
+ AddDirectory(graphicsMod/millsails)
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index 42e067a49..436960ce9 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -171,8 +171,8 @@ namespace {
+         return *view;
+     }
+ 
+-    /// The frame profiler holds the zoom level and scrolls the world view for its measurement, also without the
+-    /// control socket (nothing without its environment, graphicsMod::devConfig)
++    /// The frame profiler holds the zoom level, scrolls the world view and presses the all key of the mod for its
++    /// measurement, also without the control socket (nothing without its environment, graphicsMod::devConfig)
+     void applyProfilerCamera()
+     {
+         namespace frameProfile = graphicsMod::frameProfile;
+@@ -187,6 +187,8 @@ namespace {
+         }
+         if(const auto pan = frameProfile::getPanWish(view->getEffectiveZoomFactor()))
+             view->moveBy(DrawPoint(pan->dx, pan->dy));
++        if(frameProfile::takeAllKeyWish())
++            WINDOWMANAGER.msgKeyDown(KeyEvent(SETTINGS.getGraphicsMod().allKey));
+     }
+ 
+     json::array toArray(int x, int y) { return json::array{x, y}; }
+diff --git a/libs/s25main/WindowManager.cpp b/libs/s25main/WindowManager.cpp
+index 9ce643ca8..084b3dd1b 100644
+--- a/libs/s25main/WindowManager.cpp
++++ b/libs/s25main/WindowManager.cpp
+@@ -16,6 +16,7 @@
+ #include "drivers/ScreenResizeEvent.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "files.h"
++#include "graphicsMod/fade/LookFade.h"
+ #include "helpers/pointerContainerUtils.h"
+ #include "helpers/reverse.h"
+ #include "ingameWindows/IngameWindow.h"
+@@ -101,7 +102,10 @@ void WindowManager::draw()
+     }
+ 
+     drawToolTip();
++    // Fade of the all key of the graphics mod: over the frame, or the frame kept before the held key goes on
++    graphicsMod::lookFade::drawOverlay();
+     drawCursor();
++    graphicsMod::lookFade::sendHeldKeys([this](const KeyEvent& ke) { relayKeyboardMessage(&Window::msgKeyDown, ke); });
+ }
+ 
+ bool WindowManager::isDesktopActive() const
+@@ -391,7 +395,7 @@ void WindowManager::msgKeyDown(const KeyEvent& ke)
+         SETTINGS.video.displayMode = VIDEODRIVER.getDisplayMode();
+     } else if(ke.kt == KeyType::Print)
+         takeScreenshot();
+-    else
++    else if(!curDesktop || !graphicsMod::lookFade::holdsKey(ke, SETTINGS.getGraphicsMod()))
+         relayKeyboardMessage(&Window::msgKeyDown, ke);
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/ModKeys.cpp b/libs/s25main/graphicsMod/ModKeys.cpp
+index 944d49b07..36e6ef3b1 100644
+--- a/libs/s25main/graphicsMod/ModKeys.cpp
++++ b/libs/s25main/graphicsMod/ModKeys.cpp
+@@ -120,6 +120,12 @@ namespace graphicsMod { namespace modKeys {
+             return on;
+         }
+ 
++        unsigned& numLookChanges()
++        {
++            static unsigned count = 0;
++            return count;
++        }
++
+         std::string perform(Action action, const GraphicsModSettings& settings)
+         {
+             // A texture pack or the original files hold the new look back, its parts have nothing to switch
+@@ -217,7 +223,10 @@ namespace graphicsMod { namespace modKeys {
+ 
+     std::string onKey(const KeyEvent& ke, const GraphicsModSettings& settings)
+     {
+-        const std::string notice = perform(getAction(ke, settings), settings);
++        const Action action = getAction(ke, settings);
++        const std::string notice = perform(action, settings);
++        if(action == Action::All && !notice.empty())
++            numLookChanges()++;
+         if(!notice.empty())
+             LOG.write("Graphics mod key %1%: %2%\n") % GraphicsModSettings::getKeyName(ke.kt) % notice;
+         return notice;
+@@ -229,7 +238,10 @@ namespace graphicsMod { namespace modKeys {
+             return false;
+         switches::set(getSwitch(reg::entry(reg::Key::ui_theme).key), settings, 1u);
+         uiTheme::setShown(true);
++        numLookChanges()++;
+         return true;
+     }
+ 
++    unsigned getNumLookChanges() { return numLookChanges(); }
++
+ }} // namespace graphicsMod::modKeys
+diff --git a/libs/s25main/graphicsMod/ModKeys.h b/libs/s25main/graphicsMod/ModKeys.h
+index 905db1454..4ca25c16a 100644
+--- a/libs/s25main/graphicsMod/ModKeys.h
++++ b/libs/s25main/graphicsMod/ModKeys.h
+@@ -79,4 +79,8 @@ namespace graphicsMod { namespace modKeys {
+     /// saved) and shows it. Returns false for another key and while the theme is on, then the key acts as onKey.
+     bool turnsInterfaceOn(const KeyEvent& ke, GraphicsModSettings& settings);
+ 
++    /// Number of changes of the look by the all key so far (onKey and turnsInterfaceOn): the fade of the key
++    /// (graphicsMod::lookFade) tells whether a key changed something
++    unsigned getNumLookChanges();
++
+ }} // namespace graphicsMod::modKeys
+diff --git a/libs/s25main/graphicsMod/core/DevConfig.cpp b/libs/s25main/graphicsMod/core/DevConfig.cpp
+index bbae6b4ab..deab73837 100644
+--- a/libs/s25main/graphicsMod/core/DevConfig.cpp
++++ b/libs/s25main/graphicsMod/core/DevConfig.cpp
+@@ -96,6 +96,7 @@ namespace {
+         profile.skipS = env.number("PROFILE_SKIP", profile.skipS);
+         profile.recordS = env.number("PROFILE_SECONDS", profile.recordS);
+         profile.holdS = env.number("PROFILE_HOLD", profile.holdS);
++        profile.allKeyS = env.number("PROFILE_ALL_KEY", profile.allKeyS);
+         if(const char* pan = env.raw("PROFILE_PAN"))
+             readPan(pan, profile);
+         if(const char* zoom = env.raw("PROFILE_ZOOM"))
+diff --git a/libs/s25main/graphicsMod/core/DevConfig.h b/libs/s25main/graphicsMod/core/DevConfig.h
+index f40d53dee..da46e8a8b 100644
+--- a/libs/s25main/graphicsMod/core/DevConfig.h
++++ b/libs/s25main/graphicsMod/core/DevConfig.h
+@@ -29,6 +29,8 @@
+ ///   PROFILE_ZOOM=<v>       Zoom level 0..6 (ZOOM_FACTORS) held from the first world frame, a list of levels ("0,2,6":
+ ///                          each held PROFILE_HOLD seconds of the recording, default 8, the first one also before), or
+ ///                          "sweep" (every 4 s the next level, up and down, smooth like the mouse wheel)
++///   PROFILE_ALL_KEY=<s>    Press the all key of the mod every this many seconds from the first world frame, to measure
++///                          its fade (graphicsMod::lookFade)
+ ///   PROFILE_FRAMES=<file>  One CSV line per recorded frame (frame, CPU and GPU time, CPU and GPU time of every
+ ///                          section, zoom level and time since the last zoom change), for percentiles and spikes
+ ///   PROFILE_GLCOUNT=<file> GL calls per section and zoom level (core/GlCallCount), written at the end of the recording
+@@ -64,6 +66,7 @@ struct Profile
+     bool gpu = true;
+     double intervalS = 3., skipS = 5., recordS = 0., holdS = 8.;
+     double panX = 0., panY = 0.; ///< screen pixels per second
++    double allKeyS = 0.;         ///< seconds between presses of the all key, 0: none
+     bool zoomSweep = false;
+     std::vector<int> zoomLevels; ///< indices into ZOOM_FACTORS (clamped to 0..6), empty: the zoom is not held
+     std::string framesFile, glCountFile;
+diff --git a/libs/s25main/graphicsMod/core/FrameProfile.cpp b/libs/s25main/graphicsMod/core/FrameProfile.cpp
+index 47e9cfa1d..cfc69a861 100644
+--- a/libs/s25main/graphicsMod/core/FrameProfile.cpp
++++ b/libs/s25main/graphicsMod/core/FrameProfile.cpp
+@@ -126,7 +126,9 @@ namespace {
+         double lastPan = -1.;
+         double panRestX = 0., panRestY = 0.;
+         unsigned long panFrame = 0;
+-        double zoom = 1.; ///< zoom factor of the view in this frame
++        double allKey = 0.;      ///< ms between presses of the all key, 0: none
++        double lastAllKey = -1.; ///< time of the last press
++        double zoom = 1.;        ///< zoom factor of the view in this frame
+ 
+         std::FILE* frames = nullptr;
+         bool framesHeader = false;
+@@ -238,6 +240,7 @@ namespace {
+             s.panX = config.panX;
+             s.panY = config.panY;
+             s.hold = config.holdS * 1000.;
++            s.allKey = config.allKeyS * 1000.;
+             s.maskSprites = config.maskSprites;
+             s.layers = config.layers;
+             s.zoomSweep = config.zoomSweep;
+@@ -624,6 +627,18 @@ std::optional<ZoomWish> getZoomWish()
+     return ZoomWish{static_cast<unsigned>(level), false};
+ }
+ 
++bool takeAllKeyWish()
++{
++    State& s = st();
++    if(!s.on || !s.worldSeen || s.allKey <= 0.)
++        return false;
++    const double now = nowMs();
++    if(now - (s.lastAllKey < 0. ? s.firstWorld : s.lastAllKey) < s.allKey)
++        return false;
++    s.lastAllKey = now;
++    return true;
++}
++
+ std::optional<PanWish> getPanWish(float zoom)
+ {
+     State& s = st();
+diff --git a/libs/s25main/graphicsMod/core/FrameProfile.h b/libs/s25main/graphicsMod/core/FrameProfile.h
+index 8c8774b71..93dd091fd 100644
+--- a/libs/s25main/graphicsMod/core/FrameProfile.h
++++ b/libs/s25main/graphicsMod/core/FrameProfile.h
+@@ -114,6 +114,10 @@ struct PanWish
+ };
+ std::optional<PanWish> getPanWish(float zoom);
+ 
++/// True once every PROFILE_ALL_KEY seconds of the world frames: the driver of the game presses the all key of the mod
++/// then (to measure its fade)
++bool takeAllKeyWish();
++
+ /// Sections reported together under one name (the passes of the frame, graphicsMod::frame::getPasses). Per group the
+ /// GPU times of its sections are summed (exclusive) and their CPU times without the sections nested in them
+ /// (exclusive, so nested sections of the same group are not counted twice): columns p_<name>_cpu and p_<name>_gpu of
+diff --git a/libs/s25main/graphicsMod/fade/LookFade.cpp b/libs/s25main/graphicsMod/fade/LookFade.cpp
+new file mode 100644
+index 000000000..5b89ae11c
+--- /dev/null
++++ b/libs/s25main/graphicsMod/fade/LookFade.cpp
+@@ -0,0 +1,535 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/fade/LookFade.h"
++#include "CaptureControl.h"
++#include "graphicsMod/ModKeys.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlFramebuffer.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/GpuTimer.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <stdexcept>
++#include <string>
++
++namespace graphicsMod::lookFade {
++
++namespace {
++    using glFramebuffer::COLOR_ATTACHMENT0;
++    using glFramebuffer::FRAMEBUFFER;
++    using glFramebuffer::FRAMEBUFFER_BINDING;
++
++    constexpr std::array<unsigned, 3> DURATIONS_MS = {150, 250, 350};
++    /// Height of the blurred pictures in pixels: the blur is the same share of the screen at every size
++    constexpr unsigned BLUR_HEIGHT = 180;
++    /// Passes of the blur kernel across and down: each widens the blur (Gaussian, sigma 1.7 pixels of the small picture
++    /// each)
++    constexpr unsigned BLUR_ROUNDS = 2;
++
++    const glsl::Source VERTEX_SHADER("light/ObjectShadow.vert.glsl");
++    const glsl::Source DOWN_SHADER("fade/LookFadeDown.frag.glsl");
++    const glsl::Source BLUR_SHADER("fade/LookFadeBlur.frag.glsl");
++    const glsl::Source MIX_SHADER("fade/LookFade.frag.glsl");
++
++    float smoothStep(float from, float to, float x)
++    {
++        const float t = std::clamp((x - from) / (to - from), 0.f, 1.f);
++        return t * t * (3.f - 2.f * t);
++    }
++
++    void drawQuad()
++    {
++        glBegin(GL_QUADS);
++        glVertex2f(-1.f, -1.f);
++        glVertex2f(1.f, -1.f);
++        glVertex2f(1.f, 1.f);
++        glVertex2f(-1.f, 1.f);
++        glEnd();
++    }
++
++    /// A texture with its framebuffer
++    struct Target
++    {
++        gl::Texture texture;
++        gl::Framebuffer framebuffer;
++    };
++
++    /// GL state the passes change, restored afterwards
++    class StateScope
++    {
++    public:
++        StateScope()
++        {
++            glGetIntegerv(GL_VIEWPORT, viewport_.data());
++            glGetIntegerv(FRAMEBUFFER_BINDING, &framebuffer_);
++            glActiveTexture(GL_TEXTURE0);
++            glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture_);
++            for(const GLenum cap : CAPS)
++                enabled_.push_back(glIsEnabled(cap));
++            for(const GLenum cap : CAPS)
++                glDisable(cap);
++        }
++        ~StateScope()
++        {
++            glUseProgram(0);
++            for(unsigned unit = 4; unit-- > 1;)
++            {
++                glActiveTexture(GL_TEXTURE0 + unit);
++                glBindTexture(GL_TEXTURE_2D, 0);
++            }
++            glActiveTexture(GL_TEXTURE0);
++            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture_));
++            glViewport(viewport_[0], viewport_[1], viewport_[2], viewport_[3]);
++            for(unsigned i = 0; i < CAPS.size(); i++)
++            {
++                if(enabled_[i])
++                    glEnable(CAPS[i]);
++            }
++        }
++        StateScope(const StateScope&) = delete;
++        StateScope& operator=(const StateScope&) = delete;
++
++        GLuint getFramebuffer() const { return static_cast<GLuint>(framebuffer_); }
++
++    private:
++        /// Fixed function tests and blending would change the pictures
++        static constexpr std::array<GLenum, 4> CAPS = {GL_BLEND, GL_ALPHA_TEST, GL_SCISSOR_TEST, GL_DITHER};
++        std::array<GLint, 4> viewport_{};
++        GLint framebuffer_ = 0;
++        GLint texture_ = 0;
++        std::vector<GLboolean> enabled_;
++    };
++
++    /// The pictures in OpenGL (2.0 plus framebuffer objects): the old picture sharp and blurred, the new one copied
++    /// from the framebuffer each frame of the fade and blurred in the small size
++    class GlImages : public Images
++    {
++    public:
++        /// Programs set up on first use; false if not available (the switch is marked failed)
++        bool isReady();
++        bool keep(unsigned width, unsigned height) override;
++        void draw(const Weights& weights) override;
++        void release() override;
++        /// Everything forgotten (the context is gone or made again)
++        void reset();
++        std::size_t getTextureBytes() const;
++
++    private:
++        struct Programs
++        {
++            gl::Program down, blur, mix;
++            GLint downInvSize = -1, downInvSrcSize = -1, blurInvSize = -1, blurDirection = -1, mixInvSize = -1,
++                  mixWeights = -1;
++        };
++        void createTextures(unsigned width, unsigned height);
++        Target createTarget(unsigned width, unsigned height);
++        /// Small blurred copy of the full sized texture source into result (passes through low0 and low1)
++        void blur(const gl::Texture& source, const Target& result);
++        void beginTimer();
++        void endTimer();
++        void pollTimers(bool all);
++
++        glFramebuffer::Functions functions_;
++        bool tried_ = false;
++        Programs programs_;
++        unsigned width_ = 0, height_ = 0, lowWidth_ = 0, lowHeight_ = 0;
++        gl::Texture old_, current_;
++        Target low0_, low1_, oldBlurred_, newBlurred_;
++        // GPU time of the passes (only without the GPU timing of the frame profiler: queries do not nest)
++        std::vector<unsigned> timerSlots_;
++        unsigned timerSlot_ = gpuTimer::NONE;
++        unsigned frames_ = 0, timedFrames_ = 0;
++        double gpuMsSum_ = 0., gpuMsMax_ = 0.;
++        std::size_t peakBytes_ = 0;
++    };
++
++    GlImages& glImages();
++
++    Fade& fade()
++    {
++        static Fade f(glImages());
++        return f;
++    }
++
++    GlImages& glImages()
++    {
++        static GlImages images;
++        static const bool registered = (glContext::addReleaser([](bool /*contextCurrent*/) { images.reset(); }), true);
++        (void)registered;
++        return images;
++    }
++
++    bool GlImages::isReady()
++    {
++        if(tried_)
++            return programs_.mix.isValid();
++        tried_ = true;
++        try
++        {
++            fallback::require(glCreateShader && glUseProgram && glActiveTexture, "OpenGL 2.0 functions are missing");
++            if(!functions_.load(glContext::getProcLoader()))
++                throw std::runtime_error("OpenGL framebuffer objects are not available");
++            Programs p;
++            p.down = glProgram::build(VERTEX_SHADER, DOWN_SHADER, "look fade shader", "look fade shader (down)",
++                                      "look fade program (down)");
++            p.blur = glProgram::build(VERTEX_SHADER, BLUR_SHADER, "look fade shader", "look fade shader (blur)",
++                                      "look fade program (blur)");
++            p.mix = glProgram::build(VERTEX_SHADER, MIX_SHADER, "look fade shader", "look fade shader (mix)",
++                                     "look fade program (mix)");
++            p.downInvSize = glGetUniformLocation(p.down.get(), "invSize");
++            p.downInvSrcSize = glGetUniformLocation(p.down.get(), "invSrcSize");
++            p.blurInvSize = glGetUniformLocation(p.blur.get(), "invSize");
++            p.blurDirection = glGetUniformLocation(p.blur.get(), "direction");
++            p.mixInvSize = glGetUniformLocation(p.mix.get(), "invSize");
++            p.mixWeights = glGetUniformLocation(p.mix.get(), "weights");
++            glUseProgram(p.mix.get());
++            for(GLint unit = 0; unit < 4; unit++)
++                glUniform1i(glGetUniformLocation(p.mix.get(), ("t" + std::to_string(unit)).c_str()), unit);
++            glUseProgram(0);
++            programs_ = std::move(p);
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::look_fade, e.what());
++            LOG.write("The fade of the all key is not available, it switches at once: %1%\n") % e.what();
++            return false;
++        }
++        return true;
++    }
++
++    Target GlImages::createTarget(unsigned width, unsigned height)
++    {
++        Target t;
++        t.texture.create();
++        glBindTexture(GL_TEXTURE_2D, t.texture.get());
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width), static_cast<GLsizei>(height), 0, GL_RGBA,
++                     GL_UNSIGNED_BYTE, nullptr);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        return t;
++    }
++
++    void GlImages::createTextures(unsigned width, unsigned height)
++    {
++        release();
++        width_ = width;
++        height_ = height;
++        const unsigned divisor = std::max(2u, static_cast<unsigned>(std::lround(height / double(BLUR_HEIGHT))));
++        lowWidth_ = std::max(1u, width / divisor);
++        lowHeight_ = std::max(1u, height / divisor);
++        old_ = createTarget(width, height).texture;
++        current_ = createTarget(width, height).texture;
++        for(Target* t : {&low0_, &low1_, &oldBlurred_, &newBlurred_})
++        {
++            *t = createTarget(lowWidth_, lowHeight_);
++            t->framebuffer.create(functions_);
++            functions_.bindFramebuffer(FRAMEBUFFER, t->framebuffer.get());
++            functions_.framebufferTexture2D(FRAMEBUFFER, COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->texture.get(), 0);
++            if(!functions_.isComplete("look fade"))
++                throw std::runtime_error("framebuffer object is incomplete");
++        }
++        peakBytes_ = std::max(peakBytes_, getTextureBytes());
++    }
++
++    std::size_t GlImages::getTextureBytes() const
++    {
++        if(!old_.isValid())
++            return 0;
++        return std::size_t(4) * (2u * width_ * height_ + 4u * lowWidth_ * lowHeight_);
++    }
++
++    void GlImages::blur(const gl::Texture& source, const Target& result)
++    {
++        glViewport(0, 0, static_cast<GLsizei>(lowWidth_), static_cast<GLsizei>(lowHeight_));
++        functions_.bindFramebuffer(FRAMEBUFFER, low0_.framebuffer.get());
++        glUseProgram(programs_.down.get());
++        const float invLowWidth = 1.f / static_cast<float>(lowWidth_);
++        const float invLowHeight = 1.f / static_cast<float>(lowHeight_);
++        glUniform2f(programs_.downInvSize, invLowWidth, invLowHeight);
++        glUniform2f(programs_.downInvSrcSize, 1.f / static_cast<float>(width_), 1.f / static_cast<float>(height_));
++        glBindTexture(GL_TEXTURE_2D, source.get());
++        drawQuad();
++        // Across and down, BLUR_ROUNDS times: low0 -> low1 -> low0 ..., the last one into the result
++        glUseProgram(programs_.blur.get());
++        glUniform2f(programs_.blurInvSize, invLowWidth, invLowHeight);
++        for(unsigned round = 0; round < BLUR_ROUNDS; round++)
++        {
++            functions_.bindFramebuffer(FRAMEBUFFER, low1_.framebuffer.get());
++            glUniform2f(programs_.blurDirection, invLowWidth, 0.f);
++            glBindTexture(GL_TEXTURE_2D, low0_.texture.get());
++            drawQuad();
++            const bool last = round + 1 == BLUR_ROUNDS;
++            functions_.bindFramebuffer(FRAMEBUFFER, last ? result.framebuffer.get() : low0_.framebuffer.get());
++            glUniform2f(programs_.blurDirection, 0.f, invLowHeight);
++            glBindTexture(GL_TEXTURE_2D, low1_.texture.get());
++            drawQuad();
++        }
++    }
++
++    void GlImages::beginTimer()
++    {
++        pollTimers(false);
++        constexpr std::size_t MAX_SLOTS = 8;
++        if(gpuTimer::isAvailable() && gpuTimer::isBuffered() && !frameProfile::isGpuTiming()
++           && timerSlots_.size() < MAX_SLOTS)
++            timerSlot_ = gpuTimer::begin();
++    }
++
++    void GlImages::endTimer()
++    {
++        frames_++;
++        if(timerSlot_ == gpuTimer::NONE)
++            return;
++        gpuTimer::end(timerSlot_);
++        timerSlots_.push_back(timerSlot_);
++        timerSlot_ = gpuTimer::NONE;
++    }
++
++    void GlImages::pollTimers(bool all)
++    {
++        while(!timerSlots_.empty())
++        {
++            double ms = 0.;
++            if(!gpuTimer::poll(timerSlots_.front(), ms))
++            {
++                if(!all)
++                    break;
++                // (the last frames of a fade: not read, never waited for)
++                gpuTimer::release(timerSlots_.front());
++            } else
++            {
++                gpuMsSum_ += ms;
++                gpuMsMax_ = std::max(gpuMsMax_, ms);
++                timedFrames_++;
++                gpuTimer::release(timerSlots_.front());
++            }
++            timerSlots_.erase(timerSlots_.begin());
++        }
++    }
++
++    bool GlImages::keep(unsigned width, unsigned height)
++    {
++        if(!isReady() || !width || !height)
++            return false;
++        try
++        {
++            const StateScope state;
++            if(width != width_ || height != height_ || !old_.isValid())
++                createTextures(width, height);
++            beginTimer();
++            functions_.bindFramebuffer(FRAMEBUFFER, state.getFramebuffer());
++            glBindTexture(GL_TEXTURE_2D, old_.get());
++            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, static_cast<GLsizei>(width),
++                                static_cast<GLsizei>(height));
++            blur(old_, oldBlurred_);
++            functions_.bindFramebuffer(FRAMEBUFFER, state.getFramebuffer());
++            endTimer();
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::look_fade, e.what());
++            LOG.write("The fade of the all key is not available, it switches at once: %1%\n") % e.what();
++            release();
++            return false;
++        }
++        return true;
++    }
++
++    void GlImages::draw(const Weights& weights)
++    {
++        if(!old_.isValid())
++            return;
++        const StateScope state;
++        beginTimer();
++        // Before the old picture fades the new one is not needed
++        if(weights.toNew > 0.f)
++        {
++            functions_.bindFramebuffer(FRAMEBUFFER, state.getFramebuffer());
++            glBindTexture(GL_TEXTURE_2D, current_.get());
++            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, static_cast<GLsizei>(width_),
++                                static_cast<GLsizei>(height_));
++            blur(current_, newBlurred_);
++        }
++        functions_.bindFramebuffer(FRAMEBUFFER, state.getFramebuffer());
++        glViewport(0, 0, static_cast<GLsizei>(width_), static_cast<GLsizei>(height_));
++        glUseProgram(programs_.mix.get());
++        glUniform2f(programs_.mixInvSize, 1.f / static_cast<float>(width_), 1.f / static_cast<float>(height_));
++        glUniform3f(programs_.mixWeights, weights.oldBlur, weights.toNew, weights.newBlur);
++        const std::array<GLuint, 4> textures = {old_.get(), oldBlurred_.texture.get(), current_.get(),
++                                                newBlurred_.texture.get()};
++        for(unsigned unit = 4; unit-- > 0;)
++        {
++            glActiveTexture(GL_TEXTURE0 + unit);
++            glBindTexture(GL_TEXTURE_2D, textures[unit]);
++        }
++        drawQuad();
++        endTimer();
++    }
++
++    void GlImages::release()
++    {
++        // (one frame is only the kept picture: a key that changed nothing)
++        if(frames_ > 1)
++        {
++            pollTimers(true);
++            if(timedFrames_ > 0)
++                LOG.write("Look fade: %1% frames, GPU %2$.2f ms per frame (most %3$.2f ms), textures %4$.1f MB\n")
++                  % frames_ % (gpuMsSum_ / timedFrames_) % gpuMsMax_ % (peakBytes_ / (1024. * 1024.));
++            else
++                LOG.write("Look fade: %1% frames, textures %2$.1f MB\n") % frames_ % (peakBytes_ / (1024. * 1024.));
++        }
++        frames_ = timedFrames_ = 0;
++        gpuMsSum_ = gpuMsMax_ = 0.;
++        peakBytes_ = 0;
++        old_.reset();
++        current_.reset();
++        for(Target* t : {&low0_, &low1_, &oldBlurred_, &newBlurred_})
++            *t = Target();
++        width_ = height_ = lowWidth_ = lowHeight_ = 0;
++    }
++
++    void GlImages::reset()
++    {
++        for(const unsigned slot : timerSlots_)
++            gpuTimer::release(slot);
++        timerSlots_.clear();
++        frames_ = 0;
++        release();
++        programs_ = Programs();
++        functions_ = glFramebuffer::Functions();
++        tried_ = false;
++    }
++} // namespace
++
++unsigned getDurationMs(int stage)
++{
++    return DURATIONS_MS[static_cast<unsigned>(std::clamp(stage, 0, static_cast<int>(DURATIONS_MS.size()) - 1))];
++}
++
++Weights getWeights(float progress)
++{
++    // The old picture blurs, then it fades into the new one, which gets sharp again; the phases overlap a little
++    const float p = std::clamp(progress, 0.f, 1.f);
++    return Weights{smoothStep(0.f, 0.4f, p), smoothStep(0.3f, 0.7f, p), 1.f - smoothStep(0.6f, 1.f, p)};
++}
++
++void Fade::hold(const KeyEvent& ke, unsigned durationMs)
++{
++    heldKeys_.push_back(ke);
++    heldDurationMs_ = durationMs;
++}
++
++void Fade::draw(unsigned width, unsigned height, Clock::time_point now, std::optional<float> still)
++{
++    if(running_)
++    {
++        if(width != width_ || height != height_)
++            stop();
++        else
++        {
++            if(!start_)
++                start_ = now;
++            const float progress =
++              still ? *still :
++                      std::chrono::duration<float, std::milli>(now - *start_).count() / static_cast<float>(durationMs_);
++            if(!still && progress >= 1.f)
++                stop();
++            else
++                images_.draw(getWeights(progress));
++        }
++    }
++    if(isHolding())
++    {
++        // (over a running fade: the picture as it is shown now)
++        kept_ = images_.keep(width, height);
++        width_ = width;
++        height_ = height;
++    }
++}
++
++void Fade::sendHeldKeys(const Send& send)
++{
++    if(!isHolding())
++        return;
++    const std::vector<KeyEvent> keys = std::move(heldKeys_);
++    heldKeys_.clear();
++    bool changed = false;
++    for(const KeyEvent& ke : keys)
++        changed = send(ke) || changed;
++    if(kept_ && changed)
++    {
++        running_ = true;
++        start_.reset();
++        durationMs_ = std::max(1u, heldDurationMs_);
++    } else if(kept_ || running_)
++        stop();
++    kept_ = false;
++}
++
++void Fade::stop()
++{
++    running_ = false;
++    start_.reset();
++    images_.release();
++}
++
++namespace {
++    /// Point of the fade of a still picture (look_fade_at in per cent), none: the fade runs
++    std::optional<float> getStill()
++    {
++        const int at = reg::value(reg::Key::look_fade_at);
++        return at > 0 ? std::optional<float>(static_cast<float>(at) / 100.f) : std::nullopt;
++    }
++} // namespace
++
++bool holdsKey(const KeyEvent& ke, const GraphicsModSettings& settings)
++{
++    // (the capture mode does not follow the wall clock: only still pictures)
++    if(reg::value(reg::Key::look_fade) == 0 || reg::isFailed(reg::Key::look_fade)
++       || (capture::isActive() && !getStill()) || modKeys::getAction(ke, settings) != modKeys::Action::All
++       || glContext::getId() == 0)
++        return false;
++    if(!glImages().isReady())
++        return false;
++    fade().hold(ke, getDurationMs(reg::value(reg::Key::look_fade_time)));
++    return true;
++}
++
++void drawOverlay()
++{
++    Fade& f = fade();
++    if(!f.isRunning() && !f.isHolding())
++        return;
++    if(f.isRunning() && reg::value(reg::Key::look_fade) == 0)
++        f.stop();
++    GLint viewport[4];
++    glGetIntegerv(GL_VIEWPORT, viewport);
++    f.draw(static_cast<unsigned>(std::max(0, viewport[0] + viewport[2])),
++           static_cast<unsigned>(std::max(0, viewport[1] + viewport[3])), Fade::Clock::now(), getStill());
++}
++
++void sendHeldKeys(const std::function<void(const KeyEvent&)>& relay)
++{
++    fade().sendHeldKeys([&relay](const KeyEvent& ke) {
++        const unsigned before = modKeys::getNumLookChanges();
++        relay(ke);
++        return modKeys::getNumLookChanges() != before;
++    });
++}
++
++std::size_t getTextureBytes()
++{
++    return glImages().getTextureBytes();
++}
++
++} // namespace graphicsMod::lookFade
+diff --git a/libs/s25main/graphicsMod/fade/LookFade.frag.glsl b/libs/s25main/graphicsMod/fade/LookFade.frag.glsl
+new file mode 100644
+index 000000000..5563338e5
+--- /dev/null
++++ b/libs/s25main/graphicsMod/fade/LookFade.frag.glsl
+@@ -0,0 +1,20 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++// Look fade: the old picture (sharp t0, blurred t1) fades into the new one (sharp t2, blurred t3)
++uniform sampler2D t0;
++uniform sampler2D t1;
++uniform sampler2D t2;
++uniform sampler2D t3;
++uniform vec2 invSize;  // 1 / size of the screen
++uniform vec3 weights;  // blur of the old picture, share of the new one, blur of the new one (lookFade::Weights)
++
++void main()
++{
++    vec2 uv = gl_FragCoord.xy * invSize;
++    vec3 oldPicture = mix(texture2D(t0, uv).rgb, texture2D(t1, uv).rgb, weights.x);
++    vec3 newPicture = mix(texture2D(t2, uv).rgb, texture2D(t3, uv).rgb, weights.z);
++    gl_FragColor = vec4(mix(oldPicture, newPicture, weights.y), 1.0);
++}
+diff --git a/libs/s25main/graphicsMod/fade/LookFade.h b/libs/s25main/graphicsMod/fade/LookFade.h
+new file mode 100644
+index 000000000..62f3d9e21
+--- /dev/null
++++ b/libs/s25main/graphicsMod/fade/LookFade.h
+@@ -0,0 +1,99 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "driver/KeyEvent.h"
++#include <chrono>
++#include <cstddef>
++#include <functional>
++#include <optional>
++#include <vector>
++
++struct GraphicsModSettings;
++
++/// Fade of the all key of the graphics mod (switch look_fade): instead of jumping between the new and the original
++/// look, the old picture goes blurred, fades into the new one and the new one gets sharp again. The key waits for the
++/// end of the next frame: that frame, still drawn as before, is kept as the old picture, then the key goes on and
++/// switches as without the fade. Only the picture on the screen changes, nothing of the game. Without the switch, in
++/// the capture mode (except for still pictures, look_fade_at) and if the GL objects are not available the key switches
++/// at once.
++namespace graphicsMod::lookFade {
++
++/// Length of the fade for a stage of look_fade_time (0 to 2: 150, 250, 350 ms)
++unsigned getDurationMs(int stage);
++
++/// How the fade mixes the pictures at a point of its time (0 at the key, 1 at the end):
++/// old = mix(old sharp, old blurred, oldBlur), new = mix(new sharp, new blurred, newBlur), shown = mix(old, new, toNew)
++struct Weights
++{
++    float oldBlur;
++    float toNew;
++    float newBlur;
++};
++Weights getWeights(float progress);
++
++/// The pictures of the fade: OpenGL in the game, a fake in the tests
++class Images
++{
++public:
++    virtual ~Images() = default;
++    /// Keep the picture of the framebuffer (width x height pixels at the origin) as the old one; false if that is not
++    /// possible (then the key switches at once)
++    virtual bool keep(unsigned width, unsigned height) = 0;
++    /// Draw the fade over the framebuffer, which holds the new picture
++    virtual void draw(const Weights& weights) = 0;
++    /// Free everything of the fade
++    virtual void release() = 0;
++};
++
++/// Course of a fade, independent of OpenGL and of the clock
++class Fade
++{
++public:
++    using Clock = std::chrono::steady_clock;
++    /// Sends a key on to the game, true if it changed the look
++    using Send = std::function<bool(const KeyEvent&)>;
++
++    explicit Fade(Images& images) : images_(images) {}
++
++    /// Hold the key until the end of the next frame (keys held already stay before it)
++    void hold(const KeyEvent& ke, unsigned durationMs);
++    /// After the frame is drawn, before the cursor: the fade over it, then the frame is kept if a key is held.
++    /// still: the fade stays at this point of its time (0 to 1, reproducible pictures) instead of running.
++    void draw(unsigned width, unsigned height, Clock::time_point now, std::optional<float> still = std::nullopt);
++    /// After the frame: the held keys go on in their order. Without a kept picture or a change of the look there is
++    /// no fade.
++    void sendHeldKeys(const Send& send);
++
++    /// The fade ends at once (held keys stay held)
++    void stop();
++
++    bool isHolding() const { return !heldKeys_.empty(); }
++    bool isRunning() const { return running_; }
++
++private:
++    Images& images_;
++    std::vector<KeyEvent> heldKeys_;
++    unsigned heldDurationMs_ = 0;
++    bool kept_ = false;
++    bool running_ = false;
++    /// The fade starts with the first frame drawn after the key (switching may take a while)
++    std::optional<Clock::time_point> start_;
++    unsigned durationMs_ = 0;
++    unsigned width_ = 0, height_ = 0;
++};
++
++/// The window manager hands the key on (false) or the fade holds it for the next frame (true). Only the all key of
++/// the mod (settings) while look_fade is on; in the capture mode only for a still picture (look_fade_at).
++bool holdsKey(const KeyEvent& ke, const GraphicsModSettings& settings);
++/// After all but the cursor is drawn: the fade over the frame, or the frame kept for a held key. Switching look_fade
++/// off ends a fade.
++void drawOverlay();
++/// After the frame: the held keys go on through relay (the keyboard message of the window manager)
++void sendHeldKeys(const std::function<void(const KeyEvent&)>& relay);
++/// Video memory of the textures of the fade now, in bytes
++std::size_t getTextureBytes();
++
++} // namespace graphicsMod::lookFade
+diff --git a/libs/s25main/graphicsMod/fade/LookFadeBlur.frag.glsl b/libs/s25main/graphicsMod/fade/LookFadeBlur.frag.glsl
+new file mode 100644
+index 000000000..5daef0608
+--- /dev/null
++++ b/libs/s25main/graphicsMod/fade/LookFadeBlur.frag.glsl
+@@ -0,0 +1,24 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++// Look fade: one direction of a Gaussian blur of the small picture (13 taps as 7 with linear filtering)
++uniform sampler2D t0;
++uniform vec2 invSize;   // 1 / size of the small picture
++uniform vec2 direction; // one pixel along the direction (in texture coordinates)
++
++void main()
++{
++    vec2 uv = gl_FragCoord.xy * invSize;
++    // Offsets and weights of pairs of taps of the binomial kernel of 13 taps
++    const vec3 OFFSETS = vec3(1.3846154, 3.2307692, 5.0769231);
++    const vec3 WEIGHTS = vec3(0.3142090, 0.0698242, 0.0031738);
++    vec4 sum = texture2D(t0, uv) * 0.2255859;
++    for(int i = 0; i < 3; i++)
++    {
++        sum += texture2D(t0, uv + direction * OFFSETS[i]) * WEIGHTS[i];
++        sum += texture2D(t0, uv - direction * OFFSETS[i]) * WEIGHTS[i];
++    }
++    gl_FragColor = sum;
++}
+diff --git a/libs/s25main/graphicsMod/fade/LookFadeDown.frag.glsl b/libs/s25main/graphicsMod/fade/LookFadeDown.frag.glsl
+new file mode 100644
+index 000000000..ee288fc9c
+--- /dev/null
++++ b/libs/s25main/graphicsMod/fade/LookFadeDown.frag.glsl
+@@ -0,0 +1,26 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++// Look fade: the picture made small, each pixel the mean of the block of the full picture it covers (4 x 4 taps
++// between texels, each the mean of 2 x 2 texels with linear filtering)
++uniform sampler2D t0;
++uniform vec2 invSize;    // 1 / size of the small picture
++uniform vec2 invSrcSize; // 1 / size of the full picture
++
++void main()
++{
++    vec2 center = gl_FragCoord.xy * invSize;
++    vec2 block = invSize / invSrcSize; // texels of the full picture per pixel
++    vec4 sum = vec4(0.0);
++    for(int y = 0; y < 4; y++)
++    {
++        for(int x = 0; x < 4; x++)
++        {
++            vec2 offset = (vec2(float(x), float(y)) - 1.5) * 0.25 * block;
++            sum += texture2D(t0, center + offset * invSrcSize);
++        }
++    }
++    gl_FragColor = sum / 16.0;
++}
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 482321606..414d3fe62 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -485,6 +485,30 @@ msgstr ""
+ msgid "Zoom keys held: whole zoom range in 1.5, 1, 0.7 or 0.5 seconds (0 to 3)"
+ msgstr ""
+ 
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Fade of the all key"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "All key (F5): the looks fade into each other (0 at once, 1 blurred fade)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Fade time of the all key"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Fade of the all key: length (0 to 2: 150, 250, 350 ms)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Fade of the all key still"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Fade of the all key: still at this part of its time (per cent, 0 runs)"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/main/switches.inc
+ msgid "Settlement chronicle"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 6228c474b..18ce9e49d 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -485,6 +485,30 @@ msgstr "Zoomtasten: Tempo"
+ msgid "Zoom keys held: whole zoom range in 1.5, 1, 0.7 or 0.5 seconds (0 to 3)"
+ msgstr "Zoomtasten gehalten: ganzer Zoombereich in 1,5, 1, 0,7 oder 0,5 Sekunden (0 bis 3)"
+ 
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Fade of the all key"
++msgstr "Überblenden der Alle-Taste"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "All key (F5): the looks fade into each other (0 at once, 1 blurred fade)"
++msgstr "Alle-Taste (F5): die Optiken gehen ineinander über (0 sofort, 1 unscharf überblenden)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Fade time of the all key"
++msgstr "Alle-Taste: Dauer des Überblendens"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Fade of the all key: length (0 to 2: 150, 250, 350 ms)"
++msgstr "Überblenden der Alle-Taste: Dauer (0 bis 2: 150, 250, 350 ms)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Fade of the all key still"
++msgstr "Alle-Taste: Überblenden als Standbild"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Fade of the all key: still at this part of its time (per cent, 0 runs)"
++msgstr "Überblenden der Alle-Taste: steht an dieser Stelle seiner Zeit (Prozent, 0 läuft)"
++
+ #: libs/s25main/graphicsMod/main/switches.inc
+ msgid "Settlement chronicle"
+ msgstr "Siedlungs-Chronik"
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index 5b077d170..bc21aa130 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -55,6 +55,15 @@ GM_SWITCH(hold_zoom, Main, false, true, 0, 1, 0x03, 0, 1, Stages, Accepted, "202
+ GM_SWITCH(hold_zoom_speed, Main, false, true, 0, 3, 0x0F, 1, 1, Stages, Accepted, "2026-11-09",
+           gettext_noop("Top level"), "", gettext_noop("Zoom keys speed"), "hold_zoom",
+           gettext_noop("Zoom keys held: whole zoom range in 1.5, 1, 0.7 or 0.5 seconds (0 to 3)"))
++GM_SWITCH(look_fade, Main, false, true, 0, 1, 0x03, 1, 1, Stages, Accepted, "2026-11-11",
++          gettext_noop("Top level"), "", gettext_noop("Fade of the all key"), "",
++          gettext_noop("All key (F5): the looks fade into each other (0 at once, 1 blurred fade)"))
++GM_SWITCH(look_fade_time, Main, false, true, 0, 2, 0x07, 1, 1, Stages, Accepted, "2026-11-11",
++          gettext_noop("Top level"), "", gettext_noop("Fade time of the all key"), "look_fade",
++          gettext_noop("Fade of the all key: length (0 to 2: 150, 250, 350 ms)"))
++GM_SWITCH(look_fade_at, Main, false, false, 0, 100, 0, 0, 0, Internal, Accepted, "2026-11-11",
++          gettext_noop("Top level"), "", gettext_noop("Fade of the all key still"), "look_fade",
++          gettext_noop("Fade of the all key: still at this part of its time (per cent, 0 runs)"))
+ GM_SWITCH(shaders, Diagnosis, true, true, 0, 1, 0x03, 0, 0, Diagnosis, Diagnosis, "2026-10-24",
+           gettext_noop("Developer/diagnosis"), gettext_noop("Common"), gettext_noop("Shaders without look package"), "",
+           gettext_noop("Shaders without look package"))
+diff --git a/tests/s25Main/simple/testGraphicsModMenuItems.cpp b/tests/s25Main/simple/testGraphicsModMenuItems.cpp
+index 34d71d2a2..e303482ff 100644
+--- a/tests/s25Main/simple/testGraphicsModMenuItems.cpp
++++ b/tests/s25Main/simple/testGraphicsModMenuItems.cpp
+@@ -41,7 +41,7 @@ std::vector<std::string> getKeys(const std::vector<K>& keys)
+ 
+ BOOST_AUTO_TEST_SUITE(GraphicsModMenuItems)
+ 
+-// The menu of the target picture: 34 items for the player in six groups, five for diagnosis
++// The menu of the target picture: 36 items for the player in six groups, five for diagnosis
+ BOOST_AUTO_TEST_CASE(ItemsOfTheTargetPicture)
+ {
+     using Items = std::vector<std::pair<std::string, std::string>>;
+@@ -49,6 +49,8 @@ BOOST_AUTO_TEST_CASE(ItemsOfTheTargetPicture)
+                             {"Top level", "New interface"},
+                             {"Top level", "Zoom keys"},
+                             {"Top level", "Zoom keys speed"},
++                            {"Top level", "Fade of the all key"},
++                            {"Top level", "Fade time of the all key"},
+                             {"Top level", "Map look far out"},
+                             {"Top level", "Map look starts"},
+                             {"Top level", "Map look by screen size"},
+diff --git a/tests/s25Main/simple/testGraphicsModSettings.cpp b/tests/s25Main/simple/testGraphicsModSettings.cpp
+index ca8f3700f..c1953ef0c 100644
+--- a/tests/s25Main/simple/testGraphicsModSettings.cpp
++++ b/tests/s25Main/simple/testGraphicsModSettings.cpp
+@@ -344,6 +344,9 @@ BOOST_AUTO_TEST_CASE(OldSettingsOfTheUserLoadTheSameValues)
+                                                                                  {"map_look_roads_smooth", 1, 1},
+                                                                                  {"hold_zoom", 0, 0},
+                                                                                  {"hold_zoom_speed", 1, 1},
++                                                                                 {"look_fade", 1, 1},
++                                                                                 {"look_fade_time", 1, 1},
++                                                                                 {"look_fade_at", 0, 0},
+                                                                                  {"cloud_shadow", 1, 1},
+                                                                                  {"cloud_shadow_still", 0, 0},
+                                                                                  {"ground_apron", 1, 1},
+diff --git a/tests/s25Main/simple/testLookFade.cpp b/tests/s25Main/simple/testLookFade.cpp
+new file mode 100644
+index 000000000..17cd89ef5
+--- /dev/null
++++ b/tests/s25Main/simple/testLookFade.cpp
+@@ -0,0 +1,251 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/fade/LookFade.h"
++#include <boost/test/unit_test.hpp>
++#include <vector>
++
++namespace lookFade = graphicsMod::lookFade;
++namespace reg = graphicsMod::reg;
++using lookFade::Fade;
++using lookFade::Weights;
++using std::chrono::milliseconds;
++
++namespace {
++/// Records what the fade does with the pictures
++struct FakeImages : lookFade::Images
++{
++    bool canKeep = true;
++    unsigned numKept = 0, numReleased = 0;
++    std::vector<Weights> drawn;
++
++    bool keep(unsigned /*width*/, unsigned /*height*/) override
++    {
++        numKept++;
++        return canKeep;
++    }
++    void draw(const Weights& weights) override { drawn.push_back(weights); }
++    void release() override { numReleased++; }
++};
++
++bool operator==(const Weights& a, const Weights& b)
++{
++    return a.oldBlur == b.oldBlur && a.toNew == b.toNew && a.newBlur == b.newBlur; //-V550
++}
++
++const KeyEvent ALL_KEY(KeyType::F5);
++const Fade::Clock::time_point T0;
++
++/// Sends the keys into sent and answers changed
++struct Sender
++{
++    std::vector<KeyType> sent;
++    bool changed = true;
++    Fade::Send get()
++    {
++        return [this](const KeyEvent& ke) {
++            sent.push_back(ke.kt);
++            return changed;
++        };
++    }
++};
++
++/// Settings and failures of the register as at the start
++struct CleanRegister
++{
++    CleanRegister() { clear(); }
++    ~CleanRegister() { clear(); }
++    static void clear()
++    {
++        reg::resetToDefaults();
++        graphicsMod::fallback::reset();
++    }
++};
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(LookFade)
++
++BOOST_AUTO_TEST_CASE(StagesOfTheTime)
++{
++    BOOST_TEST(lookFade::getDurationMs(0) == 150u);
++    BOOST_TEST(lookFade::getDurationMs(1) == 250u);
++    BOOST_TEST(lookFade::getDurationMs(2) == 350u);
++    BOOST_TEST(lookFade::getDurationMs(-1) == 150u);
++    BOOST_TEST(lookFade::getDurationMs(9) == 350u);
++    BOOST_TEST(lookFade::getDurationMs(reg::entry(reg::Key::look_fade_time).defaultValue) == 250u);
++    BOOST_TEST(reg::entry(reg::Key::look_fade_time).maxValue == 2);
++}
++
++BOOST_AUTO_TEST_CASE(WeightsGoFromTheOldPictureToTheNewOne)
++{
++    // At the key exactly the old picture, at the end exactly the new one
++    BOOST_TEST((lookFade::getWeights(0.f) == Weights{0.f, 0.f, 1.f}));
++    BOOST_TEST((lookFade::getWeights(1.f) == Weights{1.f, 1.f, 0.f}));
++    BOOST_TEST((lookFade::getWeights(-1.f) == lookFade::getWeights(0.f)));
++    BOOST_TEST((lookFade::getWeights(2.f) == lookFade::getWeights(1.f)));
++    // Blurred in the middle, where the pictures are mixed half and half
++    const Weights middle = lookFade::getWeights(0.5f);
++    BOOST_TEST(middle.toNew == 0.5f, boost::test_tools::tolerance(1e-5f));
++    BOOST_TEST(middle.oldBlur == 1.f);
++    BOOST_TEST(middle.newBlur == 1.f);
++    Weights prev = lookFade::getWeights(0.f);
++    for(int i = 1; i <= 100; i++)
++    {
++        const Weights w = lookFade::getWeights(i / 100.f);
++        BOOST_TEST(w.oldBlur >= prev.oldBlur);
++        BOOST_TEST(w.toNew >= prev.toNew);
++        BOOST_TEST(w.newBlur <= prev.newBlur);
++        prev = w;
++    }
++}
++
++BOOST_AUTO_TEST_CASE(KeyWaitsForTheFrameThenTheFadeRunsAndEnds)
++{
++    FakeImages images;
++    Fade fade(images);
++    Sender sender;
++    fade.hold(ALL_KEY, 250);
++    BOOST_TEST(fade.isHolding());
++    BOOST_TEST(!fade.isRunning());
++    // The frame drawn before the switch is kept, nothing is drawn over it
++    fade.draw(100, 50, T0);
++    BOOST_TEST(images.numKept == 1u);
++    BOOST_TEST(images.drawn.empty());
++    BOOST_TEST(sender.sent.empty());
++    // Then the key goes on and switches
++    fade.sendHeldKeys(sender.get());
++    BOOST_TEST((sender.sent == std::vector<KeyType>{KeyType::F5}));
++    BOOST_TEST(!fade.isHolding());
++    BOOST_TEST(fade.isRunning());
++    // The fade starts with the next frame (switching may take a while): the old picture first
++    fade.draw(100, 50, T0 + milliseconds(400));
++    BOOST_TEST_REQUIRE(images.drawn.size() == 1u);
++    BOOST_TEST((images.drawn[0] == lookFade::getWeights(0.f)));
++    fade.draw(100, 50, T0 + milliseconds(525));
++    BOOST_TEST_REQUIRE(images.drawn.size() == 2u);
++    BOOST_TEST((images.drawn[1] == lookFade::getWeights(0.5f)));
++    BOOST_TEST(images.numReleased == 0u);
++    // After its time it ends and frees its pictures
++    fade.draw(100, 50, T0 + milliseconds(650));
++    BOOST_TEST(!fade.isRunning());
++    BOOST_TEST(images.drawn.size() == 2u);
++    BOOST_TEST(images.numReleased == 1u);
++    // At rest it does nothing
++    fade.draw(100, 50, T0 + milliseconds(700));
++    fade.sendHeldKeys(sender.get());
++    BOOST_TEST(images.drawn.size() == 2u);
++    BOOST_TEST(images.numKept == 1u);
++    BOOST_TEST(images.numReleased == 1u);
++    BOOST_TEST(sender.sent.size() == 1u);
++}
++
++BOOST_AUTO_TEST_CASE(WithoutAPictureTheKeySwitchesAtOnce)
++{
++    FakeImages images;
++    images.canKeep = false;
++    Fade fade(images);
++    Sender sender;
++    fade.hold(ALL_KEY, 250);
++    fade.draw(100, 50, T0);
++    fade.sendHeldKeys(sender.get());
++    BOOST_TEST(sender.sent.size() == 1u);
++    BOOST_TEST(!fade.isRunning());
++    fade.draw(100, 50, T0 + milliseconds(10));
++    BOOST_TEST(images.drawn.empty());
++}
++
++BOOST_AUTO_TEST_CASE(KeyThatChangesNothingHasNoFade)
++{
++    FakeImages images;
++    Fade fade(images);
++    Sender sender;
++    sender.changed = false;
++    fade.hold(ALL_KEY, 250);
++    fade.draw(100, 50, T0);
++    fade.sendHeldKeys(sender.get());
++    BOOST_TEST(sender.sent.size() == 1u);
++    BOOST_TEST(!fade.isRunning());
++    BOOST_TEST(images.numReleased == 1u);
++    fade.draw(100, 50, T0 + milliseconds(10));
++    BOOST_TEST(images.drawn.empty());
++}
++
++BOOST_AUTO_TEST_CASE(KeysOfOneFrameGoOnInTheirOrder)
++{
++    FakeImages images;
++    Fade fade(images);
++    Sender sender;
++    fade.hold(ALL_KEY, 250);
++    fade.hold(KeyEvent(KeyType::F6), 250);
++    fade.draw(100, 50, T0);
++    BOOST_TEST(images.numKept == 1u);
++    fade.sendHeldKeys(sender.get());
++    BOOST_TEST((sender.sent == std::vector<KeyType>{KeyType::F5, KeyType::F6}));
++    BOOST_TEST(fade.isRunning());
++}
++
++BOOST_AUTO_TEST_CASE(KeyDuringTheFadeStartsAgainFromThePictureShown)
++{
++    FakeImages images;
++    Fade fade(images);
++    Sender sender;
++    fade.hold(ALL_KEY, 250);
++    fade.draw(100, 50, T0);
++    fade.sendHeldKeys(sender.get());
++    fade.draw(100, 50, T0);
++    fade.hold(ALL_KEY, 150);
++    // The fade is drawn first, then that picture is kept as the old one
++    fade.draw(100, 50, T0 + milliseconds(100));
++    BOOST_TEST(images.drawn.size() == 2u);
++    BOOST_TEST(images.numKept == 2u);
++    fade.sendHeldKeys(sender.get());
++    BOOST_TEST(fade.isRunning());
++    fade.draw(100, 50, T0 + milliseconds(110));
++    BOOST_TEST_REQUIRE(images.drawn.size() == 3u);
++    BOOST_TEST((images.drawn[2] == lookFade::getWeights(0.f)));
++    // with the time of the new key
++    fade.draw(100, 50, T0 + milliseconds(260));
++    BOOST_TEST(!fade.isRunning());
++}
++
++BOOST_AUTO_TEST_CASE(OtherScreenSizeEndsTheFade)
++{
++    FakeImages images;
++    Fade fade(images);
++    Sender sender;
++    fade.hold(ALL_KEY, 250);
++    fade.draw(100, 50, T0);
++    fade.sendHeldKeys(sender.get());
++    fade.draw(120, 50, T0 + milliseconds(10));
++    BOOST_TEST(!fade.isRunning());
++    BOOST_TEST(images.drawn.empty());
++    BOOST_TEST(images.numReleased == 1u);
++}
++
++BOOST_FIXTURE_TEST_CASE(OnlyTheAllKeyWithTheSwitchAndGl, CleanRegister)
++{
++    const GraphicsModSettings settings;
++    // On by default, part of switching the looks
++    BOOST_TEST(reg::value(reg::Key::look_fade) == 1);
++    // Off: the key goes on at once
++    reg::set(reg::Key::look_fade, 0);
++    BOOST_TEST(!lookFade::holdsKey(ALL_KEY, settings));
++    reg::set(reg::Key::look_fade, 1);
++    // Other keys never wait
++    BOOST_TEST(!lookFade::holdsKey(KeyEvent(KeyType::F6), settings));
++    // Without the GL objects (no context or no framebuffer objects here) the all key switches at once as well
++    BOOST_TEST(!lookFade::holdsKey(ALL_KEY, settings));
++    BOOST_TEST(reg::value(reg::Key::look_fade) == 1);
++    // Nothing is drawn or sent then
++    lookFade::drawOverlay();
++    unsigned numRelayed = 0;
++    lookFade::sendHeldKeys([&numRelayed](const KeyEvent&) { numRelayed++; });
++    BOOST_TEST(numRelayed == 0u);
++    BOOST_TEST(lookFade::getTextureBytes() == 0u);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

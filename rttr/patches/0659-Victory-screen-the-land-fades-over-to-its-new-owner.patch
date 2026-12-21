@@ -1,0 +1,1016 @@
+From c1f33609346f87f4f7bde8c9ddff2b9a363b37eb Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 659/677] Victory screen: the land fades over to its new owner
+
+In the course of the game the land of the players and its borders jumped from one step of the record to the next one.
+Now both and the marks of the buildings fade over in half a second; the length of the playback stays the same, a time
+chosen or held is shown as it is at once. The record is unchanged.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ .../s25main/graphicsMod/course/CourseLand.cpp | 207 ++++++++++++++++++
+ libs/s25main/graphicsMod/course/CourseLand.h  |  87 ++++++++
+ libs/s25main/graphicsMod/course/CourseMap.cpp | 145 +++---------
+ libs/s25main/graphicsMod/course/CourseMap.h   |  36 +--
+ .../graphicsMod/course/CourseWindow.cpp       |  30 ++-
+ .../s25main/graphicsMod/course/CourseWindow.h |   8 +-
+ .../s25Main/integration/testCourseSession.cpp |  35 +++
+ tests/s25Main/simple/testGameCourse.cpp       | 186 +++++++++++++++-
+ 8 files changed, 577 insertions(+), 157 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/course/CourseLand.cpp
+ create mode 100644 libs/s25main/graphicsMod/course/CourseLand.h
+
+diff --git a/libs/s25main/graphicsMod/course/CourseLand.cpp b/libs/s25main/graphicsMod/course/CourseLand.cpp
+new file mode 100644
+index 000000000..725f065b2
+--- /dev/null
++++ b/libs/s25main/graphicsMod/course/CourseLand.cpp
+@@ -0,0 +1,207 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/course/CourseLand.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "helpers/containerUtils.h"
++#include <algorithm>
++#include <array>
++#include <tuple>
++#include <utility>
++
++namespace graphicsMod::gameCourse {
++
++namespace {
++    using uiTokens::mix;
++    using uiTokens::Rgba;
++
++    /// The ground stands back behind the colours of the players
++    constexpr float GROUND_BRIGHTNESS = 0.62f;
++    /// Share of the colour of the player on its land, and how much more on land just taken
++    constexpr float LAND_OPACITY = 0.46f;
++    constexpr float FLASH_OPACITY = 0.44f;
++    /// In a triangle between three nodes a border cuts off one of the corners or runs from one of the sides to the
++    /// centre
++    constexpr uint32_t PLACES_PER_TRIANGLE = 6;
++
++    PointF halfway(const PointF& a, const PointF& b) { return (a + b) / 2.f; }
++
++    /// Orders the pieces by place and owners; pieces that are the same are in no order
++    bool isBefore(const BorderPiece& a, const BorderPiece& b)
++    {
++        return std::tie(a.place, a.ownerA, a.ownerB) < std::tie(b.place, b.ownerA, b.ownerB);
++    }
++    bool isBefore(const BuildingMark& a, const BuildingMark& b)
++    {
++        return std::tie(a.node, a.owner) < std::tie(b.node, b.owner);
++    }
++
++    std::vector<BuildingMark> getBuildingMarks(const std::vector<uint8_t>& owners)
++    {
++        std::vector<BuildingMark> marks;
++        for(uint32_t node = 0; node < owners.size(); ++node)
++        {
++            if(owners[node])
++                marks.push_back({node, owners[node]});
++        }
++        return marks;
++    }
++
++    /// Puts the present pieces into those shown, new ones unseen. Both are in the order of isBefore.
++    template<class T>
++    void merge(std::vector<LandFade::Fading<T>>& shown, const std::vector<T>& present)
++    {
++        std::vector<LandFade::Fading<T>> merged;
++        auto old = shown.cbegin();
++        for(const T& piece : present)
++        {
++            for(; old != shown.cend() && isBefore(old->piece, piece); ++old)
++                merged.push_back({old->piece, old->strength, true});
++            const bool isKept = old != shown.cend() && !isBefore(piece, old->piece);
++            merged.push_back({piece, isKept ? old->strength : 0.f, false});
++            if(isKept)
++                ++old;
++        }
++        for(; old != shown.cend(); ++old)
++            merged.push_back({old->piece, old->strength, true});
++        shown = std::move(merged);
++    }
++
++    /// Returns whether any of them is still on its way
++    template<class T>
++    bool fade(std::vector<LandFade::Fading<T>>& shown, const float step)
++    {
++        for(LandFade::Fading<T>& piece : shown)
++            piece.strength = std::clamp(piece.strength + (piece.isGone ? -step : step), 0.f, 1.f);
++        const auto isOver = [](const auto& piece) { return piece.isGone && piece.strength <= 0.f; };
++        shown.erase(std::remove_if(shown.begin(), shown.end(), isOver), shown.end());
++        return helpers::containsIf(shown, [](const auto& piece) { return piece.strength < 1.f; });
++    }
++} // namespace
++
++PointF getNodeCentre(const uint32_t node, const MapExtent& mapSize)
++{
++    const uint32_t y = node / mapSize.x;
++    return PointF(static_cast<float>(node % mapSize.x) + (y % 2u ? 1.f : 0.5f), static_cast<float>(y) + 0.5f);
++}
++
++std::vector<BorderPiece> getBorderPieces(const std::vector<uint8_t>& land, const MapExtent& mapSize)
++{
++    RTTR_Assert(land.size() == static_cast<size_t>(mapSize.x) * mapSize.y);
++    std::vector<BorderPiece> pieces;
++    const auto add = [&pieces](const PointF& from, const PointF& to, const uint8_t a, const uint8_t b,
++                               const uint32_t place) {
++        pieces.push_back({from, to, std::min(a, b), std::max(a, b), place});
++    };
++    const auto addTriangle = [&](const std::array<uint32_t, 3>& nodes, const uint32_t triangle) {
++        const uint32_t firstPlace = triangle * PLACES_PER_TRIANGLE;
++        const std::array<uint8_t, 3> owners = {land[nodes[0]], land[nodes[1]], land[nodes[2]]};
++        if(owners[0] == owners[1] && owners[1] == owners[2])
++            return;
++        const std::array<PointF, 3> points = {getNodeCentre(nodes[0], mapSize), getNodeCentre(nodes[1], mapSize),
++                                              getNodeCentre(nodes[2], mapSize)};
++        for(unsigned i = 0; i < 3; ++i)
++        {
++            const unsigned j = (i + 1) % 3, k = (i + 2) % 3;
++            // The corner that differs from the other two is cut off
++            if(owners[j] == owners[k])
++            {
++                add(halfway(points[i], points[j]), halfway(points[i], points[k]), owners[i], owners[j], firstPlace + i);
++                return;
++            }
++        }
++        const PointF centre = (points[0] + points[1] + points[2]) / 3.f;
++        for(unsigned i = 0; i < 3; ++i)
++        {
++            const unsigned j = (i + 1) % 3;
++            add(halfway(points[i], points[j]), centre, owners[i], owners[j], firstPlace + 3u + i);
++        }
++    };
++    for(uint32_t y = 0; y + 1u < mapSize.y; ++y)
++    {
++        for(uint32_t x = 0; x < mapSize.x; ++x)
++        {
++            const uint32_t node = y * mapSize.x + x;
++            // The right one of the two nodes below
++            const uint32_t belowX = x + y % 2u;
++            const uint32_t below = (y + 1u) * mapSize.x + belowX;
++            if(belowX >= 1u && belowX < mapSize.x)
++                addTriangle({node, below - 1u, below}, 2u * node);
++            if(x + 1u < mapSize.x && belowX < mapSize.x)
++                addTriangle({node, below, node + 1u}, 2u * node + 1u);
++        }
++    }
++    return pieces;
++}
++
++LandFade::LandFade(const MapExtent& mapSize, const std::vector<Rgba>& ground, std::vector<Rgba> playerColors)
++    : mapSize_(mapSize), playerColors_(std::move(playerColors))
++{
++    ground_.reserve(ground.size());
++    for(const Rgba color : ground)
++        ground_.push_back(mix(Rgba(0, 0, 0, 0xff), color, GROUND_BRIGHTNESS));
++    shown_ = ground_;
++    from_ = ground_;
++    progress_.resize(ground_.size(), 1.f);
++}
++
++bool LandFade::update(const Playback& playback, const unsigned flashLength, float step)
++{
++    RTTR_Assert(ground_.size() == playback.getLand().size());
++    const bool isFirst = land_.empty();
++    const bool isSameLand = land_ == playback.getLand();
++    if(!isFirst && isSameLand && !isFading_ && gf_ == playback.getGF())
++        return false;
++    if(isFirst || playback.getGF() < gf_)
++        step = 1.f;
++    updateNodes(playback, flashLength, step);
++    land_ = playback.getLand();
++    gf_ = playback.getGF();
++    if(!isSameLand)
++        merge(borders_, getBorderPieces(land_, mapSize_));
++    if(buildingOwners_ != playback.getBuildings())
++    {
++        buildingOwners_ = playback.getBuildings();
++        merge(buildings_, getBuildingMarks(buildingOwners_));
++    }
++    const bool areBordersFading = fade(borders_, step);
++    const bool areBuildingsFading = fade(buildings_, step);
++    isFading_ = areBordersFading || areBuildingsFading
++                || helpers::containsIf(progress_, [](const float progress) { return progress < 1.f; });
++    return true;
++}
++
++void LandFade::updateNodes(const Playback& playback, const unsigned flashLength, const float step)
++{
++    for(uint32_t node = 0; node < ground_.size(); ++node)
++    {
++        const uint8_t owner = playback.getLand()[node];
++        const unsigned changeTime = playback.getChangeTimes()[node];
++        Rgba color = ground_[node];
++        if(owner)
++        {
++            float opacity = LAND_OPACITY;
++            const unsigned age = playback.getGF() - changeTime;
++            // (land held since the beginning was not just taken)
++            if(changeTime > playback.getStartGF() && age < flashLength)
++                opacity += FLASH_OPACITY * (1.f - static_cast<float>(age) / static_cast<float>(flashLength));
++            color = mix(color, playerColors_[owner - 1u], opacity);
++        }
++        // Also land that was lost and taken back since the last update: it is bright again
++        if(!land_.empty() && changeTime > gf_)
++        {
++            from_[node] = shown_[node];
++            progress_[node] = 0.f;
++        }
++        if(progress_[node] < 1.f)
++        {
++            progress_[node] = std::min(1.f, progress_[node] + step);
++            color = mix(from_[node], color, math::smoothstep(0.f, 1.f, progress_[node]));
++        }
++        shown_[node] = color;
++    }
++}
++
++} // namespace graphicsMod::gameCourse
+diff --git a/libs/s25main/graphicsMod/course/CourseLand.h b/libs/s25main/graphicsMod/course/CourseLand.h
+new file mode 100644
+index 000000000..7f96acc45
+--- /dev/null
++++ b/libs/s25main/graphicsMod/course/CourseLand.h
+@@ -0,0 +1,87 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "graphicsMod/course/GameCourse.h"
++#include "graphicsMod/ui/UiTokens.h"
++#include <cstdint>
++#include <vector>
++
++/// The land of the players on the map of a course as it is drawn: its colours, its borders and the buildings on it
++namespace graphicsMod::gameCourse {
++
++/// A piece of the line between two territories, in nodes from the top left corner of the map: every second row stands
++/// half a node to the right, the centre of the first node is at (0.5, 0.5)
++struct BorderPiece
++{
++    PointF from, to;
++    /// The owners at its sides, the lower one first (0 nobody)
++    uint8_t ownerA, ownerB;
++    /// Number of its place on the map: pieces of the same place run along the same line
++    uint32_t place;
++};
++/// The borders through the middle between the nodes, not across the edges of the map; by their places, ascending
++std::vector<BorderPiece> getBorderPieces(const std::vector<uint8_t>& land, const MapExtent& mapSize);
++/// The centre of a node in the same units
++PointF getNodeCentre(uint32_t node, const MapExtent& mapSize);
++
++/// A building on the map
++struct BuildingMark
++{
++    uint32_t node;
++    uint8_t owner;
++};
++
++/// Fades the land, its borders and its buildings over from one owner to the next while the course runs
++class LandFade
++{
++public:
++    template<class T>
++    struct Fading
++    {
++        T piece;
++        /// How much of it is seen (0..1)
++        float strength;
++        /// It is not on the map anymore and fades out
++        bool isGone;
++    };
++    using Border = Fading<BorderPiece>;
++    using Building = Fading<BuildingMark>;
++
++    /// ground: the colour of each node without an owner
++    LandFade(const MapExtent& mapSize, const std::vector<uiTokens::Rgba>& ground,
++             std::vector<uiTokens::Rgba> playerColors);
++
++    /// Goes on to the time of playback. step is the part (0..1) of a fade that passed since the last call; 1 shows the
++    /// land as it is at that time, and so does a step back in time. Land just taken is brighter for flashLength.
++    /// False if everything looks as before.
++    bool update(const Playback& playback, unsigned flashLength, float step);
++
++    const std::vector<uiTokens::Rgba>& getNodeColors() const { return shown_; }
++    const std::vector<Border>& getBorders() const { return borders_; }
++    const std::vector<Building>& getBuildings() const { return buildings_; }
++    /// Something is still on its way to the state of the last update
++    bool isFading() const { return isFading_; }
++
++private:
++    void updateNodes(const Playback& playback, unsigned flashLength, float step);
++
++    const MapExtent mapSize_;
++    /// The ground stands back behind the colours of the players
++    std::vector<uiTokens::Rgba> ground_;
++    const std::vector<uiTokens::Rgba> playerColors_;
++    /// The land and the time of the last update
++    std::vector<uint8_t> land_, buildingOwners_;
++    unsigned gf_ = 0;
++    /// The colour of each node, the one it had when its owner changed, and how far it is from that one to its own
++    std::vector<uiTokens::Rgba> shown_, from_;
++    std::vector<float> progress_;
++    std::vector<Border> borders_;
++    std::vector<Building> buildings_;
++    bool isFading_ = false;
++};
++
++} // namespace graphicsMod::gameCourse
+diff --git a/libs/s25main/graphicsMod/course/CourseMap.cpp b/libs/s25main/graphicsMod/course/CourseMap.cpp
+index 29138af2d..1972ce3b4 100644
+--- a/libs/s25main/graphicsMod/course/CourseMap.cpp
++++ b/libs/s25main/graphicsMod/course/CourseMap.cpp
+@@ -3,7 +3,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/course/CourseMap.h"
+-#include "RTTR_Assert.h"
+ #include "RttrForeachPt.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "ogl/glArchivItem_Bitmap.h"
+@@ -15,7 +14,7 @@
+ #include "s25util/colors.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+-#include <array>
++#include <utility>
+ 
+ namespace graphicsMod::gameCourse {
+ 
+@@ -25,11 +24,6 @@ namespace {
+ 
+     /// Shading of even ground (MapNode::shadow)
+     constexpr int EVEN_SHADOW = 0x40;
+-    /// The ground stands back behind the colours of the players
+-    constexpr float GROUND_BRIGHTNESS = 0.62f;
+-    /// Share of the colour of the player on its land, and how much more on land just taken
+-    constexpr float LAND_OPACITY = 0.46f;
+-    constexpr float FLASH_OPACITY = 0.44f;
+     /// Widths in units of the interface
+     constexpr float BORDER_WIDTH = 1.4f;
+     constexpr float BORDER_HALO_WIDTH = 3.f;
+@@ -39,63 +33,8 @@ namespace {
+     /// Share of white in the borders and the buildings, so they stand out of the land in the same colour
+     constexpr float LINE_LIGHTNESS = 0.35f;
+     constexpr float BUILDING_LIGHTNESS = 0.65f;
+-
+-    PointF halfway(const PointF& a, const PointF& b) { return (a + b) / 2.f; }
+ } // namespace
+ 
+-PointF getNodeCentre(const uint32_t node, const MapExtent& mapSize)
+-{
+-    const uint32_t y = node / mapSize.x;
+-    return PointF(static_cast<float>(node % mapSize.x) + (y % 2u ? 1.f : 0.5f), static_cast<float>(y) + 0.5f);
+-}
+-
+-std::vector<BorderPiece> getBorderPieces(const std::vector<uint8_t>& land, const MapExtent& mapSize)
+-{
+-    RTTR_Assert(land.size() == static_cast<size_t>(mapSize.x) * mapSize.y);
+-    std::vector<BorderPiece> pieces;
+-    const auto add = [&pieces](const PointF& from, const PointF& to, const uint8_t a, const uint8_t b) {
+-        pieces.push_back({from, to, std::min(a, b), std::max(a, b)});
+-    };
+-    const auto addTriangle = [&](const std::array<uint32_t, 3>& nodes) {
+-        const std::array<uint8_t, 3> owners = {land[nodes[0]], land[nodes[1]], land[nodes[2]]};
+-        if(owners[0] == owners[1] && owners[1] == owners[2])
+-            return;
+-        const std::array<PointF, 3> points = {getNodeCentre(nodes[0], mapSize), getNodeCentre(nodes[1], mapSize),
+-                                              getNodeCentre(nodes[2], mapSize)};
+-        for(unsigned i = 0; i < 3; ++i)
+-        {
+-            const unsigned j = (i + 1) % 3, k = (i + 2) % 3;
+-            // The corner that differs from the other two is cut off
+-            if(owners[j] == owners[k])
+-            {
+-                add(halfway(points[i], points[j]), halfway(points[i], points[k]), owners[i], owners[j]);
+-                return;
+-            }
+-        }
+-        const PointF centre = (points[0] + points[1] + points[2]) / 3.f;
+-        for(unsigned i = 0; i < 3; ++i)
+-        {
+-            const unsigned j = (i + 1) % 3;
+-            add(halfway(points[i], points[j]), centre, owners[i], owners[j]);
+-        }
+-    };
+-    for(uint32_t y = 0; y + 1u < mapSize.y; ++y)
+-    {
+-        for(uint32_t x = 0; x < mapSize.x; ++x)
+-        {
+-            const uint32_t node = y * mapSize.x + x;
+-            // The right one of the two nodes below
+-            const uint32_t belowX = x + y % 2u;
+-            const uint32_t below = (y + 1u) * mapSize.x + belowX;
+-            if(belowX >= 1u && belowX < mapSize.x)
+-                addTriangle({node, below - 1u, below});
+-            if(x + 1u < mapSize.x && belowX < mapSize.x)
+-                addTriangle({node, below, node + 1u});
+-        }
+-    }
+-    return pieces;
+-}
+-
+ std::vector<Rgba> getGroundColors(const GameWorldBase& world)
+ {
+     std::vector<Rgba> colors;
+@@ -120,35 +59,9 @@ std::vector<Rgba> getGroundColors(const GameWorldBase& world)
+     return colors;
+ }
+ 
+-std::vector<Rgba> paintMap(const std::vector<Rgba>& ground, const Playback& playback, const MapExtent& mapSize,
+-                           const std::vector<Rgba>& playerColors, const unsigned flashLength)
+-{
+-    const unsigned width = mapSize.x * 2u;
+-    RTTR_Assert(ground.size() == playback.getLand().size());
+-    std::vector<Rgba> picture(ground.size() * 2u, Rgba(0, 0, 0, 0xff));
+-    for(uint32_t node = 0; node < ground.size(); ++node)
+-    {
+-        Rgba color = mix(Rgba(0, 0, 0, 0xff), ground[node], GROUND_BRIGHTNESS);
+-        if(const uint8_t owner = playback.getLand()[node])
+-        {
+-            float opacity = LAND_OPACITY;
+-            const unsigned changeTime = playback.getChangeTimes()[node];
+-            const unsigned age = playback.getGF() - changeTime;
+-            // (land held since the beginning was not just taken)
+-            if(changeTime > playback.getStartGF() && age < flashLength)
+-                opacity += FLASH_OPACITY * (1.f - static_cast<float>(age) / static_cast<float>(flashLength));
+-            color = mix(color, playerColors[owner - 1u], opacity);
+-        }
+-        const uint32_t y = node / mapSize.x;
+-        const uint32_t x = (node % mapSize.x) * 2u + y % 2u;
+-        picture[y * width + x] = color;
+-        picture[y * width + (x + 1u) % width] = color;
+-    }
+-    return picture;
+-}
+-
+ CourseMap::CourseMap(const GameWorldBase& world, std::vector<Rgba> playerColors)
+-    : mapSize_(world.getSize()), playerColors_(std::move(playerColors)), ground_(getGroundColors(world))
++    : mapSize_(world.getSize()), playerColors_(std::move(playerColors)),
++      land_(mapSize_, getGroundColors(world), playerColors_)
+ {}
+ 
+ float CourseMap::getAspect() const
+@@ -156,25 +69,26 @@ float CourseMap::getAspect() const
+     return static_cast<float>(mapSize_.x * TR_W) / static_cast<float>(mapSize_.y * TR_H);
+ }
+ 
+-void CourseMap::updateTexture(const Playback& playback, const unsigned flashLength)
++void CourseMap::updateTexture()
+ {
+-    const bool isNew = !texture_.isValid();
+-    const bool isSameLand = land_ == playback.getLand();
+-    if(!isNew && isSameLand && textureGF_ == playback.getGF())
+-        return;
+-    if(isNew || !isSameLand)
++    // Two pixels per node side by side, so that every second row stands half a node to the right
++    const unsigned rowWidth = mapSize_.x * 2u;
++    const std::vector<Rgba>& colors = land_.getNodeColors();
++    picture_.resize(colors.size() * 2u, Rgba(0, 0, 0, 0xff));
++    for(uint32_t node = 0; node < colors.size(); ++node)
+     {
+-        land_ = playback.getLand();
+-        borders_ = getBorderPieces(land_, mapSize_);
++        const uint32_t y = node / mapSize_.x;
++        const uint32_t x = (node % mapSize_.x) * 2u + y % 2u;
++        picture_[y * rowWidth + x] = colors[node];
++        picture_[y * rowWidth + (x + 1u) % rowWidth] = colors[node];
+     }
+-    textureGF_ = playback.getGF();
+-    const std::vector<Rgba> picture = paintMap(ground_, playback, mapSize_, playerColors_, flashLength);
+     static_assert(sizeof(Rgba) == 4, "Uploaded as bytes");
++    const bool isNew = !texture_.isValid();
+     if(isNew)
+         texture_.create();
+     VIDEODRIVER.bindTexture(texture_.get());
+     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+-    const auto width = static_cast<GLsizei>(mapSize_.x * 2);
++    const auto width = static_cast<GLsizei>(rowWidth);
+     const auto height = static_cast<GLsizei>(mapSize_.y);
+     if(isNew)
+     {
+@@ -182,14 +96,16 @@ void CourseMap::updateTexture(const Playback& playback, const unsigned flashLeng
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, picture.data());
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, picture_.data());
+     } else
+-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, picture.data());
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, picture_.data());
+ }
+ 
+-void CourseMap::draw(const uiPainter::RectF& rect, const Playback& playback, const unsigned flashLength)
++void CourseMap::draw(const uiPainter::RectF& rect, const Playback& playback, const unsigned flashLength,
++                     const float fadeStep)
+ {
+-    updateTexture(playback, flashLength);
++    if(land_.update(playback, flashLength, fadeStep) || !texture_.isValid())
++        updateTexture();
+     const Rgba white(0xff, 0xff, 0xff, 0xff);
+     uiPainter::texturedRect(rect, uiPainter::RectF(0.f, 0.f, 1.f, 1.f), texture_.get(), white);
+ 
+@@ -200,21 +116,20 @@ void CourseMap::draw(const uiPainter::RectF& rect, const Playback& playback, con
+         return PointF(origin.x + pt.x * scale.x, origin.y + pt.y * scale.y);
+     };
+     std::vector<uiPainter::Segment> halos, marks;
+-    for(const BorderPiece& piece : borders_)
++    for(const LandFade::Border& border : land_.getBorders())
+     {
++        const BorderPiece& piece = border.piece;
+         const PointF from = toScreen(piece.from), to = toScreen(piece.to);
+         const Rgba color = piece.ownerA ? uiTokens::TEXT : mix(playerColors_[piece.ownerB - 1u], white, LINE_LIGHTNESS);
+-        halos.push_back({from, to, BORDER_HALO_WIDTH, HALO});
+-        marks.push_back({from, to, BORDER_WIDTH, color});
++        halos.push_back({from, to, BORDER_HALO_WIDTH, withAlpha(HALO, border.strength)});
++        marks.push_back({from, to, BORDER_WIDTH, withAlpha(color, border.strength)});
+     }
+-    for(uint32_t node = 0; node < playback.getBuildings().size(); ++node)
++    for(const LandFade::Building& building : land_.getBuildings())
+     {
+-        const uint8_t owner = playback.getBuildings()[node];
+-        if(!owner)
+-            continue;
+-        const PointF pos = toScreen(getNodeCentre(node, mapSize_));
+-        halos.push_back({pos, pos, BUILDING_HALO_SIZE, HALO});
+-        marks.push_back({pos, pos, BUILDING_SIZE, mix(playerColors_[owner - 1u], white, BUILDING_LIGHTNESS)});
++        const PointF pos = toScreen(getNodeCentre(building.piece.node, mapSize_));
++        const Rgba color = mix(playerColors_[building.piece.owner - 1u], white, BUILDING_LIGHTNESS);
++        halos.push_back({pos, pos, BUILDING_HALO_SIZE, withAlpha(HALO, building.strength)});
++        marks.push_back({pos, pos, BUILDING_SIZE, withAlpha(color, building.strength)});
+     }
+     const uiPainter::ScissorScope scissor(rect);
+     uiPainter::lines(halos);
+diff --git a/libs/s25main/graphicsMod/course/CourseMap.h b/libs/s25main/graphicsMod/course/CourseMap.h
+index 23bddccfb..2e4e05b53 100644
+--- a/libs/s25main/graphicsMod/course/CourseMap.h
++++ b/libs/s25main/graphicsMod/course/CourseMap.h
+@@ -4,12 +4,10 @@
+ 
+ #pragma once
+ 
+-#include "Point.h"
+ #include "graphicsMod/core/GlHandle.h"
+-#include "graphicsMod/course/GameCourse.h"
++#include "graphicsMod/course/CourseLand.h"
+ #include "graphicsMod/ui/UiPainter.h"
+ #include "graphicsMod/ui/UiTokens.h"
+-#include <cstdint>
+ #include <vector>
+ 
+ class GameWorldBase;
+@@ -17,27 +15,8 @@ class GameWorldBase;
+ /// The whole map of a game, uncovered, with the land of the players at one time of its course
+ namespace graphicsMod::gameCourse {
+ 
+-/// A piece of the line between two territories, in nodes from the top left corner of the map: every second row stands
+-/// half a node to the right, the centre of the first node is at (0.5, 0.5)
+-struct BorderPiece
+-{
+-    PointF from, to;
+-    /// The owners at its sides, the lower one first (0 nobody)
+-    uint8_t ownerA, ownerB;
+-};
+-/// The borders through the middle between the nodes, not across the edges of the map
+-std::vector<BorderPiece> getBorderPieces(const std::vector<uint8_t>& land, const MapExtent& mapSize);
+-/// The centre of a node in the same units
+-PointF getNodeCentre(uint32_t node, const MapExtent& mapSize);
+-
+ /// The colour of the ground at each node: the terrain with its shading, trees and rocks
+ std::vector<uiTokens::Rgba> getGroundColors(const GameWorldBase& world);
+-/// The picture of the map, two pixels per node side by side, so that every second row stands half a node to the right:
+-/// the ground dimmed and the land in the colours of the players, brighter for the time flashLength after it changed
+-/// its owner
+-std::vector<uiTokens::Rgba> paintMap(const std::vector<uiTokens::Rgba>& ground, const Playback& playback,
+-                                     const MapExtent& mapSize, const std::vector<uiTokens::Rgba>& playerColors,
+-                                     unsigned flashLength);
+ 
+ class CourseMap
+ {
+@@ -46,20 +25,17 @@ public:
+ 
+     /// Width of the map over its height as the game shows it
+     float getAspect() const;
+-    /// Draws the map at the time of playback into rect
+-    void draw(const uiPainter::RectF& rect, const Playback& playback, unsigned flashLength);
++    /// Draws the map at the time of playback into rect. The land fades over to it by fadeStep, see LandFade::update.
++    void draw(const uiPainter::RectF& rect, const Playback& playback, unsigned flashLength, float fadeStep);
+ 
+ private:
+-    void updateTexture(const Playback& playback, unsigned flashLength);
++    void updateTexture();
+ 
+     const MapExtent mapSize_;
+     const std::vector<uiTokens::Rgba> playerColors_;
+-    const std::vector<uiTokens::Rgba> ground_;
++    LandFade land_;
++    std::vector<uiTokens::Rgba> picture_;
+     gl::Texture texture_;
+-    /// The land the borders are of and the time the texture shows
+-    std::vector<uint8_t> land_;
+-    std::vector<BorderPiece> borders_;
+-    unsigned textureGF_ = 0;
+ };
+ 
+ } // namespace graphicsMod::gameCourse
+diff --git a/libs/s25main/graphicsMod/course/CourseWindow.cpp b/libs/s25main/graphicsMod/course/CourseWindow.cpp
+index d342ea5ba..7b919d113 100644
+--- a/libs/s25main/graphicsMod/course/CourseWindow.cpp
++++ b/libs/s25main/graphicsMod/course/CourseWindow.cpp
+@@ -45,6 +45,8 @@ namespace {
+ 
+     /// Time from the start of the course to its end
+     constexpr double PLAY_TIME_MS = 30000.;
++    /// Time in which the land fades over to its new owner
++    constexpr double FADE_TIME_MS = 500.;
+     /// Land just taken lights up for this part of the course
+     constexpr double FLASH_PART = 0.02;
+ 
+@@ -203,7 +205,7 @@ void CourseWindow::setTab(const Tab tab)
+ void CourseWindow::setPlaying(const bool playing)
+ {
+     isPlaying_ = playing;
+-    lastTicks_.reset();
++    isFading_ = playing;
+     std::string name = _("Pause");
+     if(!playing)
+         name = position_ >= 1. ? _("Play again") : _("Go on");
+@@ -217,19 +219,29 @@ void CourseWindow::setPosition(const double position)
+     playback_.seek(start + static_cast<unsigned>(std::lround(position_ * (course_.endGF - start))));
+ }
+ 
+-void CourseWindow::advance()
++void CourseWindow::msgPaintBefore()
+ {
+-    if(!isPlaying_ || tab_ != Tab::Map)
++    IngameWindow::msgPaintBefore();
++    if(tab_ != Tab::Map)
+     {
+         lastTicks_.reset();
++        fadeStep_ = 0.f;
+         return;
+     }
+     const unsigned ticks = VIDEODRIVER.getTickCount();
+-    if(lastTicks_)
+-        setPosition(position_ + static_cast<double>(ticks - *lastTicks_) / PLAY_TIME_MS);
++    const double elapsed = lastTicks_ ? ticks - *lastTicks_ : 0u;
+     lastTicks_ = ticks;
+-    if(position_ >= 1.)
+-        setPlaying(false);
++    if(isPlaying_)
++    {
++        setPosition(position_ + elapsed / PLAY_TIME_MS);
++        if(position_ >= 1.)
++        {
++            setPlaying(false);
++            // (the last changes of the land fade on)
++            isFading_ = true;
++        }
++    }
++    fadeStep_ = isFading_ ? static_cast<float>(std::min(1., elapsed / FADE_TIME_MS)) : 1.f;
+ }
+ 
+ void CourseWindow::choosePosition(const int x)
+@@ -299,7 +311,6 @@ bool CourseWindow::msgMouseMove(const MouseCoords& mc)
+ 
+ void CourseWindow::drawContent()
+ {
+-    advance();
+     const Layout layout = getCurrentLayout();
+     panels::drawTab(layout.tabs[0], _("Course of the game"), tab_ == Tab::Map);
+     panels::drawTab(layout.tabs[1], _("Statistics"), tab_ == Tab::Statistics);
+@@ -316,7 +327,8 @@ void CourseWindow::drawContent()
+ void CourseWindow::drawMapTab(const Layout& layout)
+ {
+     const uiPainter::RectF map = uiPainter::snap(uiPainter::toRectF(layout.map), uiPainter::getScale());
+-    map_.draw(map, playback_, static_cast<unsigned>(FLASH_PART * (course_.endGF - course_.getStartGF())));
++    const auto flashLength = static_cast<unsigned>(FLASH_PART * (course_.endGF - course_.getStartGF()));
++    map_.draw(map, playback_, flashLength, fadeStep_);
+     uiPainter::strokeRoundRect(map, 0.f, tok::LINE_WIDTH, tok::ORNAMENT_FAINT);
+     drawChart(layout.chart);
+     drawSide(layout.side);
+diff --git a/libs/s25main/graphicsMod/course/CourseWindow.h b/libs/s25main/graphicsMod/course/CourseWindow.h
+index ac27a268c..5a181b234 100644
+--- a/libs/s25main/graphicsMod/course/CourseWindow.h
++++ b/libs/s25main/graphicsMod/course/CourseWindow.h
+@@ -69,6 +69,8 @@ public:
+     bool msgLeftDown(const MouseCoords& mc) override;
+     bool msgLeftUp(const MouseCoords& mc) override;
+     bool msgMouseMove(const MouseCoords& mc) override;
++    /// Goes on with the time since the last image
++    void msgPaintBefore() override;
+ 
+ protected:
+     void msgButtonClick(unsigned ctrlId) override;
+@@ -84,8 +86,6 @@ private:
+         bool isWinner;
+     };
+ 
+-    /// Goes on with the time since the last image
+-    void advance();
+     /// Shows the map at this part (0..1) of the course
+     void setPosition(double position);
+     void setPlaying(bool playing);
+@@ -107,6 +107,10 @@ private:
+     Tab tab_ = Tab::Map;
+     double position_ = 0.;
+     bool isPlaying_ = true;
++    /// The land fades while the course runs and after its end; a time chosen or held is shown as it is at once
++    bool isFading_ = true;
++    /// The part (0..1) of the fade of the land that passed since the last image
++    float fadeStep_ = 1.f;
+     bool isChoosing_ = false;
+     std::optional<unsigned> lastTicks_;
+ };
+diff --git a/tests/s25Main/integration/testCourseSession.cpp b/tests/s25Main/integration/testCourseSession.cpp
+index 729ba8e4e..003db7f93 100644
+--- a/tests/s25Main/integration/testCourseSession.cpp
++++ b/tests/s25Main/integration/testCourseSession.cpp
+@@ -5,6 +5,7 @@
+ #include "GamePlayer.h"
+ #include "PointOutput.h"
+ #include "WindowManager.h"
++#include "controls/ctrlTextButton.h"
+ #include "desktops/dskGameInterface.h"
+ #include "driver/MouseCoords.h"
+ #include "graphicsMod/Register.h"
+@@ -14,6 +15,7 @@
+ #include "graphicsMod/ui/UiFont.h"
+ #include "graphicsMod/ui/UiTheme.h"
+ #include "ingameWindows/iwVictory.h"
++#include "mockupDrivers/MockupVideoDriver.h"
+ #include "uiHelper/uiHelpers.hpp"
+ #include "worldFixtures/CreateEmptyWorld.h"
+ #include "worldFixtures/WorldFixture.h"
+@@ -112,6 +114,39 @@ BOOST_FIXTURE_TEST_CASE(TheVictoryOpensTheReview, SessionFixture)
+     BOOST_TEST(window->getShownGF() < start + 300u);
+ }
+ 
++BOOST_FIXTURE_TEST_CASE(TheCourseRunsFor30SecondsAndStopsAtItsEnd, SessionFixture)
++{
++    openGame();
++    for(unsigned i = 0; i < 300; ++i)
++        worldFixture.game->runGF();
++    desktop->GI_Winner(0);
++    gc::CourseWindow* window = findReview();
++    BOOST_TEST_REQUIRE(window);
++    window->msgPaintBefore();
++    const unsigned start = window->getShownGF();
++    uiHelper::getVideoDriver()->tickCount_ += 15000;
++    window->msgPaintBefore();
++    BOOST_TEST(window->getShownGF() == start + 150u);
++    // The time a chosen moment is looked at does not count
++    const gc::Layout layout = window->getCurrentLayout();
++    click(*window, Position(layout.chart.left, getCentre(layout.chart).y));
++    uiHelper::getVideoDriver()->tickCount_ += 5000;
++    window->msgPaintBefore();
++    BOOST_TEST(window->getShownGF() == start);
++    const auto buttons = static_cast<Window&>(*window).getCtrls<ctrlTextButton>();
++    BOOST_TEST_REQUIRE(!buttons.empty());
++    static_cast<Window&>(*window).msgButtonClick(buttons.front()->getID());
++    BOOST_TEST(window->isPlaying());
++    window->msgPaintBefore();
++    uiHelper::getVideoDriver()->tickCount_ += 29000;
++    window->msgPaintBefore();
++    BOOST_TEST(window->isPlaying());
++    uiHelper::getVideoDriver()->tickCount_ += 1001;
++    window->msgPaintBefore();
++    BOOST_TEST(!window->isPlaying());
++    BOOST_TEST(window->getShownGF() == start + 300u);
++}
++
+ BOOST_FIXTURE_TEST_CASE(WithoutTheSwitchOrTheInterfaceTheOldWindowOpens, SessionFixture)
+ {
+     openGame();
+diff --git a/tests/s25Main/simple/testGameCourse.cpp b/tests/s25Main/simple/testGameCourse.cpp
+index cb9a2717d..1428a3dcf 100644
+--- a/tests/s25Main/simple/testGameCourse.cpp
++++ b/tests/s25Main/simple/testGameCourse.cpp
+@@ -3,7 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "PointOutput.h"
+-#include "graphicsMod/course/CourseMap.h"
++#include "graphicsMod/course/CourseLand.h"
+ #include "graphicsMod/course/CourseStatistics.h"
+ #include "graphicsMod/course/CourseWindow.h"
+ #include "graphicsMod/course/GameCourse.h"
+@@ -11,9 +11,12 @@
+ #include "s25util/Serializer.h"
+ #include <boost/filesystem/operations.hpp>
+ #include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <cstdlib>
+ #include <stdexcept>
+ 
+ using namespace graphicsMod::gameCourse;
++using graphicsMod::uiTokens::Rgba;
+ 
+ namespace {
+ /// Two players on a map of 4 x 2 nodes: the second one takes the land of the first
+@@ -31,6 +34,47 @@ Course makeCourse()
+     course.endGF = 500;
+     return course;
+ }
++
++constexpr Rgba GROUND(0, 0, 0, 0xff);
++constexpr Rgba RED(0xff, 0, 0, 0xff);
++constexpr Rgba BLUE(0, 0, 0xff, 0xff);
++/// Without the light of land just taken the colours of two times are the same
++constexpr unsigned NO_FLASH = 0;
++
++LandFade makeFade(const Course& course)
++{
++    return LandFade(course.mapSize, std::vector<Rgba>(course.getNumNodes(), GROUND), {RED, BLUE});
++}
++
++int getDifference(const Rgba a, const Rgba b)
++{
++    return std::max({std::abs(a.r - b.r), std::abs(a.g - b.g), std::abs(a.b - b.b)});
++}
++
++/// The largest change of a node between two images
++int getDifference(const std::vector<Rgba>& a, const std::vector<Rgba>& b)
++{
++    int difference = 0;
++    for(size_t i = 0; i < a.size(); ++i)
++        difference = std::max(difference, getDifference(a[i], b[i]));
++    return difference;
++}
++
++/// The borders as they are, without any that fades
++void testBordersOf(const LandFade& fade, const Playback& playback, const MapExtent& mapSize)
++{
++    const std::vector<BorderPiece> pieces = getBorderPieces(playback.getLand(), mapSize);
++    BOOST_TEST_REQUIRE(fade.getBorders().size() == pieces.size());
++    for(size_t i = 0; i < pieces.size(); ++i)
++    {
++        const LandFade::Border& border = fade.getBorders()[i];
++        BOOST_TEST(border.strength == 1.f);
++        BOOST_TEST(!border.isGone);
++        BOOST_TEST(border.piece.place == pieces[i].place);
++        BOOST_TEST(border.piece.ownerA == pieces[i].ownerA);
++        BOOST_TEST(border.piece.ownerB == pieces[i].ownerB);
++    }
++}
+ } // namespace
+ 
+ BOOST_AUTO_TEST_SUITE(GameCourse)
+@@ -119,6 +163,146 @@ BOOST_AUTO_TEST_CASE(BordersRunThroughTheMiddleBetweenNodes)
+     BOOST_TEST(getBorderPieces(land, size).size() == 6u);
+ }
+ 
++BOOST_AUTO_TEST_CASE(PlacesOfTheBordersAscend)
++{
++    const MapExtent size(6, 6);
++    std::vector<uint8_t> land(36);
++    for(size_t i = 0; i < land.size(); ++i)
++        land[i] = static_cast<uint8_t>(i * 7 % 4);
++    const std::vector<BorderPiece> pieces = getBorderPieces(land, size);
++    BOOST_TEST_REQUIRE(pieces.size() > 1u);
++    for(size_t i = 1; i < pieces.size(); ++i)
++        BOOST_TEST(pieces[i - 1].place < pieces[i].place);
++}
++
++BOOST_AUTO_TEST_CASE(LandFadesOverToItsNewOwner)
++{
++    const Course course = makeCourse();
++    Playback playback(course);
++    LandFade fade = makeFade(course);
++    fade.update(playback, NO_FLASH, 0.f);
++    // The beginning does not fade in
++    BOOST_TEST(!fade.isFading());
++    testBordersOf(fade, playback, course.mapSize);
++    const std::vector<Rgba> before = fade.getNodeColors();
++    playback.seek(250);
++    LandFade other = makeFade(course);
++    other.update(playback, NO_FLASH, 1.f);
++    const std::vector<Rgba> after = other.getNodeColors();
++    const int whole = getDifference(before, after);
++    BOOST_TEST_REQUIRE(whole > 50);
++
++    constexpr unsigned NUM_IMAGES = 20;
++    std::vector<Rgba> last = before;
++    for(unsigned i = 0; i < NUM_IMAGES; ++i)
++    {
++        BOOST_TEST(fade.update(playback, NO_FLASH, 1.f / NUM_IMAGES));
++        // No image is far from the one before it, and none further from the end
++        BOOST_TEST(getDifference(last, fade.getNodeColors()) < whole / 5);
++        BOOST_TEST(getDifference(fade.getNodeColors(), after) <= getDifference(last, after));
++        last = fade.getNodeColors();
++    }
++    // (the sum of the steps may end just below 1)
++    fade.update(playback, NO_FLASH, 0.01f);
++    BOOST_TEST(getDifference(fade.getNodeColors(), after) == 0);
++    BOOST_TEST(!fade.isFading());
++    testBordersOf(fade, playback, course.mapSize);
++    BOOST_TEST(!fade.update(playback, NO_FLASH, 0.5f));
++}
++
++BOOST_AUTO_TEST_CASE(LandTakenAgainWhileItFadesDoesNotJump)
++{
++    const Course course = makeCourse();
++    Playback playback(course);
++    LandFade fade = makeFade(course);
++    fade.update(playback, NO_FLASH, 1.f);
++    playback.seek(250);
++    fade.update(playback, NO_FLASH, 0.5f);
++    const std::vector<Rgba> last = fade.getNodeColors();
++    playback.seek(400);
++    fade.update(playback, NO_FLASH, 0.f);
++    BOOST_TEST(getDifference(last, fade.getNodeColors()) == 0);
++    fade.update(playback, NO_FLASH, 1.f);
++    testBordersOf(fade, playback, course.mapSize);
++}
++
++BOOST_AUTO_TEST_CASE(LandLostAndTakenBackBetweenTwoImagesDoesNotFlashAtOnce)
++{
++    constexpr unsigned FLASH_LENGTH = 100;
++    Course course = makeCourse();
++    course.steps.resize(1);
++    course.steps.push_back({200, {{0, 2}}, {}});
++    course.steps.push_back({210, {{0, 1}}, {}});
++    Playback playback(course);
++    playback.seek(190);
++    LandFade fade = makeFade(course);
++    fade.update(playback, FLASH_LENGTH, 1.f);
++    const std::vector<Rgba> before = fade.getNodeColors();
++    playback.seek(220);
++    LandFade other = makeFade(course);
++    other.update(playback, FLASH_LENGTH, 1.f);
++    const std::vector<Rgba> after = other.getNodeColors();
++    const int whole = getDifference(before, after);
++    BOOST_TEST_REQUIRE(whole > 50);
++
++    fade.update(playback, FLASH_LENGTH, 0.05f);
++    BOOST_TEST(getDifference(before, fade.getNodeColors()) < whole / 5);
++    BOOST_TEST(fade.isFading());
++    fade.update(playback, FLASH_LENGTH, 1.f);
++    BOOST_TEST(getDifference(fade.getNodeColors(), after) == 0);
++    BOOST_TEST(!fade.isFading());
++}
++
++BOOST_AUTO_TEST_CASE(BuildingsFadeWithTheLand)
++{
++    const Course course = makeCourse();
++    Playback playback(course);
++    LandFade fade = makeFade(course);
++    fade.update(playback, NO_FLASH, 0.f);
++    BOOST_TEST_REQUIRE(fade.getBuildings().size() == 2u);
++    for(const LandFade::Building& building : fade.getBuildings())
++        BOOST_TEST(building.strength == 1.f);
++    // One is gone at node 0, a new one stands at node 1
++    playback.seek(400);
++    fade.update(playback, NO_FLASH, 0.25f);
++    BOOST_TEST_REQUIRE(fade.getBuildings().size() == 3u);
++    const LandFade::Building &gone = fade.getBuildings()[0], &built = fade.getBuildings()[1],
++                             &kept = fade.getBuildings()[2];
++    BOOST_TEST(gone.piece.node == 0u);
++    BOOST_TEST(gone.isGone);
++    BOOST_TEST(gone.strength == 0.75f);
++    BOOST_TEST(built.piece.node == 1u);
++    BOOST_TEST(built.piece.owner == 2u);
++    BOOST_TEST(built.strength == 0.25f);
++    BOOST_TEST(kept.piece.node == 3u);
++    BOOST_TEST(kept.strength == 1.f);
++    fade.update(playback, NO_FLASH, 1.f);
++    BOOST_TEST(fade.getBuildings().size() == 2u);
++    BOOST_TEST(!fade.isFading());
++}
++
++BOOST_AUTO_TEST_CASE(ATimeChosenIsShownAtOnce)
++{
++    const Course course = makeCourse();
++    Playback playback(course);
++    LandFade fade = makeFade(course);
++    fade.update(playback, NO_FLASH, 1.f);
++    const std::vector<Rgba> start = fade.getNodeColors();
++    // Forwards in the middle of a fade
++    playback.seek(250);
++    fade.update(playback, NO_FLASH, 0.3f);
++    BOOST_TEST(fade.isFading());
++    fade.update(playback, NO_FLASH, 1.f);
++    BOOST_TEST(!fade.isFading());
++    testBordersOf(fade, playback, course.mapSize);
++    // Backwards, also while the course runs on from there
++    playback.seek(100);
++    fade.update(playback, NO_FLASH, 0.1f);
++    BOOST_TEST(!fade.isFading());
++    BOOST_TEST(getDifference(fade.getNodeColors(), start) == 0);
++    testBordersOf(fade, playback, course.mapSize);
++}
++
+ BOOST_AUTO_TEST_CASE(NumbersInGroups)
+ {
+     BOOST_TEST(formatNumber(999) == "999");

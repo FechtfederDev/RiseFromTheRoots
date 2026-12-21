@@ -1,0 +1,772 @@
+From 6de124283c1645da0bbe50936481f98336319f4c Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 053/677] Graphics mod: ground parts of HD sprites in the
+ G-buffer
+
+An HD entry may have a ground mask (field "bodenmaske", 8 bit gray at half
+the size of the image like the height map): the mound of a fortress or the
+yard of a farm drawn with the sprite. The G-buffer writes these texels with
+the id of the terrain, their height stays that of the sprite. Unlike the
+height map, a layer without a mask counts as not ground. The water
+reflections mirror these texels like the terrain. Without the field nothing
+changes.
+---
+ libs/s25main/graphicsMod/GBuffer.cpp          | 65 ++++++++++++------
+ libs/s25main/graphicsMod/GBuffer.h            | 10 +--
+ libs/s25main/graphicsMod/ObjectList.cpp       |  1 +
+ libs/s25main/graphicsMod/ObjectList.h         |  1 +
+ libs/s25main/graphicsMod/SpriteHook.cpp       |  6 +-
+ .../graphicsMod/frame/GBuffer.body.frag.glsl  | 11 ++-
+ libs/s25main/graphicsMod/frame/SpriteDraw.h   |  4 +-
+ .../water/WaterReflection.frag.glsl           | 10 ++-
+ libs/s25main/hd/HdAssets.cpp                  | 68 +++++++++++++------
+ libs/s25main/hd/HdAssets.h                    | 11 ++-
+ tests/s25Main/UI/testHdAssets.cpp             | 67 ++++++++++++++++++
+ tests/s25Main/simple/testGlsl.cpp             | 22 ++++++
+ 12 files changed, 221 insertions(+), 55 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/GBuffer.cpp b/libs/s25main/graphicsMod/GBuffer.cpp
+index 703cb0baf..76b9071f3 100644
+--- a/libs/s25main/graphicsMod/GBuffer.cpp
++++ b/libs/s25main/graphicsMod/GBuffer.cpp
+@@ -43,6 +43,9 @@ namespace {
+     const graphicsMod::glsl::Source BODY_FRAGMENT_SHADER("frame/GBuffer.body.frag.glsl");
+     /// Generic attribute of the bodies (not aliased with the conventional ones on any driver)
+     constexpr GLuint BODY_ATTRIBUTE = 6;
++    /// Texture units of the height map and of the ground mask of the bodies
++    constexpr GLint HEIGHT_UNIT = 2;
++    constexpr GLint GROUND_UNIT = 3;
+     constexpr GLenum DEPTH_ATTACHMENT = 0x8D00;
+     constexpr GLenum DEPTH_COMPONENT24 = 0x81A6;
+     constexpr GLenum RG = 0x8227;
+@@ -67,24 +70,26 @@ namespace {
+         gl::Renderbuffer depthBuffer;
+         gl::Program heightProgram;
+         gl::Program bodyProgram;
+-        GLint uQuantized = -1, uMinAlpha = -1, uHasHeight = -1, uScale = -1;
++        GLint uQuantized = -1, uMinAlpha = -1, uHasHeight = -1, uHasGround = -1, uScale = -1;
+         /// Vertex buffer of the recorded bodies (flushBodies)
+         gl::Buffer bodyBuffer;
+     };
+ 
+-    /// What the bodies of one draw share: texture, height map with its scale, alpha test
++    /// What the bodies of one draw share: texture, height map and ground mask with their scale, alpha test
+     struct GroupKey
+     {
+         unsigned texture = 0;
+         unsigned heightTexture = 0;
++        unsigned groundTexture = 0;
+         float scaleX = 1.f, scaleY = 1.f;
+         float minAlpha = 0.f;
+         bool quantized = false;
+ 
+         bool operator==(const GroupKey& o) const
+         {
+-            return texture == o.texture && heightTexture == o.heightTexture && scaleX == o.scaleX //-V550
+-                   && scaleY == o.scaleY && minAlpha == o.minAlpha && quantized == o.quantized;   //-V550
++            return texture == o.texture && heightTexture == o.heightTexture && groundTexture == o.groundTexture
++                   && scaleX == o.scaleX && scaleY == o.scaleY && minAlpha == o.minAlpha //-V550
++                   && quantized == o.quantized;
+         }
+     };
+ 
+@@ -95,6 +100,7 @@ namespace {
+             size_t h = std::hash<unsigned>()(k.texture);
+             const auto mix = [&h](size_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+             mix(std::hash<unsigned>()(k.heightTexture));
++            mix(std::hash<unsigned>()(k.groundTexture));
+             mix(std::hash<float>()(k.scaleX));
+             mix(std::hash<float>()(k.scaleY));
+             mix(std::hash<float>()(k.minAlpha));
+@@ -137,8 +143,9 @@ namespace {
+         bool node = false;
+         float ground = 0.f, footY = 0.f, id = 0.f;
+         bool passExtras = false;
+-        /// Sprite drawn now: height map and scale
++        /// Sprite drawn now: height map, ground mask and their scale
+         unsigned heightTexture = 0;
++        unsigned groundTexture = 0;
+         PointF heightScale = PointF(1.f, 1.f);
+         /// Sprite drawn now: texture and vertex arrays (nullptr: unknown, the body is drawn at once)
+         unsigned spriteTexture = 0;
+@@ -159,8 +166,9 @@ namespace {
+         /// Viewport of the main pass; the G-buffer was cleared in this frame
+         std::array<int, 4> viewport{};
+         bool mainCleared = false;
+-        /// Bound on texture unit 2
++        /// Bound on texture units HEIGHT_UNIT and GROUND_UNIT
+         unsigned boundHeight = 0;
++        unsigned boundGround = 0;
+         Gl gl;
+     };
+ 
+@@ -187,7 +195,7 @@ namespace {
+         State& s = state();
+         s.gl = Gl();
+         s.lastWidth = s.lastHeight = 0;
+-        s.boundHeight = 0;
++        s.boundHeight = s.boundGround = 0;
+         s.groups.clear();
+         s.groupIndex.clear();
+         s.usedGroups.clear();
+@@ -210,10 +218,12 @@ namespace {
+         const GLuint body = gl.bodyProgram.get();
+         glUseProgram(body);
+         glUniform1i(glGetUniformLocation(body, "tex"), 0);
+-        glUniform1i(glGetUniformLocation(body, "heightTex"), 2);
++        glUniform1i(glGetUniformLocation(body, "heightTex"), HEIGHT_UNIT);
++        glUniform1i(glGetUniformLocation(body, "groundTex"), GROUND_UNIT);
+         gl.uQuantized = glGetUniformLocation(body, "quantized");
+         gl.uMinAlpha = glGetUniformLocation(body, "minAlpha");
+         gl.uHasHeight = glGetUniformLocation(body, "hasHeight");
++        gl.uHasGround = glGetUniformLocation(body, "hasGround");
+         gl.uScale = glGetUniformLocation(body, "gbScale");
+         glUseProgram(0);
+     }
+@@ -303,14 +313,15 @@ namespace {
+         s.targets = targets;
+     }
+ 
+-    void bindHeight(State& s, unsigned texture)
++    /// Binds texture on the unit unless it is bound already
++    void bindMap(GLint unit, unsigned texture, unsigned& bound)
+     {
+-        if(s.boundHeight == texture)
++        if(bound == texture)
+             return;
+-        glActiveTexture(GL_TEXTURE2);
++        glActiveTexture(GL_TEXTURE0 + unit);
+         glBindTexture(GL_TEXTURE_2D, texture);
+         glActiveTexture(GL_TEXTURE0);
+-        s.boundHeight = texture;
++        bound = texture;
+     }
+ 
+     /// Forgets the recorded bodies (the groups keep their capacity)
+@@ -396,7 +407,8 @@ void MaskScope::restore()
+     s.active = s.strip = s.passExtras = false;
+     clearBodies(s);
+     s.targets = Targets::Unknown;
+-    bindHeight(s, 0);
++    bindMap(HEIGHT_UNIT, 0, s.boundHeight);
++    bindMap(GROUND_UNIT, 0, s.boundGround);
+ }
+ 
+ namespace {
+@@ -461,8 +473,10 @@ namespace {
+         glDepthFunc(GL_GREATER);
+         glDepthMask(GL_TRUE);
+         glUseProgram(s.gl.bodyProgram.get());
+-        // Other code (cast shadows) uses unit 2 between the passes: bind the first height map again
++        // Other code (cast shadows) uses the units between the passes: bind the first maps again. The unit of the
++        // ground masks is left as it is without any (restore() unbinds what was bound).
+         s.boundHeight = std::numeric_limits<unsigned>::max();
++        unsigned groundBound = std::numeric_limits<unsigned>::max();
+         // First vertex and count of each quad for the multi draws
+         const size_t numQuads = total / (4 * FLOATS_PER_VERTEX);
+         for(auto q = static_cast<GLint>(s.quadFirsts.size()); q < static_cast<GLint>(numQuads); q++)
+@@ -476,11 +490,14 @@ namespace {
+             BodyGroup& group = s.groups[i];
+             const GroupKey& k = group.key;
+             if(k.heightTexture)
+-                bindHeight(s, k.heightTexture);
++                bindMap(HEIGHT_UNIT, k.heightTexture, s.boundHeight);
++            if(k.groundTexture)
++                bindMap(GROUND_UNIT, k.groundTexture, groundBound);
+             VIDEODRIVER.bindTexture(k.texture);
+             glUniform1f(s.gl.uQuantized, k.quantized ? 1.f : 0.f);
+             glUniform1f(s.gl.uMinAlpha, k.minAlpha);
+             glUniform1f(s.gl.uHasHeight, k.heightTexture ? 1.f : 0.f);
++            glUniform1f(s.gl.uHasGround, k.groundTexture ? 1.f : 0.f);
+             glUniform2f(s.gl.uScale, k.scaleX, k.scaleY);
+             const auto count = static_cast<GLsizei>(group.vertices.size() / FLOATS_PER_VERTEX);
+             // A quad per draw: llvmpipe rasterizes a draw of one quad other than the same quad in a draw of many (the
+@@ -492,6 +509,8 @@ namespace {
+             first += count;
+             group.vertices.clear();
+         }
++        if(groundBound != std::numeric_limits<unsigned>::max())
++            s.boundGround = groundBound;
+         s.usedGroups.clear();
+         glDisableVertexAttribArray(BODY_ATTRIBUTE);
+         glBindBuffer(GL_ARRAY_BUFFER, 0);
+@@ -724,13 +743,14 @@ FigureScope::~FigureScope()
+         state().node = false;
+ }
+ 
+-SpriteScope::SpriteScope(const unsigned heightTexture, const PointF& scale, const unsigned texture,
+-                         const float* vertices, const float* texCoords)
+-    : prevTexture_(state().heightTexture), prevScale_(state().heightScale), prevSpriteTexture_(state().spriteTexture),
+-      prevVertices_(state().vertices), prevTexCoords_(state().texCoords)
++SpriteScope::SpriteScope(const unsigned heightTexture, const unsigned groundTexture, const PointF& scale,
++                         const unsigned texture, const float* vertices, const float* texCoords)
++    : prevTexture_(state().heightTexture), prevGroundTexture_(state().groundTexture), prevScale_(state().heightScale),
++      prevSpriteTexture_(state().spriteTexture), prevVertices_(state().vertices), prevTexCoords_(state().texCoords)
+ {
+     State& s = state();
+     s.heightTexture = heightTexture;
++    s.groundTexture = groundTexture;
+     s.heightScale = scale;
+     s.spriteTexture = texture;
+     s.vertices = vertices;
+@@ -741,6 +761,7 @@ SpriteScope::~SpriteScope()
+ {
+     State& s = state();
+     s.heightTexture = prevTexture_;
++    s.groundTexture = prevGroundTexture_;
+     s.heightScale = prevScale_;
+     s.spriteTexture = prevSpriteTexture_;
+     s.vertices = prevVertices_;
+@@ -758,11 +779,13 @@ bool recordBody(const maskProgram::Values& values, const unsigned /*light*/, con
+     State& s = state();
+     if(!s.active || !s.vertices || !s.texCoords || first < 0 || count != 4)
+         return false;
+-    // Only what the G-buffer depends on: texture, height map, alpha test of the mode (the light map does not count)
++    // Only what the G-buffer depends on: texture, height map, ground mask, alpha test of the mode (the light map does
++    // not count)
+     GroupKey key;
+     key.texture = s.spriteTexture;
+     key.heightTexture = s.heightTexture;
+-    if(s.heightTexture)
++    key.groundTexture = s.groundTexture;
++    if(s.heightTexture || s.groundTexture)
+     {
+         key.scaleX = s.heightScale.x;
+         key.scaleY = s.heightScale.y;
+diff --git a/libs/s25main/graphicsMod/GBuffer.h b/libs/s25main/graphicsMod/GBuffer.h
+index 7cf0155d9..b91a48027 100644
+--- a/libs/s25main/graphicsMod/GBuffer.h
++++ b/libs/s25main/graphicsMod/GBuffer.h
+@@ -162,19 +162,21 @@ public:
+ private:
+     bool set_;
+ };
+-/// Sprite drawn now (spriteHook::draw): its height map (hdAssets, 0 none) and the scale of its texture coordinates.
+-/// With its texture and vertex arrays (2 floats per vertex) its body is recorded and drawn later (recordBody).
++/// Sprite drawn now (spriteHook::draw): its height map and ground mask (hdAssets, 0 none) and the scale of their
++/// texture coordinates. With its texture and vertex arrays (2 floats per vertex) its body is recorded and drawn later
++/// (recordBody). The ground of the sprite goes into the G-buffer with its height, but with the id of the terrain.
+ class SpriteScope
+ {
+ public:
+-    SpriteScope(unsigned heightTexture, const PointF& scale, unsigned texture = 0, const float* vertices = nullptr,
+-                const float* texCoords = nullptr);
++    SpriteScope(unsigned heightTexture, unsigned groundTexture, const PointF& scale, unsigned texture = 0,
++                const float* vertices = nullptr, const float* texCoords = nullptr);
+     ~SpriteScope();
+     SpriteScope(const SpriteScope&) = delete;
+     SpriteScope& operator=(const SpriteScope&) = delete;
+ 
+ private:
+     unsigned prevTexture_;
++    unsigned prevGroundTexture_;
+     PointF prevScale_;
+     unsigned prevSpriteTexture_;
+     const float* prevVertices_;
+diff --git a/libs/s25main/graphicsMod/ObjectList.cpp b/libs/s25main/graphicsMod/ObjectList.cpp
+index ed904f06b..5952821c7 100644
+--- a/libs/s25main/graphicsMod/ObjectList.cpp
++++ b/libs/s25main/graphicsMod/ObjectList.cpp
+@@ -198,6 +198,7 @@ void addSprite(const frame::SpriteTexture& texture, GLsizei numVertices, unsigne
+     e.light = texture.light;
+     e.lightScale = texture.lightScale;
+     e.height = texture.height;
++    e.ground = texture.ground;
+     e.geometryScale = texture.geometryScale;
+     e.data = static_cast<uint32_t>(s.data.size());
+     const auto n = static_cast<size_t>(numVertices) * 2u;
+diff --git a/libs/s25main/graphicsMod/ObjectList.h b/libs/s25main/graphicsMod/ObjectList.h
+index e6c784630..4e8ffe004 100644
+--- a/libs/s25main/graphicsMod/ObjectList.h
++++ b/libs/s25main/graphicsMod/ObjectList.h
+@@ -85,6 +85,7 @@ struct Entry
+     unsigned light = 0;
+     PointF lightScale = PointF(1.f, 1.f);
+     unsigned height = 0;
++    unsigned ground = 0;
+     PointF geometryScale = PointF(1.f, 1.f);
+     /// Index of the vertices (2 floats per vertex) in data(), the texture coordinates follow
+     uint32_t data = 0;
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index a7ab83afe..57f119799 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -74,6 +74,7 @@ Texture getTexture(glArchivItem_BitmapBase& bmp)
+             result.light = hdTex->lightTexture;
+             result.lightScale = hdTex->lightScale;
+             result.height = hdTex->heightTexture;
++            result.ground = hdTex->groundTexture;
+             result.geometryScale = hdTex->geometryScale;
+         }
+     }
+@@ -111,6 +112,7 @@ Texture getTexture(const glSmartBitmap& bmp, unsigned texture, const std::array<
+             result.light = hdTex->lightTexture;
+             result.lightScale = hdTex->lightScale;
+             result.height = hdTex->heightTexture;
++            result.ground = hdTex->groundTexture;
+             result.geometryScale = hdTex->geometryScale;
+             hdAssets::extendToMargin(*hdTex, size, dstArea, srcArea);
+         }
+@@ -139,7 +141,7 @@ void draw(const Texture& texture, GLsizei numVertices, unsigned playerColor, boo
+     {
+         // Wall light: the mask pass writes the light of this sprite
+         const wallLight::SpriteScope light(texture.light, texture.lightScale);
+-        const gbuffer::SpriteScope geometry(texture.height, texture.geometryScale, texture.texture,
++        const gbuffer::SpriteScope geometry(texture.height, texture.ground, texture.geometryScale, texture.texture,
+                                             arrays ? arrays->vertices : nullptr, arrays ? arrays->texCoords : nullptr);
+         captureMask::drawSprite(numVertices, playerColor, texture.hd);
+     }
+@@ -198,7 +200,7 @@ void drawListed(const objectList::Entry& sprite)
+     else
+     {
+         const wallLight::SpriteScope light(sprite.light, sprite.lightScale);
+-        const gbuffer::SpriteScope geometry(sprite.height, sprite.geometryScale, sprite.texture, data,
++        const gbuffer::SpriteScope geometry(sprite.height, sprite.ground, sprite.geometryScale, sprite.texture, data,
+                                             data + texCoords);
+         captureMask::drawSprite(sprite.numVertices, sprite.playerColor, sprite.hd);
+     }
+diff --git a/libs/s25main/graphicsMod/frame/GBuffer.body.frag.glsl b/libs/s25main/graphicsMod/frame/GBuffer.body.frag.glsl
+index 438fa3870..6af3fb4c1 100644
+--- a/libs/s25main/graphicsMod/frame/GBuffer.body.frag.glsl
++++ b/libs/s25main/graphicsMod/frame/GBuffer.body.frag.glsl
+@@ -5,14 +5,18 @@
+ #version 120
+ uniform sampler2D tex;
+ uniform sampler2D heightTex;
++uniform sampler2D groundTex;
+ // Alpha test: 1 that of the fixed function on 8 bits (maskProgram mode flat), 0 alpha above minAlpha (light, sun)
+ uniform float quantized;
+ uniform float minAlpha;
+-// 1 with height map (its texture coordinate = that of the image * gbScale)
++// 1 with height map, ground mask (their texture coordinate = that of the image * gbScale)
+ uniform float hasHeight;
++uniform float hasGround;
+ uniform vec2 gbScale;
+ varying vec3 node;
+ varying float objY;
++// Texels of the ground mask from this value on are ground (hdAssets GBUFFER_GROUND_MIN)
++const float GROUND_MIN = 128.0 / 255.0;
+ void main()
+ {
+     vec4 t = texture2D(tex, gl_TexCoord[0].st);
+@@ -24,5 +28,8 @@ void main()
+         discard;
+     // Height map: 8 bit, 0.5 world pixels per step (hdAssets GBUFFER_HEIGHT_STEP), else the height above the foot
+     float h = hasHeight > 0.5 ? texture2D(heightTex, gl_TexCoord[0].st * gbScale).r * 127.5 : max(node.y - objY, 0.0);
+-    gl_FragData[0] = vec4(floor(clamp(node.x + h, 0.0, 1023.0) * 64.0 + 0.5) / 65535.0, node.z / 65535.0, 0.0, 0.0);
++    // Ground drawn with the sprite keeps its height, but gets the id of the terrain
++    bool ground = hasGround > 0.5 && texture2D(groundTex, gl_TexCoord[0].st * gbScale).r >= GROUND_MIN;
++    float id = ground ? 0.0 : node.z;
++    gl_FragData[0] = vec4(floor(clamp(node.x + h, 0.0, 1023.0) * 64.0 + 0.5) / 65535.0, id / 65535.0, 0.0, 0.0);
+ }
+diff --git a/libs/s25main/graphicsMod/frame/SpriteDraw.h b/libs/s25main/graphicsMod/frame/SpriteDraw.h
+index 2828d8468..350f6518f 100644
+--- a/libs/s25main/graphicsMod/frame/SpriteDraw.h
++++ b/libs/s25main/graphicsMod/frame/SpriteDraw.h
+@@ -36,8 +36,10 @@ struct SpriteTexture
+     /// HD replacement: light map of the wall light in the same layout (0: none), texture coordinate * lightScale
+     unsigned light = 0;
+     PointF lightScale = PointF(1.f, 1.f);
+-    /// HD replacement: height map of the G-buffer in the same layout (0: none), texture coordinate * geometryScale
++    /// HD replacement: height map and ground mask of the G-buffer in the same layout (0: none), texture coordinate *
++    /// geometryScale
+     unsigned height = 0;
++    unsigned ground = 0;
+     PointF geometryScale = PointF(1.f, 1.f);
+ };
+ 
+diff --git a/libs/s25main/graphicsMod/water/WaterReflection.frag.glsl b/libs/s25main/graphicsMod/water/WaterReflection.frag.glsl
+index 4f025e7a1..d7998625b 100644
+--- a/libs/s25main/graphicsMod/water/WaterReflection.frag.glsl
++++ b/libs/s25main/graphicsMod/water/WaterReflection.frag.glsl
+@@ -73,6 +73,12 @@ bool reflected(float l)
+     return l == 1.0 || l == 4.0 || l == 5.0 || l == 8.0 || l == 9.0
+            || (figures > 0.5 && (l == 6.0 || l == 7.0 || l == 10.0));
+ }
++// Terrain and roads, and the ground drawn with a building or an object of nature (the mound of a fortress, the yard of
++// a farm: the G-buffer gives it the id of the terrain, c its texel)
++bool isTerrain(float l, vec4 c)
++{
++    return l == 1.0 || l == 4.0 || ((l == 5.0 || l == 8.0 || l == 9.0) && floor(c.g * 65535.0 + 0.5) == 0.0);
++}
+ // Water as receiver: the water layer, level 2 also the swamp drawn as water (terrain marked in the G-buffer)
+ bool isWater(float l, vec4 c)
+ {
+@@ -91,7 +97,7 @@ vec2 sampleAt(vec2 px, float u)
+ // the foot.
+ bool hitSample(float l, vec4 c, float u, float hw, float hObj, float flatW, float waterRow)
+ {
+-    bool terrain = l == 1.0 || l == 4.0;
++    bool terrain = isTerrain(l, c);
+     bool figure = figures > 0.5 && (l == 6.0 || l == 7.0);
+     float hc = c.r * HEIGHT - hw;
+     if(terrain)
+@@ -199,7 +205,7 @@ void main()
+     float layer = layerAt(hp);
+     float weight = 1.0;
+     vec4 hg = texture2D(gbuffer, (hp + vec2(margin, 0.0)) * gbufferInvSize);
+-    if(layer == 1.0 || layer == 4.0)
++    if(isTerrain(layer, hg))
+         weight = smoothstep(terrainMin, terrainFull, hg.r * HEIGHT - hw);
+     else if(figures > 0.5)
+     {
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index c300e7b19..e14a25c02 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -56,8 +56,9 @@ namespace {
+         std::string player; // optional
+         /// Optional light map of the wall light (layer "licht", graphicsMod::wallLight): half the size of the image
+         std::string light;
+-        /// Optional G-buffer maps (fields "hoehe", "normale"): half the size of the image like the light map
+-        std::string heightMap, normalMap;
++        /// Optional G-buffer maps (fields "hoehe", "normale", "bodenmaske"): half the size of the image like the light
++        /// map
++        std::string heightMap, normalMap, groundMap;
+         bool isShadow = false;
+         /// Shadow only: index in State::specs of the building layer of the same entry (-1: none). The shadow is bound
+         /// only while that layer is bound, so several variants of the same graphic (an addon replaces the archive with
+@@ -110,8 +111,9 @@ namespace {
+         /// Range of the light maps in stops (head "licht_bereich") and number of entries with a light map
+         float lightRange = DEFAULT_LIGHT_RANGE;
+         unsigned numLightMaps = 0;
+-        /// Number of entries with a height and with a normal map, bytes of their textures uploaded (without mipmaps)
+-        unsigned numHeightMaps = 0, numNormalMaps = 0;
++        /// Number of entries with a height map, a normal map and a ground mask, bytes of their textures uploaded
++        /// (without mipmaps)
++        unsigned numHeightMaps = 0, numNormalMaps = 0, numGroundMasks = 0;
+         size_t geometryBytes = 0;
+         /// Sprites of the last preload in its order, and those of them not reset or destroyed since
+         std::vector<const glSmartBitmap*> preloadOrder;
+@@ -141,7 +143,8 @@ namespace {
+                 if(!it.second)
+                     continue;
+                 VIDEODRIVER.deleteTexture(it.second->texture);
+-                for(const unsigned map : {it.second->lightTexture, it.second->heightTexture, it.second->normalTexture})
++                for(const unsigned map : {it.second->lightTexture, it.second->heightTexture, it.second->normalTexture,
++                                          it.second->groundTexture})
+                 {
+                     if(map)
+                         VIDEODRIVER.deleteTexture(map);
+@@ -156,7 +159,8 @@ namespace {
+                 if(!it.second)
+                     continue;
+                 VIDEODRIVER.deleteTexture(it.second->texture);
+-                for(const unsigned map : {it.second->lightTexture, it.second->heightTexture, it.second->normalTexture})
++                for(const unsigned map : {it.second->lightTexture, it.second->heightTexture, it.second->normalTexture,
++                                          it.second->groundTexture})
+                 {
+                     if(map)
+                         VIDEODRIVER.deleteTexture(map);
+@@ -301,19 +305,19 @@ namespace {
+         return loadHalfMap(spec, spec.light, "wall light", imageSize);
+     }
+ 
+-    /// Height and normal maps of the G-buffer of a sprite in the layout of its texture (HalfMap)
++    /// Height and normal maps and the ground mask of the G-buffer of a sprite in the layout of its texture (HalfMap)
+     struct GeometryMaps
+     {
+-        HalfMap height, normal;
++        HalfMap height, normal, ground;
+         /// Every image layer so far had a map (fallback per sprite)
+         bool allHeight = true, allNormal = true;
+ 
+         explicit GeometryMaps(const Extent& textureSize)
+-            : height(textureSize, 1, 0), normal(textureSize, 2, GBUFFER_NORMAL_NEUTRAL)
++            : height(textureSize, 1, 0), normal(textureSize, 2, GBUFFER_NORMAL_NEUTRAL), ground(textureSize, 1, 0)
+         {}
+ 
+         void put(const std::optional<PixelBufferBGRA>& heightMap, const std::optional<PixelBufferBGRA>& normalMap,
+-                 const Position& pos)
++                 const std::optional<PixelBufferBGRA>& groundMask, const Position& pos)
+         {
+             if(heightMap)
+                 height.put(*heightMap, pos);
+@@ -323,16 +327,22 @@ namespace {
+                 normal.put(*normalMap, pos);
+             else
+                 allNormal = false;
++            // A layer without a mask is no ground
++            if(groundMask)
++                ground.put(*groundMask, pos);
+         }
+ 
+-        /// Upload the maps every image layer had into the given texture fields
+-        void upload(const Extent& textureSize, unsigned& heightTexture, unsigned& normalTexture, PointF& scale)
++        /// Upload the maps every image layer had (the ground mask: any layer) into the texture fields
++        template<class T>
++        void upload(const Extent& textureSize, T& result)
+         {
+             const size_t before = state().uploadedBytes;
+             if(allHeight && height.used)
+-                heightTexture = height.upload(textureSize, scale, true);
++                result.heightTexture = height.upload(textureSize, result.geometryScale, true);
+             if(allNormal && normal.used)
+-                normalTexture = normal.upload(textureSize, scale);
++                result.normalTexture = normal.upload(textureSize, result.geometryScale);
++            if(ground.used)
++                result.groundTexture = ground.upload(textureSize, result.geometryScale, true);
+             state().geometryBytes += state().uploadedBytes - before;
+         }
+     };
+@@ -408,7 +418,7 @@ namespace {
+         std::optional<PixelBufferBGRA> light;
+         Position lightPos;
+         /// G-buffer maps of the whole HD image, at lightPos like the light map
+-        std::optional<PixelBufferBGRA> height, normal;
++        std::optional<PixelBufferBGRA> height, normal, ground;
+     };
+ 
+     /// Load an HD image and check its size. Returns false (with warning) if it cannot be used.
+@@ -545,6 +555,7 @@ namespace {
+             layers.light = loadLight(*spec, imageSize);
+             layers.height = loadHalfMap(*spec, spec->heightMap, "height", imageSize);
+             layers.normal = loadHalfMap(*spec, spec->normalMap, "normal", imageSize);
++            layers.ground = loadHalfMap(*spec, spec->groundMap, "ground mask", imageSize);
+             layers.lightPos = Position(-hdPos.x, -hdPos.y);
+         } else
+             spec = nullptr;
+@@ -669,7 +680,7 @@ namespace {
+             if(layers.light)
+                 light.put(*layers.light, offset + layers.lightPos);
+             if(item.type != glBitmapItemType::ShadowBitmap)
+-                geometry.put(layers.height, layers.normal, offset + layers.lightPos);
++                geometry.put(layers.height, layers.normal, layers.ground, offset + layers.lightPos);
+             for(unsigned y = 0; y < layers.image.getHeight(); y++)
+             {
+                 for(unsigned x = 0; x < layers.image.getWidth(); x++)
+@@ -713,7 +724,7 @@ namespace {
+             return std::nullopt;
+         if(light.used)
+             result.lightTexture = light.upload(bufSize, result.lightScale);
+-        geometry.upload(bufSize, result.heightTexture, result.normalTexture, result.geometryScale);
++        geometry.upload(bufSize, result);
+ 
+         // Layout as in glSmartBitmap::generateTexture:
+         //  0--3  4--7
+@@ -821,8 +832,9 @@ namespace {
+         }
+         GeometryMaps geometry(bufSize);
+         geometry.put(loadHalfMap(spec, spec.heightMap, "height", imageSize),
+-                     loadHalfMap(spec, spec.normalMap, "normal", imageSize), Position(-border, -border));
+-        geometry.upload(bufSize, result.heightTexture, result.normalTexture, result.geometryScale);
++                     loadHalfMap(spec, spec.normalMap, "normal", imageSize),
++                     loadHalfMap(spec, spec.groundMap, "ground mask", imageSize), Position(-border, -border));
++        geometry.upload(bufSize, result);
+         result.texSize = PointF(buffer.getWidth(), buffer.getHeight()) / static_cast<float>(factor);
+         return result;
+     }
+@@ -900,7 +912,7 @@ bool load(const std::string& dir)
+         return false;
+     }
+     std::vector<LayerSpec> specs;
+-    unsigned numEntries = 0, numLightMaps = 0, numHeightMaps = 0, numNormalMaps = 0;
++    unsigned numEntries = 0, numLightMaps = 0, numHeightMaps = 0, numNormalMaps = 0, numGroundMasks = 0;
+     float lightRange = DEFAULT_LIGHT_RANGE;
+     try
+     {
+@@ -945,6 +957,11 @@ bool load(const std::string& dir)
+                 spec.normalMap = (dirPath / *normal).string();
+                 numNormalMaps++;
+             }
++            if(const auto ground = entry.get_optional<std::string>("bodenmaske"))
++            {
++                spec.groundMap = (dirPath / *ground).string();
++                numGroundMasks++;
++            }
+             // The building layer first: the shadow is resolved after it (owner)
+             specs.push_back(spec);
+             if(const auto shadowNode = entry.get_child_optional("schatten"))
+@@ -969,6 +986,7 @@ bool load(const std::string& dir)
+     s.numLightMaps = numLightMaps;
+     s.numHeightMaps = numHeightMaps;
+     s.numNormalMaps = numNormalMaps;
++    s.numGroundMasks = numGroundMasks;
+     s.lightRange = lightRange;
+     s.loaded = true;
+     s.dir = dir;
+@@ -1000,7 +1018,7 @@ void unload()
+     s.specs.clear();
+     s.numEntries = 0;
+     s.numLightMaps = 0;
+-    s.numHeightMaps = s.numNormalMaps = 0;
++    s.numHeightMaps = s.numNormalMaps = s.numGroundMasks = 0;
+     s.geometryBytes = 0;
+     s.lightRange = DEFAULT_LIGHT_RANGE;
+     s.loaded = s.shown = false;
+@@ -1087,6 +1105,11 @@ unsigned getNumNormalMaps()
+     return state().numNormalMaps;
+ }
+ 
++unsigned getNumGroundMasks()
++{
++    return state().numGroundMasks;
++}
++
+ size_t getGeometryBytes()
+ {
+     return state().geometryBytes;
+@@ -1202,7 +1225,8 @@ void repeatPreload()
+     LOG.write("HD assets: %1% layers match the loaded graphics, %2% textures (%3% MiB) preloaded in %4% ms\n")
+       % getNumResolved() % numTextures % ((s.uploadedBytes + (1u << 19)) >> 20) % ms;
+     if(s.geometryBytes)
+-        LOG.write("HD assets: G-buffer maps (height, normal) %1% KiB of them\n") % ((s.geometryBytes + 512u) >> 10);
++        LOG.write("HD assets: G-buffer maps (height, normal, ground) %1% KiB of them\n")
++          % ((s.geometryBytes + 512u) >> 10);
+ }
+ 
+ const Texture* getTexture(const glSmartBitmap& bmp)
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 9f555b058..1757adb5d 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -57,6 +57,8 @@ struct Texture
+     /// neighbour) and normal (2 x 8 bit, linear), texture coordinate = that of the texture * geometryScale
+     unsigned heightTexture = 0;
+     unsigned normalTexture = 0;
++    /// Ground mask in the same layout (0: none, see GBUFFER_GROUND_MIN): parts of the sprite that are ground
++    unsigned groundTexture = 0;
+     PointF geometryScale = PointF(1.f, 1.f);
+ };
+ 
+@@ -68,9 +70,15 @@ struct Texture
+ /// a billboard (max(0, ny - y)), without a normal map (0, 0, 1).
+ constexpr float GBUFFER_HEIGHT_STEP = 0.5f;
+ constexpr uint8_t GBUFFER_NORMAL_NEUTRAL = 128;
+-/// Number of entries of the loaded package with a height map and with a normal map
++/// Ground mask (field "bodenmaske" next to "hoehe", 8 bit gray, half the size of the image like the light map): the
++/// texels from GBUFFER_GROUND_MIN on are ground drawn with the sprite (the mound of a fortress, the yard of a farm).
++/// The G-buffer takes them as ground instead of as a part of the object. Unlike the height map, the layers of a sprite
++/// without a mask count as not ground.
++constexpr uint8_t GBUFFER_GROUND_MIN = 128;
++/// Number of entries of the loaded package with a height map, with a normal map and with a ground mask
+ unsigned getNumHeightMaps();
+ unsigned getNumNormalMaps();
++unsigned getNumGroundMasks();
+ /// Bytes of the G-buffer maps uploaded by the last preload (without mipmaps)
+ size_t getGeometryBytes();
+ 
+@@ -146,6 +154,7 @@ struct DirectTexture
+     /// G-buffer maps, see Texture
+     unsigned heightTexture = 0;
+     unsigned normalTexture = 0;
++    unsigned groundTexture = 0;
+     PointF geometryScale = PointF(1.f, 1.f);
+ };
+ 
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index 626c9dfce..ec4705dde 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -681,6 +681,73 @@ BOOST_AUTO_TEST_CASE(GBufferMaps)
+     BOOST_TEST(hdAssets::getNumNormalMaps() == 0u);
+ }
+ 
++BOOST_AUTO_TEST_CASE(GroundMask)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    // Half the size of the 8x6 image like the other maps
++    writePng(dir / "ground.png", PixelBufferBGRA(4, 3, ColorBGRA(0xFFFFFFFF)));
++    writePng(dir / "small.png", PixelBufferBGRA(3, 3, ColorBGRA(0xFFFFFFFF)));
++    const auto withMask = [](std::string entryJson, const std::string& mask) {
++        entryJson.pop_back();
++        return entryJson + ", \"bodenmaske\": \"" + mask + "\"}";
++    };
++    writePackage(dir, withMask(entry("groundarch", 1, "img.png", 2), "ground.png") + ", "
++                        + withMask(entry("smallarch", 1, "img.png", 2), "small.png") + ", "
++                        + entry("plainarch", 1, "img.png", 2));
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    BOOST_TEST(hdAssets::getNumGroundMasks() == 2u);
++    BOOST_TEST(hdAssets::getNumHeightMaps() == 0u);
++
++    const std::array<const char*, 3> names = {"groundarch", "smallarch", "plainarch"};
++    const std::array<bool, 3> hasGround = {true, false, false};
++    std::vector<std::unique_ptr<libsiedler2::Archiv>> archives;
++    for(const char* name : names)
++    {
++        archives.push_back(makeArchive());
++        hdAssets::onArchiveLoaded(ResourceId(name), *archives.back());
++    }
++    {
++        const hdAssets::WorldScope world;
++        for(unsigned i = 0; i < archives.size(); i++)
++        {
++            const hdAssets::DirectTexture* tex = hdAssets::getDirectTexture(getBitmap(*archives[i]));
++            BOOST_TEST_REQUIRE(tex);
++            BOOST_TEST((tex->groundTexture != 0u) == hasGround[i], names[i]);
++            BOOST_TEST(tex->heightTexture == 0u);
++        }
++    }
++    BOOST_TEST(getMissingMaps(logAcc.getLog()) == (std::set<std::string>{"smallarch[1] 4x3 without ground mask"}),
++               boost::test_tools::per_element());
++
++    // Unlike the height map, a layer without a mask is no ground: the sprite keeps the mask of the other layer
++    auto& ground = dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archives[0])[1]);
++    auto& plain = dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archives[2])[1]);
++    glSmartBitmap sprite;
++    sprite.add(&ground);
++    sprite.add(&plain);
++    {
++        const hdAssets::WorldScope world;
++        const hdAssets::Texture* tex = hdAssets::getTexture(sprite);
++        BOOST_TEST_REQUIRE(tex);
++        BOOST_TEST(tex->groundTexture != 0u);
++        BOOST_TEST(tex->heightTexture == 0u);
++        BOOST_TEST(tex->geometryScale.x > 0.5f);
++    }
++    sprite.reset();
++    sprite.add(&plain);
++    {
++        const hdAssets::WorldScope world;
++        const hdAssets::Texture* tex = hdAssets::getTexture(sprite);
++        BOOST_TEST_REQUIRE(tex);
++        BOOST_TEST(tex->groundTexture == 0u);
++    }
++    sprite.reset();
++
++    hdAssets::unload();
++    BOOST_TEST(hdAssets::getNumGroundMasks() == 0u);
++}
++
+ BOOST_AUTO_TEST_CASE(WallLightRange)
+ {
+     BOOST_TEST(hdAssets::parseLightRange(std::nullopt) == hdAssets::DEFAULT_LIGHT_RANGE);
+diff --git a/tests/s25Main/simple/testGlsl.cpp b/tests/s25Main/simple/testGlsl.cpp
+index bee9132f5..99e257d1a 100644
+--- a/tests/s25Main/simple/testGlsl.cpp
++++ b/tests/s25Main/simple/testGlsl.cpp
+@@ -5,6 +5,7 @@
+ #include "GlslInterface.h"
+ #include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/frame/FrameContext.h"
++#include "hd/HdAssets.h"
+ #include "rttr/test/TmpFolder.hpp"
+ #include "s25util/System.h"
+ #include <boost/filesystem/fstream.hpp>
+@@ -262,3 +263,24 @@ BOOST_AUTO_TEST_CASE(StagesLinkByNameAndType)
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()
++
++BOOST_AUTO_TEST_SUITE(GBufferBodySuite)
++
++BOOST_AUTO_TEST_CASE(GroundMaskOfTheBodies)
++{
++    const glslTest::Interface vertex = glslTest::parse(glsl::Source("frame/GBuffer.body.vert.glsl").text());
++    const glslTest::Interface fragment = glslTest::parse(glsl::Source("frame/GBuffer.body.frag.glsl").text());
++    BOOST_TEST(glslTest::getLinkErrors(vertex, fragment).empty());
++    // The uniforms the G-buffer sets for each draw of bodies
++    BOOST_TEST(fragment.getUniformNames()
++                 == (std::set<std::string>{"gbScale", "groundTex", "hasGround", "hasHeight", "heightTex", "minAlpha",
++                                           "quantized", "tex"}),
++               boost::test_tools::per_element());
++    BOOST_TEST(fragment.uniforms.at("groundTex").type == "sampler2D");
++    // The shader reads the ground mask with the threshold of the loader
++    BOOST_TEST_REQUIRE(fragment.constants.count("GROUND_MIN") == 1u);
++    BOOST_TEST(fragment.constants.at("GROUND_MIN") * 255. == static_cast<double>(hdAssets::GBUFFER_GROUND_MIN),
++               boost::test_tools::tolerance(1e-9));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

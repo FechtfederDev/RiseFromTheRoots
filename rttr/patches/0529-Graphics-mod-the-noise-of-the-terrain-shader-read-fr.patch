@@ -1,0 +1,659 @@
+From c534c5f8a65a0864c7fa7ecdca7b470fb7c2805f Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 529/677] Graphics mod: the noise of the terrain shader read
+ from a map baked once per map instead of computed per pixel
+
+The mask of the soft transitions evaluated three to five layers of value
+noise per pixel (the border, the drift of the snow, the tufts of a beach,
+the patches of the rock), and every terrain pixel one more for its fine
+brightness. All of them depend only on the ground position and wrap with
+the map. They are now drawn once per map period into an RGBA8 texture
+(terrain/TerrainNoiseMap, one channel each, a texel per 2 ground pixels,
+at most 4096 per axis) that the terrain shader reads with linear
+filtering. The finest layer has cells of 9 ground pixels, so the borders
+move by a fraction of a pixel.
+
+Without framebuffer objects, without a texture unit for the map or on a
+map so large that a texel would span more than 4 ground pixels, the
+shader computes the noise as before. The drawing of a texture with a full
+screen quad is a helper of the core (core/GlBake) that keeps the GL state
+of the caller.
+
+On a Radeon RX 9070 XT at 1920x1080 the transitions take about 0.19 ms
+less per frame at every zoom.
+---
+ libs/s25main/graphicsMod/TerrainNoiseMap.cpp  | 127 ++++++++++++++++++
+ libs/s25main/graphicsMod/TerrainNoiseMap.h    |  67 +++++++++
+ libs/s25main/graphicsMod/TerrainSurface.cpp   |  51 ++++---
+ libs/s25main/graphicsMod/core/GlBake.cpp      |  58 ++++++++
+ libs/s25main/graphicsMod/core/GlBake.h        |  34 +++++
+ .../terrain/TerrainNoiseMap.bake.frag.glsl    |  12 ++
+ .../graphicsMod/terrain/TerrainNoiseMap.glsl  |  56 ++++++++
+ .../terrain/TerrainSurface.frag.glsl          |  12 +-
+ tests/s25Main/simple/testTerrainSurface.cpp   |  48 +++++++
+ 9 files changed, 444 insertions(+), 21 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/TerrainNoiseMap.cpp
+ create mode 100644 libs/s25main/graphicsMod/TerrainNoiseMap.h
+ create mode 100644 libs/s25main/graphicsMod/core/GlBake.cpp
+ create mode 100644 libs/s25main/graphicsMod/core/GlBake.h
+ create mode 100644 libs/s25main/graphicsMod/terrain/TerrainNoiseMap.bake.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/terrain/TerrainNoiseMap.glsl
+
+diff --git a/libs/s25main/graphicsMod/TerrainNoiseMap.cpp b/libs/s25main/graphicsMod/TerrainNoiseMap.cpp
+new file mode 100644
+index 000000000..7ebc8c157
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainNoiseMap.cpp
+@@ -0,0 +1,127 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "TerrainNoiseMap.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlBake.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <cmath>
++#include <exception>
++#include <string>
++
++namespace graphicsMod::terrainNoiseMap {
++
++namespace {
++    const graphicsMod::glsl::Source GLSL("terrain/TerrainNoiseMap.glsl");
++    const graphicsMod::glsl::Source NOISE_GLSL("terrain/TerrainSurface.noise.glsl");
++    // The full screen quad of the object shadows
++    const graphicsMod::glsl::Source VERTEX_SHADER("light/ObjectShadow.vert.glsl");
++    const graphicsMod::glsl::Source BAKE_SHADER("terrain/TerrainNoiseMap.bake.frag.glsl");
++} // namespace
++
++const char* getGlsl()
++{
++    return GLSL;
++}
++
++std::array<unsigned, 2> getSize(const std::array<float, 2>& periodPx, unsigned maxTextureSize)
++{
++    const auto most = static_cast<float>(std::min(MAX_TEXELS, maxTextureSize));
++    std::array<unsigned, 2> size{};
++    for(unsigned i = 0; i < 2; i++)
++    {
++        const float texels = std::min(std::ceil(periodPx[i] / TEXEL_PX), most);
++        if(texels < 1.f || periodPx[i] / texels > MAX_TEXEL_PX)
++            return {0, 0};
++        size[i] = static_cast<unsigned>(texels);
++    }
++    return size;
++}
++
++void NoiseMap::prepareBake()
++{
++    GLint units = 0;
++    glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &units);
++    fallback::require(units > static_cast<GLint>(TEXTURE_UNIT), "no texture unit for the terrain noise map");
++    fallback::require(fb_.load(glContext::getProcLoader()), "framebuffer objects are not available");
++    GLint maxSize = 0;
++    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxSize);
++    maxTextureSize_ = static_cast<unsigned>(std::max(maxSize, 1));
++    const std::string fragment = std::string("#version 120\n") + NOISE_GLSL.text() + GLSL.text() + BAKE_SHADER.text();
++    bake_ = glProgram::build(VERTEX_SHADER, fragment.c_str(), "terrain noise map (vertex)",
++                             "terrain noise map (fragment)", "terrain noise map (link)");
++    bakeTexelPx_ = glGetUniformLocation(bake_.get(), "uTexelPx");
++    bakePeriod_ = glGetUniformLocation(bake_.get(), "uPeriod");
++}
++
++bool NoiseMap::ensureMap(const std::array<float, 2>& periodPx, const SetLayers& setLayers)
++{
++    if(map_.isValid() && mapPeriod_ == periodPx)
++        return true;
++    if(isUnavailable_)
++        return false;
++    try
++    {
++        if(!bake_.isValid())
++            prepareBake();
++        const std::array<unsigned, 2> size = getSize(periodPx, maxTextureSize_);
++        if(size[0] == 0)
++        {
++            map_.reset();
++            return false;
++        }
++        const GLuint program = bake_.get();
++        map_ = glBake::render(
++          fb_, program, {size[0], size[1], GL_RGBA8},
++          [&] {
++              glUniform2f(bakeTexelPx_, periodPx[0] / static_cast<float>(size[0]),
++                          periodPx[1] / static_cast<float>(size[1]));
++              glUniform2f(bakePeriod_, periodPx[0], periodPx[1]);
++              setLayers(program);
++          },
++          "terrain noise map");
++        mapPeriod_ = periodPx;
++        LOG.write("Terrain noise map baked: %1% x %2% texels\n") % size[0] % size[1];
++        return true;
++    } catch(const std::exception& e)
++    {
++        isUnavailable_ = true;
++        map_.reset();
++        LOG.write("The terrain shader computes its noise (no noise map): %1%\n") % e.what();
++        return false;
++    }
++}
++
++void NoiseMap::apply(unsigned program, const std::array<float, 2>& periodPx, const SetLayers& setLayers)
++{
++    if(program_ != program)
++    {
++        program_ = program;
++        uMap_ = glGetUniformLocation(program, "uNoiseMap");
++        uScale_ = glGetUniformLocation(program, "uNoiseMapScale");
++    }
++    if(uScale_ < 0)
++        return;
++    GLint active = GL_TEXTURE0;
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
++    glActiveTexture(GL_TEXTURE0 + TEXTURE_UNIT);
++    const bool hasMap = ensureMap(periodPx, setLayers);
++    if(hasMap)
++        glBindTexture(GL_TEXTURE_2D, map_.get());
++    glActiveTexture(static_cast<GLenum>(active));
++    if(!hasMap)
++    {
++        glUniform2f(uScale_, 0.f, 0.f);
++        return;
++    }
++    glUniform1i(uMap_, static_cast<GLint>(TEXTURE_UNIT));
++    glUniform2f(uScale_, 1.f / periodPx[0], 1.f / periodPx[1]);
++}
++
++} // namespace graphicsMod::terrainNoiseMap
+diff --git a/libs/s25main/graphicsMod/TerrainNoiseMap.h b/libs/s25main/graphicsMod/TerrainNoiseMap.h
+new file mode 100644
+index 000000000..98604049e
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainNoiseMap.h
+@@ -0,0 +1,67 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/core/GlFramebuffer.h"
++#include "graphicsMod/core/GlHandle.h"
++#include <array>
++#include <functional>
++
++/// Map of the noise of the terrain fragment shader: the noise layers of the transitions, of the fine brightness, of
++/// the beaches and of the rock depend only on the ground position and wrap with the map. They are baked once per map
++/// period into an RGBA texture (one channel each) that the shader reads with linear filtering instead of evaluating up
++/// to nine layers per pixel. Without the map (no framebuffer objects, no texture unit for it, a map too large for its
++/// texels) the shader computes them itself. Game independent.
++namespace graphicsMod::terrainNoiseMap {
++
++/// GLSL 1.20 without #version, after the noise layers (lnoise) in front of the terrain fragment shader: the uniforms of
++/// the map and transitionNoise, fineNoise, beachNoise, rockNoise by ground position
++const char* getGlsl();
++
++/// Texture unit of the map (free in the terrain program)
++constexpr unsigned TEXTURE_UNIT = 14;
++/// Ground pixels per texel the map aims at; the finest layer has cells of 9 ground pixels, linear filtering between
++/// texels this far apart moves the borders of the transitions by a fraction of a pixel
++constexpr float TEXEL_PX = 2.f;
++/// Coarsest texel the map may take (a larger map period computes the noise in the shader)
++constexpr float MAX_TEXEL_PX = 4.f;
++/// Most texels per axis: 4096 x 4096 RGBA bytes are 64 MiB
++constexpr unsigned MAX_TEXELS = 4096;
++
++/// Texels per axis of the map for a map period in ground pixels and the largest texture size of the driver; {0, 0} if
++/// a texel would span more than MAX_TEXEL_PX
++std::array<unsigned, 2> getSize(const std::array<float, 2>& periodPx, unsigned maxTextureSize);
++
++/// The map of one GL context, held by the terrain surface (reset with its other GL objects)
++class NoiseMap
++{
++public:
++    /// Sets uCells and uLattice of the noise layers (TerrainSurface.noise.glsl) for the period on the program in use
++    using SetLayers = std::function<void(unsigned program)>;
++
++    /// For the terrain program in use: binds the map of the period (baked on its first use and again when the
++    /// period changes) and sets its uniforms, or turns the map off in the shader if there is none
++    void apply(unsigned program, const std::array<float, 2>& periodPx, const SetLayers& setLayers);
++
++private:
++    bool ensureMap(const std::array<float, 2>& periodPx, const SetLayers& setLayers);
++    void prepareBake();
++
++    /// No map in this GL context (no framebuffer objects, no texture unit, the bake failed)
++    bool isUnavailable_ = false;
++    /// Largest texture size of the driver, 0 before it was asked
++    unsigned maxTextureSize_ = 0;
++    glFramebuffer::Functions fb_;
++    gl::Program bake_;
++    int bakeTexelPx_ = -1, bakePeriod_ = -1;
++    gl::Texture map_;
++    /// Period (ground pixels) the map was baked for
++    std::array<float, 2> mapPeriod_{};
++    /// Uniforms of the map in the terrain program they were looked up in
++    unsigned program_ = 0;
++    int uMap_ = -1, uScale_ = -1;
++};
++
++} // namespace graphicsMod::terrainNoiseMap
+diff --git a/libs/s25main/graphicsMod/TerrainSurface.cpp b/libs/s25main/graphicsMod/TerrainSurface.cpp
+index 2b0d1409b..9fc27a489 100644
+--- a/libs/s25main/graphicsMod/TerrainSurface.cpp
++++ b/libs/s25main/graphicsMod/TerrainSurface.cpp
+@@ -9,6 +9,7 @@
+ #include "TerrainLavaGround.h"
+ #include "TerrainMountain.h"
+ #include "TerrainMountainMeadow.h"
++#include "TerrainNoiseMap.h"
+ #include "TerrainSnow.h"
+ #include "graphicsMod/core/Fallback.h"
+ #include "graphicsMod/core/GlContext.h"
+@@ -80,6 +81,7 @@ namespace {
+         bool iceMaterial = true;
+         std::string error;
+         Program prog;
++        terrainNoiseMap::NoiseMap noiseMap;
+     };
+     /// The program belongs to a GL context: a new one creates it again
+     void releaseGl(bool /*contextCurrent*/);
+@@ -94,6 +96,7 @@ namespace {
+     {
+         State& s = state();
+         s.prog = Program{};
++        s.noiseMap = terrainNoiseMap::NoiseMap{};
+     }
+ 
+     /// Program for the current GL context, created on first use. nullptr if the driver lacks something.
+@@ -279,6 +282,28 @@ std::array<float, 2> getCells(const NoiseLayer& layer, const std::array<float, 2
+     return cells;
+ }
+ 
++namespace {
++    /// The uniforms uCells and uLattice of all layers (TerrainSurface.noise.glsl) for a map period in ground pixels
++    struct NoiseUniforms
++    {
++        std::array<float, 2 * NUM_NOISE_LAYERS> cells;
++        std::array<float, 4 * NUM_NOISE_LAYERS> lattice;
++    };
++    NoiseUniforms getNoiseUniforms(const std::array<float, 2>& periodPx)
++    {
++        NoiseUniforms out;
++        for(unsigned k = 0; k < NUM_NOISE_LAYERS; k++)
++        {
++            const auto c = getCells(NOISE_LAYERS[k], periodPx);
++            out.cells[2 * k] = c[0];
++            out.cells[2 * k + 1] = c[1];
++            for(unsigned i = 0; i < 4; i++)
++                out.lattice[4 * k + i] = static_cast<float>(NOISE_LAYERS[k].lattice[i]);
++        }
++        return out;
++    }
++} // namespace
++
+ float evalNoise(const NoiseLayer& layer, const std::array<float, 2>& cells, const std::array<float, 2>& periodPx,
+                 float groundX, float groundY)
+ {
+@@ -628,9 +653,10 @@ const char* getVertexShader()
+ const char* getFragmentShader()
+ {
+     static graphicsMod::glsl::Joined source([] {
+-        return std::string("#version 120\n") + NOISE_GLSL.text() + terrainDetail::getGlsl() + terrainMountain::getGlsl()
+-               + terrainSnow::getGlsl() + terrainLavaGround::getGlsl() + terrainMountainMeadow::getGlsl()
+-               + hdGround::getGlsl() + mountainLook::getGlsl() + FRAGMENT_SHADER.text();
++        return std::string("#version 120\n") + NOISE_GLSL.text() + terrainNoiseMap::getGlsl() + terrainDetail::getGlsl()
++               + terrainMountain::getGlsl() + terrainSnow::getGlsl() + terrainLavaGround::getGlsl()
++               + terrainMountainMeadow::getGlsl() + hdGround::getGlsl() + mountainLook::getGlsl()
++               + FRAGMENT_SHADER.text();
+     });
+     return source.text();
+ }
+@@ -664,16 +690,7 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, Material m
+     if(material == Material::Ice && !isIceMaterialOn())
+         material = Material::Land;
+     const std::array<float, 2> period = {{periodPx[0], periodPx[1] * frame::GROUND_Y_SCALE}};
+-    std::array<float, 2 * NUM_NOISE_LAYERS> cells;
+-    std::array<float, 4 * NUM_NOISE_LAYERS> lattice;
+-    for(unsigned k = 0; k < NUM_NOISE_LAYERS; k++)
+-    {
+-        const auto c = getCells(NOISE_LAYERS[k], period);
+-        cells[2 * k] = c[0];
+-        cells[2 * k + 1] = c[1];
+-        for(unsigned i = 0; i < 4; i++)
+-            lattice[4 * k + i] = static_cast<float>(NOISE_LAYERS[k].lattice[i]);
+-    }
++    const NoiseUniforms noise = getNoiseUniforms(period);
+     // (the HD ground texture replaces what the looks below paint on the original texture; on the edges it takes the
+     // place of their colors, their shape stays)
+     const bool isHd = hd && hd->tile;
+@@ -686,8 +703,12 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, Material m
+     const MaterialParams params = getMaterialParams(material, getVariation());
+     glUseProgram(prog->program.get());
+     glUniform2f(prog->period, period[0], period[1]);
+-    glUniform2fv(prog->cells, NUM_NOISE_LAYERS, cells.data());
+-    glUniform4fv(prog->lattice, NUM_NOISE_LAYERS, lattice.data());
++    glUniform2fv(prog->cells, NUM_NOISE_LAYERS, noise.cells.data());
++    glUniform4fv(prog->lattice, NUM_NOISE_LAYERS, noise.lattice.data());
++    state().noiseMap.apply(prog->program.get(), period, [&noise](unsigned program) {
++        glUniform2fv(glGetUniformLocation(program, "uCells"), NUM_NOISE_LAYERS, noise.cells.data());
++        glUniform4fv(glGetUniformLocation(program, "uLattice"), NUM_NOISE_LAYERS, noise.lattice.data());
++    });
+     glUniform1f(prog->groundY, frame::GROUND_Y_SCALE);
+     glUniform1f(prog->warp, WARP_PX);
+     glUniform1i(prog->texture, 0);
+diff --git a/libs/s25main/graphicsMod/core/GlBake.cpp b/libs/s25main/graphicsMod/core/GlBake.cpp
+new file mode 100644
+index 000000000..78c9177a3
+--- /dev/null
++++ b/libs/s25main/graphicsMod/core/GlBake.cpp
+@@ -0,0 +1,58 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GlBake.h"
++#include "Fallback.h"
++#include "GlFramebuffer.h"
++
++namespace graphicsMod::glBake {
++
++gl::Texture render(const glFramebuffer::Functions& fb, GLuint program, const Target& target,
++                   const std::function<void()>& setUniforms, const std::string& what)
++{
++    const auto width = static_cast<GLsizei>(target.width), height = static_cast<GLsizei>(target.height);
++    GLint prevProgram = 0, prevFbo = 0;
++    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
++    glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++    gl::Texture texture;
++    texture.create();
++    glBindTexture(GL_TEXTURE_2D, texture.get());
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++    glTexImage2D(GL_TEXTURE_2D, 0, target.internalFormat, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    gl::Framebuffer fbo;
++    fbo.create(fb);
++    fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, fbo.get());
++    fb.framebufferTexture2D(glFramebuffer::FRAMEBUFFER, glFramebuffer::COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture.get(),
++                            0);
++    const bool isComplete = fb.isComplete(what);
++    if(isComplete)
++    {
++        glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_VIEWPORT_BIT);
++        glDisable(GL_BLEND);
++        glDisable(GL_ALPHA_TEST);
++        glDisable(GL_SCISSOR_TEST);
++        glDisable(GL_DEPTH_TEST);
++        glDisable(GL_STENCIL_TEST);
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        glViewport(0, 0, width, height);
++        glUseProgram(program);
++        setUniforms();
++        glBegin(GL_QUADS);
++        glVertex2f(-1.f, -1.f);
++        glVertex2f(1.f, -1.f);
++        glVertex2f(1.f, 1.f);
++        glVertex2f(-1.f, 1.f);
++        glEnd();
++        glPopAttrib();
++    }
++    fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++    glUseProgram(static_cast<GLuint>(prevProgram));
++    fallback::require(isComplete, what + ": framebuffer incomplete");
++    return texture;
++}
++
++} // namespace graphicsMod::glBake
+diff --git a/libs/s25main/graphicsMod/core/GlBake.h b/libs/s25main/graphicsMod/core/GlBake.h
+new file mode 100644
+index 000000000..c999993db
+--- /dev/null
++++ b/libs/s25main/graphicsMod/core/GlBake.h
+@@ -0,0 +1,34 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "GlHandle.h"
++#include <glad/glad.h>
++#include <functional>
++#include <string>
++
++namespace graphicsMod::glFramebuffer {
++struct Functions;
++}
++
++/// Textures computed once on the GPU: a program drawn over the whole texture (a pattern that is fixed to the world
++/// and read many times per frame afterwards). Game independent.
++namespace graphicsMod::glBake {
++
++/// Size and format of a baked texture; it is read with linear filtering and repeats
++struct Target
++{
++    unsigned width = 0, height = 0;
++    GLint internalFormat = GL_RGBA8;
++};
++
++/// Draws program with a full screen quad (clip space -1..1 in gl_Vertex) into a new texture of the target (not empty)
++/// and returns it, bound on the active texture unit. setUniforms runs with the program in use. The framebuffer,
++/// viewport, program, blending and the other enables of the caller stay as they were. what names the texture in the
++/// error: throws std::runtime_error if the framebuffer is incomplete.
++gl::Texture render(const glFramebuffer::Functions& fb, GLuint program, const Target& target,
++                   const std::function<void()>& setUniforms, const std::string& what);
++
++} // namespace graphicsMod::glBake
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainNoiseMap.bake.frag.glsl b/libs/s25main/graphicsMod/terrain/TerrainNoiseMap.bake.frag.glsl
+new file mode 100644
+index 000000000..9d10c4f5b
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/TerrainNoiseMap.bake.frag.glsl
+@@ -0,0 +1,12 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The noise map over one map period (terrainNoiseMap): texel i holds terrainNoiseOf at the ground position
++// (i + 0.5) * uTexelPx, mapped from -1..1 to 0..1
++uniform vec2 uTexelPx;
++
++void main()
++{
++    gl_FragColor = 0.5 + 0.5 * terrainNoiseOf(gl_FragCoord.xy * uTexelPx);
++}
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainNoiseMap.glsl b/libs/s25main/graphicsMod/terrain/TerrainNoiseMap.glsl
+new file mode 100644
+index 000000000..dc8ab6754
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/TerrainNoiseMap.glsl
+@@ -0,0 +1,56 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Noise of the terrain fragment shader that depends only on the ground position (terrainNoiseMap): read from a map
++// baked once over the map period, or computed from the noise layers (lnoise, put in front of this) without one.
++uniform sampler2D uNoiseMap;
++// Map periods per ground pixel to read the map at (0: no map, the noise is computed)
++uniform vec2 uNoiseMapScale;
++
++// Mask of the soft transitions: three rotated layers, the border meanders around the triangle edges
++float transitionNoiseOf(vec2 g)
++{
++    return 0.55 * lnoise(g, 7) + 0.3 * lnoise(g, 8) + 0.15 * lnoise(g, 9);
++}
++// Fine brightness of the ground, drift of the border of the snow
++float fineNoiseOf(vec2 g)
++{
++    return lnoise(g, 6);
++}
++// Tufts of grass on a beach and flecks of sand in the grass
++float beachNoiseOf(vec2 g)
++{
++    return 0.6 * lnoise(g + vec2(31.0, 7.0), 9) + 0.4 * lnoise(g + vec2(3.0, 19.0), 8);
++}
++// Patches of the land on the rock and flecks of rock on the land
++float rockNoiseOf(vec2 g)
++{
++    return 0.55 * lnoise(g + vec2(17.0, 41.0), 9) + 0.45 * lnoise(g + vec2(29.0, 11.0), 8);
++}
++// The four in the channels of the map (each in -1..1)
++vec4 terrainNoiseOf(vec2 g)
++{
++    return vec4(transitionNoiseOf(g), fineNoiseOf(g), beachNoiseOf(g), rockNoiseOf(g));
++}
++
++vec4 readNoiseMap(vec2 g)
++{
++    return texture2D(uNoiseMap, g * uNoiseMapScale) * 2.0 - 1.0;
++}
++float transitionNoise(vec2 g)
++{
++    return uNoiseMapScale.x > 0.0 ? readNoiseMap(g).r : transitionNoiseOf(g);
++}
++float fineNoise(vec2 g)
++{
++    return uNoiseMapScale.x > 0.0 ? readNoiseMap(g).g : fineNoiseOf(g);
++}
++float beachNoise(vec2 g)
++{
++    return uNoiseMapScale.x > 0.0 ? readNoiseMap(g).b : beachNoiseOf(g);
++}
++float rockNoise(vec2 g)
++{
++    return uNoiseMapScale.x > 0.0 ? readNoiseMap(g).a : rockNoiseOf(g);
++}
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+index a5a5eda0a..85844bf46 100644
+--- a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+@@ -102,8 +102,8 @@ void main()
+     float iceRim = 0.0;
+     if(uOverlay > 0.5)
+     {
+-        // Noise mask: three rotated layers, the border meanders around the triangle edges
+-        float n = 0.55 * lnoise(vGround, 7) + 0.3 * lnoise(vGround, 8) + 0.15 * lnoise(vGround, 9);
++        // Noise mask (transitionNoise): the border meanders around the triangle edges
++        float n = transitionNoise(vGround);
+         // (more contrast: the sum of the layers stays close to 0, then a border between strips one triangle wide
+         // hardly left the node row and showed as a straight cut; the extremes stay)
+         // (the same without the contrast for the slope of the bank of the ice: the contrast is infinitely steep at 0)
+@@ -138,14 +138,14 @@ void main()
+         if(uSnowOn > 0.5)
+         {
+             soft *= uSnowEdge.x;
+-            x += uSnowEdge.y * lnoise(vGround + vec2(11.0, 23.0), 6);
++            x += uSnowEdge.y * fineNoise(vGround + vec2(11.0, 23.0));
+         }
+         // Beach: a wider, softer border, broken up by single tufts of grass on the sand and flecks of sand in the
+         // grass (both ways alike, so the middle of the border stays where it was: buildable ground stays readable)
+         if(vBorder.x > 0.0)
+         {
+             soft *= 1.0 + BEACH_WIDEN * vBorder.x;
+-            float t = 0.6 * lnoise(vGround + vec2(31.0, 7.0), 9) + 0.4 * lnoise(vGround + vec2(3.0, 19.0), 8);
++            float t = beachNoise(vGround);
+             x += vBorder.x * BEACH_TUFTS * (smoothstep(0.2, 0.5, t) - smoothstep(0.2, 0.5, -t));
+         }
+         // Rock (mountainLook seam): wider, broken up by patches of the land on the rock and a few flecks of rock on
+@@ -154,7 +154,7 @@ void main()
+         if(vBorder.y > 0.0)
+         {
+             soft *= 1.0 + ROCK_WIDEN * vBorder.y;
+-            float t = 0.55 * lnoise(vGround + vec2(17.0, 41.0), 9) + 0.45 * lnoise(vGround + vec2(29.0, 11.0), 8);
++            float t = rockNoise(vGround);
+             float open = 1.0 - smoothstep(ROCK_OPEN.x, ROCK_OPEN.y, share);
+             x += vBorder.y * (ROCK_FLECKS * smoothstep(0.1, 0.4, t) - ROCK_PATCHES * open * smoothstep(0.1, 0.4, -t));
+         }
+@@ -192,7 +192,7 @@ void main()
+     }
+     if(uBright > 0.0 || uDry > 0.0)
+     {
+-        float bright = vFieldBary.x + 0.3 * lnoise(vGround, 6);
++        float bright = vFieldBary.x + 0.3 * fineNoise(vGround);
+         color *= 1.0 + uBright * clamp(bright, -1.0, 1.0);
+         // Dry patches: yellowish at the same luminance
+         float dry = uDry * smoothstep(-0.05, 0.6, vFieldBary.y);
+diff --git a/tests/s25Main/simple/testTerrainSurface.cpp b/tests/s25Main/simple/testTerrainSurface.cpp
+index 7e13698c8..992d04141 100644
+--- a/tests/s25Main/simple/testTerrainSurface.cpp
++++ b/tests/s25Main/simple/testTerrainSurface.cpp
+@@ -8,8 +8,10 @@
+ #include "graphicsMod/TerrainLavaGround.h"
+ #include "graphicsMod/TerrainMountain.h"
+ #include "graphicsMod/TerrainMountainMeadow.h"
++#include "graphicsMod/TerrainNoiseMap.h"
+ #include "graphicsMod/TerrainSnow.h"
+ #include "graphicsMod/TerrainSurface.h"
++#include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/terrain/HdGround.h"
+ #include <boost/test/unit_test.hpp>
+@@ -687,6 +689,7 @@ BOOST_AUTO_TEST_CASE(FeaturesArePartOfTheTerrainProgram)
+       {"mountain meadow", graphicsMod::terrainMountainMeadow::getGlsl()},
+       {"lava ground", graphicsMod::terrainLavaGround::getGlsl()},
+       {"hd ground", graphicsMod::hdGround::getGlsl()},
++      {"noise map", graphicsMod::terrainNoiseMap::getGlsl()},
+     };
+     for(const auto& feature : features)
+     {
+@@ -710,4 +713,49 @@ BOOST_AUTO_TEST_CASE(FeaturesArePartOfTheTerrainProgram)
+     }
+ }
+ 
++BOOST_AUTO_TEST_CASE(NoiseMapFineEnoughOrNone)
++{
++    namespace ts = graphicsMod::terrainSurface;
++    namespace nm = graphicsMod::terrainNoiseMap;
++    // The finest layer of the map (layer 9) spans several texels, also at the coarsest texel
++    BOOST_TEST(nm::MAX_TEXEL_PX * 2.f <= ts::getNoiseLayers()[9].cellSize);
++    // A map of 64 x 64 nodes: a texel per TEXEL_PX ground pixels
++    const std::array<float, 2> small = {{64.f * 56.f, 64.f * 28.f * graphicsMod::frame::GROUND_Y_SCALE}};
++    const std::array<unsigned, 2> size = nm::getSize(small, 16384);
++    BOOST_TEST(size[0] == static_cast<unsigned>(std::ceil(small[0] / nm::TEXEL_PX)));
++    BOOST_TEST(size[1] == static_cast<unsigned>(std::ceil(small[1] / nm::TEXEL_PX)));
++    // 256 x 256 nodes: limited to MAX_TEXELS, the texels coarser but not beyond MAX_TEXEL_PX
++    const std::array<float, 2> large = {{256.f * 56.f, 256.f * 28.f * graphicsMod::frame::GROUND_Y_SCALE}};
++    const std::array<unsigned, 2> limited = nm::getSize(large, 16384);
++    BOOST_TEST(limited[0] == nm::MAX_TEXELS);
++    BOOST_TEST(large[0] / static_cast<float>(limited[0]) <= nm::MAX_TEXEL_PX);
++    // The driver allows less: then fewer texels, or no map where they would get too coarse
++    BOOST_TEST((nm::getSize(small, 2048) == std::array<unsigned, 2>{{1792u, 1552u}}));
++    BOOST_TEST((nm::getSize(large, 2048) == std::array<unsigned, 2>{{0u, 0u}}));
++    // 1024 x 1024 nodes: no map, the shader computes the noise
++    const std::array<float, 2> huge = {{1024.f * 56.f, 1024.f * 28.f * graphicsMod::frame::GROUND_Y_SCALE}};
++    BOOST_TEST((nm::getSize(huge, 16384) == std::array<unsigned, 2>{{0u, 0u}}));
++}
++
++BOOST_AUTO_TEST_CASE(NoiseMapIsBakedWithTheFunctionsTheShaderReads)
++{
++    namespace ts = graphicsMod::terrainSurface;
++    namespace nm = graphicsMod::terrainNoiseMap;
++    const glslTest::Interface fs = glslTest::parse(ts::getFragmentShader());
++    BOOST_TEST(fs.uniforms.at("uNoiseMap").type == "sampler2D");
++    BOOST_TEST((fs.uniforms.at("uNoiseMapScale") == glslTest::Variable{"vec2", 0}));
++    const glslTest::Interface bake = glslTest::parse(
++      std::string("#version 120\n") + graphicsMod::glsl::Source("terrain/TerrainSurface.noise.glsl").text()
++      + nm::getGlsl() + graphicsMod::glsl::Source("terrain/TerrainNoiseMap.bake.frag.glsl").text());
++    const glslTest::Interface vs = glslTest::parse(graphicsMod::glsl::Source("light/ObjectShadow.vert.glsl").text());
++    BOOST_TEST(glslTest::getLinkErrors(vs, bake).empty(), boost::test_tools::per_element());
++    BOOST_TEST(bake.functions.count("terrainNoiseOf") == 1u);
++    // The uniforms the code sets for the bake: the layers as for the terrain and the size of a texel
++    BOOST_TEST((bake.uniforms.at("uCells") == glslTest::Variable{"vec2", ts::NUM_NOISE_LAYERS}));
++    BOOST_TEST((bake.uniforms.at("uLattice") == glslTest::Variable{"vec4", ts::NUM_NOISE_LAYERS}));
++    BOOST_TEST((bake.uniforms.at("uPeriod") == glslTest::Variable{"vec2", 0}));
++    BOOST_TEST((bake.uniforms.at("uTexelPx") == glslTest::Variable{"vec2", 0}));
++    BOOST_TEST(bake.uses("gl_FragCoord"));
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

@@ -1,0 +1,213 @@
+From a26010ba2843a33002ce66e12c4cff6829c94f02 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 210/677] Graphics mod: bank between land and ice, a sharp
+ border with the ice shaded towards the sun (prototype)
+
+---
+ libs/s25main/graphicsMod/TerrainSurface.cpp   | 13 ++++++-
+ libs/s25main/graphicsMod/TerrainSurface.h     | 11 ++++++
+ .../terrain/TerrainSurface.frag.glsl          | 38 ++++++++++++++++++-
+ tests/s25Main/simple/testTerrainSurface.cpp   | 28 ++++++++++++++
+ 4 files changed, 87 insertions(+), 3 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/TerrainSurface.cpp b/libs/s25main/graphicsMod/TerrainSurface.cpp
+index 4a0488d5f..efa2ce74c 100644
+--- a/libs/s25main/graphicsMod/TerrainSurface.cpp
++++ b/libs/s25main/graphicsMod/TerrainSurface.cpp
+@@ -72,7 +72,7 @@ namespace {
+         gl::Program program;
+         GLint period = -1, cells = -1, lattice = -1, groundY = -1, warp = -1, texture = -1, shadeScale = -1;
+         GLint bright = -1, dry = -1, overlay = -1, maskAmp = -1, soft = -1, ice = -1, iceSurface = -1, texel = -1,
+-              narrow = -1;
++              narrow = -1, iceRim = -1;
+     };
+ 
+     struct State
+@@ -126,6 +126,7 @@ namespace {
+             p.ice = glGetUniformLocation(program, "uIce");
+             p.iceSurface = glGetUniformLocation(program, "uIceSurface");
+             p.texel = glGetUniformLocation(program, "uTexel");
++            p.iceRim = glGetUniformLocation(program, "uIceRim");
+             LOG.write("Terrain surface shader ready\n");
+         } catch(const std::exception& e)
+         {
+@@ -193,6 +194,14 @@ unsigned getDesertEdge()
+     return static_cast<unsigned>(reg::value(reg::Key::terrain_desert_edge));
+ }
+ 
++IceRim getIceRim()
++{
++    if(reg::value(reg::Key::terrain_ice_rim) == 0)
++        return {0.f, 0.f};
++    return {static_cast<float>(reg::value(reg::Key::terrain_ice_rim_px)) * frame::getSunLengthScale(),
++            static_cast<float>(reg::value(reg::Key::terrain_ice_rim_shade)) / 100.f};
++}
++
+ float getDesertEdgeNarrowing(unsigned level)
+ {
+     constexpr std::array<float, MAX_DESERT_EDGE + 1> NARROWING = {{1.f, 0.25f, 0.5f, 1.f}};
+@@ -696,6 +705,8 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, Material m
+     glUniform1f(prog->dry, params.dryness);
+     glUniform1f(prog->ice, params.ice);
+     glUniform1f(prog->iceSurface, edges ? 0.f : 1.f);
++    const IceRim rim = params.ice > 0.f && !edges ? getIceRim() : IceRim{0.f, 0.f};
++    glUniform2f(prog->iceRim, rim.widthPx, rim.shade);
+     // (texel of the texture bound on unit 0, for smoothing the ice)
+     GLint texW = 0, texH = 0;
+     if(params.ice > 0.f)
+diff --git a/libs/s25main/graphicsMod/TerrainSurface.h b/libs/s25main/graphicsMod/TerrainSurface.h
+index df8913f73..bda1ec339 100644
+--- a/libs/s25main/graphicsMod/TerrainSurface.h
++++ b/libs/s25main/graphicsMod/TerrainSurface.h
+@@ -64,6 +64,17 @@ bool isIceMaterialOn();
+ constexpr unsigned MAX_DESERT_EDGE = 3;
+ void setDesertEdge(unsigned level);
+ unsigned getDesertEdge();
++/// Bank between land and ice (setting "terrain_ice_rim", a prototype): the border of the ice one screen pixel wide and
++/// the ice along it shaded where the land lies towards the sun (graphicsMod::frame::getSun). widthPx: width of the
++/// shade in world pixels ("terrain_ice_rim_px" at the measured sun, longer with a lower one by
++/// frame::getSunLengthScale; 0: off, the border as the other ground), shade: darkening of the ice at the border
++/// ("terrain_ice_rim_shade", 0..1)
++struct IceRim
++{
++    float widthPx;
++    float shade;
++};
++IceRim getIceRim();
+ /// Factor of the noise amplitude and the half width of the border of these terrains at a level (1 at level 0 and 3).
+ /// Beaches keep their border (the shader fades the factor to 1 with their beach attribute)
+ float getDesertEdgeNarrowing(unsigned level);
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+index d4756ca29..5416452f5 100644
+--- a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+@@ -19,6 +19,8 @@ uniform float uOverlay;
+ uniform float uIce;
+ uniform float uIceSurface;
+ uniform vec2 uTexel;
++// Bank between land and ice: width of the shade on the ice in world pixels (0: off) and the darkening at the border
++uniform vec2 uIceRim;
+ // Amplitude of the noise mask and half width of the soft border (in units of the transition value)
+ uniform float uMaskAmp;
+ uniform float uSoft;
+@@ -49,6 +51,12 @@ const float ROCK_WIDEN = 1.0;
+ const float ROCK_PATCHES = 0.9;
+ const float ROCK_FLECKS = 0.15;
+ const vec2 ROCK_OPEN = vec2(0.6, 0.95);
++// Bank of the ice: the shade on the ice starts where the direction to the land is this cosine away from the sun and
++// is full from the second (the bank throws no shade where the land lies away from the sun)
++const vec2 ICE_RIM_SUN = vec2(-0.2, 0.7);
++// Mean change of the transition value per world pixel across the border of the ice: the shade fades by the value, not
++// by a distance from its gradient (that jumps at the triangle edges and would show them as seams)
++const float ICE_RIM_SLOPE = 0.03;
+ 
+ void main()
+ {
+@@ -87,12 +95,15 @@ void main()
+     }
+     vec3 color = min(tex.rgb * vColor * uShadeScale * shade, 1.0);
+     float alpha = tex.a;
++    float iceRim = 0.0;
+     if(uOverlay > 0.5)
+     {
+         // Noise mask: three rotated layers, the border meanders around the triangle edges
+         float n = 0.55 * lnoise(vGround, 7) + 0.3 * lnoise(vGround, 8) + 0.15 * lnoise(vGround, 9);
+         // (more contrast: the sum of the layers stays close to 0, then a border between strips one triangle wide
+         // hardly left the node row and showed as a straight cut; the extremes stay)
++        // (the same without the contrast for the slope of the bank of the ice: the contrast is infinitely steep at 0)
++        float nLinear = clamp(1.25 * n, -1.0, 1.0);
+         n = sign(n) * pow(min(abs(n) * 1.25, 1.0), 0.6);
+         vec3 b = vec3(vFieldBary.zw, max(1.0 - vFieldBary.z - vFieldBary.w, 0.0));
+         // Lonely triangles keep their own family in the middle (0 at the edges, so still continuous)
+@@ -108,13 +119,15 @@ void main()
+         // Coverage of the family over the families below (1 where none of them is present), then the share of the
+         // terrain within its family (terrainSurface::getLayerAlpha)
+         float share = tot > 1e-4 ? fam / tot : 1.0;
+-        float x = share + 0.65 * vColorKeep.a * middle + uMaskAmp * n;
++        float amp = uMaskAmp;
++        float x = share + 0.65 * vColorKeep.a * middle + amp * n;
+         float soft = uSoft;
+         // Ground only walked on (desert): a narrower border, beaches keep theirs
+         if(uNarrow < 1.0)
+         {
+             float k = mix(uNarrow, 1.0, clamp(vBorder.x, 0.0, 1.0));
+-            x = share + 0.65 * vColorKeep.a * middle + k * uMaskAmp * n;
++            amp = k * uMaskAmp;
++            x = share + 0.65 * vColorKeep.a * middle + amp * n;
+             soft *= k;
+         }
+         // Snow on top: a wider border that drifts (the same in every triangle, so no seam)
+@@ -142,6 +155,26 @@ void main()
+             x += vBorder.y * (ROCK_FLECKS * smoothstep(0.1, 0.4, t) - ROCK_PATCHES * open * smoothstep(0.1, 0.4, -t));
+         }
+         float c = smoothstep(0.5 - soft, 0.5 + soft, x);
++        // Bank of the ice: the border one screen pixel wide, the ice along it shaded where the land lies towards the
++        // sun. The direction of the land from the gradient of the transition value (its noise without the contrast),
++        // in the ground by the inverse of the derivatives of the ground position (independent of the orientation of
++        // the screen)
++        if(uIceRim.x > 0.0)
++        {
++            c = clamp(0.5 + (x - 0.5) / max(length(vec2(dFdx(x), dFdy(x))), 1e-5), 0.0, 1.0);
++            float xSmooth = x + amp * (nLinear - n);
++            vec2 dx = dFdx(vGround), dy = dFdy(vGround);
++            vec2 onScreen = vec2(dFdx(xSmooth), dFdy(xSmooth));
++            float det = dx.x * dy.y - dx.y * dy.x;
++            vec2 inGround = abs(det) > 1e-8 ? vec2(dy.y * onScreen.x - dx.y * onScreen.y,
++                                                   dx.x * onScreen.y - dy.x * onScreen.x) / det : vec2(0.0);
++            // (per world pixel on the screen: x right, y down)
++            vec2 perPx = vec2(inGround.x, inGround.y * GROUND_Y_SCALE);
++            float worldPx = (x - 0.5) / ICE_RIM_SLOPE;
++            float sun = dot(-perPx / max(length(perPx), 1e-5), normalize(SUN_ON_SCREEN));
++            iceRim = uIceRim.y * smoothstep(ICE_RIM_SUN.x, ICE_RIM_SUN.y, sun)
++                     * (1.0 - smoothstep(0.0, uIceRim.x, worldPx));
++        }
+         float den = fam * (1.0 - c) + s * c;
+         alpha *= den > 1e-5 ? min(w * c / den, 1.0) : (tot > 1e-4 ? 0.0 : 1.0);
+         if(alpha <= 0.0)
+@@ -200,5 +233,6 @@ void main()
+             color = mix(color, vec3(0.95, 0.98, 1.0), GLINT_STRENGTH * uIce * glint);
+         }
+     }
++    color *= 1.0 - iceRim;
+     gl_FragColor = vec4(color, alpha);
+ }
+diff --git a/tests/s25Main/simple/testTerrainSurface.cpp b/tests/s25Main/simple/testTerrainSurface.cpp
+index d97f6bf27..3ac61f22b 100644
+--- a/tests/s25Main/simple/testTerrainSurface.cpp
++++ b/tests/s25Main/simple/testTerrainSurface.cpp
+@@ -427,6 +427,34 @@ BOOST_AUTO_TEST_CASE(MaterialsAndSwitch)
+                < 1e-6f);
+ }
+ 
++BOOST_AUTO_TEST_CASE(IceRimFromItsSettings)
++{
++    // The bank between land and ice is off without its switch (the default); on, its width in world pixels and the
++    // darkening in percent of the settings, as a share; the width as long as the shadows of the sun. The program takes
++    // both in one uniform
++    namespace ts = graphicsMod::terrainSurface;
++    namespace reg = graphicsMod::reg;
++    using K = reg::Key;
++    BOOST_TEST(reg::entry(K::terrain_ice_rim).defaultValue == 0);
++    const std::array<K, 3> keys = {{K::terrain_ice_rim, K::terrain_ice_rim_px, K::terrain_ice_rim_shade}};
++    std::array<int, 3> prev{};
++    for(unsigned i = 0; i < keys.size(); i++)
++        prev[i] = reg::value(keys[i]);
++    reg::set(K::terrain_ice_rim, 0);
++    BOOST_TEST(ts::getIceRim().widthPx == 0.f);
++    BOOST_TEST(ts::getIceRim().shade == 0.f);
++    reg::set(K::terrain_ice_rim, 1);
++    reg::set(K::terrain_ice_rim_px, 6);
++    reg::set(K::terrain_ice_rim_shade, 25);
++    BOOST_TEST(ts::getIceRim().widthPx == 6.f * graphicsMod::frame::getSunLengthScale());
++    BOOST_TEST(ts::getIceRim().shade == 0.25f);
++    for(unsigned i = 0; i < keys.size(); i++)
++        reg::set(keys[i], prev[i]);
++    const glslTest::Interface fs = glslTest::parse(ts::getFragmentShader());
++    BOOST_TEST_REQUIRE(fs.uniforms.count("uIceRim") == 1u);
++    BOOST_TEST((fs.uniforms.at("uIceRim") == glslTest::Variable{"vec2", 0}));
++}
++
+ BOOST_AUTO_TEST_CASE(DesertEdgeNarrowOnTop)
+ {
+     // terrain_desert_edge: the ground only walked on (terrain 3, e.g. desert) blends softly as a layer above the other

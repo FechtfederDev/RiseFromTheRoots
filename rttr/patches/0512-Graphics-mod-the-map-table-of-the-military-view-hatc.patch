@@ -1,0 +1,1085 @@
+From 555f77555a2fb238e3f9ed70c27740802b15c104 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 512/677] Graphics mod: the map table of the military view
+ hatches the own land by the zones of its military buildings, crossed at the
+ border and single in the middle as their flags show it, and dots the land of
+ enemies where it is seen or remembered in the colour of its owner, the width
+ of the lines and dots and the spacing of the pattern set on its page of the
+ window of the graphics mod (prototype)
+
+---
+ libs/s25main/graphicsMod/GraphicsModMenu.cpp  |   3 +-
+ libs/s25main/graphicsMod/WorldViewHook.cpp    |   3 +-
+ .../graphicsMod/farview/FarViewGame.cpp       |  39 ++--
+ .../s25main/graphicsMod/farview/FarViewGame.h |   9 +-
+ .../graphicsMod/farview/FarViewMapTable.cpp   |  90 +++++++---
+ .../graphicsMod/farview/FarViewMapTable.h     |  36 +++-
+ .../farview/FarViewMilitaryZones.cpp          | 123 +++++++++++++
+ .../farview/FarViewMilitaryZones.glsl         | 154 ++++++++++++++++
+ .../farview/FarViewMilitaryZones.h            |  44 +++++
+ .../graphicsMod/farview/FarViewOverlay.glsl   |  30 +++-
+ .../maplook/MapLook.colour.frag.glsl          |   2 +-
+ .../integration/testFarViewMilitaryZones.cpp  | 169 ++++++++++++++++++
+ tests/s25Main/simple/testFarViewOverlay.cpp   |  61 +++++++
+ tests/s25Main/simple/testMapLook.cpp          |  25 +--
+ 14 files changed, 714 insertions(+), 74 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewMilitaryZones.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewMilitaryZones.glsl
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewMilitaryZones.h
+ create mode 100644 tests/s25Main/integration/testFarViewMilitaryZones.cpp
+
+diff --git a/libs/s25main/graphicsMod/GraphicsModMenu.cpp b/libs/s25main/graphicsMod/GraphicsModMenu.cpp
+index a5d9213ca..11e1c9210 100644
+--- a/libs/s25main/graphicsMod/GraphicsModMenu.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModMenu.cpp
+@@ -412,7 +412,8 @@ namespace graphicsMod { namespace menu {
+              gettext_noop("Own border strong, others dashed"), gettext_noop("Highlight of enemies seen"),
+              gettext_noop("Mark of enemies (0 off, 1 on)"), gettext_noop("Ornament of the nations (0 off, 1 on)"),
+              gettext_noop("Rise of the strong (px)"), gettext_noop("Motes of the strong"),
+-             gettext_noop("Light of enemy soldiers seen")}}},
++             gettext_noop("Light of enemy soldiers seen")}},
++           true},
+           {gettext_noop("Far view blueprint"),
+            Key::far_view,
+            {{Key::far_view_blueprint_opacity_percent, Key::far_view_blueprint_outline_percent,
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index 530a6a885..f2b5c0bf9 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -72,8 +72,7 @@ bool DrawScope::beginObjects()
+     farView::militaryPlan::beginFrame();
+     farView::workshops::beginFrame(frame::current(), view_, farView::economyPanel::getHovered);
+     farView::workshopCauses::beginFrame();
+-    farView::observeGround(view_.getWorld(), view_.getViewer().getTerrainRenderer(), view_.getFirstPt(),
+-                           view_.getLastPt());
++    farView::observeGround(view_.getViewer(), view_.getFirstPt(), view_.getLastPt());
+     // The views of the far view add the spots of the buildings round the drawn nodes (their glow reaches in)
+     if(drawObjects)
+         farView::observeSurroundings(frame::current(), view_.getWorld(), view_.getViewer().getTerrainRenderer(),
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 09df9a2be..4c166b001 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -23,6 +23,7 @@
+ #include "graphicsMod/farview/FarViewMapTable.h"
+ #include "graphicsMod/farview/FarViewMilitary.h"
+ #include "graphicsMod/farview/FarViewMilitaryPlan.h"
++#include "graphicsMod/farview/FarViewMilitaryZones.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
+ #include "graphicsMod/farview/FarViewRenderer.h"
+@@ -300,30 +301,42 @@ std::optional<Spot> getEnemyMark(const GameWorldBase& world, const mapTable::Par
+     return mapTable::getEnemyMark(params, middle.x, middle.y, world.getPlayer(building.getPlayer()).color);
+ }
+ 
+-void observeGround(const GameWorldBase& world, const TerrainRenderer& terrainRenderer, const Position& firstPt,
+-                   const Position& lastPt)
++void observeGround(const GameWorldViewer& viewer, const Position& firstPt, const Position& lastPt)
+ {
+-    if(!mapTable::needsGround(mapTable::getParams()))
++    const mapTable::Params params = mapTable::getParams();
++    if(!mapTable::needsGround(params))
+     {
+-        mapTable::setGround(0, 0, 0, {});
++        mapTable::setGround({});
+         return;
+     }
++    const GameWorldBase& world = viewer.getWorld();
++    const TerrainRenderer& terrainRenderer = viewer.getTerrainRenderer();
++    mapTable::Ground nodes;
+     // (a node more on each side: the cells of the grid at the edge reach into the triangles beyond)
+-    const int firstX = firstPt.x - 1, firstY = firstPt.y - 1;
+-    const auto columns = static_cast<unsigned>(lastPt.x - firstPt.x + 3);
++    nodes.firstX = firstPt.x - 1;
++    nodes.firstY = firstPt.y - 1;
++    nodes.columns = static_cast<unsigned>(lastPt.x - firstPt.x + 3);
+     const auto rows = static_cast<unsigned>(lastPt.y - firstPt.y + 3);
+-    std::vector<uint8_t> altitudes;
+-    altitudes.reserve(static_cast<size_t>(columns) * rows);
++    std::vector<MapPoint> pts;
++    pts.reserve(static_cast<size_t>(nodes.columns) * rows);
++    nodes.altitudes.reserve(pts.capacity());
+     for(unsigned y = 0; y < rows; y++)
+     {
+-        for(unsigned x = 0; x < columns; x++)
++        for(unsigned x = 0; x < nodes.columns; x++)
+         {
+-            const MapPoint pt =
+-              terrainRenderer.convertCoords(Position(firstX + static_cast<int>(x), firstY + static_cast<int>(y)));
+-            altitudes.push_back(world.getNode(pt).altitude);
++            const MapPoint pt = terrainRenderer.convertCoords(
++              Position(nodes.firstX + static_cast<int>(x), nodes.firstY + static_cast<int>(y)));
++            pts.push_back(pt);
++            nodes.altitudes.push_back(world.getNode(pt).altitude);
+         }
+     }
+-    mapTable::setGround(firstX, firstY, columns, std::move(altitudes));
++    if(mapTable::showsZones(params))
++    {
++        nodes.zones = militaryZones::getCodes(viewer, pts);
++        for(unsigned i = 0; i < world.getNumPlayers(); i++)
++            nodes.colors[i] = world.getPlayer(i).color;
++    }
++    mapTable::setGround(std::move(nodes));
+ }
+ 
+ bool isHighlightedBuilding(const unsigned viewerId, const noBase& object)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.h b/libs/s25main/graphicsMod/farview/FarViewGame.h
+index af2a596ca..29235a213 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.h
+@@ -16,6 +16,7 @@
+ #include <vector>
+ 
+ class GameWorldBase;
++class GameWorldViewer;
+ class glArchivItem_Bitmap;
+ enum class GO_Type : uint16_t;
+ namespace captureMask {
+@@ -198,10 +199,10 @@ float getEnemyHighlight(const GameWorldBase& world, const mapTable::Params& para
+ std::optional<Spot> getEnemyMark(const GameWorldBase& world, const mapTable::Params& params, unsigned viewerId,
+                                  Visibility visibility, const noBaseBuilding& building, const PointF& foot);
+ 
+-/// The grid of the map table follows the ground: the altitudes of the nodes the world view draws ([firstPt, lastPt],
+-/// a node more round them) for the frame (mapTable::setGround), none while the grid is not shown
+-void observeGround(const GameWorldBase& world, const TerrainRenderer& terrainRenderer, const Position& firstPt,
+-                   const Position& lastPt);
++/// The grid of the map table follows the ground and the zones of the land lie on it: the altitudes of the nodes the
++/// world view draws for viewer ([firstPt, lastPt], a node more round them) and their zones for the frame
++/// (mapTable::setGround), none while neither is shown
++void observeGround(const GameWorldViewer& viewer, const Position& firstPt, const Position& lastPt);
+ 
+ void observeSurroundings(const frame::FrameContext& context, const GameWorldBase& world,
+                          const TerrainRenderer& terrainRenderer, const DrawPoint& offset, const Position& firstPt,
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp b/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
+index c8be07547..4cb69ccc7 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
+@@ -15,6 +15,7 @@
+ #include "gameTypes/MapTypes.h"
+ #include <glad/glad.h>
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <utility>
+ 
+@@ -40,20 +41,19 @@ namespace {
+     /// strong troops on (FV_RUNE_STRONG_FROM and FV_RUNE_STRONG_FULL of the shader)
+     constexpr float STRONG_FROM = 0.5f;
+     constexpr float STRONG_FULL = 0.8f;
+-    /// Texture unit of the altitudes of the ground in the colour pass of the map look (it binds 0 to 2)
++    /// Texture unit of the nodes of the ground in the colour pass of the map look (it binds 0 to 2)
+     constexpr int GROUND_UNIT = 3;
+ 
+-    /// The altitudes of the nodes of this frame for the grid and their texture
+-    struct Ground
++    /// The nodes of this frame for the grid and the zones and their texture: a texel per node, its luminance the
++    /// altitude and its alpha the code of the zone
++    struct GroundTexture
+     {
+-        int firstX = 0, firstY = 0;
+-        unsigned columns = 0;
+-        std::vector<uint8_t> altitudes;
++        Ground nodes;
+         gl::Texture texture;
+     };
+-    Ground& ground()
++    GroundTexture& ground()
+     {
+-        static Ground g;
++        static GroundTexture g;
+         return g;
+     }
+ 
+@@ -79,7 +79,13 @@ Params getParams()
+                   reg::value(reg::Key::far_view_military_rune_nation) > 0,
+                   static_cast<float>(reg::value(reg::Key::far_view_military_rune_rise_px)),
+                   static_cast<unsigned>(reg::value(reg::Key::far_view_military_rune_motes)),
+-                  static_cast<float>(reg::value(reg::Key::far_view_military_enemy_soldier_percent)) / 100.f};
++                  static_cast<float>(reg::value(reg::Key::far_view_military_enemy_soldier_percent)) / 100.f,
++                  static_cast<float>(reg::value(reg::Key::far_view_military_zones_percent)) / 100.f,
++                  static_cast<float>(reg::value(reg::Key::far_view_military_enemy_land_percent)) / 100.f,
++                  static_cast<float>(reg::value(reg::Key::far_view_military_zones_line_percent)) / 100.f,
++                  static_cast<float>(reg::value(reg::Key::far_view_military_zones_spacing_px)),
++                  static_cast<float>(reg::value(reg::Key::far_view_military_enemy_land_dot_percent)) / 100.f,
++                  static_cast<float>(reg::value(reg::Key::far_view_military_enemy_land_spacing_px))};
+ }
+ 
+ SpotKind getCircleKind(const bool hasNationOrnament, const Nation nation)
+@@ -182,7 +188,17 @@ Spot getEnemyMark(const Params& params, const float x, const float y, const unsi
+ 
+ bool needsGround(const Params& params)
+ {
+-    return params.isShown && params.grid > 0.f;
++    return params.isShown && (params.grid > 0.f || showsZones(params));
++}
++
++bool showsZones(const Params& params)
++{
++    return params.isShown && (params.zones > 0.f || params.enemyLand > 0.f);
++}
++
++std::array<float, 4> getZonePattern(const Params& params)
++{
++    return {std::max(params.zoneSpacing, 1.f), params.zoneLine, std::max(params.landSpacing, 1.f), params.landDot};
+ }
+ 
+ float getGridLinePx(const Params& params, const float guiScale)
+@@ -191,23 +207,27 @@ float getGridLinePx(const Params& params, const float guiScale)
+     return params.gridWidth * guiScale;
+ }
+ 
+-void setGround(const int firstX, const int firstY, const unsigned columns, std::vector<uint8_t> altitudes)
++void setGround(Ground nodes)
+ {
+-    RTTR_Assert(columns > 0u || altitudes.empty());
+-    RTTR_Assert(altitudes.empty() || altitudes.size() % columns == 0u);
+-    Ground& g = ground();
+-    g.firstX = firstX;
+-    g.firstY = firstY;
+-    g.columns = columns;
+-    g.altitudes = std::move(altitudes);
++    RTTR_Assert(nodes.columns > 0u || nodes.altitudes.empty());
++    RTTR_Assert(nodes.altitudes.empty() || nodes.altitudes.size() % nodes.columns == 0u);
++    RTTR_Assert(nodes.zones.empty() || nodes.zones.size() == nodes.altitudes.size());
++    ground().nodes = std::move(nodes);
+ }
+ 
+ namespace {
+-    /// Uploads the altitudes of the frame into the texture of the ground, false without any
+-    bool uploadGround(Ground& g)
++    /// Uploads the nodes of the frame into the texture of the ground, false without any
++    bool uploadGround(GroundTexture& g)
+     {
+-        if(g.altitudes.empty())
++        const Ground& nodes = g.nodes;
++        if(nodes.altitudes.empty())
+             return false;
++        std::vector<uint8_t> texels(nodes.altitudes.size() * 2u);
++        for(size_t i = 0; i < nodes.altitudes.size(); i++)
++        {
++            texels[2u * i] = nodes.altitudes[i];
++            texels[2u * i + 1u] = nodes.zones.empty() ? 0u : nodes.zones[i];
++        }
+         if(!g.texture.isValid())
+             g.texture.create();
+         glActiveTexture(GL_TEXTURE0 + GROUND_UNIT);
+@@ -217,9 +237,9 @@ namespace {
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+-        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, static_cast<GLsizei>(g.columns),
+-                     static_cast<GLsizei>(g.altitudes.size() / g.columns), 0, GL_LUMINANCE, GL_UNSIGNED_BYTE,
+-                     g.altitudes.data());
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE_ALPHA, static_cast<GLsizei>(nodes.columns),
++                     static_cast<GLsizei>(nodes.altitudes.size() / nodes.columns), 0, GL_LUMINANCE_ALPHA,
++                     GL_UNSIGNED_BYTE, texels.data());
+         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+         glActiveTexture(GL_TEXTURE0);
+         return true;
+@@ -238,12 +258,26 @@ void upload(const unsigned program, const float runeGlow)
+     const float guiScale = static_cast<float>(VIDEODRIVER.getGuiScale().percent()) / 100.f;
+     glUniform4f(glGetUniformLocation(program, "fvGrid"), p.isShown ? p.grid : 0.f, static_cast<float>(p.gridNodes),
+                 getGridLinePx(p, guiScale), guiScale);
+-    Ground& g = ground();
++    GroundTexture& g = ground();
++    const Ground& nodes = g.nodes;
+     const bool hasGround = needsGround(p) && uploadGround(g);
++    // (a ground holds whole rows: setGround)
++    const auto rows = hasGround ? static_cast<unsigned>(nodes.altitudes.size() / nodes.columns) : 0u;
+     glUniform1i(glGetUniformLocation(program, "fvGround"), GROUND_UNIT);
+-    glUniform4f(glGetUniformLocation(program, "fvGroundArea"), static_cast<float>(g.firstX),
+-                static_cast<float>(g.firstY), hasGround ? static_cast<float>(g.columns) : 0.f,
+-                hasGround ? static_cast<float>(g.altitudes.size() / g.columns) : 0.f);
++    glUniform4f(glGetUniformLocation(program, "fvGroundArea"), static_cast<float>(nodes.firstX),
++                static_cast<float>(nodes.firstY), hasGround ? static_cast<float>(nodes.columns) : 0.f,
++                static_cast<float>(rows));
++    const bool hasZones = hasGround && showsZones(p) && !nodes.zones.empty();
++    glUniform2f(glGetUniformLocation(program, "fvZones"), hasZones ? p.zones : 0.f, hasZones ? p.enemyLand : 0.f);
++    const std::array<float, 4> pattern = getZonePattern(p);
++    glUniform4f(glGetUniformLocation(program, "fvZonePattern"), pattern[0], pattern[1], pattern[2], pattern[3]);
++    std::array<GLfloat, 3u * MAX_PLAYERS> colours{};
++    for(unsigned i = 0; i < MAX_PLAYERS; i++)
++    {
++        for(unsigned c = 0; c < 3u; c++)
++            colours[3u * i + c] = static_cast<GLfloat>((nodes.colors[i] >> (16u - 8u * c)) & 0xFFu) / 255.f;
++    }
++    glUniform3fv(glGetUniformLocation(program, "fvLandColours"), static_cast<GLsizei>(MAX_PLAYERS), colours.data());
+ }
+ 
+ void unbind()
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMapTable.h b/libs/s25main/graphicsMod/farview/FarViewMapTable.h
+index 33cb0758f..21c2d065c 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMapTable.h
++++ b/libs/s25main/graphicsMod/farview/FarViewMapTable.h
+@@ -6,6 +6,8 @@
+ 
+ #include "graphicsMod/farview/FarViewRenderer.h"
+ #include "gameTypes/Nation.h"
++#include "gameData/MaxPlayers.h"
++#include <array>
+ #include <cstdint>
+ #include <vector>
+ 
+@@ -43,6 +45,14 @@ struct Params
+     unsigned motes = 0;        ///< "far_view_military_rune_motes": motes of light rising from a strong circle
+     float enemySoldiers = 0.f; ///< "far_view_military_enemy_soldier_percent" as a share: the light of an enemy
+                                ///< soldier, 1 as an own
++    float zones = 0.f;         ///< "far_view_military_zones_percent" as a share: opacity of the hatching of the zones
++                               ///< of the own land (militaryZones)
++    float enemyLand = 0.f;     ///< "far_view_military_enemy_land_percent" as a share: opacity of the dots on the
++                               ///< land of enemies
++    float zoneLine = 1.f;      ///< Width of a line of the hatching of the zones in pixels of the interface
++    float zoneSpacing = 20.f;  ///< World pixels from a line of the hatching of the zones to the next
++    float landDot = 2.f;       ///< Width of a dot on the land of enemies in pixels of the interface
++    float landSpacing = 20.f;  ///< World pixels from a dot on the land of enemies to the next in its row
+ };
+ /// The values of the settings; isShown only while the military view as a plan is shown
+ Params getParams();
+@@ -102,14 +112,32 @@ bool marksEnemy(const Params& params, bool isEnemy, Visibility visibility);
+ /// owner (0xAARRGGBB): the same for every building, whatever its type or its troops
+ Spot getEnemyMark(const Params& params, float x, float y, unsigned color);
+ 
+-/// The grid follows the ground: the grid is shown (the map table and a share above 0)
++/// The nodes of the ground are needed: for the grid to follow them or for the zones of the land (the map table and a
++/// share of the one or the other above 0)
+ bool needsGround(const Params& params);
++/// The zones of the land are drawn (the map table and a share of the own zones or of the land of enemies above 0)
++bool showsZones(const Params& params);
++/// The pattern of the zones as the shader takes it (fvZonePattern): the spacing of the lines of the hatching, the width
++/// of a line, the spacing of the dots on the land of enemies and the width of a dot; the spacings at least a pixel
++std::array<float, 4> getZonePattern(const Params& params);
+ /// Width of a line of the grid in pixels of the screen at the scale of the interface guiScale (1 at 100 %): as wide at
+ /// every zoom, wider only with the scale of the interface
+ float getGridLinePx(const Params& params, float guiScale);
+-/// The altitudes of the nodes for the grid of this frame, rows of columns nodes from the node (firstX, firstY) as the
+-/// world view counts them (beyond the edge of the map as it repeats); empty for none, the grid then lies flat
+-void setGround(int firstX, int firstY, unsigned columns, std::vector<uint8_t> altitudes);
++/// The nodes of the ground of a frame: rows of columns nodes from the node (firstX, firstY) as the world view counts
++/// them (beyond the edge of the map as it repeats)
++struct Ground
++{
++    int firstX = 0, firstY = 0;
++    unsigned columns = 0;
++    /// The altitude of each node; empty for none, the grid then lies flat and no zone is drawn
++    std::vector<uint8_t> altitudes;
++    /// The code of each node by its zone (militaryZones::getCodes), empty for none
++    std::vector<uint8_t> zones;
++    /// Colour of each player (0xAARRGGBB) for the land of enemies
++    std::array<unsigned, MAX_PLAYERS> colors{};
++};
++/// The nodes of the ground of this frame for the grid and the zones
++void setGround(Ground nodes);
+ 
+ /// Sets the uniforms of the map table in the colour program (bound) of the map look, every frame: the circles glow as
+ /// much as runeGlow, the glow of the military view as a plan (militaryPlan::Params::glow)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryZones.cpp b/libs/s25main/graphicsMod/farview/FarViewMilitaryZones.cpp
+new file mode 100644
+index 000000000..bdd5eeda0
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryZones.cpp
+@@ -0,0 +1,123 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewMilitaryZones.h"
++#include "GamePlayer.h"
++#include "RTTR_Assert.h"
++#include "buildings/nobBaseWarehouse.h"
++#include "buildings/nobMilitary.h"
++#include "enum_cast.hpp"
++#include "graphicsMod/farview/FarViewMode.h"
++#include "world/GameWorldBase.h"
++#include "world/GameWorldViewer.h"
++#include "gameTypes/FoWNode.h"
++#include "gameData/MaxPlayers.h"
++#include <limits>
++
++namespace graphicsMod::farView::militaryZones {
++
++namespace {
++    /// The building nearest to a node of all holding land round it: its distance in nodes and its zone
++    struct Holder
++    {
++        unsigned distance = std::numeric_limits<unsigned>::max();
++        Zone zone = Zone::Inland;
++    };
++
++    /// The nodes within radius of pos (as the game counts it) are held by a building of the zone where it is the
++    /// nearest; of two as near the higher zone wins
++    void hold(const GameWorldBase& world, const MapPoint pos, const unsigned radius, const Zone zone,
++              std::vector<Holder>& holders)
++    {
++        world.checkPointsInRadius(
++          pos, radius,
++          [&](const MapPoint pt, const unsigned distance) {
++              Holder& holder = holders[world.getIdx(pt)];
++              if(distance < holder.distance || (distance == holder.distance && zone > holder.zone))
++                  holder = Holder{distance, zone};
++              return false;
++          },
++          true);
++    }
++
++    /// For every node of the map the nearest of the buildings of the player holding land round it
++    std::vector<Holder> getHolders(const GameWorldBase& world, const unsigned playerId)
++    {
++        std::vector<Holder> holders(world.getWidth() * static_cast<size_t>(world.getHeight()));
++        const BuildingRegister& buildings = world.getPlayer(playerId).getBuildingRegister();
++        // (a military building no soldier has entered yet holds no land)
++        for(const nobMilitary* building : buildings.getMilitaryBuildings())
++        {
++            if(!building->isNewBuilt())
++                hold(world, building->getPos(), building->getMilitaryRadius(), getZone(building->getFrontierDistance()),
++                     holders);
++        }
++        for(const nobBaseWarehouse* warehouse : buildings.getStorehouses())
++        {
++            if(warehouse->getMilitaryRadius() > 0u)
++                hold(world, warehouse->getPos(), warehouse->getMilitaryRadius(), Zone::Inland, holders);
++        }
++        return holders;
++    }
++
++    /// The owner of the node pt as the viewer sees it (a player number plus one, 0 nobody or not seen)
++    unsigned getSeenOwnerPlusOne(const GameWorldViewer& viewer, const MapPoint pt)
++    {
++        switch(viewer.getVisibility(pt))
++        {
++            case Visibility::Invisible: return 0u;
++            case Visibility::FogOfWar: return viewer.getYoungestFOWNode(pt).owner;
++            case Visibility::Visible: return viewer.getWorld().getNode(pt).owner;
++        }
++        return 0u;
++    }
++
++    /// The land of the owner (a player number plus one, 0 nobody) is that of a player the viewer is not allied with
++    bool isEnemyLand(const GameWorldBase& world, const unsigned viewerId, const unsigned ownerPlusOne)
++    {
++        return ownerPlusOne != 0u && !isOwnLand(viewerId, ownerPlusOne)
++               && !world.getPlayer(viewerId).isAlly(ownerPlusOne - 1u);
++    }
++} // namespace
++
++Zone getZone(const FrontierDistance distance)
++{
++    switch(distance)
++    {
++        case FrontierDistance::Far: return Zone::Inland;
++        case FrontierDistance::Mid:
++        case FrontierDistance::Harbor: return Zone::Middle;
++        case FrontierDistance::Near: return Zone::Border;
++    }
++    return Zone::Inland;
++}
++
++uint8_t getCode(const Zone zone)
++{
++    return static_cast<uint8_t>(1u + rttr::enumCast(zone));
++}
++
++std::vector<uint8_t> getCodes(const GameWorldViewer& viewer, const std::vector<MapPoint>& pts)
++{
++    const GameWorldBase& world = viewer.getWorld();
++    const unsigned viewerId = viewer.getPlayerId();
++    const std::vector<Holder> holders = getHolders(world, viewerId);
++    std::vector<uint8_t> codes;
++    codes.reserve(pts.size());
++    for(const MapPoint pt : pts)
++    {
++        const unsigned ownerPlusOne = getSeenOwnerPlusOne(viewer, pt);
++        if(isOwnLand(viewerId, ownerPlusOne))
++            codes.push_back(getCode(holders[world.getIdx(pt)].zone));
++        else if(isEnemyLand(world, viewerId, ownerPlusOne))
++        {
++            RTTR_Assert(ownerPlusOne <= MAX_PLAYERS);
++            codes.push_back(static_cast<uint8_t>(ENEMY_CODE + ownerPlusOne - 1u));
++        } else
++            codes.push_back(NO_CODE);
++    }
++    return codes;
++}
++
++} // namespace graphicsMod::farView::militaryZones
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryZones.glsl b/libs/s25main/graphicsMod/farview/FarViewMilitaryZones.glsl
+new file mode 100644
+index 000000000..0adc2942a
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryZones.glsl
+@@ -0,0 +1,154 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// The zones of the land on the map table (FarViewMilitaryZones.h), included by FarViewOverlay.glsl after the ground and
++// fvOver: the alpha of a texel of fvGround holds the code of its node. The own land is hatched by its zones, crossed
++// at the border, single in the middle, not inland; the land of enemies is dotted in the colour of its owner. The
++// patterns lie on the map (they move with it), their lines and dots are as thin at every zoom.
++#ifndef GRAPHICS_MOD_FAR_VIEW_MILITARY_ZONES_GLSL
++#define GRAPHICS_MOD_FAR_VIEW_MILITARY_ZONES_GLSL
++
++// Opacity of the hatching of the own land and of the dots on the land of enemies (0 none)
++uniform vec2 fvZones;
++// Colour of each player, of the dots on his land
++#define FV_LAND_PLAYERS 8
++uniform vec3 fvLandColours[FV_LAND_PLAYERS];
++
++// Codes of the nodes (militaryZones): 0 none, the own land inland, in the middle and at the border, from FV_ZONE_ENEMY
++// on the land of the player code - FV_ZONE_ENEMY
++const float FV_ZONE_INLAND = 1.0;
++const float FV_ZONE_MIDDLE = 2.0;
++const float FV_ZONE_BORDER = 3.0;
++const float FV_ZONE_ENEMY = 4.0;
++
++// The pattern (mapTable::getZonePattern): x world pixels from a line of the hatching to the next, y the width of a line
++// in pixels of the interface, z world pixels from a dot on the land of enemies to the next in its row (the rows as far
++// apart, every other half a step aside), w the width of a dot in pixels of the interface
++uniform vec4 fvZonePattern;
++// A pattern fades out while its lines or dots come closer on the screen than these pixels and is gone at half of it,
++// else it would cover the map far out
++const float FV_ZONE_LOD_PX = 6.0;
++// The pale ink of the hatching on the plan
++const vec3 FV_ZONE_COLOUR = vec3(0.88, 0.92, 0.96);
++const float FV_HALF_SQRT2 = 0.70710678;
++
++float fvNodeCode(vec2 node)
++{
++    vec2 uv = (node - fvGroundArea.xy + 0.5) / fvGroundArea.zw;
++    return floor(texture2D(fvGround, uv).a * 255.0 + 0.5);
++}
++
++// The land at the point p of the flat map by the nodes of the triangle of the terrain round it, each by its weight
++// there: x the share of the own land, y of the border, z of the border and the middle, w of the land of enemies;
++// enemy the player of the node of an enemy weighing most there (-1 none)
++vec4 fvLandShares(vec2 p, out float enemy)
++{
++    float i, row, f, t, aside;
++    fvGroundSquare(p, i, row, f, t, aside);
++    vec2 n0 = vec2(i, row);
++    vec2 n1, n2;
++    vec3 weight;
++    if(aside > 0.0)
++    {
++        if(f + t <= 1.0)
++        {
++            n1 = vec2(i + 1.0, row);
++            n2 = vec2(i, row + 1.0);
++            weight = vec3(1.0 - f - t, f, t);
++        } else
++        {
++            n0 = vec2(i + 1.0, row + 1.0);
++            n1 = vec2(i, row + 1.0);
++            n2 = vec2(i + 1.0, row);
++            weight = vec3(f + t - 1.0, 1.0 - f, 1.0 - t);
++        }
++    } else if(f >= t)
++    {
++        n1 = vec2(i + 1.0, row);
++        n2 = vec2(i + 1.0, row + 1.0);
++        weight = vec3(1.0 - f, f - t, t);
++    } else
++    {
++        n1 = vec2(i, row + 1.0);
++        n2 = vec2(i + 1.0, row + 1.0);
++        weight = vec3(1.0 - t, t - f, f);
++    }
++    vec3 code = vec3(fvNodeCode(n0), fvNodeCode(n1), fvNodeCode(n2));
++    vec3 foe = step(FV_ZONE_ENEMY - 0.5, code);
++    vec3 own = step(FV_ZONE_INLAND - 0.5, code) * (1.0 - foe);
++    vec3 border = step(FV_ZONE_BORDER - 0.5, code) * own;
++    vec3 middle = step(FV_ZONE_MIDDLE - 0.5, code) * own;
++    vec3 foeWeight = foe * weight;
++    enemy = -1.0;
++    if(foeWeight.x > 0.0 && foeWeight.x >= max(foeWeight.y, foeWeight.z))
++        enemy = code.x - FV_ZONE_ENEMY;
++    else if(foeWeight.y > 0.0 && foeWeight.y >= foeWeight.z)
++        enemy = code.y - FV_ZONE_ENEMY;
++    else if(foeWeight.z > 0.0)
++        enemy = code.z - FV_ZONE_ENEMY;
++    return vec4(dot(own, weight), dot(border, weight), dot(middle, weight), dot(foe, weight));
++}
++
++// Share of a pattern of this step in world pixels left at screenPx pixels of the map per pixel of the screen
++float fvZoneLod(float step, float screenPx)
++{
++    return smoothstep(0.5 * FV_ZONE_LOD_PX, FV_ZONE_LOD_PX, step / screenPx);
++}
++
++// Opacity of a line of a hatching at u, world pixels across its lines
++float fvHatchLine(float u, float screenPx)
++{
++    float px = abs(fract(u / fvZonePattern.x + 0.5) - 0.5) * fvZonePattern.x / screenPx;
++    // (as much of the pixel as the line covers, as the lines of the grid)
++    float width = fvZonePattern.y * fvGrid.w;
++    return clamp((1.0 + width) * 0.5 - px, 0.0, min(width, 1.0)) * fvZoneLod(fvZonePattern.x, screenPx);
++}
++
++// Opacity of a dot on the land of enemies at the pixel w of the map
++float fvLandDot(vec2 w, float screenPx)
++{
++    vec2 cell = w / fvZonePattern.z;
++    cell.x -= 0.5 * mod(floor(cell.y), 2.0);
++    float px = length((fract(cell) - 0.5) * fvZonePattern.z) / screenPx;
++    return clamp(0.5 * fvZonePattern.w * fvGrid.w + 0.5 - px, 0.0, 1.0) * fvZoneLod(fvZonePattern.z, screenPx);
++}
++
++vec3 fvLandColour(float player)
++{
++    vec3 colour = vec3(0.0);
++    for(int k = 0; k < FV_LAND_PLAYERS; k++)
++    {
++        if(abs(float(k) - player) < 0.5)
++            colour = fvLandColours[k];
++    }
++    return colour;
++}
++
++// The ink below with the zones of the land at the pixel w of the map over it
++vec4 fvLandZones(vec2 w, float screenPx, vec4 ink)
++{
++    float enemy;
++    vec4 share = fvLandShares(fvGroundPoint(w), enemy);
++    // The edge of a land runs through its outermost nodes, where the boundary stones stand: a triangle lies in it only
++    // with all its nodes; soft over a pixel of the screen outwards
++    float edge = screenPx / FV_NODE_PX;
++    float own = smoothstep(1.0 - edge, 1.0, share.x);
++    if(fvZones.x > 0.0 && own > 0.0)
++    {
++        // (two zones meet where each has half of the own land)
++        float slash = smoothstep(0.5 - edge, 0.5 + edge, share.z);
++        float back = smoothstep(0.5 - edge, 0.5 + edge, share.y);
++        float line = max(slash * fvHatchLine((w.x + w.y) * FV_HALF_SQRT2, screenPx),
++                         back * fvHatchLine((w.x - w.y) * FV_HALF_SQRT2, screenPx));
++        ink = fvOver(ink, FV_ZONE_COLOUR, fvZones.x * own * line);
++    }
++    if(fvZones.y > 0.0 && enemy >= 0.0)
++    {
++        float foe = smoothstep(1.0 - edge, 1.0, share.w);
++        ink = fvOver(ink, fvLandColour(enemy), fvZones.y * foe * fvLandDot(w, screenPx));
++    }
++    return ink;
++}
++
++#endif
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryZones.h b/libs/s25main/graphicsMod/farview/FarViewMilitaryZones.h
+new file mode 100644
+index 000000000..f4d56222b
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryZones.h
+@@ -0,0 +1,44 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "gameTypes/MapCoordinates.h"
++#include <cstdint>
++#include <vector>
++
++class GameWorldViewer;
++enum class FrontierDistance : uint8_t;
++
++/// The zones of the land on the map table of the military view. A node of the own land lies in the zone of the nearest
++/// own building holding land round it: that of a military building by its distance to the enemy as the game keeps it
++/// (its flag shows it), the land of the headquarters and the harbours inland. The land of a player the viewer is not
++/// allied with is marked where the viewer sees it now or remembers it under the fog of war, with the owner he saw.
++/// Display only: of other players nothing but the owner of the land the viewer sees, nothing of their buildings or
++/// troops.
++namespace graphicsMod::farView::militaryZones {
++
++/// The zone of a node of the own land, the nearer the enemy the higher
++enum class Zone : uint8_t
++{
++    Inland,
++    Middle,
++    Border
++};
++
++/// The code of a node in the texture of the ground of the map table (FarViewMilitaryZones.glsl): none, a zone of the
++/// own land (1 + Zone) or the land of an enemy (ENEMY_CODE + his player number)
++constexpr uint8_t NO_CODE = 0;
++constexpr uint8_t ENEMY_CODE = 4;
++
++/// The zone of the land a military building holds by its distance to the enemy: the border next to him, the middle
++/// within his reach or where he can come by sea (a harbour), inland far from him
++Zone getZone(FrontierDistance distance);
++uint8_t getCode(Zone zone);
++
++/// The codes of the nodes pts for the viewer, in their order: the zone of a node of the own land, the land of an enemy
++/// where it is seen or remembered, else NO_CODE
++std::vector<uint8_t> getCodes(const GameWorldViewer& viewer, const std::vector<MapPoint>& pts);
++
++} // namespace graphicsMod::farView::militaryZones
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+index 919b6f9ef..e3aba9b41 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+@@ -169,19 +169,27 @@ float fvNodeAltitude(vec2 node)
+     return texture2D(fvGround, uv).r * 255.0;
+ }
+ 
+-// The altitude of the ground at the point p of the flat map (the rows without their altitudes), as the triangles of the
+-// terrain lie between their nodes. In units skewed by the half node between the rows the nodes of a row and of the
+-// next are a square, split along one diagonal or the other.
+-float fvGroundAltitude(vec2 p)
++// The square of the nodes round the point p of the flat map (the rows without their altitudes): in units skewed by the
++// half node between the rows the nodes of a row and of the next are a square, split along one diagonal or the other
++// as the triangles of the terrain lie between them. Its first node (i, row), p at (f, t) in it; aside above 0 if the
++// next row lies half a node to the right (the square split from (i + 1, row) to (i, row + 1)).
++void fvGroundSquare(vec2 p, out float i, out float row, out float f, out float t, out float aside)
+ {
+-    float row = floor(p.y / FV_ROW_PX);
+-    float t = p.y / FV_ROW_PX - row;
++    row = floor(p.y / FV_ROW_PX);
++    t = p.y / FV_ROW_PX - row;
+     float isOdd = mod(row, 2.0);
+     // (the next row lies half a node to the right of an even row, to the left of an odd one)
+-    float aside = 0.5 - isOdd;
++    aside = 0.5 - isOdd;
+     float u = p.x / FV_NODE_PX - isOdd * 0.5 - t * aside;
+-    float i = floor(u);
+-    float f = u - i;
++    i = floor(u);
++    f = u - i;
++}
++
++// The altitude of the ground at the point p of the flat map, as the triangles of the terrain lie between their nodes
++float fvGroundAltitude(vec2 p)
++{
++    float i, row, f, t, aside;
++    fvGroundSquare(p, i, row, f, t, aside);
+     float h00 = fvNodeAltitude(vec2(i, row));
+     float h10 = fvNodeAltitude(vec2(i + 1.0, row));
+     float h01 = fvNodeAltitude(vec2(i, row + 1.0));
+@@ -600,6 +608,8 @@ void fvPlate(vec2 d, vec4 a, vec3 colour, bool hasEars, float screenPx, inout ve
+     add = max(add, colour * FV_PLATE_GAUGE_GLOW * alarmA * opacity);
+ }
+ 
++#include "farview/FarViewMilitaryZones.glsl"
++
+ // The overlay at the pixel w of the map with the share of water there: ink (premultiplied colour, opacity) laid over the
+ // ground, add the light added onto it, mark the light of the marks added onto everything
+ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+@@ -607,6 +617,8 @@ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+     ink = vec4(0.0);
+     add = vec3(0.0);
+     mark = vec3(0.0);
++    if(fvZones.x > 0.0 || fvZones.y > 0.0)
++        ink = fvLandZones(w, abs(planScale.x), ink);
+     if(fvGrid.x > 0.0)
+         ink = fvOver(ink, FV_GRID_COLOUR, fvGridLine(fvGroundPoint(w), abs(planScale.x)));
+     // Bands: the signed distance of the union of all to their edge in pixels of the map (positive inside), the colour and
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl b/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
+index 182026ee9..90589e975 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
++++ b/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
+@@ -73,7 +73,7 @@ void main()
+         result = clamp(rgb + light, 0.0, 1.0);
+     else
+         result = clamp(grey + (rgb - grey) * keep + shift + light, 0.0, 1.0);
+-    if(fvCount > 0 || fvGrid.x > 0.0)
++    if(fvCount > 0 || fvGrid.x > 0.0 || fvZones.x > 0.0 || fvZones.y > 0.0)
+     {
+         vec4 ink;
+         vec3 add;
+diff --git a/tests/s25Main/integration/testFarViewMilitaryZones.cpp b/tests/s25Main/integration/testFarViewMilitaryZones.cpp
+new file mode 100644
+index 000000000..90930d6aa
+--- /dev/null
++++ b/tests/s25Main/integration/testFarViewMilitaryZones.cpp
+@@ -0,0 +1,169 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GamePlayer.h"
++#include "RttrForeachPt.h"
++#include "buildings/nobMilitary.h"
++#include "factories/BuildingFactory.h"
++#include "figures/nofPassiveSoldier.h"
++#include "graphicsMod/farview/FarViewMilitaryZones.h"
++#include "worldFixtures/CreateEmptyWorld.h"
++#include "worldFixtures/WorldFixture.h"
++#include "world/GameWorldViewer.h"
++#include "gameTypes/MapTypes.h"
++#include <boost/test/unit_test.hpp>
++#include <memory>
++#include <vector>
++
++namespace militaryZones = graphicsMod::farView::militaryZones;
++using militaryZones::Zone;
++
++namespace {
++/// Two players far enough apart that the viewer does not see the land of the other
++using ZonesFixture = WorldFixture<CreateEmptyWorld, 2, 40, 40>;
++/// The viewer alone: his military buildings are far from any enemy until told otherwise
++using AloneFixture = WorldFixture<CreateEmptyWorld, 1, 40, 40>;
++
++constexpr unsigned VIEWER = 0;
++constexpr unsigned ENEMY = 1;
++constexpr unsigned BARRACKS_OFFSET = 4;
++
++const uint8_t INLAND = militaryZones::getCode(Zone::Inland);
++const uint8_t MIDDLE = militaryZones::getCode(Zone::Middle);
++const uint8_t BORDER = militaryZones::getCode(Zone::Border);
++const uint8_t ENEMY_LAND = militaryZones::ENEMY_CODE + ENEMY;
++
++MapPoint besideHq(const GameWorld& world, const unsigned player, const int dx)
++{
++    return world.makeMapPoint(world.getPlayer(player).getHQPos() + Position(dx, 0));
++}
++
++/// Barracks of the viewer beside his headquarters, a private in it as if he walked in (none: not yet occupied)
++nobMilitary& buildBarracks(GameWorld& world, const bool isOccupied = true)
++{
++    const MapPoint pt = besideHq(world, VIEWER, BARRACKS_OFFSET);
++    auto* building = dynamic_cast<nobMilitary*>(
++      BuildingFactory::createBuilding(world, BuildingType::Barracks, pt, VIEWER, Nation::Romans));
++    BOOST_TEST_REQUIRE(building);
++    if(isOccupied)
++    {
++        auto& soldier = world.addFigure(pt, std::make_unique<nofPassiveSoldier>(pt, VIEWER, building, building, 0));
++        world.getPlayer(VIEWER).increaseInventoryJob(soldier.getJobType(), 1);
++        soldier.walkToGoal();
++        BOOST_TEST_REQUIRE(!building->isNewBuilt());
++    }
++    return *building;
++}
++
++std::vector<uint8_t> codesOf(GameWorld& world, const std::vector<MapPoint>& pts)
++{
++    const GameWorldViewer viewer(VIEWER, world);
++    return militaryZones::getCodes(viewer, pts);
++}
++
++/// A node of nobody
++MapPoint getNobodysNode(const GameWorld& world)
++{
++    RTTR_FOREACH_PT(MapPoint, world.getSize())
++    {
++        if(world.getNode(pt).owner == 0u)
++            return pt;
++    }
++    BOOST_TEST_REQUIRE(false);
++    return MapPoint::invalid();
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(FarViewMilitaryZonesSuite)
++
++BOOST_AUTO_TEST_CASE(TheZoneOfAMilitaryBuildingIsWhatItsFlagShows)
++{
++    BOOST_TEST((militaryZones::getZone(FrontierDistance::Far) == Zone::Inland));
++    BOOST_TEST((militaryZones::getZone(FrontierDistance::Mid) == Zone::Middle));
++    BOOST_TEST((militaryZones::getZone(FrontierDistance::Harbor) == Zone::Middle));
++    BOOST_TEST((militaryZones::getZone(FrontierDistance::Near) == Zone::Border));
++    // Every zone has a code of its own, none that of nothing or of an enemy
++    BOOST_TEST(INLAND != militaryZones::NO_CODE);
++    BOOST_TEST(MIDDLE != INLAND);
++    BOOST_TEST(BORDER != MIDDLE);
++    BOOST_TEST(BORDER < militaryZones::ENEMY_CODE);
++}
++
++BOOST_FIXTURE_TEST_CASE(TheLandOfTheHeadquartersIsInlandAndNobodysLandHasNoZone, AloneFixture)
++{
++    const std::vector<MapPoint> pts{besideHq(world, VIEWER, 0), besideHq(world, VIEWER, 3), getNobodysNode(world)};
++    BOOST_TEST(codesOf(world, pts) == (std::vector<uint8_t>{INLAND, INLAND, militaryZones::NO_CODE}),
++               boost::test_tools::per_element());
++}
++
++BOOST_FIXTURE_TEST_CASE(TheOwnLandLiesInTheZoneOfTheNearestBuildingHoldingIt, AloneFixture)
++{
++    nobMilitary& barracks = buildBarracks(world);
++    BOOST_TEST_REQUIRE((barracks.getFrontierDistance() == FrontierDistance::Far));
++    const std::vector<MapPoint> pts{besideHq(world, VIEWER, -2), besideHq(world, VIEWER, BARRACKS_OFFSET + 3),
++                                    besideHq(world, VIEWER, BARRACKS_OFFSET + 7)};
++    BOOST_TEST_REQUIRE(world.getNode(pts.back()).owner == VIEWER + 1u);
++    // Far from the enemy all of it is inland
++    BOOST_TEST(codesOf(world, pts) == (std::vector<uint8_t>{INLAND, INLAND, INLAND}), boost::test_tools::per_element());
++    // An enemy comes within reach: the land nearer to the barracks than to the headquarters is in the middle
++    barracks.newEnemyMilitaryBuilding(FrontierDistance::Mid);
++    BOOST_TEST(codesOf(world, pts) == (std::vector<uint8_t>{INLAND, MIDDLE, MIDDLE}), boost::test_tools::per_element());
++    // Next to him it is the border
++    barracks.newEnemyMilitaryBuilding(FrontierDistance::Near);
++    BOOST_TEST(codesOf(world, pts) == (std::vector<uint8_t>{INLAND, BORDER, BORDER}), boost::test_tools::per_element());
++}
++
++BOOST_FIXTURE_TEST_CASE(OfTwoBuildingsAsNearTheHigherZoneWins, AloneFixture)
++{
++    nobMilitary& barracks = buildBarracks(world);
++    barracks.newEnemyMilitaryBuilding(FrontierDistance::Near);
++    // Half way between the headquarters and the barracks
++    const MapPoint between = besideHq(world, VIEWER, BARRACKS_OFFSET / 2);
++    BOOST_TEST(codesOf(world, {between}) == (std::vector<uint8_t>{BORDER}), boost::test_tools::per_element());
++}
++
++BOOST_FIXTURE_TEST_CASE(AMilitaryBuildingNotYetOccupiedHoldsNoZone, AloneFixture)
++{
++    nobMilitary& barracks = buildBarracks(world, false);
++    barracks.newEnemyMilitaryBuilding(FrontierDistance::Near);
++    BOOST_TEST(codesOf(world, {barracks.getPos()}) == (std::vector<uint8_t>{INLAND}), boost::test_tools::per_element());
++}
++
++BOOST_FIXTURE_TEST_CASE(TheLandOfAnEnemyIsMarkedOnlyWhereSeenOrRemembered, ZonesFixture)
++{
++    const MapPoint seen = besideHq(world, ENEMY, 0);
++    const MapPoint remembered = besideHq(world, ENEMY, 2);
++    const MapPoint unknown = besideHq(world, ENEMY, -2);
++    const std::vector<MapPoint> pts{seen, remembered, unknown};
++    BOOST_TEST_REQUIRE(world.getNode(unknown).owner == ENEMY + 1u);
++    // The viewer sees nothing of the land of the enemy
++    BOOST_TEST(codesOf(world, pts)
++                 == (std::vector<uint8_t>{militaryZones::NO_CODE, militaryZones::NO_CODE, militaryZones::NO_CODE}),
++               boost::test_tools::per_element());
++    world.setVisibility(seen, VIEWER, Visibility::Visible);
++    world.setVisibility(remembered, VIEWER, Visibility::Visible);
++    world.setVisibility(remembered, VIEWER, Visibility::FogOfWar);
++    BOOST_TEST(codesOf(world, pts) == (std::vector<uint8_t>{ENEMY_LAND, ENEMY_LAND, militaryZones::NO_CODE}),
++               boost::test_tools::per_element());
++    // Under the fog of war the owner stays the one the viewer saw: of the land taken since nothing
++    world.setOwner(remembered, 0);
++    BOOST_TEST(codesOf(world, {remembered}) == (std::vector<uint8_t>{ENEMY_LAND}), boost::test_tools::per_element());
++    world.setOwner(seen, 0);
++    BOOST_TEST(codesOf(world, {seen}) == (std::vector<uint8_t>{militaryZones::NO_CODE}),
++               boost::test_tools::per_element());
++}
++
++BOOST_FIXTURE_TEST_CASE(TheLandOfAnAllyHasNoMark, ZonesFixture)
++{
++    world.getPlayer(VIEWER).team = Team::Team1;
++    world.getPlayer(ENEMY).team = Team::Team1;
++    for(unsigned player = 0; player < world.getNumPlayers(); player++)
++        world.getPlayer(player).makeStartPacts();
++    const MapPoint seen = besideHq(world, ENEMY, 0);
++    world.setVisibility(seen, VIEWER, Visibility::Visible);
++    BOOST_TEST(codesOf(world, {seen}) == (std::vector<uint8_t>{militaryZones::NO_CODE}),
++               boost::test_tools::per_element());
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testFarViewOverlay.cpp b/tests/s25Main/simple/testFarViewOverlay.cpp
+index 6a57c0aba..88c91a064 100644
+--- a/tests/s25Main/simple/testFarViewOverlay.cpp
++++ b/tests/s25Main/simple/testFarViewOverlay.cpp
+@@ -3,16 +3,20 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "GlslInterface.h"
++#include "graphicsMod/Register.h"
+ #include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/farview/FarViewMapTable.h"
+ #include "graphicsMod/farview/FarViewMilitary.h"
+ #include "graphicsMod/farview/FarViewMilitaryPlan.h"
++#include "graphicsMod/farview/FarViewMilitaryZones.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
+ #include "helpers/EnumRange.h"
+ #include "gameTypes/MapTypes.h"
+ #include "gameData/MapConsts.h"
++#include "gameData/MaxPlayers.h"
+ #include <boost/test/unit_test.hpp>
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <utility>
+ 
+@@ -498,4 +502,61 @@ BOOST_AUTO_TEST_CASE(TheGridFollowsTheNodesOfTheGround)
+     BOOST_TEST(fs.constants.at("FV_HEIGHT_PX") == static_cast<double>(HEIGHT_FACTOR));
+ }
+ 
++BOOST_AUTO_TEST_CASE(TheZonesNeedTheGroundOnlyOnTheMapTableWithAShareOfThem)
++{
++    namespace militaryZones = graphicsMod::farView::militaryZones;
++    mapTable::Params params{true, 1.f, 5.f, 2.5f};
++    // Neither grid nor zones: no ground
++    BOOST_TEST(!mapTable::showsZones(params));
++    BOOST_TEST(!mapTable::needsGround(params));
++    // The zones of the own land or the land of enemies lie on the ground as the grid does
++    params.zones = 0.3f;
++    BOOST_TEST(mapTable::showsZones(params));
++    BOOST_TEST(mapTable::needsGround(params));
++    params.zones = 0.f;
++    params.enemyLand = 0.3f;
++    BOOST_TEST(mapTable::showsZones(params));
++    BOOST_TEST(mapTable::needsGround(params));
++    // Without the map table nothing
++    params.isShown = false;
++    BOOST_TEST(!mapTable::showsZones(params));
++    BOOST_TEST(!mapTable::needsGround(params));
++    // The shader reads the codes of the zones as the code writes them, and has a colour for every player
++    const glslTest::Interface fs =
++      glslTest::parse(graphicsMod::glsl::Source("maplook/MapLook.colour.frag.glsl").text());
++    BOOST_TEST(fs.uniforms.at("fvZones").type == "vec2");
++    BOOST_TEST(fs.uniforms.at("fvLandColours").type == "vec3");
++    BOOST_TEST(fs.uniforms.at("fvLandColours").count == MAX_PLAYERS);
++    using militaryZones::Zone;
++    BOOST_TEST(fs.constants.at("FV_ZONE_INLAND") == militaryZones::getCode(Zone::Inland));
++    BOOST_TEST(fs.constants.at("FV_ZONE_MIDDLE") == militaryZones::getCode(Zone::Middle));
++    BOOST_TEST(fs.constants.at("FV_ZONE_BORDER") == militaryZones::getCode(Zone::Border));
++    BOOST_TEST(fs.constants.at("FV_ZONE_ENEMY") == militaryZones::ENEMY_CODE);
++    for(const char* function : {"fvLandShares", "fvLandZones", "fvGroundSquare"})
++        BOOST_TEST(fs.functions.count(function) == 1u, function);
++}
++
+ BOOST_AUTO_TEST_SUITE_END()
++
++BOOST_AUTO_TEST_CASE(TheRegisterSetsThePatternOfTheZonesAsBeforeByDefault)
++{
++    namespace reg = graphicsMod::reg;
++    const auto defaultOf = [](const reg::Key key) { return static_cast<float>(reg::entry(key).defaultValue); };
++    mapTable::Params params{true, 1.f, 5.f, 2.5f};
++    params.zoneLine = defaultOf(reg::Key::far_view_military_zones_line_percent) / 100.f;
++    params.zoneSpacing = defaultOf(reg::Key::far_view_military_zones_spacing_px);
++    params.landDot = defaultOf(reg::Key::far_view_military_enemy_land_dot_percent) / 100.f;
++    params.landSpacing = defaultOf(reg::Key::far_view_military_enemy_land_spacing_px);
++    // The defaults draw the pattern as it was fixed in the shader: lines of a pixel 20 apart, dots of two 20 apart
++    const std::array<float, 4> pattern = mapTable::getZonePattern(params);
++    BOOST_TEST(pattern == (std::array<float, 4>{20.f, 1.f, 20.f, 2.f}), boost::test_tools::per_element());
++    BOOST_TEST(mapTable::getZonePattern(mapTable::Params{}) == pattern, boost::test_tools::per_element());
++    // A spacing below a pixel is a pixel, the shader divides by it
++    params.zoneSpacing = 0.f;
++    params.landSpacing = 0.5f;
++    BOOST_TEST(mapTable::getZonePattern(params)[0] == 1.f);
++    BOOST_TEST(mapTable::getZonePattern(params)[2] == 1.f);
++    const glslTest::Interface fs =
++      glslTest::parse(graphicsMod::glsl::Source("maplook/MapLook.colour.frag.glsl").text());
++    BOOST_TEST(fs.uniforms.at("fvZonePattern").type == "vec4");
++}
+diff --git a/tests/s25Main/simple/testMapLook.cpp b/tests/s25Main/simple/testMapLook.cpp
+index 0c15b882f..5a9a3c934 100644
+--- a/tests/s25Main/simple/testMapLook.cpp
++++ b/tests/s25Main/simple/testMapLook.cpp
+@@ -591,18 +591,19 @@ BOOST_AUTO_TEST_CASE(ColourShaderInterface)
+     const glslTest::Interface fs =
+       glslTest::parse(graphicsMod::glsl::Source("maplook/MapLook.colour.frag.glsl").text());
+     BOOST_TEST(fs.version == glslTest::MOD_VERSION);
+-    BOOST_TEST(fs.getUniformNames()
+-                 == (std::set<std::string>{"bpBorderGain", "bpChain",      "bpCopper",       "bpHighlightOutline",
+-                                           "bpLook",       "bpPulse",      "bpShimmer",      "bpTime",
+-                                           "colour",       "colourKept",   "contrast",       "cover",
+-                                           "fvA",          "fvB",          "fvCount",        "fvGrid",
+-                                           "fvGround",     "fvGroundArea", "fvRune",         "fvRuneNation",
+-                                           "fvRuneRise",   "fvTime",       "glow",           "hue",
+-                                           "image",        "invSize",      "numPlayerTints", "paper",
+-                                           "pivot",        "planOrigin",   "planScale",      "planShare",
+-                                           "planStrong",   "playerTints",  "roadKept",       "roadLight",
+-                                           "saturation",   "style"}),
+-               boost::test_tools::per_element());
++    std::set<std::string> uniforms{"bpBorderGain", "bpChain",      "bpCopper",       "bpHighlightOutline",
++                                   "bpLook",       "bpPulse",      "bpShimmer",      "bpTime",
++                                   "colour",       "colourKept",   "contrast",       "cover",
++                                   "fvA",          "fvB",          "fvCount",        "fvGrid",
++                                   "fvGround",     "fvGroundArea", "fvRune",         "fvRuneNation",
++                                   "fvRuneRise",   "fvTime",       "glow",           "hue",
++                                   "image",        "invSize",      "numPlayerTints", "paper",
++                                   "pivot",        "planOrigin",   "planScale",      "planShare",
++                                   "planStrong",   "playerTints",  "roadKept",       "roadLight",
++                                   "saturation",   "style"};
++    // (the zones of the land on the map table, FarViewMilitaryZones.glsl)
++    uniforms.insert({"fvLandColours", "fvZonePattern", "fvZones"});
++    BOOST_TEST(fs.getUniformNames() == uniforms, boost::test_tools::per_element());
+     for(const char* sampler : {"image", "cover", "glow"})
+         BOOST_TEST(fs.uniforms.at(sampler).type == "sampler2D", sampler);
+     BOOST_TEST(fs.uniforms.at("playerTints").count == mapLook::MAX_PLAYER_COLOURS);

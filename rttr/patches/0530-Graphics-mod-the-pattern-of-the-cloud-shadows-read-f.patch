@@ -1,0 +1,399 @@
+From 81f149165c009753694db57968ac7b42255a1edb Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 530/677] Graphics mod: the pattern of the cloud shadows read
+ from a map baked once per map
+
+The cloud shadows computed two layers of four octaves of gradient noise
+(eight hashes with sine and cosine each) for every pixel of the screen.
+Both layers only drift with the wind as a whole, so their pattern over
+one map period is baked once into a small texture (a texel per 8 ground
+pixels, the finest octave has cells of 75) and read at the drifted
+position. The pass then takes about 0.01 instead of 0.1 ms at 1920x1080
+on a Radeon RX 9070 XT. Without framebuffer objects the shader computes
+the pattern as before.
+---
+ .../clouds/CloudShadow.bake.frag.glsl         | 14 ++++
+ .../graphicsMod/clouds/CloudShadow.cpp        | 79 ++++++++++++++++++-
+ .../graphicsMod/clouds/CloudShadow.frag.glsl  | 54 ++++---------
+ libs/s25main/graphicsMod/clouds/CloudShadow.h |  7 ++
+ .../clouds/CloudShadow.pattern.glsl           | 49 ++++++++++++
+ tests/s25Main/simple/testCloudShadow.cpp      | 30 ++++++-
+ 6 files changed, 191 insertions(+), 42 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/clouds/CloudShadow.bake.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/clouds/CloudShadow.pattern.glsl
+
+diff --git a/libs/s25main/graphicsMod/clouds/CloudShadow.bake.frag.glsl b/libs/s25main/graphicsMod/clouds/CloudShadow.bake.frag.glsl
+new file mode 100644
+index 000000000..3334c1d90
+--- /dev/null
++++ b/libs/s25main/graphicsMod/clouds/CloudShadow.bake.frag.glsl
+@@ -0,0 +1,14 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++// Pattern map of the cloud shadows: both layers over one map period, texel i at (i + 0.5) * invSize map periods
++#include "clouds/CloudShadow.pattern.glsl"
++uniform vec2 cells;
++uniform vec2 invSize;
++
++void main()
++{
++    gl_FragColor = vec4(0.5 + 0.5 * cloudLayersOf(gl_FragCoord.xy * invSize, cells), 0.5, 1.0);
++}
+diff --git a/libs/s25main/graphicsMod/clouds/CloudShadow.cpp b/libs/s25main/graphicsMod/clouds/CloudShadow.cpp
+index d1543358b..daaf8d879 100644
+--- a/libs/s25main/graphicsMod/clouds/CloudShadow.cpp
++++ b/libs/s25main/graphicsMod/clouds/CloudShadow.cpp
+@@ -6,7 +6,9 @@
+ #include "RTTR_Assert.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlBake.h"
+ #include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlFramebuffer.h"
+ #include "graphicsMod/core/GlHandle.h"
+ #include "graphicsMod/core/GlProgram.h"
+ #include "graphicsMod/core/Glsl.h"
+@@ -26,7 +28,16 @@ namespace {
+         bool tried = false;
+         gl::Program program;
+         GLint worldCenter = -1, screenCenter = -1, worldPerScreen = -1, mapInvSize = -1, cells = -1, driftLarge = -1,
+-              driftSmall = -1, strength = -1;
++              driftSmall = -1, strength = -1, patternUnit = -1, hasPatternMap = -1;
++        /// Pattern map: both layers baked once per map (none: no framebuffer objects or the bake failed, the shader
++        /// computes them)
++        bool hasNoPatternMap = false;
++        glFramebuffer::Functions fb;
++        gl::Program bake;
++        GLint bakeCells = -1, bakeInvSize = -1;
++        gl::Texture patternMap;
++        /// Cells of the large layer the map was baked for
++        std::array<float, 2> mapCells{};
+     };
+ 
+     void releaseGl(bool /*contextCurrent*/);
+@@ -44,6 +55,9 @@ namespace {
+     // The full screen quad of the object shadows
+     const graphicsMod::glsl::Source VERTEX_SHADER("light/ObjectShadow.vert.glsl");
+     const graphicsMod::glsl::Source FRAGMENT_SHADER("clouds/CloudShadow.frag.glsl");
++    const graphicsMod::glsl::Source BAKE_SHADER("clouds/CloudShadow.bake.frag.glsl");
++    /// Texture unit of the pattern map during the pass
++    constexpr GLenum PATTERN_UNIT = GL_TEXTURE1;
+ 
+     /// The small layer: cells of half the size, a little slower and a little off the wind, so the patches change
+     /// their shape while they drift (both directions as on the screen)
+@@ -76,9 +90,47 @@ namespace {
+         g.driftLarge = glGetUniformLocation(program, "driftLarge");
+         g.driftSmall = glGetUniformLocation(program, "driftSmall");
+         g.strength = glGetUniformLocation(program, "strength");
++        g.patternUnit = glGetUniformLocation(program, "patternMap");
++        g.hasPatternMap = glGetUniformLocation(program, "hasPatternMap");
+         return true;
+     }
+ 
++    /// Bakes the pattern map for the cells on the active texture unit if it is not there yet; false without one
++    bool ensurePatternMap(Gl& g, const std::array<float, 2>& cells, const PointF& mapSize)
++    {
++        if(g.patternMap.isValid() && g.mapCells == cells)
++            return true;
++        if(g.hasNoPatternMap)
++            return false;
++        try
++        {
++            if(!g.bake.isValid())
++            {
++                fallback::require(g.fb.load(glContext::getProcLoader()), "framebuffer objects are not available");
++                g.bake = glProgram::build(VERTEX_SHADER, BAKE_SHADER, "cloud pattern shader", "cloud pattern shader",
++                                          "cloud pattern program");
++                g.bakeCells = glGetUniformLocation(g.bake.get(), "cells");
++                g.bakeInvSize = glGetUniformLocation(g.bake.get(), "invSize");
++            }
++            const std::array<unsigned, 2> size = getPatternMapSize(mapSize);
++            g.patternMap = glBake::render(
++              g.fb, g.bake.get(), {size[0], size[1], GL_RGBA8},
++              [&] {
++                  glUniform2f(g.bakeCells, cells[0], cells[1]);
++                  glUniform2f(g.bakeInvSize, 1.f / static_cast<float>(size[0]), 1.f / static_cast<float>(size[1]));
++              },
++              "cloud pattern map");
++            g.mapCells = cells;
++            return true;
++        } catch(const std::exception& e)
++        {
++            g.hasNoPatternMap = true;
++            g.patternMap.reset();
++            LOG.write("The cloud shadows compute their pattern (no pattern map): %1%\n") % e.what();
++            return false;
++        }
++    }
++
+     unsigned getLevel() { return static_cast<unsigned>(reg::value(reg::Key::cloud_shadow)); }
+ 
+     PointF rotate(const PointF& v, float angle)
+@@ -97,6 +149,17 @@ float getStrength(unsigned level)
+     return strengths[std::min(level, MAX_LEVEL)];
+ }
+ 
++std::array<unsigned, 2> getPatternMapSize(const PointF& mapSize)
++{
++    RTTR_Assert(mapSize.x > 0.f && mapSize.y > 0.f);
++    std::array<unsigned, 2> size;
++    const std::array<float, 2> extent = {{mapSize.x, mapSize.y * frame::GROUND_Y_SCALE}};
++    for(unsigned i = 0; i < 2; i++)
++        size[i] = static_cast<unsigned>(
++          std::clamp(std::ceil(extent[i] / PATTERN_TEXEL_PX), 1.f, static_cast<float>(MAX_PATTERN_TEXELS)));
++    return size;
++}
++
+ PointF getDrift(double seconds, const PointF& velocity, const PointF& mapSize)
+ {
+     RTTR_Assert(mapSize.x > 0.f && mapSize.y > 0.f);
+@@ -131,8 +194,16 @@ void apply(const frame::WorldOnScreen& view, unsigned width, unsigned height)
+     glUniform2f(g.screenCenter, view.screenCenter.x, view.screenCenter.y);
+     glUniform1f(g.worldPerScreen, 1.f / view.screenPerWorld);
+     glUniform2f(g.mapInvSize, 1.f / view.mapSize.x, 1.f / view.mapSize.y);
+-    glUniform2f(g.cells, static_cast<float>(frame::getPatternCells(view.mapSize.x, CELL_PX)),
+-                static_cast<float>(frame::getPatternCells(view.mapSize.y * frame::GROUND_Y_SCALE, CELL_PX)));
++    const std::array<float, 2> cells = {
++      {static_cast<float>(frame::getPatternCells(view.mapSize.x, CELL_PX)),
++       static_cast<float>(frame::getPatternCells(view.mapSize.y * frame::GROUND_Y_SCALE, CELL_PX))}};
++    glUniform2f(g.cells, cells[0], cells[1]);
++    glActiveTexture(PATTERN_UNIT);
++    const bool hasPatternMap = ensurePatternMap(g, cells, view.mapSize);
++    if(hasPatternMap)
++        glBindTexture(GL_TEXTURE_2D, g.patternMap.get());
++    glUniform1i(g.patternUnit, static_cast<GLint>(PATTERN_UNIT - GL_TEXTURE0));
++    glUniform1f(g.hasPatternMap, hasPatternMap ? 1.f : 0.f);
+     glUniform2f(g.driftLarge, driftLarge.x, driftLarge.y);
+     glUniform2f(g.driftSmall, driftSmall.x, driftSmall.y);
+     glUniform1f(g.strength, getStrength(getLevel()));
+@@ -142,6 +213,8 @@ void apply(const frame::WorldOnScreen& view, unsigned width, unsigned height)
+     glVertex2f(1.f, 1.f);
+     glVertex2f(-1.f, 1.f);
+     glEnd();
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glActiveTexture(GL_TEXTURE0);
+     glUseProgram(0);
+     glPopAttrib();
+ }
+diff --git a/libs/s25main/graphicsMod/clouds/CloudShadow.frag.glsl b/libs/s25main/graphicsMod/clouds/CloudShadow.frag.glsl
+index 1b923e2f2..8a3fe1ce1 100644
+--- a/libs/s25main/graphicsMod/clouds/CloudShadow.frag.glsl
++++ b/libs/s25main/graphicsMod/clouds/CloudShadow.frag.glsl
+@@ -3,7 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #version 120
+-#include "core/glsl/noise.glsl"
++#include "clouds/CloudShadow.pattern.glsl"
+ uniform vec2 worldCenter;    // world pixel at the centre of the view
+ uniform vec2 screenCenter;   // centre of the view in pixels of the framebuffer (y up)
+ uniform float worldPerScreen;
+@@ -12,55 +12,33 @@ uniform vec2 cells;          // cells of the large layer along the map (ground p
+ uniform vec2 driftLarge;     // shift of the layers with the wind (world pixels, wrapped into the map)
+ uniform vec2 driftSmall;
+ uniform float strength;      // darkening in linear light under a full cloud
++// Both layers baked over one map period (red large, green small, -1..1 as 0..1); hasPatternMap 0: computed here
++uniform sampler2D patternMap;
++uniform float hasPatternMap;
+ // Share of the darkening per colour: the blue light of the sky still falls into the shade
+ const vec3 TINT = vec3(1.0, 0.97, 0.88);
+ // Weight of the small layer in the pattern
+ const float SMALL_SHARE = 0.35;
+-// Octaves of a layer, each half the size and weight of the one before
+-const int OCTAVES = 4;
+ // Cloud cover: the pattern (about -0.6 .. 0.6) from COVER_FROM is shade, full from COVER_TO (soft edges)
+ const float COVER_FROM = -0.03;
+ const float COVER_TO = 0.17;
+ 
+-// Gradient noise in about [-0.7, 0.7] whose lattice repeats every period cells (whole numbers)
+-float periodicNoise(vec2 p, vec2 period)
+-{
+-    vec2 i = floor(p);
+-    vec2 f = p - i;
+-    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+-    float a00 = 6.2831853 * hashUnit(mod(i, period));
+-    float a10 = 6.2831853 * hashUnit(mod(i + vec2(1.0, 0.0), period));
+-    float a01 = 6.2831853 * hashUnit(mod(i + vec2(0.0, 1.0), period));
+-    float a11 = 6.2831853 * hashUnit(mod(i + vec2(1.0, 1.0), period));
+-    float n00 = dot(vec2(cos(a00), sin(a00)), f);
+-    float n10 = dot(vec2(cos(a10), sin(a10)), f - vec2(1.0, 0.0));
+-    float n01 = dot(vec2(cos(a01), sin(a01)), f - vec2(0.0, 1.0));
+-    float n11 = dot(vec2(cos(a11), sin(a11)), f - vec2(1.0, 1.0));
+-    return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
+-}
+-
+-// Sum of OCTAVES octaves at p (cells of the first octave), repeating every period cells
+-float layer(vec2 p, vec2 period)
+-{
+-    float sum = 0.0;
+-    float weight = 0.5;
+-    for(int k = 0; k < OCTAVES; k++)
+-    {
+-        // (a whole offset per octave keeps the lattice of the octaves apart without breaking the period)
+-        sum += weight * periodicNoise(p + vec2(float(k) * 17.0, float(k) * 31.0), period);
+-        p *= 2.0;
+-        period *= 2.0;
+-        weight *= 0.5;
+-    }
+-    return sum / (1.0 - weight * 2.0);
+-}
+-
+ void main()
+ {
+     // World pixel of this fragment: the screen y of the world runs down
+     vec2 world = worldCenter + vec2(1.0, -1.0) * (gl_FragCoord.xy - screenCenter) * worldPerScreen;
+-    float large = layer((world + driftLarge) * mapInvSize * cells, cells);
+-    float small = layer((world + driftSmall) * mapInvSize * cells * 2.0, cells * 2.0);
++    vec2 atLarge = (world + driftLarge) * mapInvSize;
++    vec2 atSmall = (world + driftSmall) * mapInvSize;
++    float large, small;
++    if(hasPatternMap > 0.5)
++    {
++        large = texture2D(patternMap, atLarge).r * 2.0 - 1.0;
++        small = texture2D(patternMap, atSmall).g * 2.0 - 1.0;
++    } else
++    {
++        large = cloudLayersOf(atLarge, cells).x;
++        small = cloudLayersOf(atSmall, cells).y;
++    }
+     float cloud = (1.0 - SMALL_SHARE) * large + SMALL_SHARE * small;
+     float shade = smoothstep(COVER_FROM, COVER_TO, cloud);
+     vec3 factor = vec3(1.0) - strength * shade * TINT;
+diff --git a/libs/s25main/graphicsMod/clouds/CloudShadow.h b/libs/s25main/graphicsMod/clouds/CloudShadow.h
+index 9d8132829..e78db8cd4 100644
+--- a/libs/s25main/graphicsMod/clouds/CloudShadow.h
++++ b/libs/s25main/graphicsMod/clouds/CloudShadow.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include "Point.h"
++#include <array>
+ 
+ namespace graphicsMod::frame {
+ struct WorldOnScreen;
+@@ -40,6 +41,12 @@ constexpr float CELL_PX = 1200.f;
+ /// drifts slower
+ constexpr float WIND_SPEED_PX = 30.f;
+ 
++/// Texels of the pattern map: one per PATTERN_TEXEL_PX ground pixels (the finest octave has cells of CELL_PX / 16, so
++/// linear filtering stays far below a step of the shade), at most MAX_PATTERN_TEXELS per axis
++constexpr float PATTERN_TEXEL_PX = 8.f;
++constexpr unsigned MAX_PATTERN_TEXELS = 2048;
++/// Texels per axis of the map of the pattern for a map of mapSize world pixels (> 0)
++std::array<unsigned, 2> getPatternMapSize(const PointF& mapSize);
+ /// Shift of a layer drifting with velocity (world pixels per second) after seconds, wrapped into the map
+ /// [0, mapSize); in double, so a long session keeps its precision
+ PointF getDrift(double seconds, const PointF& velocity, const PointF& mapSize);
+diff --git a/libs/s25main/graphicsMod/clouds/CloudShadow.pattern.glsl b/libs/s25main/graphicsMod/clouds/CloudShadow.pattern.glsl
+new file mode 100644
+index 000000000..9041d1f51
+--- /dev/null
++++ b/libs/s25main/graphicsMod/clouds/CloudShadow.pattern.glsl
+@@ -0,0 +1,49 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifndef GRAPHICS_MOD_CLOUD_PATTERN_GLSL
++#define GRAPHICS_MOD_CLOUD_PATTERN_GLSL
++// Pattern of the cloud shadows (cloudShadow): two layers of periodic gradient noise over the map
++#include "core/glsl/noise.glsl"
++// Octaves of a layer, each half the size and weight of the one before
++const int OCTAVES = 4;
++// Gradient noise in about [-0.7, 0.7] whose lattice repeats every period cells (whole numbers)
++float periodicNoise(vec2 p, vec2 period)
++{
++    vec2 i = floor(p);
++    vec2 f = p - i;
++    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
++    float a00 = 6.2831853 * hashUnit(mod(i, period));
++    float a10 = 6.2831853 * hashUnit(mod(i + vec2(1.0, 0.0), period));
++    float a01 = 6.2831853 * hashUnit(mod(i + vec2(0.0, 1.0), period));
++    float a11 = 6.2831853 * hashUnit(mod(i + vec2(1.0, 1.0), period));
++    float n00 = dot(vec2(cos(a00), sin(a00)), f);
++    float n10 = dot(vec2(cos(a10), sin(a10)), f - vec2(1.0, 0.0));
++    float n01 = dot(vec2(cos(a01), sin(a01)), f - vec2(0.0, 1.0));
++    float n11 = dot(vec2(cos(a11), sin(a11)), f - vec2(1.0, 1.0));
++    return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
++}
++
++// Sum of OCTAVES octaves at p (cells of the first octave), repeating every period cells
++float layer(vec2 p, vec2 period)
++{
++    float sum = 0.0;
++    float weight = 0.5;
++    for(int k = 0; k < OCTAVES; k++)
++    {
++        // (a whole offset per octave keeps the lattice of the octaves apart without breaking the period)
++        sum += weight * periodicNoise(p + vec2(float(k) * 17.0, float(k) * 31.0), period);
++        p *= 2.0;
++        period *= 2.0;
++        weight *= 0.5;
++    }
++    return sum / (1.0 - weight * 2.0);
++}
++
++// The large and the small layer at u (map periods, without the drift of the wind); cells: cells of the large layer
++vec2 cloudLayersOf(vec2 u, vec2 cells)
++{
++    return vec2(layer(u * cells, cells), layer(u * cells * 2.0, cells * 2.0));
++}
++#endif
+diff --git a/tests/s25Main/simple/testCloudShadow.cpp b/tests/s25Main/simple/testCloudShadow.cpp
+index 6e5dcc2de..efaecc2fa 100644
+--- a/tests/s25Main/simple/testCloudShadow.cpp
++++ b/tests/s25Main/simple/testCloudShadow.cpp
+@@ -8,6 +8,7 @@
+ #include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include <boost/test/unit_test.hpp>
++#include <array>
+ #include <cmath>
+ 
+ namespace cs = graphicsMod::cloudShadow;
+@@ -92,13 +93,40 @@ BOOST_AUTO_TEST_CASE(ShaderTakesTheValuesOfTheCode)
+     BOOST_TEST(fs.version == glslTest::MOD_VERSION);
+     BOOST_TEST(glslTest::getLinkErrors(vs, fs).empty(), boost::test_tools::per_element());
+     const std::set<std::string> uniforms = {"worldCenter", "screenCenter", "worldPerScreen", "mapInvSize",
+-                                            "cells",       "driftLarge",   "driftSmall",     "strength"};
++                                            "cells",       "driftLarge",   "driftSmall",     "strength",
++                                            "patternMap",  "hasPatternMap"};
+     BOOST_TEST(fs.getUniformNames() == uniforms, boost::test_tools::per_element());
+     for(const char* name : {"worldCenter", "screenCenter", "mapInvSize", "cells", "driftLarge", "driftSmall"})
+         BOOST_TEST(fs.uniforms.at(name).type == "vec2", name);
+     BOOST_TEST(fs.uniforms.at("worldPerScreen").type == "float");
+     BOOST_TEST(fs.uniforms.at("strength").type == "float");
+     BOOST_TEST(fs.uses("gl_FragCoord"));
++    BOOST_TEST(fs.uniforms.at("patternMap").type == "sampler2D");
++    BOOST_TEST(fs.uniforms.at("hasPatternMap").type == "float");
++    // The pattern map is baked with the layers the pass computes without it
++    const glslTest::Interface bake =
++      glslTest::parse(graphicsMod::glsl::Source("clouds/CloudShadow.bake.frag.glsl").text());
++    BOOST_TEST(bake.version == glslTest::MOD_VERSION);
++    BOOST_TEST(glslTest::getLinkErrors(vs, bake).empty(), boost::test_tools::per_element());
++    BOOST_TEST((bake.getUniformNames() == std::set<std::string>{"cells", "invSize"}), boost::test_tools::per_element());
++    BOOST_TEST(bake.functions.count("cloudLayersOf") == 1u);
++    BOOST_TEST(fs.functions.count("cloudLayersOf") == 1u);
++}
++
++BOOST_AUTO_TEST_CASE(PatternMapCoversTheMapWithFineTexels)
++{
++    // A texel per PATTERN_TEXEL_PX ground pixels, much finer than the smallest cells of the pattern
++    BOOST_TEST(cs::PATTERN_TEXEL_PX * 4.f <= cs::CELL_PX / 16.f);
++    const std::array<unsigned, 2> size = cs::getPatternMapSize(MAP_SIZE);
++    BOOST_TEST(size[0] == static_cast<unsigned>(std::ceil(MAP_SIZE.x / cs::PATTERN_TEXEL_PX)));
++    BOOST_TEST(size[1] == static_cast<unsigned>(std::ceil(MAP_SIZE.y * frame::GROUND_Y_SCALE / cs::PATTERN_TEXEL_PX)));
++    // A huge map stays within the limit, a tiny one gets a texel at least
++    const std::array<unsigned, 2> huge = cs::getPatternMapSize(PointF(1024.f * 56.f, 1024.f * 28.f));
++    BOOST_TEST(huge[0] == cs::MAX_PATTERN_TEXELS);
++    BOOST_TEST(huge[1] == cs::MAX_PATTERN_TEXELS);
++    const std::array<unsigned, 2> tiny = cs::getPatternMapSize(PointF(1.f, 1.f));
++    BOOST_TEST(tiny[0] == 1u);
++    BOOST_TEST(tiny[1] == 1u);
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()

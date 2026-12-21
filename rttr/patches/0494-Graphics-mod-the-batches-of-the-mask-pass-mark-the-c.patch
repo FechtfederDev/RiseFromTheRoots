@@ -1,0 +1,834 @@
+From 717eb20fe71583e9f42c8d4d2c0318d8e605d5fc Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 494/677] Graphics mod: the batches of the mask pass mark the
+ cells of a sprite once and draw with one blend state (dual source blending)
+
+---
+ libs/s25main/CaptureMask.cpp                  |  69 +++++++---
+ libs/s25main/graphicsMod/MaskBatch.cpp        | 124 +++++++++++-------
+ libs/s25main/graphicsMod/MaskBatch.h          |  27 +++-
+ libs/s25main/graphicsMod/MaskProgram.cpp      |  85 ++++++++----
+ libs/s25main/graphicsMod/MaskProgram.h        |  18 ++-
+ .../frame/MaskProgram.batch.frag.glsl         |  22 ++++
+ .../graphicsMod/frame/MaskProgram.frag.glsl   |  60 +--------
+ .../graphicsMod/frame/MaskProgram.output.glsl |  65 +++++++++
+ .../graphicsMod/frame/MaskProgram.vert.glsl   |   9 +-
+ tests/s25Main/simple/testGlsl.cpp             |  23 ++++
+ tests/s25Main/simple/testMaskBatch.cpp        |  15 ++-
+ 11 files changed, 366 insertions(+), 151 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/frame/MaskProgram.batch.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/frame/MaskProgram.output.glsl
+
+diff --git a/libs/s25main/CaptureMask.cpp b/libs/s25main/CaptureMask.cpp
+index 78c202d60..60bc3192e 100644
+--- a/libs/s25main/CaptureMask.cpp
++++ b/libs/s25main/CaptureMask.cpp
+@@ -200,7 +200,21 @@ namespace {
+         bindLight(0);
+     }
+ 
+-    /// Draws the batch: run by run, each with one call (graphicsMod::maskBatch)
++    /// Blend factors of dual source blending (GL 3.3, not in the GL 2.0 header of glad)
++    constexpr GLenum SRC1_COLOR = 0x88F9;
++    constexpr GLenum ONE_MINUS_SRC1_COLOR = 0x88FA;
++
++    /// With one blend state for all runs (maskProgram::Variant::Batch): run b draws with the state that run a set
++    bool drawsWithStateOf(const graphicsMod::maskBatch::Key& a, const graphicsMod::maskBatch::Key& b)
++    {
++        using graphicsMod::maskBatch::Kind;
++        return (a.kind == Kind::Shadow) == (b.kind == Kind::Shadow) && a.texture == b.texture && a.light == b.light
++               && a.lit == b.lit && (!a.lit || a.uniforms == b.uniforms); //-V550
++    }
++
++    /// Draws the batch: run by run, each with one call (graphicsMod::maskBatch). With dual source blending all runs
++    /// write through one write mask and blend function, the program writes the mask of each draw as blend factor:
++    /// only the shadow marks change the blend equation (MAX), and runs of the same texture and map share a call.
+     void drawBatch()
+     {
+         Batching& b = batching();
+@@ -225,34 +239,59 @@ namespace {
+         glVertexPointer(2, GL_FLOAT, stride, at(0));
+         glTexCoordPointer(2, GL_FLOAT, stride, at(2));
+         glEnableVertexAttribArray(graphicsMod::maskProgram::DRAW_ATTRIBUTE);
+-        glVertexAttribPointer(graphicsMod::maskProgram::DRAW_ATTRIBUTE, 3, GL_FLOAT, GL_FALSE, stride, at(4));
++        using graphicsMod::maskProgram::Variant;
++        const GLuint oneBlendProgram = graphicsMod::maskProgram::get(Variant::Batch);
++        const Variant variant = oneBlendProgram ? Variant::Batch : Variant::Single;
++        // (with one blend state the write bits are the fourth value)
++        glVertexAttribPointer(graphicsMod::maskProgram::DRAW_ATTRIBUTE, oneBlendProgram ? 4 : 3, GL_FLOAT, GL_FALSE,
++                              stride, at(graphicsMod::maskBatch::DRAW_OFFSET));
+         glEnableVertexAttribArray(graphicsMod::maskProgram::LIGHT_ATTRIBUTE);
+-        glVertexAttribPointer(graphicsMod::maskProgram::LIGHT_ATTRIBUTE, 3, GL_FLOAT, GL_FALSE, stride, at(7));
+-        useProgram(graphicsMod::maskProgram::get());
++        glVertexAttribPointer(graphicsMod::maskProgram::LIGHT_ATTRIBUTE, 3, GL_FLOAT, GL_FALSE, stride,
++                              at(graphicsMod::maskBatch::LIGHT_OFFSET));
++        useProgram(oneBlendProgram ? oneBlendProgram : graphicsMod::maskProgram::get());
+         applyAlpha(GL_ALWAYS, 0.f);
++        if(oneBlendProgram)
++        {
++            applyMask(ALL_CHANNELS);
++            applyBlend(true);
++            glBlendFunc(SRC1_COLOR, ONE_MINUS_SRC1_COLOR);
++        }
+         const std::vector<GLint>& firsts = b.batch.getFirsts();
+         const std::vector<GLsizei>& counts = b.batch.getCounts();
+-        for(const graphicsMod::maskBatch::Run& run : runs)
++        for(size_t i = 0; i < runs.size();)
+         {
+-            const graphicsMod::maskBatch::Key& key = run.key;
++            const graphicsMod::maskBatch::Key& key = runs[i].key;
+             // As drawProgram: shadow marks with blend MAX (a flat mark of full strength is the same then)
+             const bool shadow = key.kind == graphicsMod::maskBatch::Kind::Shadow;
+-            applyMask(key.mask);
+-            applyBlend(shadow);
+-            if(shadow)
+-                applyEquation(true);
++            if(oneBlendProgram)
++                applyEquation(shadow);
++            else
++            {
++                applyMask(key.mask);
++                applyBlend(shadow);
++                if(shadow)
++                    applyEquation(true);
++            }
+             VIDEODRIVER.bindTexture(key.texture);
+             if(key.light)
+                 bindLight(key.light);
+             if(key.lit)
+-                graphicsMod::maskProgram::setUniforms(graphicsMod::maskBatch::uniformsOf(key));
++                graphicsMod::maskProgram::setUniforms(graphicsMod::maskBatch::uniformsOf(key), variant);
++            size_t end = i + 1;
++            while(oneBlendProgram && end < runs.size() && drawsWithStateOf(key, runs[end].key))
++                end++;
+             // A call of several draws, each the draw it was (llvmpipe rasterizes a draw of several quads other than
+-            // the same quads drawn one by one, see gbuffer::flushBodies)
+-            if(run.size == 1)
+-                glDrawArrays(GL_QUADS, firsts[run.begin], counts[run.begin]);
++            // the same quads drawn one by one, see gbuffer::flushBodies). The draws of the runs follow each other.
++            const size_t begin = runs[i].begin;
++            const size_t numDraws = runs[end - 1].begin + runs[end - 1].size - begin;
++            if(numDraws == 1)
++                glDrawArrays(GL_QUADS, firsts[begin], counts[begin]);
+             else
+-                multiDrawArrays(GL_QUADS, &firsts[run.begin], &counts[run.begin], static_cast<GLsizei>(run.size));
++                multiDrawArrays(GL_QUADS, &firsts[begin], &counts[begin], static_cast<GLsizei>(numDraws));
++            i = end;
+         }
++        if(oneBlendProgram)
++            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+         glDisableVertexAttribArray(graphicsMod::maskProgram::DRAW_ATTRIBUTE);
+         glDisableVertexAttribArray(graphicsMod::maskProgram::LIGHT_ATTRIBUTE);
+         glBindBuffer(GL_ARRAY_BUFFER, 0);
+diff --git a/libs/s25main/graphicsMod/MaskBatch.cpp b/libs/s25main/graphicsMod/MaskBatch.cpp
+index fac6fff16..729c18db5 100644
+--- a/libs/s25main/graphicsMod/MaskBatch.cpp
++++ b/libs/s25main/graphicsMod/MaskBatch.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/MaskBatch.h"
++#include "RTTR_Assert.h"
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+@@ -11,6 +12,9 @@
+ namespace graphicsMod::maskBatch {
+ namespace {
+     static_assert((GRID_SIZE & (GRID_SIZE - 1)) == 0, "the grid wraps around with a mask");
++    static_assert(DRAW_OFFSET + std::tuple_size_v<maskProgram::DrawAttribute> + 1 == LIGHT_OFFSET
++                    && LIGHT_OFFSET + std::tuple_size_v<maskProgram::LightAttribute> == FLOATS_PER_VERTEX,
++                  "draw attribute, write bits and light attribute fill the vertex");
+ 
+     /// static_cast<int64_t>(std::floor(v)) without the call into the library where v fits (truncated towards zero
+     /// exactly, one less if that was rounding up)
+@@ -74,6 +78,14 @@ Key makeKey(const Kind kind, const unsigned texture, const unsigned light, const
+     return key;
+ }
+ 
++GLfloat writeBits(const std::array<GLboolean, 4>& mask)
++{
++    unsigned bits = 0;
++    for(unsigned i = 0; i < mask.size(); i++)
++        bits |= (mask[i] ? 1u : 0u) << i;
++    return static_cast<GLfloat>(bits);
++}
++
+ maskProgram::Values uniformsOf(const Key& key)
+ {
+     maskProgram::Values values;
+@@ -108,6 +120,54 @@ void Batch::growSlots()
+     }
+ }
+ 
++void Batch::setBox(const int64_t x0, const int64_t x1, const int64_t y0, const int64_t y1)
++{
++    if(box_.isValid && box_.x0 == x0 && box_.x1 == x1 && box_.y0 == y0 && box_.y1 == y1)
++        return;
++    if(box_.isValid && box_.waiting != std::array<uint32_t, NUM_KINDS>{})
++    {
++        for(int64_t y = box_.y0; y <= box_.y1; y++)
++        {
++            Cell* row = &grid_[wrap(y) * GRID_SIZE];
++            for(int64_t x = box_.x0; x <= box_.x1; x++)
++            {
++                Cell& c = row[wrap(x)];
++                if(c.epoch != epoch_)
++                {
++                    c.epoch = epoch_;
++                    c.last = {};
++                }
++                for(unsigned k = 0; k < NUM_KINDS; k++)
++                    c.last[k] = std::max(c.last[k], box_.waiting[k]);
++            }
++        }
++    }
++    box_ = Box{true, x0, x1, y0, y1};
++}
++
++const std::array<uint32_t, NUM_KINDS>& Batch::latestInBox()
++{
++    RTTR_Assert(box_.isValid);
++    if(box_.hasLatest)
++        return box_.latest;
++    std::array<uint32_t, NUM_KINDS> latest = box_.waiting;
++    for(int64_t y = box_.y0; y <= box_.y1; y++)
++    {
++        const Cell* row = &grid_[wrap(y) * GRID_SIZE];
++        for(int64_t x = box_.x0; x <= box_.x1; x++)
++        {
++            const Cell& c = row[wrap(x)];
++            if(c.epoch != epoch_)
++                continue;
++            for(unsigned k = 0; k < NUM_KINDS; k++)
++                latest[k] = std::max(latest[k], c.last[k]);
++        }
++    }
++    box_.latest = latest;
++    box_.hasLatest = true;
++    return box_.latest;
++}
++
+ void Batch::add(const Key& key, const maskProgram::Values& values, const GLfloat* vertices, const GLfloat* texCoords,
+                 const GLint first, const GLsizei count)
+ {
+@@ -126,6 +186,7 @@ void Batch::add(const Key& key, const maskProgram::Values& values, const GLfloat
+     cellRange(minX, maxX, x0, x1);
+     cellRange(minY, maxY, y0, y1);
+     const auto kind = static_cast<unsigned>(key.kind);
++    setBox(x0, x1, y0, y1);
+ 
+     // The run to join: the last one of the key, if no later run has a draw in the cells where the order matters
+     size_t slot = findSlot(key);
+@@ -133,33 +194,18 @@ void Batch::add(const Key& key, const maskProgram::Values& values, const GLfloat
+     unsigned run = known ? slots_[slot].run : 0u;
+     if(run && run != runs_.size())
+     {
+-        // Stops at the first cell with a later run
+-        for(int64_t y = y0; y <= y1 && run; y++)
++        const auto& last = latestInBox();
++        uint32_t later = 0;
++        switch(key.kind)
+         {
+-            const Cell* row = &grid_[wrap(y) * GRID_SIZE];
+-            for(int64_t x = x0; x <= x1; x++)
+-            {
+-                const Cell& c = row[wrap(x)];
+-                if(c.epoch != epoch_)
+-                    continue;
+-                const auto& last = c.last;
+-                uint32_t later = 0;
+-                switch(key.kind)
+-                {
+-                    case Kind::Body: later = std::max({last[0], last[1], last[2]}); break;
+-                    case Kind::Shadow: later = last[static_cast<unsigned>(Kind::Body)]; break;
+-                    case Kind::Player:
+-                        later =
+-                          std::max(last[static_cast<unsigned>(Kind::Body)], last[static_cast<unsigned>(Kind::Player)]);
+-                        break;
+-                }
+-                if(later > run)
+-                {
+-                    run = 0;
+-                    break;
+-                }
+-            }
++            case Kind::Body: later = std::max({last[0], last[1], last[2]}); break;
++            case Kind::Shadow: later = last[static_cast<unsigned>(Kind::Body)]; break;
++            case Kind::Player:
++                later = std::max(last[static_cast<unsigned>(Kind::Body)], last[static_cast<unsigned>(Kind::Player)]);
++                break;
+         }
++        if(later > run)
++            run = 0;
+     }
+     if(!run)
+     {
+@@ -178,24 +224,14 @@ void Batch::add(const Key& key, const maskProgram::Values& values, const GLfloat
+             slots_[slot].run = run;
+     }
+     runs_[run - 1].size++;
+-    for(int64_t y = y0; y <= y1; y++)
+-    {
+-        Cell* row = &grid_[wrap(y) * GRID_SIZE];
+-        for(int64_t x = x0; x <= x1; x++)
+-        {
+-            Cell& c = row[wrap(x)];
+-            if(c.epoch != epoch_)
+-            {
+-                c.epoch = epoch_;
+-                c.last = {};
+-            }
+-            c.last[kind] = std::max(c.last[kind], run);
+-        }
+-    }
++    box_.waiting[kind] = std::max(box_.waiting[kind], run);
++    if(box_.hasLatest)
++        box_.latest[kind] = std::max(box_.latest[kind], run);
+ 
+     draws_.push_back(Draw{run, static_cast<GLint>(vertices_.size() / FLOATS_PER_VERTEX), count});
+     const maskProgram::DrawAttribute draw = maskProgram::drawAttribute(values);
+     const maskProgram::LightAttribute light = maskProgram::lightAttribute(values);
++    const GLfloat bits = writeBits(key.mask);
+     // In pieces through a buffer (resizing the vertices would clear them first)
+     constexpr GLint PIECE = 8;
+     std::array<GLfloat, PIECE * FLOATS_PER_VERTEX> piece;
+@@ -209,12 +245,9 @@ void Batch::add(const Key& key, const maskProgram::Values& values, const GLfloat
+             out[1] = vertices[2 * v + 1];
+             out[2] = texCoords[2 * v];
+             out[3] = texCoords[2 * v + 1];
+-            out[4] = draw[0];
+-            out[5] = draw[1];
+-            out[6] = draw[2];
+-            out[7] = light[0];
+-            out[8] = light[1];
+-            out[9] = light[2];
++            std::copy(draw.begin(), draw.end(), out + DRAW_OFFSET);
++            out[DRAW_OFFSET + draw.size()] = bits;
++            std::copy(light.begin(), light.end(), out + LIGHT_OFFSET);
+         }
+         vertices_.insert(vertices_.end(), piece.data(), out);
+     }
+@@ -251,6 +284,7 @@ void Batch::clear()
+     numKeys_ = 0;
+     firsts_.clear();
+     counts_.clear();
++    box_ = Box();
+     if(++epoch_ == 0)
+     {
+         std::fill(grid_.begin(), grid_.end(), Cell());
+diff --git a/libs/s25main/graphicsMod/MaskBatch.h b/libs/s25main/graphicsMod/MaskBatch.h
+index bad12c912..6383f8c0e 100644
+--- a/libs/s25main/graphicsMod/MaskBatch.h
++++ b/libs/s25main/graphicsMod/MaskBatch.h
+@@ -70,8 +70,14 @@ Key makeKey(Kind kind, unsigned texture, unsigned light, const std::array<GLbool
+ /// The uniforms of a lit key as values of the mask program (all of them set, mode Sun)
+ maskProgram::Values uniformsOf(const Key& key);
+ 
+-/// Vertex: position (2), texture coordinate (2), maskProgram::DrawAttribute (3), maskProgram::LightAttribute (3)
+-constexpr unsigned FLOATS_PER_VERTEX = 10;
++/// Vertex: position (2), texture coordinate (2), maskProgram::DrawAttribute (3), writeBits of the write mask (1),
++/// maskProgram::LightAttribute (3). Draw attribute and write bits are the 4 values of maskProgram::DRAW_ATTRIBUTE.
++constexpr unsigned FLOATS_PER_VERTEX = 11;
++/// Offsets of the draw attribute and the light attribute in a vertex (floats)
++constexpr unsigned DRAW_OFFSET = 4;
++constexpr unsigned LIGHT_OFFSET = 8;
++/// The channels of a write mask as in MaskProgram.batch.frag.glsl: red 1, green 2, blue 4, alpha 8
++GLfloat writeBits(const std::array<GLboolean, 4>& mask);
+ /// Edge of a cell of the grid in units of the drawing space, and cells per side (wrapping around)
+ constexpr float CELL_SIZE = 32.f;
+ constexpr unsigned GRID_SIZE = 128;
+@@ -135,6 +141,23 @@ private:
+     void growSlots();
+     std::vector<Cell> grid_;
+     uint32_t epoch_ = 1;
++    /// The cells of the last draw. The draws of a sprite (shadow, body, player color) cover the same cells: their marks
++    /// wait here until a draw covers other cells, and the latest runs there are known without visiting the cells.
++    struct Box
++    {
++        bool isValid = false;
++        int64_t x0 = 0, x1 = 0, y0 = 0, y1 = 0;
++        /// Per kind the latest run in the cells, the waiting marks included (valid only if hasLatest)
++        bool hasLatest = false;
++        std::array<uint32_t, NUM_KINDS> latest{};
++        /// Per kind the latest run of the draws whose marks wait (0: none)
++        std::array<uint32_t, NUM_KINDS> waiting{};
++    };
++    Box box_;
++    /// Makes the cells [x0, x1] x [y0, y1] the box, writing the waiting marks of another box into its cells first
++    void setBox(int64_t x0, int64_t x1, int64_t y0, int64_t y1);
++    /// The latest run of each kind in the cells of the box, the waiting marks included
++    const std::array<uint32_t, NUM_KINDS>& latestInBox();
+     std::vector<GLint> firsts_;
+     std::vector<GLsizei> counts_;
+     std::vector<size_t> cursor_;
+diff --git a/libs/s25main/graphicsMod/MaskProgram.cpp b/libs/s25main/graphicsMod/MaskProgram.cpp
+index 570b80a98..1634d3b5c 100644
+--- a/libs/s25main/graphicsMod/MaskProgram.cpp
++++ b/libs/s25main/graphicsMod/MaskProgram.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/MaskProgram.h"
++#include "RTTR_Assert.h"
+ #include "graphicsMod/core/Fallback.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
+@@ -20,6 +21,10 @@ namespace {
+ 
+     // All sprite draws of the mask pass, the mode selects the output
+     const graphicsMod::glsl::Source FRAGMENT_SHADER("frame/MaskProgram.frag.glsl");
++    // The same output with its write mask as second output (dual source blending)
++    const graphicsMod::glsl::Source BATCH_FRAGMENT_SHADER("frame/MaskProgram.batch.frag.glsl");
++
++    using BindFragDataLocationIndexed = void(APIENTRY*)(GLuint, GLuint, GLuint, const GLchar*);
+ 
+     enum Uniform
+     {
+@@ -30,7 +35,8 @@ namespace {
+     };
+     constexpr std::array<const char*, NUM_UNIFORMS> UNIFORM_NAMES = {"lightScale", "steps", "full"};
+ 
+-    struct State
++    /// A variant of the program with its uniforms
++    struct Linked
+     {
+         bool tried = false;
+         gl::Program program;
+@@ -38,6 +44,12 @@ namespace {
+         /// Values set last (the program keeps them): a uniform is set again only when it changes
+         std::array<std::array<GLfloat, 4>, NUM_UNIFORMS> value{};
+         std::array<bool, NUM_UNIFORMS> known{};
++    };
++    constexpr unsigned NUM_VARIANTS = 2;
++
++    struct State
++    {
++        std::array<Linked, NUM_VARIANTS> linked;
+         /// Attributes set last without arrays (glVertexAttrib), valid only if known
+         DrawAttribute draw{};
+         LightAttribute light{};
+@@ -55,11 +67,19 @@ namespace {
+         s = State();
+     }
+ 
+-    /// Name of the mask pass in the fallback (it has no switch of its own)
+-    constexpr const char* FALLBACK_NAME = "mask_pass";
++    /// Names of the variants in the fallback (the mask pass has no switch of its own). Without the batch variant the
++    /// batches change the write mask and blending from run to run.
++    constexpr std::array<const char*, NUM_VARIANTS> FALLBACK_NAMES = {"mask_pass", "mask_pass_batch"};
++
++    Linked& linkedOf(State& s, Variant variant)
++    {
++        const auto i = static_cast<unsigned>(variant);
++        RTTR_Assert(i < NUM_VARIANTS);
++        return s.linked[i];
++    }
+ 
+     /// Sets uniform u to the n values of v if they differ from the last ones
+-    void set(State& s, Uniform u, const GLfloat* v, unsigned n)
++    void set(Linked& s, Uniform u, const GLfloat* v, unsigned n)
+     {
+         std::array<GLfloat, 4>& last = s.value[u];
+         bool same = s.known[u];
+@@ -82,45 +102,66 @@ namespace {
+     }
+ } // namespace
+ 
+-GLuint get()
++GLuint get(const Variant variant)
+ {
+     State& s = state();
+-    if(s.tried || fallback::isFailed(FALLBACK_NAME))
+-        return s.program.get();
+-    s.tried = true;
++    Linked& l = linkedOf(s, variant);
++    const char* const fallbackName = FALLBACK_NAMES[static_cast<unsigned>(variant)];
++    if(l.tried || fallback::isFailed(fallbackName))
++        return l.program.get();
++    l.tried = true;
+     // It belongs to a GL context: a new one creates it again
+     static const bool registered = (glContext::addReleaser(release), true);
+     (void)registered;
+     if(!glCreateShader || !glCreateProgram || !glUseProgram || !glActiveTexture || !glBlendEquation
+        || !glBindAttribLocation || !glVertexAttrib3fv)
+     {
+-        fallback::fail(FALLBACK_NAME, "no GLSL");
++        fallback::fail(fallbackName, "no GLSL");
+         LOG.write("Mask pass: no GLSL, sprites are masked with the fixed function\n");
+         return 0;
+     }
++    BindFragDataLocationIndexed bindOutput = nullptr;
++    if(variant == Variant::Batch)
++    {
++        const auto& loader = glContext::getProcLoader();
++        if(loader)
++            bindOutput = reinterpret_cast<BindFragDataLocationIndexed>(loader("glBindFragDataLocationIndexed"));
++        if(!bindOutput)
++        {
++            fallback::fail(fallbackName, "no dual source blending");
++            LOG.write("Mask pass: no dual source blending, batches change the write mask from run to run\n");
++            return 0;
++        }
++    }
+     try
+     {
+-        s.program = glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "mask shader (vertex)", "mask shader (fragment)",
+-                                     "link", [](GLuint program) {
+-                                         glBindAttribLocation(program, DRAW_ATTRIBUTE, "drawValues");
+-                                         glBindAttribLocation(program, LIGHT_ATTRIBUTE, "lightValues");
+-                                     });
++        l.program =
++          glProgram::build(VERTEX_SHADER, variant == Variant::Batch ? BATCH_FRAGMENT_SHADER : FRAGMENT_SHADER,
++                           "mask shader (vertex)", "mask shader (fragment)", "link", [bindOutput](GLuint program) {
++                               glBindAttribLocation(program, DRAW_ATTRIBUTE, "drawValues");
++                               glBindAttribLocation(program, LIGHT_ATTRIBUTE, "lightValues");
++                               if(bindOutput)
++                               {
++                                   bindOutput(program, 0, 0, "maskColor");
++                                   bindOutput(program, 0, 1, "maskWrite");
++                               }
++                           });
+     } catch(const std::exception& e)
+     {
+-        fallback::fail(FALLBACK_NAME, e.what());
++        fallback::fail(fallbackName, e.what());
+         LOG.write("Mask pass: no GLSL program (%1%), sprites are masked with the fixed function\n") % e.what();
+         return 0;
+     }
+     GLint current = 0;
+     glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+-    glUseProgram(s.program.get());
+-    glUniform1i(glGetUniformLocation(s.program.get(), "tex"), 0);
+-    glUniform1i(glGetUniformLocation(s.program.get(), "light"), 1);
++    glUseProgram(l.program.get());
++    glUniform1i(glGetUniformLocation(l.program.get(), "tex"), 0);
++    glUniform1i(glGetUniformLocation(l.program.get(), "light"), 1);
+     // Asked once: a query per draw waits for the GL thread of the driver
+     for(unsigned i = 0; i < NUM_UNIFORMS; i++)
+-        s.location[i] = glGetUniformLocation(s.program.get(), UNIFORM_NAMES[i]);
++        l.location[i] = glGetUniformLocation(l.program.get(), UNIFORM_NAMES[i]);
+     glUseProgram(static_cast<GLuint>(current));
+-    return s.program.get();
++    return l.program.get();
+ }
+ 
+ DrawAttribute drawAttribute(const Values& v)
+@@ -150,9 +191,9 @@ LightAttribute lightAttribute(const Values& v)
+     return {};
+ }
+ 
+-void setUniforms(const Values& v)
++void setUniforms(const Values& v, const Variant variant)
+ {
+-    State& s = state();
++    Linked& s = linkedOf(state(), variant);
+     if(v.mode == Mode::Light || v.mode == Mode::Sun)
+         set(s, U_LIGHT_SCALE, v.lightScale.data(), 2);
+     if(v.mode == Mode::Sun)
+diff --git a/libs/s25main/graphicsMod/MaskProgram.h b/libs/s25main/graphicsMod/MaskProgram.h
+index f6c6bb401..a72e3036b 100644
+--- a/libs/s25main/graphicsMod/MaskProgram.h
++++ b/libs/s25main/graphicsMod/MaskProgram.h
+@@ -76,11 +76,21 @@ using LightAttribute = std::array<GLfloat, 3>;
+ DrawAttribute drawAttribute(const Values& v);
+ LightAttribute lightAttribute(const Values& v);
+ 
++/// Variants of the program with the same output
++enum class Variant
++{
++    /// The output into the target (draw buffer 0, nothing into draw buffer 1), the draw sets write mask and blending
++    Single,
++    /// The output and its write mask as source of dual source blending (GL 3.3): a batch draws all its runs with one
++    /// write mask and blend function (captureMask), the vertices carry the channels written (DRAW_ATTRIBUTE w)
++    Batch
++};
++
+ /// The program, linked on first use in this GL context; 0 without GLSL or if it fails (logged once)
+-GLuint get();
+-/// Sets the uniforms of the mode of v (light and sun: map scale, steps, full shadow) that differ from those set last.
+-/// The program must be bound.
+-void setUniforms(const Values& v);
++GLuint get(Variant variant = Variant::Single);
++/// Sets the uniforms of the mode of v (light and sun: map scale, steps, full shadow) that differ from those set last
++/// in the variant. Its program must be bound.
++void setUniforms(const Values& v, Variant variant = Variant::Single);
+ /// Sets the attributes of a draw without attribute arrays (glVertexAttrib), if they differ from those set last
+ void setAttributes(const Values& v);
+ /// The values of the attributes in GL are unknown: after a draw with arrays for them (GL leaves them undefined)
+diff --git a/libs/s25main/graphicsMod/frame/MaskProgram.batch.frag.glsl b/libs/s25main/graphicsMod/frame/MaskProgram.batch.frag.glsl
+new file mode 100644
+index 000000000..6e9b7c10e
+--- /dev/null
++++ b/libs/s25main/graphicsMod/frame/MaskProgram.batch.frag.glsl
+@@ -0,0 +1,22 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 130
++// The draws of a batch of the mask pass with one blend state (captureMask): the second output is the write mask of the
++// draw as blend factor (source * mask + target * (1 - mask), an exact choice at the factors 0 and 1), the first one the
++// value where it is written and 0 elsewhere, so that blending with the maximum keeps the target there.
++#include "frame/MaskProgram.output.glsl"
++
++// Channels the draw writes, as in maskBatch::writeBits: red 1, green 2, blue 4, alpha 8 (MaskProgram.vert.glsl)
++varying float writeBits;
++out vec4 maskColor;
++out vec4 maskWrite;
++
++void main()
++{
++    float bits = floor(writeBits + 0.5);
++    vec4 write = vec4(mod(bits, 2.0), mod(floor(bits / 2.0), 2.0), mod(floor(bits / 4.0), 2.0), floor(bits / 8.0));
++    maskColor = maskOutput() * write;
++    maskWrite = write;
++}
+diff --git a/libs/s25main/graphicsMod/frame/MaskProgram.frag.glsl b/libs/s25main/graphicsMod/frame/MaskProgram.frag.glsl
+index 542293499..3cf6457b3 100644
+--- a/libs/s25main/graphicsMod/frame/MaskProgram.frag.glsl
++++ b/libs/s25main/graphicsMod/frame/MaskProgram.frag.glsl
+@@ -3,64 +3,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #version 120
+-uniform sampler2D tex;
+-uniform sampler2D light;
+-uniform vec2 lightScale;
+-// Sun height (wall_light_sun_height): number of steps (0 none), and in full shadow: sunny side times x, then plus y
+-// steps of the mask
+-uniform float steps;
+-uniform vec2 full;
+-// Per draw (MaskProgram.vert.glsl): x mode (0 flat, 1 soft shadow, 2 light, 3 light with the sun height,
+-// maskProgram::Mode), y minAlpha, z flat: color code (r * 65536 + g * 256 + b), soft shadow: strength, light and sun:
+-// layer code. A value is the same at every vertex of a draw, so it reaches the fragments unchanged.
+-varying vec3 values;
+-// Light: slope (wall_light_slope), sunny side times x, then plus y steps of the mask. Sun: y of the foot of the object,
+-// height of half the sun on it (wallLight::getSunCenter) and width of the ramp (world pixels)
+-varying vec3 lightPars;
+-varying float objY;
++#include "frame/MaskProgram.output.glsl"
++
+ void main()
+ {
+-    vec4 t = texture2D(tex, gl_TexCoord[0].st);
+-    float mode = floor(values.x + 0.5);
+-    float minAlpha = values.y;
+-    if(mode == 1.0)
+-    {
+-        // Only black pixels are shadow, soft edges of the body are colored and stay unmarked
+-        if(t.a <= 0.0 || max(t.r, max(t.g, t.b)) > 4.0 / 255.0)
+-            discard;
+-        gl_FragData[0] = vec4(0.0, 0.0, min(t.a * values.z, 1.0), 1.0);
+-        gl_FragData[1] = vec4(0.0);
+-        return;
+-    }
+-    if(mode == 0.0)
+-    {
+-        // The alpha test of the fixed function, which compares alpha and reference in the 8 bits of the target
+-        if(floor(t.a * 255.0 + 0.5) <= floor(minAlpha * 255.0 + 0.5))
+-            discard;
+-        float code = floor(values.z + 0.5);
+-        float r = floor(code / 65536.0);
+-        float g = floor((code - r * 65536.0) / 256.0);
+-        float b = code - r * 65536.0 - g * 256.0;
+-        gl_FragData[0] = vec4(vec3(r, g, b) / 255.0, t.a);
+-        gl_FragData[1] = vec4(0.0);
+-        return;
+-    }
+-    if(t.a <= minAlpha)
+-        discard;
+-    // Map value v (1..255, 128 neutral) stored as 63 + round((v - 128) / 2) in 0..126 (wallLight::maskAlpha)
+-    float v = floor(texture2D(light, gl_TexCoord[0].st * lightScale).r * 255.0 + 0.5);
+-    float d = clamp(floor((v - 128.0) * 0.5 + 0.5), -63.0, 63.0);
+-    if(mode == 2.0)
+-        d = clamp(floor((d > 0.0 ? d * lightPars.x : d) + lightPars.y + 0.5), -63.0, 63.0);
+-    else
+-    {
+-        // Share of the sun at the height of this pixel above the foot, below the foot as at the foot
+-        // (wallLight::getObjectLit)
+-        float lit = clamp((max(lightPars.x - objY, 0.0) - lightPars.y) / lightPars.z + 0.5, 0.0, 1.0);
+-        if(steps > 1.5)
+-            lit = floor(lit * (steps - 1.0) + 0.5) / (steps - 1.0);
+-        d = clamp(floor((d > 0.0 ? d * mix(full.x, 1.0, lit) : d) + (1.0 - lit) * full.y + 0.5), -63.0, 63.0);
+-    }
+-    gl_FragData[0] = vec4(floor(values.z + 0.5) / 255.0, 0.0, 0.0, (d + 63.0) / 255.0);
++    gl_FragData[0] = maskOutput();
+     gl_FragData[1] = vec4(0.0);
+ }
+diff --git a/libs/s25main/graphicsMod/frame/MaskProgram.output.glsl b/libs/s25main/graphicsMod/frame/MaskProgram.output.glsl
+new file mode 100644
+index 000000000..0cd7c6429
+--- /dev/null
++++ b/libs/s25main/graphicsMod/frame/MaskProgram.output.glsl
+@@ -0,0 +1,65 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifndef GRAPHICS_MOD_MASK_PROGRAM_OUTPUT_GLSL
++#define GRAPHICS_MOD_MASK_PROGRAM_OUTPUT_GLSL
++// Output of the sprite draws of the mask pass (MaskProgram.frag.glsl, MaskProgram.batch.frag.glsl): discards the
++// fragment or returns its mask value
++uniform sampler2D tex;
++uniform sampler2D light;
++uniform vec2 lightScale;
++// Sun height (wall_light_sun_height): number of steps (0 none), and in full shadow: sunny side times x, then plus y
++// steps of the mask
++uniform float steps;
++uniform vec2 full;
++// Per draw (MaskProgram.vert.glsl): x mode (0 flat, 1 soft shadow, 2 light, 3 light with the sun height,
++// maskProgram::Mode), y minAlpha, z flat: color code (r * 65536 + g * 256 + b), soft shadow: strength, light and sun:
++// layer code. A value is the same at every vertex of a draw, so it reaches the fragments unchanged.
++varying vec3 values;
++// Light: slope (wall_light_slope), sunny side times x, then plus y steps of the mask. Sun: y of the foot of the object,
++// height of half the sun on it (wallLight::getSunCenter) and width of the ramp (world pixels)
++varying vec3 lightPars;
++varying float objY;
++vec4 maskOutput()
++{
++    vec4 t = texture2D(tex, gl_TexCoord[0].st);
++    float mode = floor(values.x + 0.5);
++    float minAlpha = values.y;
++    if(mode == 1.0)
++    {
++        // Only black pixels are shadow, soft edges of the body are colored and stay unmarked
++        if(t.a <= 0.0 || max(t.r, max(t.g, t.b)) > 4.0 / 255.0)
++            discard;
++        return vec4(0.0, 0.0, min(t.a * values.z, 1.0), 1.0);
++    }
++    if(mode == 0.0)
++    {
++        // The alpha test of the fixed function, which compares alpha and reference in the 8 bits of the target
++        if(floor(t.a * 255.0 + 0.5) <= floor(minAlpha * 255.0 + 0.5))
++            discard;
++        float code = floor(values.z + 0.5);
++        float r = floor(code / 65536.0);
++        float g = floor((code - r * 65536.0) / 256.0);
++        float b = code - r * 65536.0 - g * 256.0;
++        return vec4(vec3(r, g, b) / 255.0, t.a);
++    }
++    if(t.a <= minAlpha)
++        discard;
++    // Map value v (1..255, 128 neutral) stored as 63 + round((v - 128) / 2) in 0..126 (wallLight::maskAlpha)
++    float v = floor(texture2D(light, gl_TexCoord[0].st * lightScale).r * 255.0 + 0.5);
++    float d = clamp(floor((v - 128.0) * 0.5 + 0.5), -63.0, 63.0);
++    if(mode == 2.0)
++        d = clamp(floor((d > 0.0 ? d * lightPars.x : d) + lightPars.y + 0.5), -63.0, 63.0);
++    else
++    {
++        // Share of the sun at the height of this pixel above the foot, below the foot as at the foot
++        // (wallLight::getObjectLit)
++        float lit = clamp((max(lightPars.x - objY, 0.0) - lightPars.y) / lightPars.z + 0.5, 0.0, 1.0);
++        if(steps > 1.5)
++            lit = floor(lit * (steps - 1.0) + 0.5) / (steps - 1.0);
++        d = clamp(floor((d > 0.0 ? d * mix(full.x, 1.0, lit) : d) + (1.0 - lit) * full.y + 0.5), -63.0, 63.0);
++    }
++    return vec4(floor(values.z + 0.5) / 255.0, 0.0, 0.0, (d + 63.0) / 255.0);
++}
++#endif
+diff --git a/libs/s25main/graphicsMod/frame/MaskProgram.vert.glsl b/libs/s25main/graphicsMod/frame/MaskProgram.vert.glsl
+index 05078f7f6..29175e425 100644
+--- a/libs/s25main/graphicsMod/frame/MaskProgram.vert.glsl
++++ b/libs/s25main/graphicsMod/frame/MaskProgram.vert.glsl
+@@ -4,19 +4,22 @@
+ 
+ #version 120
+ // What a draw writes (maskProgram::DRAW_ATTRIBUTE): mode, minAlpha and value of the mode (flat: color code, soft
+-// shadow: strength, light and sun: layer code). The same at all vertices of a draw.
+-attribute vec3 drawValues;
++// shadow: strength, light and sun: layer code), in a batch the channels written (maskBatch::writeBits). The same at all
++// vertices of a draw.
++attribute vec4 drawValues;
+ // Light: slope; sun: foot, half of the sun and width of the ramp (maskProgram::LIGHT_ATTRIBUTE)
+ attribute vec3 lightValues;
+ varying vec3 values;
+ varying vec3 lightPars;
+ varying float objY;
++varying float writeBits;
+ void main()
+ {
+     // Fixed function transform, y of the vertex in the drawing space of the sprites
+     gl_Position = ftransform();
+     gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;
+-    values = drawValues;
++    values = drawValues.xyz;
++    writeBits = drawValues.w;
+     lightPars = lightValues;
+     objY = gl_Vertex.y;
+ }
+diff --git a/tests/s25Main/simple/testGlsl.cpp b/tests/s25Main/simple/testGlsl.cpp
+index 252c557eb..62b4610d6 100644
+--- a/tests/s25Main/simple/testGlsl.cpp
++++ b/tests/s25Main/simple/testGlsl.cpp
+@@ -329,3 +329,26 @@ BOOST_AUTO_TEST_CASE(GroundMaskOfTheBodies)
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()
++
++BOOST_AUTO_TEST_SUITE(MaskProgramSuite)
++
++BOOST_AUTO_TEST_CASE(BothVariantsLinkWithTheVertexStage)
++{
++    const glslTest::Interface vertex = glslTest::parse(glsl::Source("frame/MaskProgram.vert.glsl").text());
++    const glslTest::Interface single = glslTest::parse(glsl::Source("frame/MaskProgram.frag.glsl").text());
++    const glslTest::Interface batch = glslTest::parse(glsl::Source("frame/MaskProgram.batch.frag.glsl").text());
++    BOOST_TEST(glslTest::getLinkErrors(vertex, single).empty());
++    BOOST_TEST(glslTest::getLinkErrors(vertex, batch).empty());
++    // Both variants take the uniforms of maskProgram::setUniforms and the two texture units
++    BOOST_TEST(single.getUniformNames() == (std::set<std::string>{"full", "light", "lightScale", "steps", "tex"}),
++               boost::test_tools::per_element());
++    BOOST_TEST(batch.getUniformNames() == single.getUniformNames(), boost::test_tools::per_element());
++    // The batch reads the write bits from the fourth value of the draw attribute (dual source outputs need GLSL 1.30)
++    BOOST_TEST_REQUIRE(vertex.attributes.count("drawValues") == 1u);
++    BOOST_TEST(vertex.attributes.at("drawValues").type == "vec4");
++    BOOST_TEST(batch.varyings.count("writeBits") == 1u);
++    BOOST_TEST(single.version == 120u);
++    BOOST_TEST(batch.version == 130u);
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testMaskBatch.cpp b/tests/s25Main/simple/testMaskBatch.cpp
+index 0bc90aabe..8ed6908c3 100644
+--- a/tests/s25Main/simple/testMaskBatch.cpp
++++ b/tests/s25Main/simple/testMaskBatch.cpp
+@@ -302,6 +302,15 @@ BOOST_AUTO_TEST_CASE(ManyKeys)
+     }
+ }
+ 
++BOOST_AUTO_TEST_CASE(WriteBitsOfMasks)
++{
++    BOOST_TEST(mb::writeBits(BODY) == 7.f);
++    BOOST_TEST(mb::writeBits(SHADOW) == 4.f);
++    BOOST_TEST(mb::writeBits(PLAYER) == 2.f);
++    BOOST_TEST(mb::writeBits({GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE}) == 15.f);
++    BOOST_TEST(mb::writeBits({GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE}) == 0.f);
++}
++
+ BOOST_AUTO_TEST_CASE(Vertices)
+ {
+     mb::Batch batch;
+@@ -316,19 +325,19 @@ BOOST_AUTO_TEST_CASE(Vertices)
+     sun.shadow = {3.f, 4.f};
+     batch.add(mb::makeKey(mb::Kind::Body, 1, 9, BODY, sun), sun, s.vertices.data(), s.texCoords.data(), 0, 8);
+     BOOST_TEST(batch.getNumDraws() == 2u);
+-    // Position, texture coordinate, draw values, light values, in the order added
++    // Position, texture coordinate, draw values, write bits, light values, in the order added
+     const std::vector<GLfloat>& v = batch.getVertices();
+     BOOST_TEST_REQUIRE(v.size() == 12u * mb::FLOATS_PER_VERTEX);
+     const std::vector<GLfloat> first(v.begin(), v.begin() + mb::FLOATS_PER_VERTEX);
+     BOOST_TEST(first
+                  == (std::vector<GLfloat>{s.vertices[8], s.vertices[9], s.texCoords[8], s.texCoords[9], 0.f, 0.5f,
+-                                          512.f, 0.f, 0.f, 0.f}),
++                                          512.f, 2.f, 0.f, 0.f, 0.f}),
+                boost::test_tools::per_element());
+     const size_t lit = 4u * mb::FLOATS_PER_VERTEX;
+     const std::vector<GLfloat> second(v.begin() + lit, v.begin() + lit + mb::FLOATS_PER_VERTEX);
+     BOOST_TEST(second
+                  == (std::vector<GLfloat>{s.vertices[0], s.vertices[1], s.texCoords[0], s.texCoords[1], 3.f, 0.25f, 5.f,
+-                                          12.f, 3.f, 4.f}),
++                                          7.f, 12.f, 3.f, 4.f}),
+                boost::test_tools::per_element());
+     BOOST_TEST(v[11u * mb::FLOATS_PER_VERTEX + 1] == s.vertices[15]);
+     // A draw of 8 vertices

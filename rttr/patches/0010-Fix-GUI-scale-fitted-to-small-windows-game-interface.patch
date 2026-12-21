@@ -1,0 +1,214 @@
+From eea6fdb4644b1c504a7a1dd6d0eb2c19b85535d7 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 010/677] Fix: GUI scale fitted to small windows, game
+ interface paints without frame
+
+---
+ libs/driver/include/driver/VideoDriver.h   | 10 ++-
+ libs/driver/src/VideoDriver.cpp            | 32 +++++++--
+ libs/s25main/desktops/dskGameInterface.cpp | 13 ++--
+ tests/s25Main/UI/testGuiScaleFit.cpp       | 79 ++++++++++++++++++++++
+ 4 files changed, 121 insertions(+), 13 deletions(-)
+ create mode 100644 tests/s25Main/UI/testGuiScaleFit.cpp
+
+diff --git a/libs/driver/include/driver/VideoDriver.h b/libs/driver/include/driver/VideoDriver.h
+index 701ccb0a0..4bbc39649 100644
+--- a/libs/driver/include/driver/VideoDriver.h
++++ b/libs/driver/include/driver/VideoDriver.h
+@@ -61,7 +61,11 @@ private:
+     Extent renderSize_;       ///< Size of the renderable surface
+     Extent scaledRenderSize_; ///< Size of the projection clipping area
+ 
+-    float dpiScale_;    ///< Scale factor required to convert "normal" DPI to the display DPI
+-    GuiScale guiScale_; ///< Scale factor applied to the user interface
+-    bool autoGuiScale_; ///< Whether the recommended GUI scale is used
++    /// GUI scale for the requested percentage, lowered so the GUI keeps its minimum size in the current window
++    GuiScale fitGuiScale(unsigned percent) const;
++
++    float dpiScale_;             ///< Scale factor required to convert "normal" DPI to the display DPI
++    GuiScale guiScale_;          ///< Scale factor applied to the user interface
++    bool autoGuiScale_;          ///< Whether the recommended GUI scale is used
++    unsigned requestedGuiScale_; ///< GUI scale in percent as set, before fitting it to the window
+ };
+diff --git a/libs/driver/src/VideoDriver.cpp b/libs/driver/src/VideoDriver.cpp
+index 9a73d7e22..487fe06b0 100644
+--- a/libs/driver/src/VideoDriver.cpp
++++ b/libs/driver/src/VideoDriver.cpp
+@@ -13,6 +13,11 @@
+ // http://stackoverflow.com/questions/32444520/how-to-handle-destructors-in-dll-exported-interfaces
+ IVideoDriver::~IVideoDriver() = default;
+ 
++namespace {
++/// Smallest GUI the game supports: the frame of the game interface needs 640x480 (CustomBorderBuilder::buildBorder)
++constexpr Extent minGuiSize(640, 480);
++} // namespace
++
+ /**
+  *  Konstruktor von @p VideoDriver.
+  *
+@@ -20,7 +25,7 @@ IVideoDriver::~IVideoDriver() = default;
+  */
+ VideoDriver::VideoDriver(VideoDriverLoaderInterface* CallBack)
+     : CallBack(CallBack), initialized(false), displayMode_(DisplayMode::Windowed), renderSize_(0, 0),
+-      scaledRenderSize_(0, 0), dpiScale_(1.f), guiScale_(100), autoGuiScale_(false)
++      scaledRenderSize_(0, 0), dpiScale_(1.f), guiScale_(100), autoGuiScale_(false), requestedGuiScale_(100)
+ {
+     std::fill(keyboard.begin(), keyboard.end(), false);
+ }
+@@ -89,25 +94,42 @@ void VideoDriver::setNewSize(VideoMode windowSize, Extent renderSize)
+     const auto ratioXY = PointF(renderSize_) / PointF(windowSize_.width, windowSize_.height);
+     dpiScale_ = (ratioXY.x + ratioXY.y) / 2.f; // use the average ratio of both axes
+ 
+-    if(autoGuiScale_)
+-        guiScale_ = GuiScale(getGuiScaleRange().recommendedPercent);
++    guiScale_ = fitGuiScale(autoGuiScale_ ? getGuiScaleRange().recommendedPercent : requestedGuiScale_);
+ 
+     scaledRenderSize_ = guiScale_.screenToView<Extent>(renderSize);
+ }
+ 
++GuiScale VideoDriver::fitGuiScale(unsigned percent) const
++{
++    // A GUI scale chosen for a large screen (e.g. 250% for 4K) must not shrink the GUI of a small window below the
++    // minimum, the game interface has no frame then. Only lowered where it would be too small, never below 100%.
++    if(renderSize_.x == 0 || renderSize_.y == 0)
++        return GuiScale(percent);
++    while(percent > 100u)
++    {
++        const auto guiSize = GuiScale(percent).screenToView<Extent>(renderSize_);
++        if(guiSize.x >= minGuiSize.x && guiSize.y >= minGuiSize.y)
++            break;
++        --percent;
++    }
++    return GuiScale(percent);
++}
++
+ void VideoDriver::setGuiScalePercent(unsigned percent)
+ {
+     autoGuiScale_ = (percent == 0);
+     if(autoGuiScale_)
+         percent = getGuiScaleRange().recommendedPercent;
++    requestedGuiScale_ = percent;
+ 
+-    if(guiScale_.percent() == percent)
++    const GuiScale newGuiScale = fitGuiScale(percent);
++    if(guiScale_.percent() == newGuiScale.percent())
+         return;
+ 
+     // translate current mouse position to screen space
+     const auto screenPos = guiScale_.viewToScreen(mouse_xy.pos);
+ 
+-    guiScale_ = GuiScale(percent);
++    guiScale_ = newGuiScale;
+     scaledRenderSize_ = guiScale_.screenToView<Extent>(renderSize_);
+     CallBack->windowResized();
+ 
+diff --git a/libs/s25main/desktops/dskGameInterface.cpp b/libs/s25main/desktops/dskGameInterface.cpp
+index f9d551a21..c8c439f6b 100644
+--- a/libs/s25main/desktops/dskGameInterface.cpp
++++ b/libs/s25main/desktops/dskGameInterface.cpp
+@@ -362,11 +362,14 @@ void dskGameInterface::msgPaintBefore()
+     /// Padding of the figures
+     const DrawPoint figPadding(12, 12);
+     const DrawPoint screenSize(VIDEODRIVER.getRenderSize());
+-    // Rahmen zeichnen
+-    borders[0]->drawFull(DrawPoint(0, 0));                                      // oben (mit Ecken)
+-    borders[1]->drawFull(DrawPoint(0, screenSize.y - figPadding.y));            // unten (mit Ecken)
+-    borders[2]->drawFull(DrawPoint(0, figPadding.y));                           // links
+-    borders[3]->drawFull(DrawPoint(screenSize.x - figPadding.x, figPadding.y)); // rechts
++    // Draw the frame (missing if the GUI is smaller than 640x480, see CustomBorderBuilder::buildBorder)
++    if(std::all_of(borders.begin(), borders.end(), [](const auto* border) { return border != nullptr; }))
++    {
++        borders[0]->drawFull(DrawPoint(0, 0));                                      // oben (mit Ecken)
++        borders[1]->drawFull(DrawPoint(0, screenSize.y - figPadding.y));            // unten (mit Ecken)
++        borders[2]->drawFull(DrawPoint(0, figPadding.y));                           // links
++        borders[3]->drawFull(DrawPoint(screenSize.x - figPadding.x, figPadding.y)); // rechts
++    }
+ 
+     // The figure/statues and the button bar
+     glArchivItem_Bitmap& imgFigLeftTop = *LOADER.getImageN("resource", 17);
+diff --git a/tests/s25Main/UI/testGuiScaleFit.cpp b/tests/s25Main/UI/testGuiScaleFit.cpp
+new file mode 100644
+index 000000000..b5424ba3e
+--- /dev/null
++++ b/tests/s25Main/UI/testGuiScaleFit.cpp
+@@ -0,0 +1,79 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "PointOutput.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "mockupDrivers/MockupVideoDriver.h"
++#include "uiHelper/uiHelpers.hpp"
++#include <boost/test/unit_test.hpp>
++
++// A GUI scale chosen for 4K (e.g. 250%) shrank the GUI of a small window (Steam Deck 1280x800) below 640x480. The game
++// interface had no frame then and crashed on the first paint. The real paint of the game interface does not run in
++// this test environment; the missing frame itself is tested in the game (window of 600x400).
++BOOST_AUTO_TEST_SUITE(GuiScaleFit)
++
++BOOST_AUTO_TEST_CASE(LargeGuiScaleIsFittedToSmallWindows)
++{
++    auto* driver = uiHelper::getVideoDriver();
++    for(const auto size : {VideoMode(1280, 800), VideoMode(1280, 720), VideoMode(1024, 600)})
++    {
++        driver->createScreen("", size, DisplayMode::Windowed);
++        driver->setGuiScalePercent(250);
++        const Extent guiSize = driver->getRenderSize();
++        BOOST_TEST(guiSize.x >= 640u);
++        BOOST_TEST(guiSize.y >= 480u);
++        BOOST_TEST(driver->getGuiScale().percent() < 250u);
++        BOOST_TEST(driver->getGuiScale().percent() > 100u);
++        // largest scale that keeps the minimum
++        const GuiScale oneMore(driver->getGuiScale().percent() + 1);
++        const Extent tooSmall = oneMore.screenToView<Extent>(Extent(size.width, size.height));
++        BOOST_TEST((tooSmall.x < 640u || tooSmall.y < 480u));
++    }
++    BOOST_TEST(driver->getGuiScale().percent() == 125u); // 1024x600: 600 / 480
++
++    // Back in a large window the requested scale applies again
++    driver->resizeScreen(VideoMode(3840, 2160), DisplayMode::Windowed);
++    BOOST_TEST(driver->getGuiScale().percent() == 250u);
++    BOOST_TEST(driver->getRenderSize() == Extent(1536, 864));
++    driver->resizeScreen(VideoMode(1280, 800), DisplayMode::Windowed);
++    BOOST_TEST(driver->getGuiScale().percent() == 166u);
++    BOOST_TEST(driver->getRenderSize() == Extent(771, 482));
++    driver->resizeScreen(VideoMode(800, 600), DisplayMode::Windowed);
++    driver->setGuiScalePercent(100);
++}
++
++BOOST_AUTO_TEST_CASE(ScalesThatFitAreUnchanged)
++{
++    auto* driver = uiHelper::getVideoDriver();
++    driver->createScreen("", VideoMode(3840, 2160), DisplayMode::Windowed);
++    for(const unsigned percent : {50u, 100u, 165u, 250u, 300u, 337u})
++    {
++        driver->setGuiScalePercent(percent);
++        BOOST_TEST(driver->getGuiScale().percent() == percent);
++    }
++    // 1280x800 at 165% stays (776x485), the smallest window never goes below 100%
++    driver->resizeScreen(VideoMode(1280, 800), DisplayMode::Windowed);
++    driver->setGuiScalePercent(165);
++    BOOST_TEST(driver->getGuiScale().percent() == 165u);
++    driver->resizeScreen(VideoMode(600, 400), DisplayMode::Windowed);
++    BOOST_TEST(driver->getGuiScale().percent() == 100u);
++    driver->resizeScreen(VideoMode(800, 600), DisplayMode::Windowed);
++    driver->setGuiScalePercent(100);
++}
++
++BOOST_AUTO_TEST_CASE(RecommendedScaleIsFittedToo)
++{
++    auto* driver = uiHelper::getVideoDriver();
++    driver->createScreen("", VideoMode(800, 600), DisplayMode::Windowed);
++    driver->setGuiScalePercent(0);
++    // High DPI: a window of 640x400 points with 1280x800 pixels recommends 200%
++    driver->setNewSize(VideoMode(640, 400), Extent(1280, 800));
++    BOOST_TEST(driver->getGuiScaleRange().recommendedPercent == 200u);
++    BOOST_TEST(driver->getGuiScale().percent() == 166u);
++    BOOST_TEST(driver->getRenderSize().y >= 480u);
++    driver->resizeScreen(VideoMode(800, 600), DisplayMode::Windowed);
++    driver->setGuiScalePercent(100);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

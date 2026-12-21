@@ -1,0 +1,177 @@
+From 902d0329a9dcf0e31bbdc6e78b87af6291ec02ec Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 271/677] Graphics mod: low decoration casts a longer shadow
+ (dekoschatten1, prototype)
+
+The sheared silhouette of a flat stone or skeleton is a sliver behind it and the
+shadow bitmap of the original is left out under cast shadows, so such objects
+showed no shadow. Under a DecoScope (set by the object hook around Envobject and
+Staticobject) the shadow of sprites below 40 world pixels is lengthened by
+cast_shadow_deco_length, fading out with height.
+---
+ libs/s25main/graphicsMod/CastShadow.cpp | 28 +++++++++++++++++++++++++
+ libs/s25main/graphicsMod/CastShadow.h   | 24 +++++++++++++++++++++
+ libs/s25main/graphicsMod/ObjectHook.cpp |  4 ++++
+ libs/s25main/graphicsMod/ObjectHook.h   |  1 +
+ tests/s25Main/simple/testCastShadow.cpp | 18 ++++++++++++++++
+ 5 files changed, 75 insertions(+)
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index 9e03986f6..da2be3797 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -48,6 +48,8 @@ namespace {
+     constexpr float COLOR_SCALE = 2.f;
+     /// Height (sprite pixels) over which a shadow fades at least: low objects (figures, fields) keep their darkness
+     constexpr float MIN_FADE_HEIGHT = 40.f;
++    /// Height of a decoration sprite (world pixels) from which on its shadow is not lengthened any more (DecoScope)
++    constexpr float DECO_TALL = 40.f;
+     /// Columns (sprite pixels) between two points of the foot line of a body (Foot::Body)
+     constexpr int BODY_STRIP = 4;
+ 
+@@ -247,6 +249,8 @@ namespace {
+         std::vector<uint64_t> sortKeys;
+         /// Length of the shadows of the sprites drawn now relative to Params::length (a rock under a RockScope)
+         float lengthScale = 1.f;
++        /// Decoration under a DecoScope: its low sprites cast a longer shadow (getDecoLength, DECO_TALL)
++        bool decoOn = false;
+         /// The objects take on the shadows of the others in this frame (getReceiveRamp): every visible sprite in the
+         /// order drawn, the vertices of the receive pass
+         bool receiving = false;
+@@ -686,6 +690,8 @@ namespace {
+         q.originY = q.footY;
+         q.flat = flat;
+         q.lengthScale = s.lengthScale;
++        if(s.decoOn)
++            q.lengthScale *= getDecoBoost(q.v[3] - q.v[1]);
+         q.darkness = darkness;
+         q.body = body;
+         q.alphaMin = texture.bakedShadow ? BODY_MIN_ALPHA : 0.f;
+@@ -1870,6 +1876,18 @@ float getRockLength()
+     return static_cast<float>(reg::value(reg::Key::cast_shadow_rock_length)) / percent;
+ }
+ 
++float getDecoLength()
++{
++    constexpr float percent = 100.f;
++    return static_cast<float>(reg::value(reg::Key::cast_shadow_deco_length)) / percent;
++}
++
++float getDecoBoost(const float height)
++{
++    // (full at height 0, none from DECO_TALL on: tall objects such as gates and ruins cast as they are)
++    return 1.f + (getDecoLength() - 1.f) * std::clamp(1.f - height / DECO_TALL, 0.f, 1.f);
++}
++
+ float getBuildingLength()
+ {
+     constexpr float percent = 100.f;
+@@ -1922,6 +1940,16 @@ RockScope::~RockScope()
+     state().lengthScale = prevLength_;
+ }
+ 
++DecoScope::DecoScope() : prevOn_(state().decoOn)
++{
++    state().decoOn = true;
++}
++
++DecoScope::~DecoScope()
++{
++    state().decoOn = prevOn_;
++}
++
+ BodyScope::BodyScope(const glSmartBitmap& image, const DrawPoint& foot)
+     : prevImage_(state().bodyImage), prevFoot_(state().bodyFoot)
+ {
+diff --git a/libs/s25main/graphicsMod/CastShadow.h b/libs/s25main/graphicsMod/CastShadow.h
+index feb8612f7..7709c5dba 100644
+--- a/libs/s25main/graphicsMod/CastShadow.h
++++ b/libs/s25main/graphicsMod/CastShadow.h
+@@ -216,6 +216,30 @@ private:
+     float prevLength_;
+ };
+ 
++/// Setting "cast_shadow_deco_length": length of the shadow of the low decoration (stones, bones, tufts) relative to
++/// that of other objects, in percent (100 to 400, 100 as before). The sheared silhouette of a flat stone is a sliver
++/// behind it and the shadow bitmap of the original is left out under cast shadows: such a stone then casts next to no
++/// shadow.
++float getDecoLength();
++/// Factor of the length of the shadow of a decoration sprite of this height (world pixels): getDecoLength for a flat
++/// one, falling to 1 at DECO_TALL
++float getDecoBoost(float height);
++
++/// Decoration (Envobject, Staticobject, set by the object hook of the adapter around it if getDecoLength is above 1):
++/// while an instance exists and cast shadows are active, the low sprites drawn cast getDecoBoost times as long. Without
++/// cast shadows it does nothing.
++class DecoScope
++{
++public:
++    DecoScope();
++    ~DecoScope();
++    DecoScope(const DecoScope&) = delete;
++    DecoScope& operator=(const DecoScope&) = delete;
++
++private:
++    bool prevOn_;
++};
++
+ /// Settings "cast_shadow_building_length" and "cast_shadow_building_strength": length and darkness of the shadow of a
+ /// building (everything cast standing on its body, Foot::Body) relative to that of other objects, in percent. A house
+ /// is low and wide: at the length of a tree its sheared silhouette lies mostly behind it.
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 696c96660..9fa87e6eb 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -582,6 +582,10 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+             return;
+         case GO_Type::Staticobject:
+         case GO_Type::Envobject:
++            caster_.emplace(pos);
++            if(castShadow::getDecoLength() > 1.f)
++                deco_.emplace();
++            return;
+         case GO_Type::Sign:
+         case GO_Type::Disappearingmapenvobject:
+         case GO_Type::Shipbuildingsite: caster_.emplace(pos); return;
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 0160a7be9..8dcb0a2ee 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -89,6 +89,7 @@ private:
+     std::optional<castShadow::BodyScope> body_;
+     std::optional<castShadow::OwnShadowScope> ownShadow_;
+     std::optional<castShadow::RockScope> rock_;
++    std::optional<castShadow::DecoScope> deco_;
+     /// Plumes of smoke drawn before the object (objects that can smoke, while the object list records)
+     std::optional<unsigned> plumes_;
+     /// Smoke or fire of the mod instead of sprites of the object
+diff --git a/tests/s25Main/simple/testCastShadow.cpp b/tests/s25Main/simple/testCastShadow.cpp
+index 498a9c883..c11f083f5 100644
+--- a/tests/s25Main/simple/testCastShadow.cpp
++++ b/tests/s25Main/simple/testCastShadow.cpp
+@@ -211,6 +211,24 @@ BOOST_AUTO_TEST_CASE(ShadowOfRocksInPercentOfOthersNeverShorterAndDrawnAsAlwaysW
+     reg::set(reg::Key::cast_shadow_rock_length, before);
+ }
+ 
++BOOST_AUTO_TEST_CASE(ShadowOfLowDecorationLongerBySwitchOnlyAndNotOfTallOnes)
++{
++    namespace reg = graphicsMod::reg;
++    BOOST_TEST(reg::entry(reg::Key::cast_shadow_deco_length).defaultValue == 100);
++    const int before = reg::value(reg::Key::cast_shadow_deco_length);
++    // Default: no change for any height
++    BOOST_TEST(cs::getDecoLength() == 1.f);
++    BOOST_TEST(cs::getDecoBoost(0.f) == 1.f);
++    reg::set(reg::Key::cast_shadow_deco_length, 300);
++    BOOST_TEST(cs::getDecoLength() == 3.f);
++    // Full at height 0, half at half the limit, none from the limit on
++    BOOST_TEST(cs::getDecoBoost(0.f) == 3.f);
++    BOOST_TEST(cs::getDecoBoost(20.f) == 2.f);
++    BOOST_TEST(cs::getDecoBoost(40.f) == 1.f);
++    BOOST_TEST(cs::getDecoBoost(98.f) == 1.f);
++    reg::set(reg::Key::cast_shadow_deco_length, before);
++}
++
+ BOOST_AUTO_TEST_CASE(ShadowOfBuildingsInPercentOfOthersAndOwnBlurInWorldPixels)
+ {
+     namespace reg = graphicsMod::reg;

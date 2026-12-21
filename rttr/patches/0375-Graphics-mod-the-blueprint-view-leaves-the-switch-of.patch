@@ -1,0 +1,830 @@
+From 4385eb02bf6ea7a48354763eb117ca802fee17ce Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 375/677] Graphics mod: the blueprint view leaves the switch of
+ the views, its slate blue plan stays the look of the other views, a saved
+ blueprint view loads as the workshops view (prototype)
+
+---
+ .../graphicsMod/farview/FarViewBlueprint.cpp  | 179 ++++--------------
+ .../graphicsMod/farview/FarViewBlueprint.h    |  29 +--
+ .../graphicsMod/farview/FarViewGame.cpp       |   5 +-
+ .../graphicsMod/farview/FarViewMode.cpp       |   8 +-
+ .../s25main/graphicsMod/farview/FarViewMode.h |  25 +--
+ .../graphicsMod/farview/FarViewRenderer.cpp   |   3 +-
+ .../graphicsMod/farview/FarViewSwitcher.cpp   |   1 -
+ .../graphicsMod/languages/graphicsMod.pot     |  28 +--
+ libs/s25main/graphicsMod/languages/rttr-de.po |  40 ++--
+ libs/s25main/graphicsMod/main/switches.inc    |  18 +-
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |   7 +-
+ tests/s25Main/simple/testFarView.cpp          |  71 ++-----
+ tests/s25Main/simple/testMapLook.cpp          |   3 +-
+ 13 files changed, 97 insertions(+), 320 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+index 1c2751c8e..6c6f9b35a 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+@@ -7,8 +7,7 @@
+ #include "EventManager.h"
+ #include "GamePlayer.h"
+ #include "RoadSegment.h"
+-#include "buildings/nobMilitary.h"
+-#include "buildings/nobUsual.h"
++#include "buildings/noBaseBuilding.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+@@ -34,8 +33,6 @@ namespace graphicsMod::farView::blueprint {
+ namespace {
+     /// Game frames between two searches of the ways (a second at the normal speed)
+     constexpr unsigned SEARCH_PERIOD_GF = 20;
+-    /// Most flags of buildings the ways are searched between (the pairs grow with the square)
+-    constexpr size_t MAX_TERMINALS = 64;
+     /// At most this many buildings of a chain of the goods and roads view are joined, the nearest links first (its ways
+     /// are searched from each of them once a second)
+     constexpr size_t MAX_CHAIN_MEMBERS = 128;
+@@ -51,9 +48,6 @@ namespace {
+     {
+         const GameWorldBase* world = nullptr;
+         unsigned period = 0, player = 0;
+-        Group group = Group::Wood;
+-        /// The goods and roads view: the chain of the good with links of suppliers instead of the group
+-        bool isGoods = false;
+         std::vector<GoodType> goods;
+         goods::Depth depth;
+         bool isValid = false;
+@@ -94,32 +88,6 @@ namespace {
+         }
+     }
+ 
+-    /// The flags in front of the buildings of the player that are highlighted
+-    std::vector<const noFlag*> getTerminals(const GamePlayer& player, const Group group)
+-    {
+-        std::vector<const noFlag*> flags;
+-        const auto add = [&flags](const noBaseBuilding& building) {
+-            const noFlag* flag = building.getFlag();
+-            if(flag && flags.size() < MAX_TERMINALS && std::ranges::find(flags, flag) == flags.end())
+-                flags.push_back(flag);
+-        };
+-        const BuildingRegister& buildings = player.getBuildingRegister();
+-        if(group == Group::Military)
+-        {
+-            for(const nobMilitary* building : buildings.getMilitaryBuildings())
+-                add(*building);
+-            return flags;
+-        }
+-        for(const BuildingType type : helpers::EnumRange<BuildingType>{})
+-        {
+-            if(!isInGroup(group, type))
+-                continue;
+-            for(const nobUsual* building : buildings.getBuildings(type))
+-                add(*building);
+-        }
+-        return flags;
+-    }
+-
+     struct Way
+     {
+         const noFlag* previous = nullptr;
+@@ -176,50 +144,38 @@ namespace {
+             for(auto it = ways.find(to); it != ways.end() && it->second.segment; it = ways.find(it->second.previous))
+                 segments[it->second.segment] = std::max(segments[it->second.segment], share);
+         };
+-        if(c.isGoods)
++        // The goods and roads view: the ways of the links of the chain only, not between all of its buildings
++        const GamePlayer& player = world.getPlayer(c.player);
++        const BuildingCount count = player.getBuildingRegister().getBuildingNums();
++        const auto has = [&count](const BuildingType type) { return count.buildings[type] > 0; };
++        c.chainPlaces = goods::PlaceTable{};
++        // (the ways from a flag, once for all goods)
++        std::map<const noFlag*, std::map<const noFlag*, Way>> ways;
++        const auto waysFrom = [&](const noFlag* flag) -> const std::map<const noFlag*, Way>& {
++            auto it = ways.find(flag);
++            if(it == ways.end())
++                it = ways.emplace(flag, getWays(*flag)).first;
++            return it->second;
++        };
++        for(const GoodType good : c.goods)
+         {
+-            // The goods and roads view: the ways of the links of the chain only, not between all of its buildings
+-            const GamePlayer& player = world.getPlayer(c.player);
+-            const BuildingCount count = player.getBuildingRegister().getBuildingNums();
+-            const auto has = [&count](const BuildingType type) { return count.buildings[type] > 0; };
+-            c.chainPlaces = goods::PlaceTable{};
+-            // (the ways from a flag, once for all goods)
+-            std::map<const noFlag*, std::map<const noFlag*, Way>> ways;
+-            const auto waysFrom = [&](const noFlag* flag) -> const std::map<const noFlag*, Way>& {
+-                auto it = ways.find(flag);
+-                if(it == ways.end())
+-                    it = ways.emplace(flag, getWays(*flag)).first;
+-                return it->second;
++            const goods::PlaceTable chainPlaces = goods::getChainPlaces(good, c.depth, has);
++            goods::mergePlaces(c.chainPlaces, chainPlaces);
++            const std::vector<goods::ChainMember> members =
++              goods::getChainMembers(player, good, chainPlaces, MAX_CHAIN_MEMBERS);
++            std::vector<goods::ChainPlace> places;
++            for(const goods::ChainMember& member : members)
++                places.push_back(member.place);
++            const auto distance = [&](const size_t from, const size_t to) -> std::optional<unsigned> {
++                const auto& found = waysFrom(members[from].building->getFlag());
++                const auto it = found.find(members[to].building->getFlag());
++                return it != found.end() ? std::optional<unsigned>(it->second.length) : std::nullopt;
+             };
+-            for(const GoodType good : c.goods)
++            for(const auto& [from, to] : goods::getLinks(good, places, distance))
+             {
+-                const goods::PlaceTable chainPlaces = goods::getChainPlaces(good, c.depth, has);
+-                goods::mergePlaces(c.chainPlaces, chainPlaces);
+-                const std::vector<goods::ChainMember> members =
+-                  goods::getChainMembers(player, good, chainPlaces, MAX_CHAIN_MEMBERS);
+-                std::vector<goods::ChainPlace> places;
+-                for(const goods::ChainMember& member : members)
+-                    places.push_back(member.place);
+-                const auto distance = [&](const size_t from, const size_t to) -> std::optional<unsigned> {
+-                    const auto& found = waysFrom(members[from].building->getFlag());
+-                    const auto it = found.find(members[to].building->getFlag());
+-                    return it != found.end() ? std::optional<unsigned>(it->second.length) : std::nullopt;
+-                };
+-                for(const auto& [from, to] : goods::getLinks(good, places, distance))
+-                {
+-                    const float share =
+-                      std::min(goods::getLinkShare(places[from].stage), goods::getLinkShare(places[to].stage));
+-                    addWay(waysFrom(members[from].building->getFlag()), members[to].building->getFlag(), share);
+-                }
+-            }
+-        } else
+-        {
+-            const std::vector<const noFlag*> terminals = getTerminals(world.getPlayer(c.player), c.group);
+-            for(size_t i = 0; i + 1 < terminals.size(); i++)
+-            {
+-                const auto ways = getWays(*terminals[i]);
+-                for(size_t j = i + 1; j < terminals.size(); j++)
+-                    addWay(ways, terminals[j], 1.f);
++                const float share =
++                  std::min(goods::getLinkShare(places[from].stage), goods::getLinkShare(places[to].stage));
++                addWay(waysFrom(members[from].building->getFlag()), members[to].building->getFlag(), share);
+             }
+         }
+         for(const auto& [segment, share] : segments)
+@@ -233,71 +189,6 @@ namespace {
+     }
+ } // namespace
+ 
+-Group getGroup()
+-{
+-    const int value = reg::value(reg::Key::far_view_blueprint_group);
+-    return value >= 0 && value < static_cast<int>(NUM_GROUPS) ? static_cast<Group>(value) : Group::Wood;
+-}
+-
+-bool isInGroup(const Group group, const BuildingType type)
+-{
+-    switch(group)
+-    {
+-        case Group::Wood:
+-            return type == BuildingType::Woodcutter || type == BuildingType::Forester || type == BuildingType::Sawmill;
+-        case Group::Stone: return type == BuildingType::Quarry || type == BuildingType::GraniteMine;
+-        case Group::Food:
+-            switch(type)
+-            {
+-                case BuildingType::Farm:
+-                case BuildingType::Fishery:
+-                case BuildingType::Hunter:
+-                case BuildingType::Mill:
+-                case BuildingType::Bakery:
+-                case BuildingType::Brewery:
+-                case BuildingType::Slaughterhouse:
+-                case BuildingType::PigFarm:
+-                case BuildingType::DonkeyBreeder:
+-                case BuildingType::Well:
+-                case BuildingType::Vineyard:
+-                case BuildingType::Winery: return true;
+-                default: return false;
+-            }
+-        case Group::Metal:
+-            switch(type)
+-            {
+-                case BuildingType::CoalMine:
+-                case BuildingType::IronMine:
+-                case BuildingType::GoldMine:
+-                case BuildingType::Ironsmelter:
+-                case BuildingType::Metalworks:
+-                case BuildingType::Armory:
+-                case BuildingType::Mint:
+-                case BuildingType::Charburner:
+-                case BuildingType::Skinner:
+-                case BuildingType::Tannery:
+-                case BuildingType::LeatherWorks: return true;
+-                default: return false;
+-            }
+-        case Group::Military: return false;
+-    }
+-    return false;
+-}
+-
+-bool isHighlighted(const unsigned viewerId, const unsigned ownerId, const Group group, const BuildingType type)
+-{
+-    if(!isOwnLand(viewerId, ownerId + 1u))
+-        return false;
+-    switch(type)
+-    {
+-        case BuildingType::Barracks:
+-        case BuildingType::Guardhouse:
+-        case BuildingType::Watchtower:
+-        case BuildingType::Fortress: return group == Group::Military;
+-        default: return isInGroup(group, type);
+-    }
+-}
+-
+ Params getParams()
+ {
+     const auto share = [](const reg::Key key) { return static_cast<float>(reg::value(key)) / 100.f; };
+@@ -316,7 +207,7 @@ Accent getAccent()
+ GoldRoads::GoldRoads(const GameWorldViewer& viewer)
+ {
+     // (the military view as a plan has no gold roads: they would join all its buildings)
+-    if(!showsBlueprint() && !showsGoodsPlan())
++    if(!showsGoodsPlan())
+         return;
+     isActive_ = true;
+     if(showsEconomyPlan())
+@@ -324,17 +215,13 @@ GoldRoads::GoldRoads(const GameWorldViewer& viewer)
+     Cache& c = cache();
+     const GameWorldBase& world = viewer.getWorld();
+     const unsigned period = world.getEvMgr().getCurrentGF() / SEARCH_PERIOD_GF;
+-    const Group group = getGroup();
+-    const bool isGoods = showsGoodsPlan();
+     const std::vector<GoodType> goods = goods::getGoods();
+     const goods::Depth depth = goods::getParams().depth;
+-    if(!c.isValid || c.world != &world || c.period != period || c.group != group || c.isGoods != isGoods
+-       || (isGoods && (c.goods != goods || c.depth != depth)) || c.player != viewer.getPlayerId())
++    if(!c.isValid || c.world != &world || c.period != period || c.goods != goods || c.depth != depth
++       || c.player != viewer.getPlayerId())
+     {
+         c.world = &world;
+         c.period = period;
+-        c.group = group;
+-        c.isGoods = isGoods;
+         c.goods = goods;
+         c.depth = depth;
+         c.player = viewer.getPlayerId();
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+index d4c21aed9..d6c798350 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+@@ -17,28 +17,6 @@ struct ChainPlace;
+ 
+ namespace graphicsMod::farView::blueprint {
+ 
+-/// The goods whose buildings the blueprint view highlights (register far_view_blueprint_group)
+-enum class Group : unsigned
+-{
+-    Wood,
+-    Stone,
+-    Food,
+-    Metal,
+-    Military
+-};
+-constexpr unsigned NUM_GROUPS = 5;
+-
+-/// The group chosen in the register, the first one for a value out of range
+-Group getGroup();
+-
+-/// A building of this type belongs to the group (military buildings are not of the types of the register of usual
+-/// buildings: they belong to the group Military as a whole)
+-bool isInGroup(Group group, BuildingType type);
+-
+-/// The building is highlighted: it belongs to the viewer (owner and viewer are player numbers) and to the group. What
+-/// others own is never highlighted.
+-bool isHighlighted(unsigned viewerId, unsigned ownerId, Group group, BuildingType type);
+-
+ /// The values of the settings in their units
+ struct Params
+ {
+@@ -54,14 +32,13 @@ Params getParams();
+ /// The colour the highlighted buildings shimmer in and are outlined with
+ enum class Accent
+ {
+-    Gold,  ///< the blueprint view and the goods and roads view, as their gold roads
++    Gold,  ///< the goods and roads view, as its gold roads
+     Copper ///< the workshops view as a plan
+ };
+ Accent getAccent();
+ 
+-/// The edges of the roads of the viewer that lie on the shortest ways between the flags of its highlighted
+-/// buildings (of the group, or of the chain of the goods and roads view as a plan), found again once a second of the
+-/// game
++/// The edges of the roads of the viewer that lie on the shortest ways between the flags of the links of the chain of
++/// the goods and roads view as a plan, found again once a second of the game
+ class GoldRoads
+ {
+ public:
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 63a5ca72e..c8f74e171 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -248,10 +248,7 @@ bool isHighlightedBuilding(const unsigned viewerId, const noBase& object)
+         const auto& building = static_cast<const nobUsual&>(object);
+         return isOwnLand(viewerId, building.getPlayer() + 1u) && isHighlightedWorkshop(building.getBuildingType());
+     }
+-    if(object.getGOT() != GO_Type::NobMilitary && object.getGOT() != GO_Type::NobUsual)
+-        return false;
+-    const auto& building = static_cast<const noBaseBuilding&>(object);
+-    return blueprint::isHighlighted(viewerId, building.getPlayer(), blueprint::getGroup(), building.getBuildingType());
++    return false;
+ }
+ 
+ HighlightScope::HighlightScope(const frame::FrameContext& context, const noBase& object, const MapPoint pt)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMode.cpp b/libs/s25main/graphicsMod/farview/FarViewMode.cpp
+index e73046215..228487a98 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMode.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewMode.cpp
+@@ -35,7 +35,6 @@ const char* getKey(const View view)
+         case View::Transport: return "Transport";
+         case View::Military: return "Military";
+         case View::Economy: return "Economy";
+-        case View::Blueprint: return "Blueprint";
+     }
+     return "Off";
+ }
+@@ -89,11 +88,6 @@ bool showsRoadLight()
+     return current() == View::Transport;
+ }
+ 
+-bool showsBlueprint()
+-{
+-    return isEnabled() && current() == View::Blueprint;
+-}
+-
+ bool showsGoodsPlan()
+ {
+     // (with the views off the transport view is the light of the roads alone)
+@@ -112,7 +106,7 @@ bool showsEconomyPlan()
+ 
+ bool showsPlanLook()
+ {
+-    return showsBlueprint() || showsGoodsPlan() || showsMilitaryPlan() || showsEconomyPlan();
++    return showsGoodsPlan() || showsMilitaryPlan() || showsEconomyPlan();
+ }
+ 
+ bool isOwnLand(const unsigned viewerId, const unsigned nodeOwnerPlusOne)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMode.h b/libs/s25main/graphicsMod/farview/FarViewMode.h
+index 174d3a225..171cd8453 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMode.h
++++ b/libs/s25main/graphicsMod/farview/FarViewMode.h
+@@ -16,16 +16,13 @@ enum class View : unsigned
+     Off,       ///< the building sites as in the original: no view of the far map
+     Transport, ///< the light of the roads (as the map look alone shows it)
+     Military,  ///< strength of the own military buildings
+-    Economy,   ///< productivity of the own production buildings
+-    Blueprint  ///< the map as a slate blue plan: all objects toned, the own buildings of a group of goods and the roads
+-               ///< between them highlighted
++    Economy    ///< productivity of the own production buildings
+ };
+ 
+-constexpr unsigned NUM_VIEWS = 5;
++constexpr unsigned NUM_VIEWS = 4;
+ /// The views in the order of the switcher (the values of View are those of the settings file and stay): the building
+-/// sites, military, goods and roads, workshops, blueprint
+-constexpr std::array<View, NUM_VIEWS> ALL_VIEWS = {View::Off, View::Military, View::Transport, View::Economy,
+-                                                   View::Blueprint};
++/// sites, military, goods and roads, workshops
++constexpr std::array<View, NUM_VIEWS> ALL_VIEWS = {View::Off, View::Military, View::Transport, View::Economy};
+ 
+ /// The view after / before another one, in the order of ALL_VIEWS and round (after the last the first)
+ View after(View view);
+@@ -57,17 +54,15 @@ bool set(View view);
+ /// The light of the roads is part of the view (only the transport view shows it)
+ bool showsRoadLight();
+ 
+-/// The blueprint view is shown (it takes the whole map at every zoom)
+-bool showsBlueprint();
+-/// The goods and roads view is shown as a plan (register far_view_goods_plan): on the map of the blueprint view
++/// The goods and roads view is shown as a plan (register far_view_goods_plan): on the slate blue plan
+ bool showsGoodsPlan();
+-/// The military view is shown as a plan (register far_view_military_plan): on the map of the blueprint view
++/// The military view is shown as a plan (register far_view_military_plan): on the slate blue plan
+ bool showsMilitaryPlan();
+-/// The workshops view is shown as a plan (register far_view_economy_plan): on the map of the blueprint view with the
+-/// own workshops highlighted
++/// The workshops view is shown as a plan (register far_view_economy_plan): on the slate blue plan with the own
++/// workshops highlighted
+ bool showsEconomyPlan();
+-/// The map is the slate blue plan of the blueprint view: in that view or in the goods and roads, the military or the
+-/// workshops view as a plan
++/// The map is the slate blue plan (FarViewBlueprint): in the goods and roads, the military or the workshops view as a
++/// plan
+ bool showsPlanLook();
+ 
+ /// What a view shows is shown for the own land only, never for that of others (allies count as others for now): true
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp b/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
+index 1ae80cc46..d2cb80314 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
+@@ -43,8 +43,7 @@ const Renderer* getRenderer(const View view)
+                 break;
+             goodsPlan = goods::GoodsRenderer(goods::getParams().tint);
+             return &goodsPlan;
+-        case View::Off:
+-        case View::Blueprint: break;
++        case View::Off: break;
+     }
+     return nullptr;
+ }
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+index 6c70be03a..1db95ce15 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+@@ -44,7 +44,6 @@ namespace {
+             case View::Transport: return _("Goods and roads");
+             case View::Military: return _("Military");
+             case View::Economy: return _("Workshops");
+-            case View::Blueprint: return _("Blueprint");
+         }
+         return {};
+     }
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index ccf3ae1a3..316ffc003 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2089,7 +2089,7 @@ msgid "Far view"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "View of the map (0 building sites, 1 goods and roads, 2 military, 3 workshops, 4 blueprint)"
++msgid "View of the map (0 building sites, 1 goods and roads, 2 military, 3 workshops)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+@@ -2262,18 +2262,10 @@ msgstr ""
+ msgid "Merge (0 maximum, 100 sum)"
+ msgstr ""
+ 
+-#: libs/s25main/graphicsMod/farview
+-msgid "Blueprint"
+-msgstr ""
+-
+ #: libs/s25main/graphicsMod/farview
+ msgid "Far view blueprint"
+ msgstr ""
+ 
+-#: libs/s25main/graphicsMod/farview
+-msgid "Goods (0 wood, 1 stone, 2 food, 3 metal, 4 military)"
+-msgstr ""
+-
+ #: libs/s25main/graphicsMod/farview
+ msgid "Opacity of objects"
+ msgstr ""
+@@ -2290,20 +2282,12 @@ msgstr ""
+ msgid "Gold"
+ msgstr ""
+ 
+-#: libs/s25main/graphicsMod/farview
+-msgid "Blueprint goods"
+-msgstr ""
+-
+-#: libs/s25main/graphicsMod/farview
+-msgid "Blueprint view: the goods whose own buildings and roads between them are highlighted (0 wood, 1 stone, 2 food, 3 metal and tools, 4 military)"
+-msgstr ""
+-
+ #: libs/s25main/graphicsMod/farview
+ msgid "Blueprint opacity"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Blueprint view: opacity of the toned objects over the ground in percent"
++msgid "Plan look: opacity of the toned objects over the ground in percent"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+@@ -2311,7 +2295,7 @@ msgid "Blueprint outline"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Blueprint view: strength of the thin outline round the objects in percent"
++msgid "Plan look: strength of the thin outline round the objects in percent"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+@@ -2319,7 +2303,7 @@ msgid "Blueprint outline width"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Blueprint view: width of the outline in pixels of the screen"
++msgid "Plan look: width of the outline in pixels of the screen"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+@@ -2327,7 +2311,7 @@ msgid "Blueprint gold"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Blueprint view: strength of the golden shimmer round the highlighted buildings and of the gold roads in percent"
++msgid "Plan look: strength of the golden shimmer round the highlighted buildings and of the gold roads in percent"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/ui/UiCampaignPage.cpp
+@@ -2519,7 +2503,7 @@ msgid "Blueprint outline of the highlighted"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Blueprint view: the highlighted buildings have a golden outline and the outline of the toned objects (0 off, 1 on)"
++msgid "Plan look: the highlighted buildings have a golden outline and the outline of the toned objects (0 off, 1 on)"
+ msgstr ""
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 693a6ab88..6147bf2d4 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2089,8 +2089,8 @@ msgid "Far view"
+ msgstr "Weitzoom-Ansicht"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "View of the map (0 building sites, 1 goods and roads, 2 military, 3 workshops, 4 blueprint)"
+-msgstr "Ansicht der Karte (0 Bauplätze, 1 Waren und Wege, 2 Militär, 3 Betriebe, 4 Bauplan)"
++msgid "View of the map (0 building sites, 1 goods and roads, 2 military, 3 workshops)"
++msgstr "Ansicht der Karte (0 Bauplätze, 1 Waren und Wege, 2 Militär, 3 Betriebe)"
+ 
+ #: libs/s25main/graphicsMod/farview
+ msgid "Far view military radius"
+@@ -2264,18 +2264,10 @@ msgstr "Flackern"
+ msgid "Merge (0 maximum, 100 sum)"
+ msgstr "Verschmelzen (0 Maximum, 100 Summe)"
+ 
+-#: libs/s25main/graphicsMod/farview
+-msgid "Blueprint"
+-msgstr "Bauplan"
+-
+ #: libs/s25main/graphicsMod/farview
+ msgid "Far view blueprint"
+ msgstr "Weitzoom Bauplan"
+ 
+-#: libs/s25main/graphicsMod/farview
+-msgid "Goods (0 wood, 1 stone, 2 food, 3 metal, 4 military)"
+-msgstr "Waren (0 Holz, 1 Stein, 2 Nahrung, 3 Metall, 4 Militär)"
+-
+ #: libs/s25main/graphicsMod/farview
+ msgid "Opacity of objects"
+ msgstr "Deckkraft der Objekte"
+@@ -2292,45 +2284,37 @@ msgstr "Konturbreite"
+ msgid "Gold"
+ msgstr "Gold"
+ 
+-#: libs/s25main/graphicsMod/farview
+-msgid "Blueprint goods"
+-msgstr "Bauplan Waren"
+-
+-#: libs/s25main/graphicsMod/farview
+-msgid "Blueprint view: the goods whose own buildings and roads between them are highlighted (0 wood, 1 stone, 2 food, 3 metal and tools, 4 military)"
+-msgstr "Bauplan-Ansicht: die Waren, deren eigene Gebäude und Wege dazwischen hervorgehoben werden (0 Holz, 1 Stein, 2 Nahrung, 3 Metall und Werkzeug, 4 Militär)"
+-
+ #: libs/s25main/graphicsMod/farview
+ msgid "Blueprint opacity"
+ msgstr "Bauplan Deckkraft"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Blueprint view: opacity of the toned objects over the ground in percent"
+-msgstr "Bauplan-Ansicht: Deckkraft der getönten Objekte über dem Boden in Prozent"
++msgid "Plan look: opacity of the toned objects over the ground in percent"
++msgstr "Plan-Look: Deckkraft der getönten Objekte über dem Boden in Prozent"
+ 
+ #: libs/s25main/graphicsMod/farview
+ msgid "Blueprint outline"
+ msgstr "Bauplan Kontur"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Blueprint view: strength of the thin outline round the objects in percent"
+-msgstr "Bauplan-Ansicht: Stärke der dünnen Kontur um die Objekte in Prozent"
++msgid "Plan look: strength of the thin outline round the objects in percent"
++msgstr "Plan-Look: Stärke der dünnen Kontur um die Objekte in Prozent"
+ 
+ #: libs/s25main/graphicsMod/farview
+ msgid "Blueprint outline width"
+ msgstr "Bauplan Konturbreite"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Blueprint view: width of the outline in pixels of the screen"
+-msgstr "Bauplan-Ansicht: Breite der Kontur in Bildschirmpixeln"
++msgid "Plan look: width of the outline in pixels of the screen"
++msgstr "Plan-Look: Breite der Kontur in Bildschirmpixeln"
+ 
+ #: libs/s25main/graphicsMod/farview
+ msgid "Blueprint gold"
+ msgstr "Bauplan Gold"
+ 
+ #: libs/s25main/graphicsMod/farview
+-msgid "Blueprint view: strength of the golden shimmer round the highlighted buildings and of the gold roads in percent"
+-msgstr "Bauplan-Ansicht: Stärke des goldenen Schimmers um die hervorgehobenen Gebäude und der goldenen Wege in Prozent"
++msgid "Plan look: strength of the golden shimmer round the highlighted buildings and of the gold roads in percent"
++msgstr "Plan-Look: Stärke des goldenen Schimmers um die hervorgehobenen Gebäude und der goldenen Wege in Prozent"
+ 
+ #: libs/s25main/graphicsMod/ui/UiCampaignPage.cpp
+ msgid "More campaigns"
+@@ -2520,8 +2504,8 @@ msgid "Blueprint outline of the highlighted"
+ msgstr "Bauplan-Kontur der Hervorgehobenen"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Blueprint view: the highlighted buildings have a golden outline and the outline of the toned objects (0 off, 1 on)"
+-msgstr "Bauplan-Ansicht: die hervorgehobenen Gebäude haben eine goldene Kontur und die Kontur der getönten Objekte (0 aus, 1 an)"
++msgid "Plan look: the highlighted buildings have a golden outline and the outline of the toned objects (0 off, 1 on)"
++msgstr "Plan-Look: die hervorgehobenen Gebäude haben eine goldene Kontur und die Kontur der getönten Objekte (0 aus, 1 an)"
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Outline of the highlighted (0 off, 1 on)"
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index 381cbce85..d685ec8ef 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -132,9 +132,9 @@ GM_SWITCH(far_view_sites, Main, false, false, 0, 1, 0, 0, 0, Internal, Prototype
+           gettext_noop("The building sites are shown (the building site button or the space key): the switcher of the "
+                        "views stands at the top, the views work from there (0 no view, nothing of the far "
+                        "view)"))
+-GM_SWITCH(far_view_mode, Main, false, true, 0, 4, 0x1F, 0, 1, Stages, Prototype, "2026-11-22",
++GM_SWITCH(far_view_mode, Main, false, true, 0, 3, 0x0F, 0, 1, Stages, Prototype, "2026-11-22",
+           gettext_noop("Top level"), "", gettext_noop("Far view"), "map_look",
+-          gettext_noop("View of the map (0 building sites, 1 goods and roads, 2 military, 3 workshops, 4 blueprint)"))
++          gettext_noop("View of the map (0 building sites, 1 goods and roads, 2 military, 3 workshops)"))
+ GM_SWITCH(far_view_heat_radius, Main, false, true, 2, 12, 0x1FFC, 6, 6, Stages, Prototype, "2026-11-22",
+           gettext_noop("Top level"), "", gettext_noop("Far view military radius"), "far_view_mode",
+           gettext_noop("Military view: reach of the strength of a building in nodes (2 to 12)"))
+@@ -177,26 +177,22 @@ GM_SWITCH(far_view_military_troops_percent, Main, false, true, 0, 300, 0, 100, 1
+           gettext_noop("Top level"), "", gettext_noop("Symbols of the troops"), "far_view_military_plan",
+           gettext_noop("Military view as a plan: size of the symbols of the soldiers over a military building in "
+                        "percent of their size in the window of the building (0 none)"))
+-GM_SWITCH(far_view_blueprint_group, Main, false, true, 0, 4, 0, 0, 0, Switch, Prototype, "2026-11-22",
+-          gettext_noop("Top level"), "", gettext_noop("Blueprint goods"), "far_view_mode",
+-          gettext_noop("Blueprint view: the goods whose own buildings and roads between them are highlighted (0 wood, "
+-                       "1 stone, 2 food, 3 metal and tools, 4 military)"))
+ GM_SWITCH(far_view_blueprint_opacity_percent, Main, false, true, 10, 100, 0, 40, 40, Switch, Prototype, "2026-11-22",
+           gettext_noop("Top level"), "", gettext_noop("Blueprint opacity"), "far_view_mode",
+-          gettext_noop("Blueprint view: opacity of the toned objects over the ground in percent"))
++          gettext_noop("Plan look: opacity of the toned objects over the ground in percent"))
+ GM_SWITCH(far_view_blueprint_outline_percent, Main, false, true, 0, 100, 0, 25, 25, Switch, Prototype, "2026-11-22",
+           gettext_noop("Top level"), "", gettext_noop("Blueprint outline"), "far_view_mode",
+-          gettext_noop("Blueprint view: strength of the thin outline round the objects in percent"))
++          gettext_noop("Plan look: strength of the thin outline round the objects in percent"))
+ GM_SWITCH(far_view_blueprint_outline_px, Main, false, true, 1, 4, 0, 1, 1, Switch, Prototype, "2026-11-22",
+           gettext_noop("Top level"), "", gettext_noop("Blueprint outline width"), "far_view_mode",
+-          gettext_noop("Blueprint view: width of the outline in pixels of the screen"))
++          gettext_noop("Plan look: width of the outline in pixels of the screen"))
+ GM_SWITCH(far_view_blueprint_glow_percent, Main, false, true, 0, 100, 0, 50, 50, Switch, Prototype, "2026-11-22",
+           gettext_noop("Top level"), "", gettext_noop("Blueprint gold"), "far_view_mode",
+-          gettext_noop("Blueprint view: strength of the golden shimmer round the highlighted buildings and of the gold "
++          gettext_noop("Plan look: strength of the golden shimmer round the highlighted buildings and of the gold "
+                        "roads in percent"))
+ GM_SWITCH(far_view_blueprint_highlight_outline, Main, false, true, 0, 1, 0, 0, 0, Switch, Prototype, "2026-11-23",
+           gettext_noop("Top level"), "", gettext_noop("Blueprint outline of the highlighted"), "far_view_mode",
+-          gettext_noop("Blueprint view: the highlighted buildings have a golden outline and the outline of the toned "
++          gettext_noop("Plan look: the highlighted buildings have a golden outline and the outline of the toned "
+                        "objects (0 off, 1 on)"))
+ GM_SWITCH(far_view_goods_plan, Main, false, true, 0, 1, 0x03, 1, 1, Stages, Prototype, "2026-11-23",
+           gettext_noop("Top level"), "", gettext_noop("Goods and roads as a plan"), "far_view_mode",
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index 23ce64722..7a0f5ac98 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -149,13 +149,12 @@ const std::array<SliderPage, 10> sliderPages = {{
+    {{gettext_noop("Glow at full troops"), gettext_noop("Band of the catapults"), gettext_noop("Size of the symbols")}}},
+   {gettext_noop("Far view blueprint"),
+    graphicsMod::reg::Key::far_view,
+-   {{graphicsMod::reg::Key::far_view_blueprint_group, graphicsMod::reg::Key::far_view_blueprint_opacity_percent,
++   {{graphicsMod::reg::Key::far_view_blueprint_opacity_percent,
+      graphicsMod::reg::Key::far_view_blueprint_outline_percent, graphicsMod::reg::Key::far_view_blueprint_outline_px,
+      graphicsMod::reg::Key::far_view_blueprint_glow_percent,
+      graphicsMod::reg::Key::far_view_blueprint_highlight_outline}},
+-   {{gettext_noop("Goods (0 wood, 1 stone, 2 food, 3 metal, 4 military)"), gettext_noop("Opacity of objects"),
+-     gettext_noop("Outline strength"), gettext_noop("Outline width"), gettext_noop("Gold"),
+-     gettext_noop("Outline of the highlighted (0 off, 1 on)")}}},
++   {{gettext_noop("Opacity of objects"), gettext_noop("Outline strength"), gettext_noop("Outline width"),
++     gettext_noop("Gold"), gettext_noop("Outline of the highlighted (0 off, 1 on)")}}},
+   {gettext_noop("Far view goods and roads"),
+    graphicsMod::reg::Key::far_view_goods_plan,
+    {{graphicsMod::reg::Key::far_view_goods, graphicsMod::reg::Key::far_view_goods_category,
+diff --git a/tests/s25Main/simple/testFarView.cpp b/tests/s25Main/simple/testFarView.cpp
+index f4dfbd900..131767e2a 100644
+--- a/tests/s25Main/simple/testFarView.cpp
++++ b/tests/s25Main/simple/testFarView.cpp
+@@ -102,8 +102,7 @@ BOOST_AUTO_TEST_CASE(OnlyTheViewOfTheBuildingSitesShowsTheirSymbols)
+     BOOST_TEST(farView::showsConstructionAid());
+     farView::setSitesShown(true);
+     BOOST_TEST(farView::showsConstructionAid());
+-    for(const farView::View view :
+-        {farView::View::Transport, farView::View::Military, farView::View::Economy, farView::View::Blueprint})
++    for(const farView::View view : {farView::View::Transport, farView::View::Military, farView::View::Economy})
+     {
+         choose(view);
+         BOOST_TEST(!farView::showsConstructionAid());
+@@ -115,9 +114,9 @@ BOOST_AUTO_TEST_CASE(OnlyTheViewOfTheBuildingSitesShowsTheirSymbols)
+ 
+ BOOST_AUTO_TEST_CASE(ViewsFollowEachOtherInTheOrderOfTheSwitcher)
+ {
+-    // Building sites, military, goods and roads, workshops, blueprint, round
+-    const std::array<farView::View, 5> order = {farView::View::Off, farView::View::Military, farView::View::Transport,
+-                                                farView::View::Economy, farView::View::Blueprint};
++    // Building sites, military, goods and roads, workshops, round
++    const std::array<farView::View, 4> order = {farView::View::Off, farView::View::Military, farView::View::Transport,
++                                                farView::View::Economy};
+     BOOST_TEST((farView::ALL_VIEWS == order));
+     farView::View view = farView::View::Off;
+     for(unsigned i = 0; i < farView::NUM_VIEWS; i++)
+@@ -161,63 +160,29 @@ BOOST_AUTO_TEST_CASE(OnlyTheOwnLandShowsInformation)
+     BOOST_TEST(!graphicsMod::farView::isOwnLand(0, 2));
+ }
+ 
+-BOOST_AUTO_TEST_CASE(OnlyTheBlueprintViewShowsTheBlueprint)
++BOOST_AUTO_TEST_CASE(ASavedViewBeyondTheLastFallsOnAView)
+ {
+-    for(const farView::View view : farView::ALL_VIEWS)
+-    {
+-        choose(view);
+-        BOOST_TEST(farView::showsBlueprint() == (view == farView::View::Blueprint));
+-    }
+-    // Without the views there is no blueprint either
+-    choose(farView::View::Blueprint);
+-    reg::set(reg::Key::far_view, 0);
+-    BOOST_TEST(!farView::showsBlueprint());
++    // A settings file may hold the number of a view the switcher does not have (any more): it loads as the last view
++    const reg::Entry& mode = reg::entry(reg::Key::far_view_mode);
++    BOOST_TEST(mode.maxValue == static_cast<int>(farView::NUM_VIEWS) - 1);
++    BOOST_TEST(mode.fromSaved(static_cast<int>(farView::NUM_VIEWS)) == static_cast<int>(farView::View::Economy));
++    BOOST_TEST(!graphicsMod::switches::setByKey(mode.key, static_cast<int>(farView::NUM_VIEWS)).empty());
++    reg::set(reg::Key::far_view, 1);
++    farView::setSitesShown(true);
++    reg::set(reg::Key::far_view_mode, static_cast<int>(farView::NUM_VIEWS));
++    BOOST_TEST((farView::current() == farView::View::Economy));
+     reset();
+ }
+ 
+-BOOST_AUTO_TEST_CASE(OnlyOwnBuildingsOfTheGroupAreHighlighted)
+-{
+-    // Viewer 2, owners are player numbers: only the own buildings of the group, never those of others or allies
+-    for(unsigned owner = 0; owner < 4; owner++)
+-    {
+-        const bool isOwn = owner == 2;
+-        BOOST_TEST(blueprint::isHighlighted(2, owner, blueprint::Group::Wood, BuildingType::Woodcutter) == isOwn);
+-        BOOST_TEST(blueprint::isHighlighted(2, owner, blueprint::Group::Military, BuildingType::Fortress) == isOwn);
+-        // (another group of the own land is not highlighted either)
+-        BOOST_TEST(!blueprint::isHighlighted(2, owner, blueprint::Group::Stone, BuildingType::Woodcutter));
+-    }
+-}
+-
+-BOOST_AUTO_TEST_CASE(EveryGroupHasBuildingsAndNoBuildingIsInTwoGroups)
+-{
+-    for(unsigned g = 0; g < blueprint::NUM_GROUPS; g++)
+-    {
+-        const auto group = static_cast<blueprint::Group>(g);
+-        unsigned count = 0;
+-        for(const BuildingType type : helpers::EnumRange<BuildingType>{})
+-        {
+-            if(blueprint::isHighlighted(0, 0, group, type))
+-                count++;
+-            for(unsigned other = g + 1; other < blueprint::NUM_GROUPS; other++)
+-            {
+-                const auto otherGroup = static_cast<blueprint::Group>(other);
+-                BOOST_TEST(
+-                  !(blueprint::isHighlighted(0, 0, group, type) && blueprint::isHighlighted(0, 0, otherGroup, type)));
+-            }
+-        }
+-        BOOST_TEST(count > 0u);
+-    }
+-}
+-
+ BOOST_AUTO_TEST_CASE(OnlyTheGoodsViewWithItsPlanShowsTheGoodsPlan)
+ {
+     for(const farView::View view : farView::ALL_VIEWS)
+     {
+         choose(view);
+         BOOST_TEST(farView::showsGoodsPlan() == (view == farView::View::Transport));
+-        BOOST_TEST(farView::showsPlanLook()
+-                   == (view == farView::View::Transport || view == farView::View::Blueprint
+-                       || view == farView::View::Military || view == farView::View::Economy));
++        BOOST_TEST(
++          farView::showsPlanLook()
++          == (view == farView::View::Transport || view == farView::View::Military || view == farView::View::Economy));
+     }
+     // Without its switch the goods view is the light of the roads, without the views there is no plan at all
+     choose(farView::View::Transport);
+@@ -556,7 +521,7 @@ BOOST_AUTO_TEST_CASE(TheDepthOfTheChainIsSetInTheWindowOfTheGoods)
+ BOOST_AUTO_TEST_CASE(EachGameStartsWithoutAView)
+ {
+     reg::set(reg::Key::far_view, 1);
+-    choose(farView::View::Blueprint);
++    choose(farView::View::Military);
+     goods::toggleGood(GoodType::Ham);
+     farView::chooseWorkshop(BuildingType::Farm);
+     farView::switcher::startGame(true);
+diff --git a/tests/s25Main/simple/testMapLook.cpp b/tests/s25Main/simple/testMapLook.cpp
+index d6da7e144..559dacc2f 100644
+--- a/tests/s25Main/simple/testMapLook.cpp
++++ b/tests/s25Main/simple/testMapLook.cpp
+@@ -631,7 +631,8 @@ BOOST_AUTO_TEST_CASE(TheGoodsAndRoadsViewLeavesOutTheSignsOfTheGeologists)
+     reg::set(reg::Key::far_view_goods_plan, 0);
+     BOOST_TEST(!farView::hidesObject(farAway, Layer::Other, GO_Type::Sign));
+     reg::set(reg::Key::far_view_goods_plan, 1);
+-    reg::set(reg::Key::far_view_mode, static_cast<int>(farView::View::Blueprint));
++    reg::set(reg::Key::far_view_mode, static_cast<int>(farView::View::Military));
++    BOOST_TEST_REQUIRE(farView::showsPlanLook());
+     BOOST_TEST(!farView::hidesObject(farAway, Layer::Other, GO_Type::Sign));
+     BOOST_TEST(farView::hidesObject(farAway, Layer::Nature, GO_Type::Granite));
+ }

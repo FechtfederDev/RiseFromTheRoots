@@ -1,0 +1,366 @@
+From f42c42ae8e750f35b3f87533320a809d06aac5ab Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 399/677] Graphics mod: on the map table the military buildings
+ and catapults of enemies seen bear a plain mark round the middle of their
+ ground instead of the highlight, by a switch of the developer window
+ (prototype)
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ .../graphicsMod/farview/FarViewGame.cpp       | 38 ++++++++++--
+ .../s25main/graphicsMod/farview/FarViewGame.h |  4 ++
+ .../graphicsMod/farview/FarViewMapTable.cpp   | 25 +++++++-
+ .../graphicsMod/farview/FarViewMapTable.h     | 34 +++++++----
+ .../graphicsMod/farview/FarViewOverlay.glsl   |  7 +++
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |  6 +-
+ .../integration/testFarViewMapTable.cpp       | 59 +++++++++++++++++++
+ tests/s25Main/simple/testFarViewOverlay.cpp   | 28 +++++++++
+ 8 files changed, 178 insertions(+), 23 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index c399952de..1d7b6af3f 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -203,9 +203,17 @@ namespace {
+             return;
+         const auto& building = static_cast<const noBaseBuilding&>(object);
+         const unsigned viewerId = context.world.viewer->getPlayerId();
+-        // Never the light, band or troops of the buildings of others (an enemy seen is highlighted, HighlightScope)
++        // Of the buildings of others at most the mark of an enemy, never their light, band or troops (an enemy seen
++        // without the mark is highlighted, HighlightScope)
+         if(!isOwnLand(viewerId, building.getPlayer() + 1u))
++        {
++            const std::optional<Spot> mark = getEnemyMark(
++              world, mapTable::getParams(), viewerId, context.world.viewer->getVisibility(building.getPos()), building,
++              PointF(static_cast<float>(pos.x), static_cast<float>(pos.y)));
++            if(mark)
++                overlay::add(*mark);
+             return;
++        }
+         if(!militaryPlan::isHighlighted(context.world.viewer->getPlayerId(), building.getPlayer(),
+                                         building.getBuildingType(), getSoldiers(building), militaryPlan::getChoice()))
+             return;
+@@ -233,14 +241,32 @@ namespace {
+     }
+ } // namespace
+ 
++namespace {
++    /// A military building or catapult of a player the viewer is not allied with
++    bool isEnemyBuilding(const GameWorldBase& world, const unsigned viewerId, const noBaseBuilding& building)
++    {
++        const unsigned char owner = building.getPlayer();
++        const bool isMilitary =
++          building.getGOT() == GO_Type::NobMilitary || building.getBuildingType() == BuildingType::Catapult;
++        return isMilitary && !isOwnLand(viewerId, owner + 1u) && !world.getPlayer(viewerId).isAlly(owner);
++    }
++} // namespace
++
+ float getEnemyHighlight(const GameWorldBase& world, const mapTable::Params& params, const unsigned viewerId,
+                         const Visibility visibility, const noBaseBuilding& building)
+ {
+-    const unsigned char owner = building.getPlayer();
+-    const bool isMilitary =
+-      building.getGOT() == GO_Type::NobMilitary || building.getBuildingType() == BuildingType::Catapult;
+-    const bool isEnemy = isMilitary && !isOwnLand(viewerId, owner + 1u) && !world.getPlayer(viewerId).isAlly(owner);
+-    return mapTable::highlightsEnemy(params, isEnemy, visibility) ? std::min(params.enemies, 1.f) : 0.f;
++    return mapTable::highlightsEnemy(params, isEnemyBuilding(world, viewerId, building), visibility) ?
++             std::min(params.enemies, 1.f) :
++             0.f;
++}
++
++std::optional<Spot> getEnemyMark(const GameWorldBase& world, const mapTable::Params& params, const unsigned viewerId,
++                                 const Visibility visibility, const noBaseBuilding& building, const PointF& foot)
++{
++    if(!mapTable::marksEnemy(params, isEnemyBuilding(world, viewerId, building), visibility))
++        return std::nullopt;
++    const PointF middle = foot + militaryPlan::getGroundMiddle(building.getSize());
++    return mapTable::getEnemyMark(params, middle.x, middle.y, world.getPlayer(building.getPlayer()).color);
+ }
+ 
+ void observeGround(const GameWorldBase& world, const TerrainRenderer& terrainRenderer, const Position& firstPt,
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.h b/libs/s25main/graphicsMod/farview/FarViewGame.h
+index d3f2b153e..64b4653fe 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.h
+@@ -127,6 +127,10 @@ void observeObject(const frame::FrameContext& context, const GameWorldBase& worl
+ /// never a light, a circle, a band or the troops of a building of another player.
+ float getEnemyHighlight(const GameWorldBase& world, const mapTable::Params& params, unsigned viewerId,
+                         Visibility visibility, const noBaseBuilding& building);
++/// The mark of an enemy instead of the highlight (mapTable::marksEnemy) for such a building of another player at foot
++/// (world pixels), round the middle of its ground in the colour of its owner; the same for every such building
++std::optional<Spot> getEnemyMark(const GameWorldBase& world, const mapTable::Params& params, unsigned viewerId,
++                                 Visibility visibility, const noBaseBuilding& building, const PointF& foot);
+ 
+ /// The grid of the map table follows the ground: the altitudes of the nodes the world view draws ([firstPt, lastPt],
+ /// a node more round them) for the frame (mapTable::setGround), none while the grid is not shown
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp b/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
+index 960253810..e1172b504 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
+@@ -28,6 +28,9 @@ namespace {
+     /// The phase as the fraction of the radius stays below a whole pixel
+     constexpr float PHASE_SHARE = 0.999f;
+ 
++    /// The mark of an enemy is as wide as the circle under the weakest own building, a node and a fifth (in world
++    /// pixels)
++    constexpr float ENEMY_MARK_RADIUS = 1.2f * NODE_WIDTH;
+     /// Texture unit of the altitudes of the ground in the colour pass of the map look (it binds 0 to 2)
+     constexpr int GROUND_UNIT = 3;
+ 
+@@ -62,7 +65,8 @@ Params getParams()
+                   static_cast<unsigned>(reg::value(reg::Key::far_view_military_grid_nodes)),
+                   static_cast<float>(reg::value(reg::Key::far_view_military_grid_width_percent)) / 100.f,
+                   reg::value(reg::Key::far_view_military_borders) > 0,
+-                  static_cast<float>(reg::value(reg::Key::far_view_military_enemy_percent)) / 100.f};
++                  static_cast<float>(reg::value(reg::Key::far_view_military_enemy_percent)) / 100.f,
++                  reg::value(reg::Key::far_view_military_enemy_mark) > 0};
+ }
+ 
+ bool hasRuneCircle(const Params& params)
+@@ -104,9 +108,26 @@ float packRadiusAndPhase(const float radiusPx, const float phase)
+     return std::floor(radiusPx) + (std::clamp(phase, 0.f, 1.f) * PHASE_SHARE);
+ }
+ 
++namespace {
++    bool showsEnemy(const Params& params, const bool isEnemy, const Visibility visibility)
++    {
++        return isEnemy && params.isShown && params.enemies > 0.f && visibility == Visibility::Visible;
++    }
++} // namespace
++
+ bool highlightsEnemy(const Params& params, const bool isEnemy, const Visibility visibility)
+ {
+-    return isEnemy && params.isShown && params.enemies > 0.f && visibility == Visibility::Visible;
++    return !params.hasEnemyMark && showsEnemy(params, isEnemy, visibility);
++}
++
++bool marksEnemy(const Params& params, const bool isEnemy, const Visibility visibility)
++{
++    return params.hasEnemyMark && showsEnemy(params, isEnemy, visibility);
++}
++
++Spot getEnemyMark(const Params& params, const float x, const float y, const unsigned color)
++{
++    return Spot{x, y, ENEMY_MARK_RADIUS, std::min(params.enemies, 1.f), color, SpotKind::EnemyMark};
+ }
+ 
+ bool needsGround(const Params& params)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMapTable.h b/libs/s25main/graphicsMod/farview/FarViewMapTable.h
+index 7f3c242e9..7f9fab3b1 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMapTable.h
++++ b/libs/s25main/graphicsMod/farview/FarViewMapTable.h
+@@ -15,25 +15,28 @@ enum class Visibility : uint8_t;
+ /// ticks, a light running round it, a wave of light from the middle and sparks rising), the stronger the faster and
+ /// the brighter. A grid of hexagons lies on the ground, a cell round a node as the triangles of the terrain meet at it.
+ /// The own border is strong, those of others where the viewer sees them are dashes. The military buildings and
+-/// catapults of enemies the viewer sees now are highlighted all alike, without a circle.
++/// catapults of enemies the viewer sees now are highlighted all alike, without a circle, or bear one plain mark in the
++/// colour of their owner.
+ ///
+ /// Display only: the power is that of the own buildings the military view as a plan reads already; of an enemy the
+-/// highlight tells only what the map shows anyway, a building where the viewer sees it, nothing of its troops.
++/// highlight or the mark tells only what the map shows anyway, a building where the viewer sees it, nothing of its
++/// troops.
+ namespace graphicsMod::farView::mapTable {
+ 
+ /// The values of the settings in their units
+ struct Params
+ {
+-    bool isShown;            ///< "far_view_military_table" in the military view as a plan
+-    float rune;              ///< "far_view_military_rune_percent" as a share, 0 the plain light of the plan
+-    float slowestSeconds;    ///< "far_view_military_rune_slow_ms" in seconds: the loop of a single private
+-    float fastestSeconds;    ///< "far_view_military_rune_fast_ms" in seconds: the loop at the full power
+-    float grid = 0.f;        ///< "far_view_military_grid_percent" as a share: opacity of the lines of the grid
+-    unsigned gridNodes = 1;  ///< "far_view_military_grid_nodes": nodes across a cell of the grid
+-    float gridWidth = 1.f;   ///< "far_view_military_grid_width_percent" as a share: width of a line in pixels of the
+-                             ///< interface
+-    bool hasBorders = false; ///< "far_view_military_borders": the own border strong, those of others dashed
+-    float enemies = 0.f;     ///< "far_view_military_enemy_percent" as a share: the highlight of an enemy, 1 as an own
++    bool isShown;              ///< "far_view_military_table" in the military view as a plan
++    float rune;                ///< "far_view_military_rune_percent" as a share, 0 the plain light of the plan
++    float slowestSeconds;      ///< "far_view_military_rune_slow_ms" in seconds: the loop of a single private
++    float fastestSeconds;      ///< "far_view_military_rune_fast_ms" in seconds: the loop at the full power
++    float grid = 0.f;          ///< "far_view_military_grid_percent" as a share: opacity of the lines of the grid
++    unsigned gridNodes = 1;    ///< "far_view_military_grid_nodes": nodes across a cell of the grid
++    float gridWidth = 1.f;     ///< "far_view_military_grid_width_percent" as a share: width of a line in pixels of the
++                               ///< interface
++    bool hasBorders = false;   ///< "far_view_military_borders": the own border strong, those of others dashed
++    float enemies = 0.f;       ///< "far_view_military_enemy_percent" as a share: the highlight of an enemy, 1 as an own
++    bool hasEnemyMark = false; ///< "far_view_military_enemy_mark": a mark of the opacity of enemies, no highlight
+ };
+ /// The values of the settings; isShown only while the military view as a plan is shown
+ Params getParams();
+@@ -62,8 +65,13 @@ float packRadiusAndPhase(float radiusPx, float phase);
+ 
+ /// A military building or catapult of a player the viewer is not allied with (isEnemy) is highlighted (by
+ /// Params::enemies): while the map table and the highlight of enemies are shown and only where the viewer sees the
+-/// building now, never in the fog of war (there the map shows what it saw last)
++/// building now, never in the fog of war (there the map shows what it saw last). Not with the mark of enemies.
+ bool highlightsEnemy(const Params& params, bool isEnemy, Visibility visibility);
++/// Such a building bears the mark of an enemy instead: the same as highlightsEnemy with the mark of enemies chosen
++bool marksEnemy(const Params& params, bool isEnemy, Visibility visibility);
++/// The mark of an enemy round (x, y) in world pixels, the middle of the ground of the building, in the colour of its
++/// owner (0xAARRGGBB): the same for every building, whatever its type or its troops
++Spot getEnemyMark(const Params& params, float x, float y, unsigned color);
+ 
+ /// The grid follows the ground: the grid is shown (the map table and a share above 0)
+ bool needsGround(const Params& params);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+index 5504296e0..0f41f3486 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+@@ -488,6 +488,13 @@ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+             fvRuneCircle(d, a, b.rgb, fvHash(a.xy), abs(planScale.x), ink, add, mark);
+             continue;
+         }
++        if(kind == 8)
++        {
++            if(abs(d.x) > a.z + 4.0 * abs(planScale.x) || abs(d.y) > a.z * 0.5 + 4.0 * abs(planScale.x))
++                continue;
++            fvEnemyMark(d, a, b.rgb, abs(planScale.x), ink);
++            continue;
++        }
+         if(kind == 0 || kind == 3)
+         {
+             float rr = dot(d, d) / (a.z * a.z);
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index 14a42cc6d..e4ea9d77d 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -153,10 +153,12 @@ const std::array<SliderPage, 11> sliderPages = {{
+    {{graphicsMod::reg::Key::far_view_military_rune_percent, graphicsMod::reg::Key::far_view_military_rune_slow_ms,
+      graphicsMod::reg::Key::far_view_military_rune_fast_ms, graphicsMod::reg::Key::far_view_military_grid_percent,
+      graphicsMod::reg::Key::far_view_military_grid_nodes, graphicsMod::reg::Key::far_view_military_grid_width_percent,
+-     graphicsMod::reg::Key::far_view_military_borders, graphicsMod::reg::Key::far_view_military_enemy_percent}},
++     graphicsMod::reg::Key::far_view_military_borders, graphicsMod::reg::Key::far_view_military_enemy_percent,
++     graphicsMod::reg::Key::far_view_military_enemy_mark}},
+    {{gettext_noop("Circle"), gettext_noop("Loop of a single private"), gettext_noop("Loop at full troops"),
+      gettext_noop("Grid"), gettext_noop("Nodes across a cell"), gettext_noop("Width of the lines"),
+-     gettext_noop("Own border strong, others dashed"), gettext_noop("Highlight of enemies seen")}}},
++     gettext_noop("Own border strong, others dashed"), gettext_noop("Highlight of enemies seen"),
++     gettext_noop("Enemies as a mark (0 highlight, 1 mark)")}}},
+   {gettext_noop("Far view blueprint"),
+    graphicsMod::reg::Key::far_view,
+    {{graphicsMod::reg::Key::far_view_blueprint_opacity_percent,
+diff --git a/tests/s25Main/integration/testFarViewMapTable.cpp b/tests/s25Main/integration/testFarViewMapTable.cpp
+index bcbefeba8..8b674488e 100644
+--- a/tests/s25Main/integration/testFarViewMapTable.cpp
++++ b/tests/s25Main/integration/testFarViewMapTable.cpp
+@@ -16,6 +16,7 @@
+ #include "gameData/MilitaryConsts.h"
+ #include <boost/test/unit_test.hpp>
+ #include <memory>
++#include <optional>
+ 
+ namespace farView = graphicsMod::farView;
+ namespace mapTable = graphicsMod::farView::mapTable;
+@@ -64,6 +65,22 @@ float highlightOf(const GameWorld& world, const noBaseBuilding& building, const
+ {
+     return farView::getEnemyHighlight(world, getShownParams(), VIEWER, visibility, building);
+ }
++
++/// The map table shown with the marks of enemies instead of the highlight
++mapTable::Params getMarkParams()
++{
++    mapTable::Params params = getShownParams();
++    params.hasEnemyMark = true;
++    return params;
++}
++
++/// Where the objects draw the foot of a building in the tests
++const PointF FOOT(100.f, 200.f);
++
++std::optional<farView::Spot> markOf(const GameWorld& world, const noBaseBuilding& building, const Visibility visibility)
++{
++    return farView::getEnemyMark(world, getMarkParams(), VIEWER, visibility, building, FOOT);
++}
+ } // namespace
+ 
+ BOOST_AUTO_TEST_SUITE(FarViewMapTableSuite)
+@@ -120,4 +137,46 @@ BOOST_FIXTURE_TEST_CASE(NoHighlightOfEnemiesWithoutTheMapTableOrItsSetting, Enem
+     BOOST_TEST(highlightOf(world, woodcutter, Visibility::Visible) == 0.f);
+ }
+ 
++BOOST_FIXTURE_TEST_CASE(WithTheMarkAnEnemyIsMarkedOnlyWhereSeenNowAndNotHighlighted, EnemyFixture)
++{
++    const noBaseBuilding& tower = build(world, BuildingType::Watchtower, ENEMY);
++    BOOST_TEST(!markOf(world, tower, Visibility::FogOfWar));
++    BOOST_TEST(!markOf(world, tower, Visibility::Invisible));
++    const std::optional<farView::Spot> mark = markOf(world, tower, Visibility::Visible);
++    BOOST_TEST_REQUIRE(mark.has_value());
++    BOOST_TEST((mark->kind == farView::SpotKind::EnemyMark));
++    BOOST_TEST(mark->color == world.getPlayer(ENEMY).color);
++    // The mark instead of the highlight
++    BOOST_TEST(farView::getEnemyHighlight(world, getMarkParams(), VIEWER, Visibility::Visible, tower) == 0.f);
++    // Without the switch no mark
++    BOOST_TEST(!farView::getEnemyMark(world, getShownParams(), VIEWER, Visibility::Visible, tower, FOOT));
++}
++
++BOOST_FIXTURE_TEST_CASE(TheMarkOfAnEnemyIsTheSameWhateverItsTroopsAndLiesAsTheOwnCircle, EnemyFixture)
++{
++    auto& tower = static_cast<nobMilitary&>(build(world, BuildingType::Watchtower, ENEMY));
++    const std::optional<farView::Spot> withoutTroops = markOf(world, tower, Visibility::Visible);
++    addSoldiers(world, tower, 1, 0);
++    const std::optional<farView::Spot> withAPrivate = markOf(world, tower, Visibility::Visible);
++    BOOST_TEST_REQUIRE(withoutTroops.has_value());
++    BOOST_TEST_REQUIRE(withAPrivate.has_value());
++    BOOST_TEST(withoutTroops->radius == withAPrivate->radius);
++    BOOST_TEST(withoutTroops->strength == withAPrivate->strength);
++    // In the middle of the ground of the building, as the circle under an own one of its size
++    const PointF middle = FOOT + militaryPlan::getGroundMiddle(tower.getSize());
++    BOOST_TEST(withAPrivate->x == middle.x);
++    BOOST_TEST(withAPrivate->y == middle.y);
++    const noBaseBuilding& fortress = build(world, BuildingType::Fortress, ENEMY, Position(-4, 4));
++    const std::optional<farView::Spot> onFortress = markOf(world, fortress, Visibility::Visible);
++    BOOST_TEST_REQUIRE(onFortress.has_value());
++    BOOST_TEST(onFortress->y == (FOOT + militaryPlan::getGroundMiddle(BuildingQuality::Castle)).y);
++    BOOST_TEST(onFortress->radius == withAPrivate->radius);
++    // The own fortress and a catapult of an enemy: no mark, the mark without a band
++    BOOST_TEST(!markOf(world, build(world, BuildingType::Fortress, VIEWER), Visibility::Visible));
++    const std::optional<farView::Spot> onCatapult =
++      markOf(world, build(world, BuildingType::Catapult, ENEMY, Position(4, 4)), Visibility::Visible);
++    BOOST_TEST_REQUIRE(onCatapult.has_value());
++    BOOST_TEST((onCatapult->kind == farView::SpotKind::EnemyMark));
++}
++
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testFarViewOverlay.cpp b/tests/s25Main/simple/testFarViewOverlay.cpp
+index 32e3964c2..f2a08eeae 100644
+--- a/tests/s25Main/simple/testFarViewOverlay.cpp
++++ b/tests/s25Main/simple/testFarViewOverlay.cpp
+@@ -362,6 +362,34 @@ BOOST_AUTO_TEST_CASE(AnEnemyIsHighlightedOnlyWhereTheViewerSeesItNow)
+     BOOST_TEST(!mapTable::highlightsEnemy(off, true, Visibility::Visible));
+ }
+ 
++BOOST_AUTO_TEST_CASE(WithTheMarkOfEnemiesAnEnemyBearsAMarkInsteadOfTheHighlight)
++{
++    mapTable::Params params{true, 1.f, 5.f, 2.5f};
++    params.enemies = 0.8f;
++    params.hasEnemyMark = true;
++    BOOST_TEST(mapTable::marksEnemy(params, true, Visibility::Visible));
++    BOOST_TEST(!mapTable::highlightsEnemy(params, true, Visibility::Visible));
++    // Seen now only, of enemies only, not with the opacity at 0
++    BOOST_TEST(!mapTable::marksEnemy(params, true, Visibility::FogOfWar));
++    BOOST_TEST(!mapTable::marksEnemy(params, false, Visibility::Visible));
++    mapTable::Params off = params;
++    off.enemies = 0.f;
++    BOOST_TEST(!mapTable::marksEnemy(off, true, Visibility::Visible));
++    // Without the switch the highlight, no mark
++    off = params;
++    off.hasEnemyMark = false;
++    BOOST_TEST(!mapTable::marksEnemy(off, true, Visibility::Visible));
++    BOOST_TEST(mapTable::highlightsEnemy(off, true, Visibility::Visible));
++    // The mark lies where it is put, in the colour of the owner and the opacity set, the same size everywhere
++    const farView::Spot mark = mapTable::getEnemyMark(params, 10.f, 20.f, 0xFF102030);
++    BOOST_TEST((mark.kind == farView::SpotKind::EnemyMark));
++    BOOST_TEST(mark.x == 10.f);
++    BOOST_TEST(mark.y == 20.f);
++    BOOST_TEST(mark.color == 0xFF102030u);
++    BOOST_TEST(mark.strength == params.enemies);
++    BOOST_TEST(mark.radius == mapTable::getEnemyMark(params, 500.f, 900.f, 0xFF405060).radius);
++}
++
+ BOOST_AUTO_TEST_CASE(TheLinesOfTheGridAreAsWideAtEveryZoomAndGrowWithTheInterface)
+ {
+     mapTable::Params params{true, 1.f, 5.f, 2.5f};

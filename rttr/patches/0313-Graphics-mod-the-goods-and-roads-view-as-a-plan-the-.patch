@@ -1,0 +1,1557 @@
+From 17d5b0d7b995cd394e7d7c3c9cfeec40670d5d57 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 313/677] Graphics mod: the goods and roads view as a plan: the
+ chain of a chosen good on the slate blue map, gold roads with threads between
+ the flags (prototype)
+
+---
+ libs/s25main/graphicsMod/WorldViewHook.cpp    |   4 +
+ .../graphicsMod/farview/FarViewBlueprint.cpp  | 118 ++++-
+ .../graphicsMod/farview/FarViewBlueprint.h    |  19 +-
+ .../graphicsMod/farview/FarViewGame.cpp       | 108 ++++-
+ .../graphicsMod/farview/FarViewGoods.cpp      | 413 ++++++++++++++++++
+ .../graphicsMod/farview/FarViewGoods.h        | 129 ++++++
+ .../graphicsMod/farview/FarViewMode.cpp       |  11 +
+ .../s25main/graphicsMod/farview/FarViewMode.h |   4 +
+ .../graphicsMod/farview/FarViewRenderer.cpp   |   9 +-
+ .../graphicsMod/farview/FarViewRenderer.h     |  24 +-
+ .../graphicsMod/farview/FarViewSwitcher.cpp   |  57 ++-
+ .../graphicsMod/farview/FarViewSwitcher.h     |  12 +-
+ .../graphicsMod/languages/graphicsMod.pot     |  52 +++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  52 +++
+ .../maplook/MapLook.blueprint.glsl            |   4 +-
+ libs/s25main/graphicsMod/maplook/MapLook.cpp  |   8 +-
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |   8 +-
+ 17 files changed, 978 insertions(+), 54 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewGoods.h
+
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index 322a43ad9..51e4f01c4 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -9,6 +9,7 @@
+ #include "graphicsMod/OverlayFont.h"
+ #include "graphicsMod/ViewVisibility.h"
+ #include "graphicsMod/farview/FarViewGame.h"
++#include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/maplook/MapLook.h"
+@@ -59,6 +60,7 @@ bool DrawScope::beginObjects()
+     RTTR_Assert(!profile_); // once per frame, before endObjects
+     profile_.emplace(frameProfile::Objects);
+     const bool drawObjects = objectHook::beginObjects(view_);
++    farView::goods::beginFrame();
+     // The views of the far view add the spots of the buildings round the drawn nodes (their glow reaches in)
+     if(drawObjects)
+         farView::observeSurroundings(frame::current(), view_.getWorld(), view_.getViewer().getTerrainRenderer(),
+@@ -75,6 +77,8 @@ void DrawScope::endObjects()
+     look_.finish();
+     // The map of the far view onto the world with its look
+     mapLook::apply(frame::current());
++    // The threads of the goods and roads view over the map
++    farView::goods::drawThreads(frame::current(), view_.getWorld());
+     profile_.emplace(frameProfile::Gui);
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+index 1c499b931..1c6f3994e 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+@@ -10,20 +10,22 @@
+ #include "buildings/nobMilitary.h"
+ #include "buildings/nobUsual.h"
+ #include "graphicsMod/Register.h"
++#include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
+ #include "helpers/EnumRange.h"
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldViewer.h"
+ #include "nodeObjs/noFlag.h"
++#include "gameTypes/BuildingCount.h"
+ #include "gameTypes/GO_Type.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+ #include <cmath>
+ #include <map>
++#include <optional>
+ #include <queue>
+-#include <set>
+-#include <unordered_set>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace graphicsMod::farView::blueprint {
+@@ -33,6 +35,12 @@ namespace {
+     constexpr unsigned SEARCH_PERIOD_GF = 20;
+     /// Most flags of buildings the ways are searched between (the pairs grow with the square)
+     constexpr size_t MAX_TERMINALS = 64;
++    /// At most this many buildings of a chain of the goods and roads view are joined, the nearest links first (its ways
++    /// are searched from each of them once a second)
++    constexpr size_t MAX_CHAIN_MEMBERS = 128;
++    /// Share of the gold shimmer round the highlighted buildings in the goods and roads view, where the light of their
++    /// roles tells them apart
++    constexpr float GOODS_SHIMMER_SHARE = 0.2f;
+     /// The directions of a road from a node: East, SouthEast and SouthWest are those of RoadDir
+     constexpr unsigned NUM_ROAD_DIRS = 3;
+     /// The first of these directions as a Direction (the three before it are the opposite ones)
+@@ -43,8 +51,16 @@ namespace {
+         const GameWorldBase* world = nullptr;
+         unsigned period = 0, player = 0;
+         Group group = Group::Wood;
++        /// The goods and roads view: the chain of the good with links of suppliers instead of the group
++        bool isGoods = false;
++        GoodType good = GoodType::Nothing;
++        unsigned links = 0;
+         bool isValid = false;
+-        std::unordered_set<unsigned> edges;
++        /// The edges of the gold roads with their share of the gold
++        std::unordered_map<unsigned, float> edges;
++        std::vector<GoldSegment> segments;
++        /// The places of the types of buildings in the chain of the goods and roads view
++        goods::PlaceTable chainPlaces;
+     };
+ 
+     Cache& cache()
+@@ -59,8 +75,10 @@ namespace {
+     }
+ 
+     /// Adds the edges of a segment of a road: each as the road from a node in one of the three RoadDirs
+-    void addEdges(const GameWorldBase& world, const RoadSegment& segment, std::unordered_set<unsigned>& edges)
++    void addEdges(const GameWorldBase& world, const RoadSegment& segment, const float share,
++                  std::unordered_map<unsigned, float>& edges)
+     {
++        const auto add = [&edges, share](const unsigned key) { edges[key] = std::max(edges[key], share); };
+         MapPoint pt = segment.getF1()->getPos();
+         for(unsigned i = 0; i < segment.getLength(); i++)
+         {
+@@ -68,9 +86,9 @@ namespace {
+             const auto value = static_cast<unsigned>(dir);
+             const MapPoint next = world.getNeighbour(pt, dir);
+             if(value >= FIRST_ROAD_DIRECTION)
+-                edges.insert(getEdgeKey(world.getWidth(), pt, static_cast<RoadDir>(value - FIRST_ROAD_DIRECTION)));
++                add(getEdgeKey(world.getWidth(), pt, static_cast<RoadDir>(value - FIRST_ROAD_DIRECTION)));
+             else
+-                edges.insert(getEdgeKey(world.getWidth(), next, static_cast<RoadDir>(value)));
++                add(getEdgeKey(world.getWidth(), next, static_cast<RoadDir>(value)));
+             pt = next;
+         }
+     }
+@@ -146,24 +164,63 @@ namespace {
+     void search(Cache& c, const GameWorldViewer& viewer)
+     {
+         c.edges.clear();
++        c.segments.clear();
+         const GameWorldBase& world = viewer.getWorld();
+         if(c.player >= world.getNumPlayers())
+             return;
+-        const std::vector<const noFlag*> terminals = getTerminals(world.getPlayer(c.player), c.group);
+-        std::set<const RoadSegment*> segments;
+-        for(size_t i = 0; i + 1 < terminals.size(); i++)
++        // The segments of the gold roads with their share of the gold, the largest of the ways over them
++        std::map<const RoadSegment*, float> segments;
++        // (the way back from the flag to the source of the ways, if the roads join them)
++        const auto addWay = [&segments](const std::map<const noFlag*, Way>& ways, const noFlag* to, const float share) {
++            for(auto it = ways.find(to); it != ways.end() && it->second.segment; it = ways.find(it->second.previous))
++                segments[it->second.segment] = std::max(segments[it->second.segment], share);
++        };
++        if(c.isGoods)
++        {
++            // The goods and roads view: the ways of the links of the chain only, not between all of its buildings
++            const GamePlayer& player = world.getPlayer(c.player);
++            const BuildingCount count = player.getBuildingRegister().getBuildingNums();
++            c.chainPlaces = goods::getChainPlaces(
++              c.good, c.links, [&count](const BuildingType type) { return count.buildings[type] > 0; });
++            const std::vector<goods::ChainMember> members =
++              goods::getChainMembers(player, c.good, c.chainPlaces, MAX_CHAIN_MEMBERS);
++            std::vector<goods::ChainPlace> places;
++            for(const goods::ChainMember& member : members)
++                places.push_back(member.place);
++            std::map<size_t, std::map<const noFlag*, Way>> ways;
++            const auto waysFrom = [&](const size_t i) -> const std::map<const noFlag*, Way>& {
++                auto it = ways.find(i);
++                if(it == ways.end())
++                    it = ways.emplace(i, getWays(*members[i].building->getFlag())).first;
++                return it->second;
++            };
++            const auto distance = [&](const size_t from, const size_t to) -> std::optional<unsigned> {
++                const noFlag* flag = members[to].building->getFlag();
++                const auto& found = waysFrom(from);
++                const auto it = found.find(flag);
++                return it != found.end() ? std::optional<unsigned>(it->second.length) : std::nullopt;
++            };
++            for(const auto& [from, to] : goods::getLinks(c.good, places, distance))
++            {
++                const float share =
++                  std::min(goods::getLinkShare(places[from].stage), goods::getLinkShare(places[to].stage));
++                addWay(waysFrom(from), members[to].building->getFlag(), share);
++            }
++        } else
+         {
+-            const auto ways = getWays(*terminals[i]);
+-            for(size_t j = i + 1; j < terminals.size(); j++)
++            const std::vector<const noFlag*> terminals = getTerminals(world.getPlayer(c.player), c.group);
++            for(size_t i = 0; i + 1 < terminals.size(); i++)
+             {
+-                // (the way back from the other flag to this one, if the roads join them)
+-                for(auto it = ways.find(terminals[j]); it != ways.end() && it->second.segment;
+-                    it = ways.find(it->second.previous))
+-                    segments.insert(it->second.segment);
++                const auto ways = getWays(*terminals[i]);
++                for(size_t j = i + 1; j < terminals.size(); j++)
++                    addWay(ways, terminals[j], 1.f);
+             }
+         }
+-        for(const RoadSegment* segment : segments)
+-            addEdges(world, *segment, c.edges);
++        for(const auto& [segment, share] : segments)
++        {
++            addEdges(world, *segment, share, c.edges);
++            c.segments.push_back(GoldSegment{segment->getF1()->getPos(), segment->getF2()->getPos(), share});
++        }
+     }
+ } // namespace
+ 
+@@ -243,17 +300,24 @@ Params getParams()
+ 
+ GoldRoads::GoldRoads(const GameWorldViewer& viewer)
+ {
+-    if(!showsBlueprint())
++    if(!showsPlanLook())
+         return;
+     Cache& c = cache();
+     const GameWorldBase& world = viewer.getWorld();
+     const unsigned period = world.getEvMgr().getCurrentGF() / SEARCH_PERIOD_GF;
+     const Group group = getGroup();
+-    if(!c.isValid || c.world != &world || c.period != period || c.group != group || c.player != viewer.getPlayerId())
++    const bool isGoods = showsGoodsPlan();
++    const GoodType good = goods::getGood();
++    const unsigned links = goods::getParams().links;
++    if(!c.isValid || c.world != &world || c.period != period || c.group != group || c.isGoods != isGoods
++       || (isGoods && (c.good != good || c.links != links)) || c.player != viewer.getPlayerId())
+     {
+         c.world = &world;
+         c.period = period;
+         c.group = group;
++        c.isGoods = isGoods;
++        c.good = good;
++        c.links = links;
+         c.player = viewer.getPlayerId();
+         c.isValid = true;
+         search(c, viewer);
+@@ -264,7 +328,19 @@ GoldRoads::GoldRoads(const GameWorldViewer& viewer)
+ 
+ float GoldRoads::getShare(const MapPoint pt, const RoadDir dir) const
+ {
+-    return cache().edges.count(getEdgeKey(width_, pt, dir)) ? 1.f : 0.f;
++    const auto& edges = cache().edges;
++    const auto it = edges.find(getEdgeKey(width_, pt, dir));
++    return it != edges.end() ? it->second : 0.f;
++}
++
++const goods::ChainPlace& getChainPlace(const BuildingType type)
++{
++    return cache().chainPlaces[type];
++}
++
++const std::vector<GoldSegment>& getGoldSegments()
++{
++    return cache().segments;
+ }
+ 
+ void upload(const unsigned program)
+@@ -272,6 +348,8 @@ void upload(const unsigned program)
+     const Params p = getParams();
+     glUniform4f(glGetUniformLocation(program, "bpLook"), p.opacity, p.outline, p.outlineWidthPx, p.glow);
+     glUniform1f(glGetUniformLocation(program, "bpTime"), static_cast<float>(std::fmod(overlay::getSeconds(), 1000.0)));
++    // (the goods and roads view tells the roles apart by the colour of their light, the gold shimmer would cover it)
++    glUniform1f(glGetUniformLocation(program, "bpShimmer"), showsGoodsPlan() ? GOODS_SHIMMER_SHARE : 1.f);
+ }
+ 
+ } // namespace graphicsMod::farView::blueprint
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+index 641de19c2..eff1d423c 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+@@ -7,8 +7,13 @@
+ #include "gameTypes/BuildingType.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include "gameTypes/MapTypes.h"
++#include <utility>
++#include <vector>
+ 
+ class GameWorldViewer;
++namespace graphicsMod::farView::goods {
++struct ChainPlace;
++}
+ 
+ namespace graphicsMod::farView::blueprint {
+ 
+@@ -45,7 +50,8 @@ struct Params
+ Params getParams();
+ 
+ /// The edges of the roads of the viewer that lie on the shortest ways between the flags of its highlighted
+-/// buildings, found again once a second of the game
++/// buildings (of the group, or of the chain of the goods and roads view as a plan), found again once a second of the
++/// game
+ class GoldRoads
+ {
+ public:
+@@ -60,6 +66,17 @@ private:
+     unsigned width_ = 0;
+ };
+ 
++/// A segment of the gold roads: the flags at its two ends as nodes, and its share of the gold (1 in full)
++struct GoldSegment
++{
++    MapPoint from, to;
++    float share;
++};
++/// The segments of the gold roads of the last search (GoldRoads)
++const std::vector<GoldSegment>& getGoldSegments();
++/// The place of a type of building in the chain of the goods and roads view of the last search (GoldRoads)
++const goods::ChainPlace& getChainPlace(BuildingType type);
++
+ /// Sets the uniforms of the blueprint look in the colour program (bound)
+ void upload(unsigned program);
+ 
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 63c9469f9..398c32ccb 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -6,11 +6,13 @@
+ #include "GamePlayer.h"
+ #include "TerrainRenderer.h"
+ #include "buildings/noBaseBuilding.h"
++#include "buildings/nobBaseWarehouse.h"
+ #include "buildings/nobMilitary.h"
+ #include "buildings/nobUsual.h"
+ #include "figures/nofPassiveSoldier.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewBlueprint.h"
++#include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
+ #include "graphicsMod/farview/FarViewRenderer.h"
+@@ -19,6 +21,7 @@
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldViewer.h"
+ #include "nodeObjs/noBase.h"
++#include "nodeObjs/noFlag.h"
+ #include "gameTypes/GO_Type.h"
+ #include "gameData/MapConsts.h"
+ #include <algorithm>
+@@ -38,8 +41,49 @@ namespace {
+         return facts;
+     }
+ 
++    bool isBuilding(const GO_Type got)
++    {
++        switch(got)
++        {
++            case GO_Type::NobMilitary:
++            case GO_Type::NobUsual:
++            case GO_Type::NobHq:
++            case GO_Type::NobStorehouse:
++            case GO_Type::NobHarborbuilding: return true;
++            default: return false;
++        }
++    }
++
++    /// The role of a building in the chain of the good of the goods and roads view (a store by what it holds), and
++    /// the pieces it holds
++    BuildingFacts getChainFacts(const noBaseBuilding& building)
++    {
++        BuildingFacts facts;
++        facts.kind = BuildingFacts::Kind::Chain;
++        const GoodType good = goods::getGood();
++        switch(building.getGOT())
++        {
++            case GO_Type::NobHq:
++            case GO_Type::NobStorehouse:
++            case GO_Type::NobHarborbuilding:
++                facts.stored = static_cast<const nobBaseWarehouse&>(building).getInventory()[good];
++                facts.role = facts.stored > 0 ? ChainRole::Store : ChainRole::None;
++                break;
++            default:
++            {
++                const goods::ChainPlace& place = blueprint::getChainPlace(building.getBuildingType());
++                facts.role = place.role;
++                facts.stage = place.stage;
++                break;
++            }
++        }
++        return facts;
++    }
++
+     /// Nodes of a reach of the land the aura and the lines of the military look draw (the fortress reaches 11)
+     constexpr float AURA_REACH_NODES = 12.f;
++    /// Nodes the light of a role of the goods and roads view reaches (with a little to spare)
++    constexpr float GOODS_GLOW_REACH_NODES = 2.f;
+ 
+     /// How far in pixels the glow of the view shown reaches from a building, 0 if the view has none
+     float getGlowReachPx()
+@@ -52,21 +96,66 @@ namespace {
+                           AURA_REACH_NODES)
+                        * NODE_WIDTH;
+             case View::Economy: return static_cast<float>(reg::value(reg::Key::far_view_spot_radius)) * NODE_WIDTH;
++            case View::Transport: return showsGoodsPlan() ? GOODS_GLOW_REACH_NODES * NODE_WIDTH : 0.f;
+             default: return 0.f;
+         }
+     }
+ } // namespace
+ 
++namespace {
++    /// The goods and roads view as a plan: the own flags for the threads, the own buildings of the chain for the light
++    /// of their roles
++    void observeChain(const frame::FrameContext& context, const GameWorldBase& world, const noBase& object,
++                      const DrawPoint& pos)
++    {
++        const unsigned viewerId = context.world.viewer->getPlayerId();
++        if(object.getGOT() == GO_Type::Flag)
++        {
++            const auto& flag = static_cast<const noFlag&>(object);
++            if(isOwnLand(viewerId, flag.getPlayer() + 1u))
++                goods::addFlag(flag.getPos(), PointF(static_cast<float>(pos.x), static_cast<float>(pos.y)));
++            return;
++        }
++        if(!isBuilding(object.getGOT()))
++            return;
++        const auto& building = static_cast<const noBaseBuilding&>(object);
++        // Only what the viewer owns: the chains of others are no business of the viewer
++        if(!isOwnLand(viewerId, building.getPlayer() + 1u))
++            return;
++        const Renderer* renderer = getRenderer(View::Transport);
++        if(!renderer)
++            return;
++        BuildingFacts facts = getChainFacts(building);
++        if(facts.role == ChainRole::None)
++            return;
++        facts.x = static_cast<float>(pos.x);
++        facts.y = static_cast<float>(pos.y);
++        facts.color = world.getPlayer(building.getPlayer()).color;
++        for(const Spot& spot : renderer->getSpots(facts))
++            overlay::add(spot);
++    }
++} // namespace
++
+ HighlightScope::HighlightScope(const frame::FrameContext& context, const noBase& object)
+ {
+     // (called for every object drawn: the cheap tests first)
+-    if(!showsBlueprint() || !context.world.viewer || !mapLook::isGlowing(context))
+-        return;
+-    if(object.getGOT() != GO_Type::NobMilitary && object.getGOT() != GO_Type::NobUsual)
++    if(!showsPlanLook() || !context.world.viewer || !mapLook::isGlowing(context))
+         return;
+-    const auto& building = static_cast<const noBaseBuilding&>(object);
+-    isHighlighted_ = blueprint::isHighlighted(context.world.viewer->getPlayerId(), building.getPlayer(),
+-                                              blueprint::getGroup(), building.getBuildingType());
++    if(showsGoodsPlan())
++    {
++        if(!isBuilding(object.getGOT()))
++            return;
++        const auto& building = static_cast<const noBaseBuilding&>(object);
++        isHighlighted_ = isOwnLand(context.world.viewer->getPlayerId(), building.getPlayer() + 1u)
++                         && getChainFacts(building).role != ChainRole::None;
++    } else
++    {
++        if(object.getGOT() != GO_Type::NobMilitary && object.getGOT() != GO_Type::NobUsual)
++            return;
++        const auto& building = static_cast<const noBaseBuilding&>(object);
++        isHighlighted_ = blueprint::isHighlighted(context.world.viewer->getPlayerId(), building.getPlayer(),
++                                                  blueprint::getGroup(), building.getBuildingType());
++    }
+     if(isHighlighted_)
+         mapLook::setHighlight(true);
+ }
+@@ -81,6 +170,11 @@ void observeObject(const frame::FrameContext& context, const GameWorldBase& worl
+                    const DrawPoint& pos)
+ {
+     // (called for every object drawn: the cheap tests first)
++    if(showsGoodsPlan() && context.world.viewer)
++    {
++        observeChain(context, world, object, pos);
++        return;
++    }
+     if(object.getGOT() != GO_Type::NobMilitary && object.getGOT() != GO_Type::NobUsual)
+         return;
+     const Renderer* renderer = getRenderer(current());
+@@ -143,7 +237,7 @@ void observeSurroundings(const frame::FrameContext& context, const GameWorldBase
+             Position nodeOffset;
+             const MapPoint pt = terrainRenderer.convertCoords(Position(x, y), &nodeOffset);
+             const noBase* object = world.getNO(pt);
+-            if(object->getGOT() != GO_Type::NobMilitary && object->getGOT() != GO_Type::NobUsual)
++            if(!isBuilding(object->getGOT()))
+                 continue;
+             observeObject(context, world, *object, world.getNodePos(pt) - offset + nodeOffset);
+         }
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+new file mode 100644
+index 000000000..8bce33638
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+@@ -0,0 +1,413 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewGoods.h"
++#include "BuildingRegister.h"
++#include "GamePlayer.h"
++#include "buildings/nobBaseWarehouse.h"
++#include "buildings/nobMilitary.h"
++#include "buildings/nobUsual.h"
++#include "graphicsMod/GraphicsModSwitches.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/chronicle/ChronicleEffects.h"
++#include "graphicsMod/farview/FarViewBlueprint.h"
++#include "graphicsMod/farview/FarViewMilitary.h"
++#include "graphicsMod/farview/FarViewOverlay.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/maplook/MapLook.h"
++#include "graphicsMod/ui/UiTokens.h"
++#include "helpers/EnumRange.h"
++#include "mygettext/mygettext.h"
++#include "world/GameWorldBase.h"
++#include "gameData/BuildingConsts.h"
++#include "gameData/BuildingProperties.h"
++#include "gameData/GoodConsts.h"
++#include "gameData/MapConsts.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <optional>
++#include <unordered_map>
++
++namespace graphicsMod::farView::goods {
++
++namespace {
++    namespace tok = uiTokens;
++
++    /// The light of a role on the ground reaches this far round the centre of its building (nodes)
++    constexpr float ROLE_RADIUS_NODES = 2.f;
++    /// A store shows its light the stronger the more it holds, fully from this many pieces on, with this share at
++    /// least
++    constexpr unsigned STORE_FULL_PIECES = 40;
++    constexpr float STORE_LEAST_SHARE = 0.35f;
++    /// The colours of the roles: gold, copper red, the green of patina and ivory (0xAARRGGBB)
++    constexpr unsigned PRODUCER_COLOR = 0xFFF0C050;
++    constexpr unsigned SUPPLIER_COLOR = 0xFFE0603A;
++    constexpr unsigned CONSUMER_COLOR = 0xFF58D0B0;
++    constexpr unsigned STORE_COLOR = 0xFFF4F0E4;
++
++    /// Share of the light and the gold of each link of suppliers beyond the first
++    constexpr float FARTHER_LINK_SHARE = 0.5f;
++
++    /// Flags at most this far apart (pixels of the world) are joined by a thread: those of a segment of a gold road,
++    /// and the nearest neighbours among the flags of the chain, as the chronicle joins them
++    constexpr float THREAD_REACH_SEGMENT = 6.f * NODE_WIDTH;
++    constexpr float THREAD_REACH_NEIGHBOUR = 3.5f * NODE_WIDTH;
++    constexpr unsigned NEIGHBOURS_PER_FLAG = 2;
++    /// Width of the threads against those of the chronicle, so they read on the map from far away too
++    constexpr float THREAD_SIZE = 2.2f;
++    /// Gold of the threads
++    constexpr tok::Rgba THREAD_GOLD(0xff, 0xd8, 0x8a, 0xff);
++
++    struct Frame
++    {
++        std::unordered_map<unsigned, PointF> flags;
++    };
++    Frame& frameState()
++    {
++        static Frame f;
++        return f;
++    }
++
++    bool produces(const BuildingType type, const GoodType good)
++    {
++        const auto* made = boost::variant2::get_if<GoodType>(&BLD_WORK_DESC[type].producedWare);
++        return made && *made == good;
++    }
++
++    bool needs(const BuildingType type, const GoodType good)
++    {
++        const auto& needed = BLD_WORK_DESC[type].waresNeeded;
++        return std::find(needed.begin(), needed.end(), good) != needed.end();
++    }
++
++    bool isProvision(const GoodType good)
++    {
++        return good == GoodType::Bread || good == GoodType::Fish || good == GoodType::Meat;
++    }
++
++    /// Links from the producers of good to a building of the type making what they need (0 for a producer), or none
++    /// within maxLinks
++    std::optional<unsigned> getSupplyLinks(const GoodType good, const BuildingType type, const unsigned maxLinks)
++    {
++        std::vector<GoodType> wanted = {good};
++        std::vector<bool> isSeen(helpers::NumEnumValues_v<GoodType>, false);
++        isSeen[static_cast<unsigned>(good)] = true;
++        for(unsigned link = 0; link <= maxLinks && !wanted.empty(); link++)
++        {
++            if(std::ranges::any_of(wanted, [type](const GoodType g) { return produces(type, g); }))
++                return link;
++            // What the makers of this link need is made by the next one
++            std::vector<GoodType> next;
++            for(const BuildingType maker : helpers::EnumRange<BuildingType>{})
++            {
++                if(!std::ranges::any_of(wanted, [maker](const GoodType g) { return produces(maker, g); }))
++                    continue;
++                for(const GoodType input : BLD_WORK_DESC[maker].waresNeeded)
++                {
++                    if(isSeen[static_cast<unsigned>(input)]
++                       || (BuildingProperties::isMine(maker) && isProvision(input)))
++                        continue;
++                    isSeen[static_cast<unsigned>(input)] = true;
++                    next.push_back(input);
++                }
++            }
++            wanted = std::move(next);
++        }
++        return std::nullopt;
++    }
++
++    /// A distance on the map the short way across its edge (size is that of the map in the same unit)
++    int wrapShortest(const int distance, const int size)
++    {
++        if(2 * distance > size)
++            return distance - size;
++        if(-2 * distance > size)
++            return distance + size;
++        return distance;
++    }
++
++    unsigned getStored(const nobBaseWarehouse& store, const GoodType good) { return store.getInventory()[good]; }
++} // namespace
++
++GoodType getGood()
++{
++    const int value = reg::value(reg::Key::far_view_goods);
++    return value >= 0 && value < static_cast<int>(CHOICES.size()) ? CHOICES[static_cast<size_t>(value)] : CHOICES[0];
++}
++
++std::string getGoodName()
++{
++    return _(WARE_NAMES[getGood()]);
++}
++
++void choose(const int step)
++{
++    const auto num = static_cast<int>(CHOICES.size());
++    const auto at = std::ranges::find(CHOICES, getGood()) - CHOICES.begin();
++    switches::setByKey(reg::entry(reg::Key::far_view_goods).key, static_cast<int>((((at + step) % num) + num) % num));
++}
++
++ChainPlace getPlace(const GoodType good, const BuildingType type, const unsigned maxLinks)
++{
++    if(produces(type, good))
++        return ChainPlace{ChainRole::Producer, type, 0};
++    if(needs(type, good))
++        return ChainPlace{ChainRole::Consumer, type, 1};
++    if(maxLinks > 0)
++    {
++        if(const std::optional<unsigned> links = getSupplyLinks(good, type, maxLinks))
++            return ChainPlace{ChainRole::Supplier, type, -static_cast<int>(*links)};
++    }
++    return ChainPlace{ChainRole::None, type, 0};
++}
++
++ChainPlace getStorePlace(const BuildingType type)
++{
++    return ChainPlace{ChainRole::Store, type, 1};
++}
++
++ChainRole getRole(const GoodType good, const BuildingType type, const unsigned maxLinks)
++{
++    return getPlace(good, type, maxLinks).role;
++}
++
++PlaceTable getChainPlaces(const GoodType good, const unsigned maxLinks, const std::function<bool(BuildingType)>& has)
++{
++    PlaceTable places;
++    for(const BuildingType type : helpers::EnumRange<BuildingType>{})
++    {
++        places[type] = getPlace(good, type, maxLinks);
++        if(!has(type))
++            places[type].role = ChainRole::None;
++    }
++    // The suppliers link by link away from the producers: kept where a building of the link before is kept
++    for(int stage = -1; stage >= -static_cast<int>(maxLinks); stage--)
++    {
++        for(const BuildingType type : helpers::EnumRange<BuildingType>{})
++        {
++            ChainPlace& place = places[type];
++            if(place.role != ChainRole::Supplier || place.stage != stage)
++                continue;
++            bool isDelivering = false;
++            for(const BuildingType to : helpers::EnumRange<BuildingType>{})
++                isDelivering =
++                  isDelivering || (places[to].role != ChainRole::None && isNextLink(good, place, places[to]));
++            if(!isDelivering)
++                place.role = ChainRole::None;
++        }
++    }
++    return places;
++}
++
++float getLinkShare(const int stage)
++{
++    const int beyondFirst = -stage - 1;
++    return beyondFirst > 0 ? std::pow(FARTHER_LINK_SHARE, static_cast<float>(beyondFirst)) : 1.f;
++}
++
++bool isNextLink(const GoodType good, const ChainPlace& from, const ChainPlace& to)
++{
++    switch(from.role)
++    {
++        case ChainRole::Supplier:
++        {
++            if(to.stage != from.stage + 1 || (to.role != ChainRole::Supplier && to.role != ChainRole::Producer))
++                return false;
++            const auto* made = boost::variant2::get_if<GoodType>(&BLD_WORK_DESC[from.type].producedWare);
++            return made && needs(to.type, *made) && !(BuildingProperties::isMine(to.type) && isProvision(*made));
++        }
++        case ChainRole::Producer: return to.role == ChainRole::Consumer || to.role == ChainRole::Store;
++        case ChainRole::Consumer:
++            return (to.role == ChainRole::Producer && produces(to.type, good)) || to.role == ChainRole::Store;
++        case ChainRole::Store:
++        case ChainRole::None: break;
++    }
++    return false;
++}
++
++std::vector<std::pair<size_t, size_t>>
++getLinks(const GoodType good, const std::vector<ChainPlace>& places,
++         const std::function<std::optional<unsigned>(size_t from, size_t to)>& distance)
++{
++    std::vector<std::pair<size_t, size_t>> links;
++    for(size_t i = 0; i < places.size(); i++)
++    {
++        std::optional<std::pair<unsigned, size_t>> nearest;
++        for(size_t j = 0; j < places.size(); j++)
++        {
++            if(i == j || !isNextLink(good, places[i], places[j]))
++                continue;
++            const std::optional<unsigned> length = distance(i, j);
++            if(length && (!nearest || *length < nearest->first))
++                nearest = std::make_pair(*length, j);
++        }
++        if(!nearest)
++            continue;
++        const std::pair<size_t, size_t> link(std::min(i, nearest->second), std::max(i, nearest->second));
++        if(std::ranges::find(links, link) == links.end())
++            links.push_back(link);
++    }
++    return links;
++}
++
++Params getParams()
++{
++    const auto share = [](const reg::Key key) { return static_cast<float>(reg::value(key)) / 100.f; };
++    return Params{static_cast<unsigned>(reg::value(reg::Key::far_view_goods_links)),
++                  share(reg::Key::far_view_goods_threads_percent), share(reg::Key::far_view_goods_tint_percent)};
++}
++
++std::vector<ChainMember> getChainMembers(const GamePlayer& player, const GoodType good, const PlaceTable& places,
++                                         const size_t max)
++{
++    std::vector<ChainMember> members;
++    const auto add = [&members](const noBaseBuilding& building, const ChainPlace& place) {
++        if(place.role != ChainRole::None)
++            members.push_back(ChainMember{&building, place});
++    };
++    const BuildingRegister& reg = player.getBuildingRegister();
++    for(const BuildingType type : helpers::EnumRange<BuildingType>{})
++    {
++        if(places[type].role == ChainRole::None || BuildingProperties::isMilitary(type))
++            continue;
++        for(const nobUsual* building : reg.getBuildings(type))
++            add(*building, places[type]);
++    }
++    // Coins go to the military buildings
++    if(good == GoodType::Coins)
++    {
++        for(const nobMilitary* building : reg.getMilitaryBuildings())
++            add(*building, places[building->getBuildingType()]);
++    }
++    for(const nobBaseWarehouse* store : reg.getStorehouses())
++    {
++        if(getStored(*store, good) > 0)
++            add(*store, getStorePlace(store->getBuildingType()));
++    }
++    std::ranges::stable_sort(members, {}, [](const ChainMember& member) { return std::abs(member.place.stage); });
++    if(members.size() > max)
++        members.resize(max);
++    return members;
++}
++
++unsigned getRoleColor(const ChainRole role)
++{
++    switch(role)
++    {
++        case ChainRole::Producer: return PRODUCER_COLOR;
++        case ChainRole::Supplier: return SUPPLIER_COLOR;
++        case ChainRole::Consumer: return CONSUMER_COLOR;
++        case ChainRole::Store: return STORE_COLOR;
++        case ChainRole::None: break;
++    }
++    return 0;
++}
++
++std::vector<Spot> GoodsRenderer::getSpots(const BuildingFacts& building) const
++{
++    if(building.kind != BuildingFacts::Kind::Chain || building.role == ChainRole::None)
++        return {};
++    float strength = tint_ * getLinkShare(building.stage);
++    if(building.role == ChainRole::Store)
++        strength *= STORE_LEAST_SHARE
++                    + ((1.f - STORE_LEAST_SHARE)
++                       * std::min(1.f, static_cast<float>(building.stored) / static_cast<float>(STORE_FULL_PIECES)));
++    return {Spot{building.x, building.y - BUILDING_CENTRE_UP, ROLE_RADIUS_NODES * NODE_WIDTH, strength,
++                 getRoleColor(building.role)}};
++}
++
++void beginFrame()
++{
++    frameState().flags.clear();
++}
++
++void addFlag(const MapPoint pt, const PointF& pos)
++{
++    Frame& f = frameState();
++    f.flags[(static_cast<unsigned>(pt.y) << 16u) | pt.x] = pos;
++}
++
++void drawThreads(const frame::FrameContext& context, const GameWorldBase& world)
++{
++    Frame& f = frameState();
++    const float opacity = getParams().threads;
++    if(!showsGoodsPlan() || f.flags.empty() || opacity <= 0.f || !mapLook::isGlowing(context))
++        return;
++    const auto keyOf = [](const MapPoint pt) { return (static_cast<unsigned>(pt.y) << 16u) | pt.x; };
++    // The flag b drawn or not as seen from the drawn flag a: its node the short way across the edge of the map
++    const Position mapSize(world.getWidth() * TR_W, world.getHeight() * TR_H);
++    const auto placeFrom = [&](const MapPoint a, const PointF& at, const MapPoint b) {
++        Position way = world.getNodePos(b) - world.getNodePos(a);
++        way.x = wrapShortest(way.x, mapSize.x);
++        way.y = wrapShortest(way.y, mapSize.y);
++        return PointF(at.x + static_cast<float>(way.x), at.y + static_cast<float>(way.y));
++    };
++    std::vector<blueprint::GoldSegment> pairs = blueprint::getGoldSegments();
++    /// The drawn flags of the gold roads with the largest share of the gold of their segments
++    struct Drawn
++    {
++        MapPoint pt;
++        PointF pos;
++        float share;
++    };
++    std::vector<Drawn> drawn;
++    for(const blueprint::GoldSegment& segment : pairs)
++    {
++        for(const MapPoint pt : {segment.from, segment.to})
++        {
++            const auto it = f.flags.find(keyOf(pt));
++            if(it == f.flags.end())
++                continue;
++            const auto known = std::ranges::find(drawn, pt, &Drawn::pt);
++            if(known == drawn.end())
++                drawn.push_back(Drawn{pt, it->second, segment.share});
++            else
++                known->share = std::max(known->share, segment.share);
++        }
++    }
++    // The nearest drawn flags of the chain, as the chronicle joins its flags
++    for(size_t i = 0; i < drawn.size(); i++)
++    {
++        std::vector<std::pair<float, size_t>> nearest;
++        for(size_t j = i + 1; j < drawn.size(); j++)
++        {
++            const float d = chronicleEffects::getDistance(drawn[i].pos, drawn[j].pos);
++            if(d < THREAD_REACH_NEIGHBOUR)
++                nearest.emplace_back(d, j);
++        }
++        std::ranges::sort(nearest);
++        for(size_t k = 0; k < std::min<size_t>(NEIGHBOURS_PER_FLAG, nearest.size()); k++)
++        {
++            const Drawn& other = drawn[nearest[k].second];
++            pairs.push_back(blueprint::GoldSegment{drawn[i].pt, other.pt, std::min(drawn[i].share, other.share)});
++        }
++    }
++    const double seconds = overlay::getSeconds();
++    const auto time = static_cast<float>(std::fmod(seconds, 1000.0));
++    const float scale = context.world.zoom * context.world.screenPerView;
++    const chronicleEffects::Transform same = [](const PointF p) { return p; };
++    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_CURRENT_BIT);
++    glEnable(GL_BLEND);
++    // The threads shine: their light is added to the map
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
++    for(const auto& [a, b, share] : pairs)
++    {
++        const auto itA = f.flags.find(keyOf(a));
++        const auto itB = f.flags.find(keyOf(b));
++        if(itA == f.flags.end() && itB == f.flags.end())
++            continue;
++        const PointF from = itA != f.flags.end() ? itA->second : placeFrom(b, itB->second, a);
++        const PointF to = itB != f.flags.end() ? itB->second : placeFrom(a, itA->second, b);
++        if(chronicleEffects::getDistance(from, to) > THREAD_REACH_SEGMENT)
++            continue;
++        for(const chronicleEffects::Strand& strand : chronicleEffects::getStrandsBetween(a, b, time))
++            chronicleEffects::drawStrand(strand, from, to, time, same, THREAD_SIZE,
++                                         tok::withAlpha(THREAD_GOLD, opacity * share), scale);
++    }
++    glPopAttrib();
++}
++
++} // namespace graphicsMod::farView::goods
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.h b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+new file mode 100644
+index 000000000..51a9282d1
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+@@ -0,0 +1,129 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "graphicsMod/farview/FarViewRenderer.h"
++#include "helpers/EnumArray.h"
++#include "gameTypes/BuildingType.h"
++#include "gameTypes/GoodTypes.h"
++#include "gameTypes/MapCoordinates.h"
++#include <array>
++#include <functional>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++class GamePlayer;
++class GameWorldBase;
++class noBaseBuilding;
++namespace graphicsMod::frame {
++struct FrameContext;
++}
++
++/// The goods and roads view as a plan (register far_view_goods_plan): the slate blue map of the blueprint view, the
++/// own buildings of the chain of a chosen good highlighted and told apart by their role, the roads between them in gold
++/// with threads between their flags. Display only: reads the buildings, stores and roads of the viewer.
++namespace graphicsMod::farView::goods {
++
++/// The goods the view chooses from (register far_view_goods) in the order of the chooser: along the chains of the
++/// economy, building materials, food, drink, metal and the soldiers
++constexpr std::array<GoodType, 16> CHOICES = {GoodType::Wood,  GoodType::Boards, GoodType::Stones, GoodType::Grain,
++                                              GoodType::Flour, GoodType::Bread,  GoodType::Fish,   GoodType::Meat,
++                                              GoodType::Water, GoodType::Beer,   GoodType::Coal,   GoodType::IronOre,
++                                              GoodType::Iron,  GoodType::Gold,   GoodType::Coins,  GoodType::Sword};
++
++/// The good chosen in the register, the first one for a value out of range
++GoodType getGood();
++/// Name of the chosen good in the language of the game
++std::string getGoodName();
++/// Chooses the good step places after (before for a negative step) the chosen one, round
++void choose(int step);
++
++/// The role of a type of building in the chain of good. A producer makes the good, a supplier makes what a producer
++/// (or a supplier nearer to it) needs, at most maxLinks links before the producers, a consumer needs the good. The
++/// provisions of the miners are no material of what a mine yields: the chain does not follow them. Stores have no
++/// type of their own here (None).
++ChainRole getRole(GoodType good, BuildingType type, unsigned maxLinks);
++
++/// The place of a type of building in the chain of good: its role and its stage along the flow of the good, the
++/// suppliers by their links before the producers (-1, -2, ...), the producers 0, the consumers and the stores 1
++struct ChainPlace
++{
++    ChainRole role = ChainRole::None;
++    BuildingType type = BuildingType::Headquarters;
++    int stage = 0;
++};
++/// The place of a type of building that is no store (role None if it is not in the chain)
++ChainPlace getPlace(GoodType good, BuildingType type, unsigned maxLinks);
++/// The place of a store holding the good
++ChainPlace getStorePlace(BuildingType type);
++
++/// Share of the light and the gold of a building at a stage of the chain and of its links: in full up to the first link
++/// of suppliers, half for each link further off, so the heart of the chain stands out from its farther suppliers
++float getLinkShare(int stage);
++
++/// The places of all types of buildings in the chain of good with maxLinks links of suppliers, of the types the player
++/// has (has): a supplier only where the player has a building it delivers to straight on, so the chain shows what the
++/// economy of the player makes of the good
++using PlaceTable = helpers::EnumArray<ChainPlace, BuildingType>;
++PlaceTable getChainPlaces(GoodType good, unsigned maxLinks, const std::function<bool(BuildingType)>& has);
++
++/// Whether the good of the chain goes from a building at the place from straight on to one at the place to: a supplier
++/// to a building of the next stage that needs what it makes, a producer to a consumer or a store. A consumer takes the
++/// good from a producer or a store, the opposite way.
++bool isNextLink(GoodType good, const ChainPlace& from, const ChainPlace& to);
++/// The links of the chain between its buildings at places, as their indices: each supplier and producer to the nearest
++/// building it delivers to straight on, each consumer from the nearest producer or store. Nearest is the length of the
++/// way between two of them over the roads that distance gives (none where no roads join them). Only these links are
++/// gold, not the ways between all of them, so the chain stays legible.
++std::vector<std::pair<size_t, size_t>>
++getLinks(GoodType good, const std::vector<ChainPlace>& places,
++         const std::function<std::optional<unsigned>(size_t from, size_t to)>& distance);
++
++/// The values of the settings in their units
++struct Params
++{
++    unsigned links; ///< "far_view_goods_links": links of suppliers
++    float threads;  ///< "far_view_goods_threads_percent" as a share
++    float tint;     ///< "far_view_goods_tint_percent" as a share
++};
++Params getParams();
++
++/// The buildings of the player at the places of the chain of good, and the stores that hold the good, with their places
++/// (as many as max at most, the nearest links to the producers first)
++struct ChainMember
++{
++    const noBaseBuilding* building;
++    ChainPlace place;
++};
++std::vector<ChainMember> getChainMembers(const GamePlayer& player, GoodType good, const PlaceTable& places, size_t max);
++
++/// Colour of the light a role gives the ground round its building (0xAARRGGBB), each in a hue of its own that reads on
++/// the slate blue and against the gold of the roads: the producers gold, the suppliers copper red, the consumers the
++/// green of patina, the stores ivory
++unsigned getRoleColor(ChainRole role);
++
++/// The light of the roles on the ground round the buildings of the chain
++class GoodsRenderer : public Renderer
++{
++public:
++    explicit GoodsRenderer(float tint) : tint_(tint) {}
++    std::vector<Spot> getSpots(const BuildingFacts& building) const override;
++
++private:
++    float tint_;
++};
++
++/// A new frame of objects starts: the flags of the frame before are gone
++void beginFrame();
++/// A flag of the viewer is drawn at pos (pixels of the world as the objects are drawn): kept if it is on the gold
++/// roads of the chain
++void addFlag(MapPoint pt, const PointF& pos);
++/// The threads between the flags of the chain over the map of the far view, in the matrices of the objects
++void drawThreads(const frame::FrameContext& context, const GameWorldBase& world);
++
++} // namespace graphicsMod::farView::goods
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMode.cpp b/libs/s25main/graphicsMod/farview/FarViewMode.cpp
+index c84197876..85999271f 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMode.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewMode.cpp
+@@ -93,6 +93,17 @@ bool showsBlueprint()
+     return isEnabled() && current() == View::Blueprint;
+ }
+ 
++bool showsGoodsPlan()
++{
++    // (with the views off the transport view is the light of the roads alone)
++    return isEnabled() && current() == View::Transport && reg::value(reg::Key::far_view_goods_plan) != 0;
++}
++
++bool showsPlanLook()
++{
++    return showsBlueprint() || showsGoodsPlan();
++}
++
+ bool isOwnLand(const unsigned viewerId, const unsigned nodeOwnerPlusOne)
+ {
+     return nodeOwnerPlusOne == viewerId + 1u;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMode.h b/libs/s25main/graphicsMod/farview/FarViewMode.h
+index 8c0df78ad..240e631c8 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMode.h
++++ b/libs/s25main/graphicsMod/farview/FarViewMode.h
+@@ -58,6 +58,10 @@ bool showsRoadLight();
+ 
+ /// The blueprint view is shown (it takes the whole map at every zoom)
+ bool showsBlueprint();
++/// The goods and roads view is shown as a plan (register far_view_goods_plan): on the map of the blueprint view
++bool showsGoodsPlan();
++/// The map is the slate blue plan of the blueprint view: in that view or in the goods and roads view as a plan
++bool showsPlanLook();
+ 
+ /// What a view shows is shown for the own land only, never for that of others (allies count as others for now): true
+ /// if the owner of a node or building (a player number, or one more than it for nodes: nodeOwner 0 is nobody's) is the
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp b/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
+index d7fc8e1fe..cd6da2274 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
+@@ -5,7 +5,9 @@
+ #include "graphicsMod/farview/FarViewRenderer.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewEconomy.h"
++#include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewMilitary.h"
++#include "graphicsMod/farview/FarViewMode.h"
+ 
+ namespace graphicsMod::farView {
+ 
+@@ -19,6 +21,7 @@ const Renderer* getRenderer(const View view)
+     // The renderers take their values from the register whenever a frame asks for them
+     static MilitaryRenderer military(0.f, 0.f);
+     static EconomyRenderer economy(0.f, 0.f);
++    static goods::GoodsRenderer goodsPlan(0.f);
+     switch(view)
+     {
+         case View::Military:
+@@ -28,8 +31,12 @@ const Renderer* getRenderer(const View view)
+         case View::Economy:
+             economy = EconomyRenderer(static_cast<float>(reg::value(reg::Key::far_view_spot_radius)), getOpacity());
+             return &economy;
+-        case View::Off:
+         case View::Transport:
++            if(!showsGoodsPlan())
++                break;
++            goodsPlan = goods::GoodsRenderer(goods::getParams().tint);
++            return &goodsPlan;
++        case View::Off:
+         case View::Blueprint: break;
+     }
+     return nullptr;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRenderer.h b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+index 240dfff57..d929b8222 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRenderer.h
++++ b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+@@ -16,14 +16,25 @@ constexpr unsigned NUM_RANKS = 5;
+ /// Width of a node in world pixels: the radii of the views are given in nodes
+ constexpr float NODE_WIDTH = 56.f;
+ 
++/// What a building is in the chain of a good (the goods and roads view)
++enum class ChainRole
++{
++    None,
++    Supplier, ///< makes what the producers need
++    Producer, ///< makes the good
++    Consumer, ///< needs the good
++    Store     ///< holds the good
++};
++
+ /// What a view needs to know of one of the own buildings of the viewer. Read from the game state by FarViewGame, the
+ /// renderers see nothing else (and so nothing of other players or of the fog of war).
+ struct BuildingFacts
+ {
+     enum class Kind
+     {
+-        Military,  ///< a military building: soldiersByRank and coinsAccepted are valid
+-        Production ///< a building that produces: productivity is valid
++        Military,   ///< a military building: soldiersByRank and coinsAccepted are valid
++        Production, ///< a building that produces: productivity is valid
++        Chain       ///< a building in the chain of the chosen good: role, stage and stored are valid
+     };
+     Kind kind = Kind::Production;
+     /// Foot of the building in world pixels as the objects draw it
+@@ -36,6 +47,11 @@ struct BuildingFacts
+     unsigned reachNodes = 8;
+     /// Productivity in per cent as the window of the building shows it (0 to 100)
+     unsigned productivity = 0;
++    ChainRole role = ChainRole::None;
++    /// Stage along the flow of the good (suppliers by their links before the producers negative)
++    int stage = 0;
++    /// Pieces of the good a store holds
++    unsigned stored = 0;
+ };
+ 
+ /// What a Spot looks like on the map
+@@ -70,8 +86,8 @@ public:
+     virtual std::string getSidePanelName() const { return {}; }
+ };
+ 
+-/// The renderer of a view, nullptr for the views without spots (off and transport: the light of the roads is the
+-/// transport view)
++/// The renderer of a view, nullptr for the views without spots (off, the blueprint and transport without its plan: the
++/// light of the roads is the transport view)
+ const Renderer* getRenderer(View view);
+ 
+ } // namespace graphicsMod::farView
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+index 3b4e9f2e5..305fb03ef 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+@@ -6,6 +6,7 @@
+ #include "CollisionDetection.h"
+ #include "Loader.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/ui/UiFont.h"
+ #include "graphicsMod/ui/UiPainter.h"
+@@ -27,6 +28,10 @@ namespace {
+     constexpr float TEXT_SIZE = 24.f;
+     /// Free space between the longest name and each arrow
+     constexpr float TEXT_PAD = 10.f;
++    /// The chooser of the good: its text size, its arrows and how far its middle stands under that of the view
++    constexpr float GOODS_TEXT_SIZE = 18.f;
++    constexpr int GOODS_ARROW_SIZE = 26;
++    constexpr int GOODS_BELOW = 30;
+ 
+     /// Name of a view for the player (translated)
+     std::string getViewName(const View view)
+@@ -49,14 +54,18 @@ namespace {
+     }
+ 
+     /// Width of a caption in units, estimated where the theme font is not there
+-    float getCaptionWidth(const View view)
++    float getTitleWidth(const std::string& caption, const float textSize)
+     {
+-        const std::string caption = getCaption(view);
+-        if(const auto width = uiTheme::getLabelWidth(uiFont::Face::Title, TEXT_SIZE, caption))
++        if(const auto width = uiTheme::getLabelWidth(uiFont::Face::Title, textSize, caption))
+             return *width;
+-        return static_cast<float>(uiFont::decode(caption).size()) * TEXT_SIZE * 0.75f;
++        return static_cast<float>(uiFont::decode(caption).size()) * textSize * 0.75f;
+     }
+ 
++    float getCaptionWidth(const View view) { return getTitleWidth(getCaption(view), TEXT_SIZE); }
++
++    /// The name of the chosen good in capitals
++    std::string getGoodsCaption() { return uiFont::encode(uiFont::toUpper(uiFont::decode(goods::getGoodName()))); }
++
+     /// The longest caption of all views, so the arrows do not move when the view changes
+     float getWidestCaption()
+     {
+@@ -83,11 +92,11 @@ namespace {
+     }
+ 
+     /// The caption centred in the rectangle, on a soft dark halo and a hard shadow, no box
+-    void drawCaption(const Rect& rect, const std::string& caption)
++    void drawCaption(const Rect& rect, const std::string& caption, const float textSize, const float width)
+     {
+         const uiPainter::RectF r = toRect(rect);
+         const float cx = (r.left + r.right) / 2.f, cy = (r.top + r.bottom) / 2.f;
+-        const float half = getCaptionWidth(current()) / 2.f;
++        const float half = width / 2.f;
+         for(float x = cx - half + 6.f; x < cx + half - 4.f; x += 14.f)
+             uiPainter::glow(PointF(x, cy), 24.f, tok::withAlpha(tok::INK, 0.5f));
+         const DrawPoint centre(static_cast<int>(std::lround(cx)), static_cast<int>(std::lround(cy)));
+@@ -97,8 +106,8 @@ namespace {
+             // A ring of dark copies round the letters keeps them readable on light ground
+             const unsigned ink = tok::toArgb(tok::withAlpha(tok::INK, 0.55f));
+             for(const DrawPoint& offset : {DrawPoint(-1, 0), DrawPoint(1, 0), DrawPoint(0, -1), DrawPoint(0, 2)})
+-                uiTheme::drawLabel(uiFont::Face::Title, TEXT_SIZE, centre + offset, caption, style, ink);
+-            uiTheme::drawLabel(uiFont::Face::Title, TEXT_SIZE, centre, caption, style, tok::toArgb(tok::TEXT));
++                uiTheme::drawLabel(uiFont::Face::Title, textSize, centre + offset, caption, style, ink);
++            uiTheme::drawLabel(uiFont::Face::Title, textSize, centre, caption, style, tok::toArgb(tok::TEXT));
+         } else
+             NormalFont->draw(centre, caption, style, tok::toArgb(tok::TEXT));
+     }
+@@ -110,17 +119,27 @@ Layout getLayout(const unsigned screenWidth)
+     const int left = (static_cast<int>(screenWidth) - (2 * ARROW_SIZE + labelWidth)) / 2;
+     const int top = static_cast<int>(zoomLens::BAND_Y) - ARROW_SIZE / 2;
+     const Extent arrow(ARROW_SIZE, ARROW_SIZE);
++    const Extent goodsArrow(GOODS_ARROW_SIZE, GOODS_ARROW_SIZE);
++    const int goodsTop = top + (ARROW_SIZE - GOODS_ARROW_SIZE) / 2 + GOODS_BELOW;
++    const int goodsLeft = left + ARROW_SIZE - GOODS_ARROW_SIZE;
+     return Layout{Rect(Position(left, top), arrow),
+                   Rect(Position(left + ARROW_SIZE, top), Extent(labelWidth, ARROW_SIZE)),
+-                  Rect(Position(left + ARROW_SIZE + labelWidth, top), arrow)};
++                  Rect(Position(left + ARROW_SIZE + labelWidth, top), arrow),
++                  Rect(Position(goodsLeft, goodsTop), goodsArrow),
++                  Rect(Position(left + ARROW_SIZE, goodsTop), Extent(labelWidth, GOODS_ARROW_SIZE)),
++                  Rect(Position(left + ARROW_SIZE + labelWidth, goodsTop), goodsArrow)};
+ }
+ 
+-Hit getHit(const Layout& layout, const Position& pos)
++Hit getHit(const Layout& layout, const Position& pos, const bool isGoodsShown)
+ {
+     if(isPointInRect(pos, layout.previous))
+         return Hit::Previous;
+     if(isPointInRect(pos, layout.next))
+         return Hit::Next;
++    if(isGoodsShown && isPointInRect(pos, layout.goodsPrevious))
++        return Hit::GoodsPrevious;
++    if(isGoodsShown && isPointInRect(pos, layout.goodsNext))
++        return Hit::GoodsNext;
+     return Hit::None;
+ }
+ 
+@@ -140,19 +159,28 @@ void draw()
+     if(!isShown())
+         return;
+     const Layout layout = getLayout(VIDEODRIVER.getRenderSize().x);
+-    drawCaption(layout.label, getCaption(current()));
++    drawCaption(layout.label, getCaption(current()), TEXT_SIZE, getCaptionWidth(current()));
+     drawArrow(layout.previous, -1);
+     drawArrow(layout.next, 1);
++    if(showsGoodsPlan())
++    {
++        const std::string caption = getGoodsCaption();
++        drawCaption(layout.goodsLabel, caption, GOODS_TEXT_SIZE, getTitleWidth(caption, GOODS_TEXT_SIZE));
++        drawArrow(layout.goodsPrevious, -1);
++        drawArrow(layout.goodsNext, 1);
++    }
+ }
+ 
+ bool onClick(const Position& pos)
+ {
+     if(!isShown())
+         return false;
+-    switch(getHit(getLayout(VIDEODRIVER.getRenderSize().x), pos))
++    switch(getHit(getLayout(VIDEODRIVER.getRenderSize().x), pos, showsGoodsPlan()))
+     {
+         case Hit::Previous: previous(); return true;
+         case Hit::Next: next(); return true;
++        case Hit::GoodsPrevious: goods::choose(-1); return true;
++        case Hit::GoodsNext: goods::choose(1); return true;
+         case Hit::None: break;
+     }
+     return false;
+@@ -162,6 +190,11 @@ bool onKeyDown(const KeyEvent& ke)
+ {
+     if(!isShown() || ke.kt != KeyType::Char || ke.ctrl || ke.alt)
+         return false;
++    if(showsGoodsPlan() && (ke.c == GOODS_KEY || ke.c == U'W'))
++    {
++        goods::choose(ke.shift || ke.c == U'W' ? -1 : 1);
++        return true;
++    }
+     if(ke.c != KEY && ke.c != U'A')
+         return false;
+     // (Shift gives the capital letter)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.h b/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+index d20576838..89bf15c88 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+@@ -17,24 +17,30 @@ namespace graphicsMod::farView::switcher {
+ 
+ /// The key that switches on to the next view (with Shift: back to the one before)
+ constexpr char32_t KEY = 'a';
++/// The key that chooses the next good of the goods and roads view as a plan (with Shift: the one before)
++constexpr char32_t GOODS_KEY = 'w';
+ 
+ /// Where the parts stand on the screen, in pixels of the interface
+ struct Layout
+ {
+     Rect previous, label, next;
++    /// The chooser of the good under it (goods and roads view as a plan)
++    Rect goodsPrevious, goodsLabel, goodsNext;
+ };
+ 
+ enum class Hit
+ {
+     None,
+     Previous,
+-    Next
++    Next,
++    GoodsPrevious,
++    GoodsNext
+ };
+ 
+ /// The parts for a screen of this width, centred at the top
+ Layout getLayout(unsigned screenWidth);
+-/// What a click at pos hits
+-Hit getHit(const Layout& layout, const Position& pos);
++/// What a click at pos hits (the chooser of the good only if isGoodsShown)
++Hit getHit(const Layout& layout, const Position& pos, bool isGoodsShown);
+ 
+ /// Name of the view shown now in the language of the game
+ std::string getLabel();
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index e168765a0..1c1e44a0a 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2409,3 +2409,55 @@ msgstr ""
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Gust gap"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads as a plan"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view on the slate blue plan: the chain of a chosen good in the own land, the roads between its buildings in gold with threads (0 the light of the roads only)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Chosen good"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view: the good whose chain is shown, in the order of the chooser under the name of the view (key W, Shift+W back)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Links of the chain"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view: how many links of suppliers before the producers are shown (0 only producers, consumers and stores)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Threads"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view: opacity of the threads between the flags of the chain in percent"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Tint of the roles"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view: strength of the light on the ground that tells suppliers, producers, consumers and stores apart in percent"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Far view goods and roads"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Good (key W)"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Links of suppliers"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 88e3f4339..85003bd7d 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2410,3 +2410,55 @@ msgstr "Wind in den Wäldern: mittlerer Abstand zweier Böenfronten in Sekunden
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Gust gap"
+ msgstr "Böenabstand"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads as a plan"
++msgstr "Waren und Wege als Plan"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view on the slate blue plan: the chain of a chosen good in the own land, the roads between its buildings in gold with threads (0 the light of the roads only)"
++msgstr "Ansicht Waren und Wege auf dem schieferblauen Plan: die Kette einer gewählten Ware im eigenen Land, die Wege zwischen ihren Gebäuden in Gold mit Fäden (0 nur das Licht der Wege)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Chosen good"
++msgstr "Gewählte Ware"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view: the good whose chain is shown, in the order of the chooser under the name of the view (key W, Shift+W back)"
++msgstr "Ansicht Waren und Wege: die Ware, deren Kette gezeigt wird, in der Reihenfolge der Auswahl unter dem Namen der Ansicht (Taste W, Umschalt+W zurück)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Links of the chain"
++msgstr "Glieder der Kette"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view: how many links of suppliers before the producers are shown (0 only producers, consumers and stores)"
++msgstr "Ansicht Waren und Wege: wie viele Glieder von Zulieferern vor den Erzeugern gezeigt werden (0 nur Erzeuger, Verbraucher und Lager)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Threads"
++msgstr "Fäden"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view: opacity of the threads between the flags of the chain in percent"
++msgstr "Ansicht Waren und Wege: Deckkraft der Fäden zwischen den Fahnen der Kette in Prozent"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Tint of the roles"
++msgstr "Licht der Rollen"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view: strength of the light on the ground that tells suppliers, producers, consumers and stores apart in percent"
++msgstr "Ansicht Waren und Wege: Stärke des Lichts am Boden, das Zulieferer, Erzeuger, Verbraucher und Lager unterscheidet, in Prozent"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Far view goods and roads"
++msgstr "Weitsicht Waren und Wege"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Good (key W)"
++msgstr "Ware (Taste W)"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Links of suppliers"
++msgstr "Glieder der Zulieferer"
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.blueprint.glsl b/libs/s25main/graphicsMod/maplook/MapLook.blueprint.glsl
+index e9ec9a643..b194ae6ad 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.blueprint.glsl
++++ b/libs/s25main/graphicsMod/maplook/MapLook.blueprint.glsl
+@@ -15,6 +15,8 @@
+ uniform vec4 bpLook;
+ // Seconds, for the flow of the gold roads
+ uniform float bpTime;
++// Share of the gold shimmer round the highlighted buildings (1, less in the goods and roads view)
++uniform float bpShimmer;
+ 
+ // ---- Ground ----
+ // Slate blue of the land from its darkest to its brightest tone, and the brightness of the world that spans them
+@@ -132,7 +134,7 @@ vec3 blueprintPlan(vec2 uv, vec3 rgb, vec4 covered, vec3 glowLit)
+                    + bpHighlight(uv + vec2(0.0, h.y)) + bpHighlight(uv - vec2(0.0, h.y)) + bpHighlight(uv + hd)
+                    + bpHighlight(uv - hd) + bpHighlight(uv + vec2(hd.x, -hd.y)) + bpHighlight(uv + vec2(-hd.x, hd.y));
+     float shimmer = clamp(spread / 16.0 * 2.2, 0.0, 1.0) * (1.0 - kept);
+-    result = mix(result, GOLD, shimmer * SHIMMER_STRENGTH * min(gold, 1.0));
++    result = mix(result, GOLD, shimmer * SHIMMER_STRENGTH * bpShimmer * min(gold, 1.0));
+     vec2 e = invSize * max(bpLook.z, 1.0);
+     float edge = max(max(bpHighlight(uv + vec2(e.x, 0.0)), bpHighlight(uv - vec2(e.x, 0.0))),
+                      max(bpHighlight(uv + vec2(0.0, e.y)), bpHighlight(uv - vec2(0.0, e.y))));
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.cpp b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+index c530d2611..70015d4c7 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.cpp
++++ b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+@@ -622,7 +622,7 @@ namespace {
+                 if(sprite.onlyCover && mode != SpriteMode::Alpha)
+                     continue;
+                 // (in the blueprint view only the highlighted objects keep their colour)
+-                if(mode == SpriteMode::Cover && farView::showsBlueprint() && !sprite.isHighlighted)
++                if(mode == SpriteMode::Cover && farView::showsPlanLook() && !sprite.isHighlighted)
+                     continue;
+                 const auto from = static_cast<std::ptrdiff_t>(sprite.first * 2u);
+                 const auto to = static_cast<std::ptrdiff_t>((sprite.first + sprite.count) * 2u);
+@@ -884,7 +884,7 @@ Params getParams(unsigned stage, unsigned roadStage, float share, float glowShar
+ Style getStyle()
+ {
+     // The stage 0 draws only the glow as the stage 2 does, so every stage a settings file holds stays valid
+-    if(farView::showsBlueprint())
++    if(farView::showsPlanLook())
+         return Style::Blueprint;
+     return reg::value(reg::Key::map_look_style) == 1 ? Style::SepiaPlan : Style::GlowOnly;
+ }
+@@ -1004,10 +1004,10 @@ bool beginRoads(const frame::FrameContext& context)
+     // With the light by the traffic the busiest roads shine brighter, all of them in a band narrower than the borders
+     const auto trafficStage = static_cast<unsigned>(reg::value(reg::Key::map_look_traffic));
+     s.roadLightScale = roadTraffic::getLightScale(trafficStage);
+-    if(trafficStage > 0 || farView::showsBlueprint())
++    if(trafficStage > 0 || farView::showsPlanLook())
+         s.roadLightRadius = TRAFFIC_ROAD_LIGHT_RADIUS;
+     // (the blueprint view lights the gold roads alone, each with the whole light)
+-    if(farView::showsBlueprint())
++    if(farView::showsPlanLook())
+         s.roadLightScale = 1.f;
+     return s.roadsCollected;
+ }
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index cebd14b83..a81653bdc 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -110,7 +110,7 @@ struct SliderPage
+     std::vector<graphicsMod::reg::Key> values;
+     std::vector<const char*> names;
+ };
+-const std::array<SliderPage, 6> sliderPages = {{
++const std::array<SliderPage, 7> sliderPages = {{
+   {gettext_noop("Mud bank"),
+    graphicsMod::reg::Key::water_mud_bank,
+    {{graphicsMod::reg::Key::water_mud_bank_width_px, graphicsMod::reg::Key::water_mud_bank_shade_percent,
+@@ -149,6 +149,12 @@ const std::array<SliderPage, 6> sliderPages = {{
+      graphicsMod::reg::Key::far_view_blueprint_glow_percent}},
+    {{gettext_noop("Goods (0 wood, 1 stone, 2 food, 3 metal, 4 military)"), gettext_noop("Opacity of objects"),
+      gettext_noop("Outline strength"), gettext_noop("Outline width"), gettext_noop("Gold")}}},
++  {gettext_noop("Far view goods and roads"),
++   graphicsMod::reg::Key::far_view_goods_plan,
++   {{graphicsMod::reg::Key::far_view_goods, graphicsMod::reg::Key::far_view_goods_links,
++     graphicsMod::reg::Key::far_view_goods_threads_percent, graphicsMod::reg::Key::far_view_goods_tint_percent}},
++   {{gettext_noop("Good (key W)"), gettext_noop("Links of suppliers"), gettext_noop("Threads"),
++     gettext_noop("Tint of the roles")}}},
+ }};
+ 
+ /// The page and the class of the colour balance shown last, kept for the next time the window opens

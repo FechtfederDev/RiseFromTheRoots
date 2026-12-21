@@ -1,0 +1,630 @@
+From 79c4e097a163bf32eb9964a21c92bf4e3386426f Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 060/677] Graphics mod: HD stones for lava with stones
+
+The optional block "boden_lava" of the HD package lists a texture per lava
+terrain with stones (color of the stones in RGB, their cover in A). The lava
+surface samples it in world coordinates on the lattice of the HD ground
+instead of reading the stones from the original texture; the tone of the
+stones, their threshold towards plain lava, the seam and the glow stay.
+The block is parsed with the elements of "boden" (one helper for both),
+loaded with the ground of the package and handed to the lava layer through
+the ground state. Without the block or with HD hidden the lava is drawn as
+before.
+---
+ libs/s25main/graphicsMod/LavaSurface.cpp      |  15 +--
+ libs/s25main/graphicsMod/LavaSurface.h        |  23 ++--
+ libs/s25main/graphicsMod/TerrainHook.layers.h |   3 +
+ .../s25main/graphicsMod/TerrainHookGround.cpp |  11 ++
+ .../s25main/graphicsMod/terrain/GroundState.h |   7 +-
+ libs/s25main/graphicsMod/terrain/HdGround.cpp | 101 +++++++++++++-----
+ libs/s25main/graphicsMod/terrain/HdGround.h   |  19 +++-
+ .../s25main/graphicsMod/terrain/LavaLayer.cpp |  29 +++--
+ .../graphicsMod/terrain/LavaSurface.frag.glsl |  37 ++++---
+ tests/s25Main/simple/testHdGround.cpp         |  56 ++++++++++
+ tests/s25Main/simple/testLavaSurface.cpp      |   2 +
+ 11 files changed, 240 insertions(+), 63 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/LavaSurface.cpp b/libs/s25main/graphicsMod/LavaSurface.cpp
+index 83e6a59b7..f229ebe9a 100644
+--- a/libs/s25main/graphicsMod/LavaSurface.cpp
++++ b/libs/s25main/graphicsMod/LavaSurface.cpp
+@@ -64,7 +64,7 @@ namespace {
+         GLint period = -1, base = -1, rot = -1, shift = -1, shadeScale = -1, groundY = -1, texture = -1, texel = -1;
+         GLint stones = -1, seam = -1, profile = -1, flow = -1, pulse = -1, crustCells = -1, rim = -1, rimBreaks = -1;
+         GLint seamWidth = -1, rimReach = -1, cells = -1, random = -1, ash = -1, rimLook = -1, bright = -1;
+-        GLint rimSoft = -1, sear = -1, stoneTone = -1;
++        GLint rimSoft = -1, sear = -1, stoneTone = -1, stoneHdUv = -1;
+     };
+     /// Texture units of the random values of the plates and of the table of random values (breaks of the rim, embers)
+     constexpr GLenum CELL_UNIT = GL_TEXTURE3;
+@@ -122,6 +122,7 @@ namespace {
+             p.texel = glGetUniformLocation(program, "uTexel");
+             p.stones = glGetUniformLocation(program, "uStones");
+             p.stoneTone = glGetUniformLocation(program, "uStoneTone");
++            p.stoneHdUv = glGetUniformLocation(program, "uStoneHdUv");
+             p.seam = glGetUniformLocation(program, "uSeam");
+             p.profile = glGetUniformLocation(program, "uProfile");
+             p.flow = glGetUniformLocation(program, "uFlow");
+@@ -777,8 +778,7 @@ Info getInfo()
+ }
+ 
+ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const LavaField& field,
+-                     const std::array<float, 2>& periodPx, float shadeScale, Landscape landscape, unsigned stoneTexture,
+-                     const std::array<float, 3>& stoneTone)
++                     const std::array<float, 2>& periodPx, float shadeScale, Landscape landscape, const Stones& stones)
+     : active_(false)
+ {
+     if(!isShown(context) || field.empty() || periodPx[0] <= 0 || periodPx[1] <= 0)
+@@ -790,16 +790,17 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Lava
+     prevCells_ =
+       bindOnUnit(CELL_UNIT, getCellTexture(getCrustCells({{periodPx[0], periodPx[1] * frame::GROUND_Y_SCALE}})));
+     prevRandom_ = bindOnUnit(RANDOM_UNIT, getRandomTexture());
+-    if(stoneTexture)
++    if(stones.texture)
+     {
+-        const std::array<float, 2> texel = getTexel(stoneTexture);
++        const std::array<float, 2> texel = getTexel(stones.texture);
+         GLint prev = 0;
+         glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+         prevTexture_ = prev;
+-        glBindTexture(GL_TEXTURE_2D, stoneTexture);
++        glBindTexture(GL_TEXTURE_2D, stones.texture);
+         glUniform2f(prog->texel, texel[0], texel[1]);
+         glUniform1f(prog->stones, 1.f);
+-        glUniform3fv(prog->stoneTone, 1, stoneTone.data());
++        glUniform3fv(prog->stoneTone, 1, stones.tone.data());
++        glUniform4fv(prog->stoneHdUv, 1, stones.hdUv.data());
+     }
+     // Attributes per vertex on texture units 1 and 2, a client array (the terrain may use buffer objects for its other
+     // arrays: their pointers are already set, so unbinding the buffer does not change them)
+diff --git a/libs/s25main/graphicsMod/LavaSurface.h b/libs/s25main/graphicsMod/LavaSurface.h
+index 2d209c375..8465022f6 100644
+--- a/libs/s25main/graphicsMod/LavaSurface.h
++++ b/libs/s25main/graphicsMod/LavaSurface.h
+@@ -281,6 +281,20 @@ struct Info
+ };
+ Info getInfo();
+ 
++/// The stones of lava with stones for DrawScope
++struct Stones
++{
++    /// Texture of the stones, 0 plain lava: the texture of the terrain (first animation frame: the stones do not move,
++    /// the lava in it is told by its red color) or an HD texture (hdGround::findLava: color in RGB, cover in A)
++    unsigned texture = 0;
++    /// HD texture: ground position -> uv (row major 2 x 2, hdGround::Lattice::uv); all 0: the texture of the terrain,
++    /// read with its texture coordinates
++    std::array<float, 4> hdUv = {};
++    /// Factor on the color of the stones (terrainLavaGround: the cobbles of the ground at the lava get the same tone
++    /// as the ground), 1 unchanged
++    std::array<float, 3> tone = {{1.f, 1.f, 1.f}};
++};
++
+ /// While it exists, drawing lava terrain uses the shader (inactive when not shown, see above).
+ /// Needs the vertex arrays of the terrain bound (position, texture coordinates, color). Binds its own program, the
+ /// arrays of texture units 1 and 2, its textures on units 3 and 4 and, for lava with stones, the texture on unit 0, and
+@@ -289,14 +303,9 @@ class DrawScope
+ {
+ public:
+     /// periodPx: size of the map in world pixels (it wraps around), shadeScale: factor of the vertex colors as in the
+-    /// fixed function path (GL_RGB_SCALE), landscape: chooses the profile. stoneTexture: lava with stones, the texture
+-    /// of the terrain (first animation frame: the stones do not move, the lava in it is told by its red color), 0 plain
+-    /// lava
+-    /// stoneTone: factor on the color of the stones (terrainLavaGround: the cobbles of the ground at the lava get the
+-    /// same tone as the ground), 1 unchanged
++    /// fixed function path (GL_RGB_SCALE), landscape: chooses the profile, stones: of lava with stones
+     DrawScope(const graphicsMod::frame::FrameContext& context, const LavaField& field,
+-              const std::array<float, 2>& periodPx, float shadeScale, Landscape landscape, unsigned stoneTexture = 0,
+-              const std::array<float, 3>& stoneTone = {{1.f, 1.f, 1.f}});
++              const std::array<float, 2>& periodPx, float shadeScale, Landscape landscape, const Stones& stones = {});
+     ~DrawScope();
+     DrawScope(const DrawScope&) = delete;
+     DrawScope& operator=(const DrawScope&) = delete;
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index 982f6a7ce..a900bd57f 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -179,6 +179,7 @@ public:
+     /// The terrain is the cobble ground at the lava (terrainLavaGround)
+     bool isLavaGround(unsigned terrain) const override;
+     std::array<float, 9> getTone(unsigned terrain) const override;
++    const hdGround::Tile* getHdLavaStones(unsigned terrain) const override;
+     /// This frame: the coast is shown, with the swamp as water
+     bool isCoast() const { return coast_; }
+     bool isSwamp() const { return swamp_; }
+@@ -237,6 +238,8 @@ private:
+     std::vector<hdGround::Paint> hdPaints_;
+     /// This frame: getTone per terrain (empty: all the identity)
+     std::vector<std::array<float, 9>> hdTones_;
++    /// This frame: getHdLavaStones per terrain (empty: all original)
++    std::vector<const hdGround::Tile*> hdLavaStones_;
+     /// Names of the terrains of the map (the HD ground reads only theirs)
+     std::vector<std::string> terrainNames_;
+     /// Mean color of the original texture per terrain, read once for an HD ground texture (color match, tone)
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index 8ae268943..73470001e 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -408,6 +408,7 @@ void TerrainHook::Ground::updateHdPaints()
+     const unsigned numTerrains = view_.getNumTerrains();
+     hdPaints_.assign(numTerrains, hdGround::Paint{});
+     hdTones_.clear();
++    hdLavaStones_.clear();
+     if(!surface_)
+         return;
+     const hdAssets::PackageInfo* const package = hdAssets::getGroundPackage();
+@@ -431,6 +432,11 @@ void TerrainHook::Ground::updateHdPaints()
+     }
+     for(const auto t : view_.terrainIndices())
+     {
++        if(const hdGround::Tile* stones = hdGround::findLava(view_.get(t).name))
++        {
++            hdLavaStones_.resize(numTerrains, nullptr);
++            hdLavaStones_[t.value] = stones;
++        }
+         const hdGround::Tile* tile = hdGround::find(view_.get(t).name);
+         if(!tile || !surface_->materials[t.value])
+             continue;
+@@ -453,6 +459,11 @@ std::array<float, 9> TerrainHook::Ground::getTone(unsigned terrain) const
+     return terrain < hdTones_.size() ? hdTones_[terrain] : colorMatrix::IDENTITY;
+ }
+ 
++const hdGround::Tile* TerrainHook::Ground::getHdLavaStones(unsigned terrain) const
++{
++    return terrain < hdLavaStones_.size() ? hdLavaStones_[terrain] : nullptr;
++}
++
+ const hdGround::Paint* TerrainHook::Ground::getHdPaint(MapIdx<MapTerrain> t) const
+ {
+     return t.value < hdPaints_.size() && hdPaints_[t.value].tile ? &hdPaints_[t.value] : nullptr;
+diff --git a/libs/s25main/graphicsMod/terrain/GroundState.h b/libs/s25main/graphicsMod/terrain/GroundState.h
+index 3f0baa01d..0e0b8de66 100644
+--- a/libs/s25main/graphicsMod/terrain/GroundState.h
++++ b/libs/s25main/graphicsMod/terrain/GroundState.h
+@@ -9,9 +9,12 @@
+ #include <vector>
+ 
+ namespace graphicsMod {
++namespace hdGround {
++    struct Tile;
++}
+ 
+ /// What the layers of the terrain read of the ground layer (the terrain surface with its coast, in the terrain hook):
+-/// the snow its looks per terrain, the lava the cobble ground at it
++/// the snow its looks per terrain, the lava the cobble ground at it and its HD stones
+ class GroundState
+ {
+ public:
+@@ -29,6 +32,8 @@ public:
+     /// This frame: color matrix from the original color of the terrain to the color its ground is drawn in (the HD
+     /// ground, hdGround::getTone; the identity: the original)
+     virtual std::array<float, 9> getTone(unsigned terrain) const = 0;
++    /// This frame: the HD texture of the stones of a lava terrain (hdGround::findLava), nullptr: its original stones
++    virtual const hdGround::Tile* getHdLavaStones(unsigned terrain) const = 0;
+ };
+ 
+ } // namespace graphicsMod
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.cpp b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+index dbb56e058..fc182425d 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.cpp
++++ b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+@@ -17,6 +17,7 @@
+ #include <boost/property_tree/ptree.hpp>
+ #include <algorithm>
+ #include <cmath>
++#include <functional>
+ #include <memory>
+ #include <stdexcept>
+ #include <unordered_map>
+@@ -56,6 +57,8 @@ namespace {
+         std::unordered_map<std::string, std::unique_ptr<LoadedImage>> images;
+         std::unordered_map<std::string, std::unique_ptr<Material>> materials;
+         std::unordered_map<std::string, std::unique_ptr<Tile>> tiles;
++        /// The stones of the lava terrains (block "boden_lava")
++        std::unordered_map<std::string, std::unique_ptr<Tile>> lavaTiles;
+         /// The weight map of the map with this period
+         gl::Texture weights;
+         std::array<float, 2> weightPeriod = {};
+@@ -74,6 +77,7 @@ namespace {
+     {
+         State& s = state();
+         s.tiles.clear();
++        s.lavaTiles.clear();
+         s.materials.clear();
+         s.images.clear();
+         s.weights.reset();
+@@ -306,24 +310,48 @@ namespace {
+                               * static_cast<float>(multiple);
+         return repeats / periodPx;
+     }
++
++    using Tiles = std::unordered_map<std::string, std::unique_ptr<Tile>>;
++    const Tile* findTile(const Tiles& tiles, const std::string& terrain)
++    {
++        const auto it = tiles.find(terrain);
++        return it == tiles.end() ? nullptr : it->second.get();
++    }
++
++    /// Elements of a block with terrain, file and texture pixels per node, each terrain once; readMore reads the other
++    /// values of an element
++    std::vector<Spec> parseTerrainBlock(const boost::property_tree::ptree& description, const std::string& block,
++                                        const std::function<void(const boost::property_tree::ptree&, Spec&)>& readMore)
++    {
++        std::vector<Spec> specs;
++        const auto elements = description.get_child_optional(block);
++        if(!elements)
++            return specs;
++        for(const auto& child : *elements)
++        {
++            const boost::property_tree::ptree& element = child.second;
++            Spec spec;
++            spec.terrain = element.get<std::string>("terrain", "");
++            spec.file = element.get<std::string>("datei", "");
++            if(spec.terrain.empty() || spec.file.empty())
++                throw std::runtime_error("every element of '" + block + "' needs 'terrain' and 'datei'");
++            spec.pxPerNode = readValue(element, "px_pro_knoten", DEFAULT_PX_PER_NODE, 1.f,
++                                       static_cast<float>(MAX_TEXTURE_SIZE), spec.terrain);
++            if(readMore)
++                readMore(element, spec);
++            const bool twice =
++              helpers::containsIf(specs, [&](const Spec& other) { return other.terrain == spec.terrain; });
++            if(twice)
++                throw std::runtime_error("terrain " + spec.terrain + " is twice in '" + block + "'");
++            specs.push_back(spec);
++        }
++        return specs;
++    }
+ } // namespace
+ 
+ std::vector<Spec> parseSpecs(const boost::property_tree::ptree& description)
+ {
+-    std::vector<Spec> specs;
+-    const auto ground = description.get_child_optional("boden");
+-    if(!ground)
+-        return specs;
+-    for(const auto& child : *ground)
+-    {
+-        const boost::property_tree::ptree& element = child.second;
+-        Spec spec;
+-        spec.terrain = element.get<std::string>("terrain", "");
+-        spec.file = element.get<std::string>("datei", "");
+-        if(spec.terrain.empty() || spec.file.empty())
+-            throw std::runtime_error("every element of 'boden' needs 'terrain' and 'datei'");
+-        spec.pxPerNode = readValue(element, "px_pro_knoten", DEFAULT_PX_PER_NODE, 1.f,
+-                                   static_cast<float>(MAX_TEXTURE_SIZE), spec.terrain);
++    return parseTerrainBlock(description, "boden", [](const boost::property_tree::ptree& element, Spec& spec) {
+         spec.colorMatch = readValue(element, "farbangleich", 0.f, 0.f, 1.f, spec.terrain);
+         if(const auto mix = element.get_child_optional("mischung"))
+         {
+@@ -342,13 +370,12 @@ std::vector<Spec> parseSpecs(const boost::property_tree::ptree& description)
+             spec.edge = readValue(element, "kante", spec.edge, 1e-3f, MAX_BLEND_VALUE, spec.terrain);
+             spec.heightBlend = readValue(element, "hoehenblende", spec.heightBlend, 0.f, MAX_BLEND_VALUE, spec.terrain);
+         }
+-        const bool twice =
+-          helpers::containsIf(specs, [&](const Spec& other) { return other.terrain == spec.terrain; });
+-        if(twice)
+-            throw std::runtime_error("terrain " + spec.terrain + " is twice in 'boden'");
+-        specs.push_back(spec);
+-    }
+-    return specs;
++    });
++}
++
++std::vector<Spec> parseLavaSpecs(const boost::property_tree::ptree& description)
++{
++    return parseTerrainBlock(description, "boden_lava", nullptr);
+ }
+ 
+ std::vector<MaterialSpec> parseMaterialSpecs(const boost::property_tree::ptree& description)
+@@ -399,6 +426,7 @@ std::vector<std::string> sync(const std::string& dir, const Decoder& decode, con
+     if(s.dir == dir && s.source == source && s.terrains == terrains)
+         return messages;
+     s.tiles.clear();
++    s.lavaTiles.clear();
+     s.materials.clear();
+     s.images.clear();
+     s.dir = dir;
+@@ -409,15 +437,19 @@ std::vector<std::string> sync(const std::string& dir, const Decoder& decode, con
+     const boost::filesystem::path dirPath(dir);
+     const std::string descPath = (dirPath / "hd.json").string();
+     std::vector<Spec> specs;
++    std::vector<Spec> lavaSpecs;
+     std::vector<MaterialSpec> materialSpecs;
+     try
+     {
+         boost::property_tree::ptree tree;
+         boost::property_tree::read_json(descPath, tree);
+         specs = parseSpecs(tree);
++        lavaSpecs = parseLavaSpecs(tree);
+         materialSpecs = parseMaterialSpecs(tree);
+         // (only the terrains of the map)
+-        helpers::eraseIf(specs, [&](const Spec& spec) { return !helpers::contains(terrains, spec.terrain); });
++        const auto notOnMap = [&](const Spec& spec) { return !helpers::contains(terrains, spec.terrain); };
++        helpers::eraseIf(specs, notOnMap);
++        helpers::eraseIf(lavaSpecs, notOnMap);
+     } catch(const std::exception& e)
+     {
+         messages.push_back("cannot read " + descPath + ": " + e.what());
+@@ -472,14 +504,33 @@ std::vector<std::string> sync(const std::string& dir, const Decoder& decode, con
+                            + std::to_string(s.materials.size()) + " materials, " + std::to_string(s.images.size())
+                            + " images) from " + descPath);
+     }
++    for(const Spec& spec : lavaSpecs)
++    {
++        try
++        {
++            s.lavaTiles[spec.terrain] = loadTile(s, spec, dirPath, decode);
++        } catch(const std::exception& e)
++        {
++            messages.push_back(spec.terrain + " keeps the stones of its original texture, " + spec.file + ": "
++                               + e.what());
++        }
++    }
++    if(!lavaSpecs.empty())
++    {
++        messages.push_back(std::to_string(s.lavaTiles.size()) + " of " + std::to_string(lavaSpecs.size())
++                           + " lava terrains of the map with HD stones from " + descPath);
++    }
+     return messages;
+ }
+ 
+ const Tile* find(const std::string& terrain)
+ {
+-    const State& s = state();
+-    const auto it = s.tiles.find(terrain);
+-    return it == s.tiles.end() ? nullptr : it->second.get();
++    return findTile(state().tiles, terrain);
++}
++
++const Tile* findLava(const std::string& terrain)
++{
++    return findTile(state().lavaTiles, terrain);
+ }
+ 
+ std::array<float, 3> getTint(const Tile& tile, const std::optional<std::array<float, 3>>& originalMean)
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.h b/libs/s25main/graphicsMod/terrain/HdGround.h
+index ac2dfd5c0..8fee69c37 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.h
++++ b/libs/s25main/graphicsMod/terrain/HdGround.h
+@@ -32,6 +32,10 @@
+ /// against its mean height; the materials within "kante" of the highest value are blended by their distance to it
+ /// (the grass grows over the soil along its own relief). The texture "datei" stays the fallback (Source::Texture).
+ ///
++/// Lava with stones: the optional block "boden_lava" lists textures of the stones per lava terrain like "boden"
++/// ("terrain", "datei", "px_pro_knoten"): the color of the stones in RGB, their cover in A (1 stone, 0 lava). The lava
++/// surface samples it in world coordinates instead of the stones of the original texture.
++///
+ /// Display only: nothing in game state, savegames, replays or network changes. Game independent: the caller gives the
+ /// folder of the package chosen for the ground (hdAssets::selectGroundPackage) and a decoder for its images, the shader
+ /// gets the texture of a terrain by its name. Without a package the ground is as before (bit identical).
+@@ -76,6 +80,10 @@ struct Spec
+ /// without terrain or file, a second element of the same terrain or a value out of range.
+ std::vector<Spec> parseSpecs(const boost::property_tree::ptree& description);
+ 
++/// Elements of the block "boden_lava" (empty without it); of an element only terrain, file and pxPerNode. Throws
++/// std::runtime_error as parseSpecs.
++std::vector<Spec> parseLavaSpecs(const boost::property_tree::ptree& description);
++
+ /// One element of the block "boden_materialien"
+ struct MaterialSpec
+ {
+@@ -138,14 +146,17 @@ enum class Source
+ 
+ /// Makes the textures of the package in folder dir the current ones for the terrains of the map with these names (dir
+ /// empty: none). Reads the description and the images only when dir, terrains or source differ from the current ones,
+-/// and only for these terrains, each image once however many terrains and materials use it; a terrain is blended if
+-/// source is Materials, it has a mix and all of its materials could be read, else it shows its texture; an image that
+-/// cannot be used leaves its terrain original. Needs the GL context. Returns lines for the log (empty when nothing
+-/// was read).
++/// and only for these terrains (with the stones of their lava), each image once however many terrains and materials
++/// use it; a terrain is blended if source is Materials, it has a mix and all of its materials could be read, else it
++/// shows its texture; an image that cannot be used leaves its terrain original. Needs the GL context. Returns lines
++/// for the log (empty when nothing was read).
+ std::vector<std::string> sync(const std::string& dir, const Decoder& decode, const std::vector<std::string>& terrains,
+                               Source source = Source::Materials);
+ /// Texture of the terrain with this name in the current package, nullptr if it has none
+ const Tile* find(const std::string& terrain);
++/// Texture of the stones of the lava terrain with this name in the current package (block "boden_lava"), nullptr if
++/// it has none
++const Tile* findLava(const std::string& terrain);
+ 
+ /// Factor per channel on the texture: its mean color moved by tile.colorMatch towards the mean color of the original
+ /// texture (1 without one)
+diff --git a/libs/s25main/graphicsMod/terrain/LavaLayer.cpp b/libs/s25main/graphicsMod/terrain/LavaLayer.cpp
+index ebfea8df4..7c262b8ec 100644
+--- a/libs/s25main/graphicsMod/terrain/LavaLayer.cpp
++++ b/libs/s25main/graphicsMod/terrain/LavaLayer.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "graphicsMod/terrain/LavaLayer.h"
+ #include "graphicsMod/TerrainLavaGround.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/terrain/HdGround.h"
+ #include "graphicsMod/terrain/MapGame.h"
+ #include "graphicsMod/terrain/TerrainKinds.h"
+ 
+@@ -93,14 +95,27 @@ const std::vector<bool>* LavaLayer::getReplacedEdges(unsigned& firstEdge) const
+ 
+ void LavaLayer::openScope(std::optional<lavaSurface::DrawScope>& scope, MapIdx<MapTerrain> t) const
+ {
+-    // Lava surface shader (lava with stones keeps the stones of its first animation frame)
++    // Lava surface shader (lava with stones keeps the stones of its first animation frame or takes those of the HD
++    // ground)
+     const MapView& desc = view_;
+-    if(const LavaSurfaceData* lava = lava_; lava && desc.get(t).kind == MapTerrainKind::Lava)
+-        scope.emplace(frame(), lava->field, period_, textureColorDivisor_, getLavaLandscape(desc, t),
+-                      lava->stones[t.value] ? game_.getTexture(t) : 0u,
+-                      getLavaLandscape(desc, t) == lavaSurface::Landscape::Wasteland ?
+-                        terrainLavaGround::getStoneTone(terrainLavaGround::getLevel()) :
+-                        std::array<float, 3>{{1.f, 1.f, 1.f}});
++    const LavaSurfaceData* lava = lava_;
++    if(!lava || desc.get(t).kind != MapTerrainKind::Lava)
++        return;
++    const lavaSurface::Landscape landscape = getLavaLandscape(desc, t);
++    lavaSurface::Stones stones;
++    if(lava->stones[t.value])
++    {
++        const hdGround::Tile* hd = ground_ ? ground_->getHdLavaStones(t.value) : nullptr;
++        stones.texture = hd ? hd->texture : game_.getTexture(t);
++        if(hd)
++        {
++            const std::array<float, 2> groundPeriod = {{period_[0], period_[1] * frame::GROUND_Y_SCALE}};
++            stones.hdUv = hdGround::getLattice(hd->pxPerNode, hd->size, groundPeriod).uv;
++        }
++    }
++    if(landscape == lavaSurface::Landscape::Wasteland)
++        stones.tone = terrainLavaGround::getStoneTone(terrainLavaGround::getLevel());
++    scope.emplace(frame(), lava->field, period_, textureColorDivisor_, landscape, stones);
+ }
+ 
+ void LavaLayer::buildLava(const MapView& desc, unsigned numTriangles)
+diff --git a/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl b/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl
+index 70893d241..a82fdf7a3 100644
+--- a/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl
+@@ -13,6 +13,9 @@ uniform vec2 uTexel;
+ uniform float uStones;
+ // Factor on the color of the stones (cobbles of the ground at the lava, terrainLavaGround)
+ uniform vec3 uStoneTone;
++// HD stones (hdGround::findLava, color in RGB, cover in A): ground position -> uv of the texture (row major 2 x 2); 0:
++// the stones of the texture of the terrain
++uniform vec4 uStoneHdUv;
+ uniform float uSeam;
+ uniform vec4 uProfile;
+ uniform vec2 uFlow;
+@@ -268,17 +271,28 @@ void main()
+     vec3 stoneColor = vec3(0.0);
+     if(uStones > 0.5)
+     {
+-        vec2 tc2 = vTex / uTexel - 0.5;
+-        vec2 ti = floor(tc2);
+-        vec2 tf = tc2 - ti;
+-        vec3 c00 = texture2D(uTexture, (ti + vec2(0.5, 0.5)) * uTexel).rgb;
+-        vec3 c10 = texture2D(uTexture, (ti + vec2(1.5, 0.5)) * uTexel).rgb;
+-        vec3 c01 = texture2D(uTexture, (ti + vec2(0.5, 1.5)) * uTexel).rgb;
+-        vec3 c11 = texture2D(uTexture, (ti + vec2(1.5, 1.5)) * uTexel).rgb;
+-        vec4 st4 = vec4(c00.r - max(c00.g, c00.b), c10.r - max(c10.g, c10.b), c01.r - max(c01.g, c01.b),
+-                        c11.r - max(c11.g, c11.b));
+-        st4 = 1.0 - smoothstep(0.06, 0.2, st4);
+-        stone = mix(mix(st4.x, st4.y, tf.x), mix(st4.z, st4.w, tf.x), tf.y);
++        vec3 texColor;
++        if(uStoneHdUv.x > 0.0)
++        {
++            // (fixed to the world like the HD ground, filtered by the mipmaps of the texture)
++            vec4 hd = texture2D(uTexture, vec2(dot(uStoneHdUv.xy, vGround), dot(uStoneHdUv.zw, vGround)));
++            stone = hd.a;
++            texColor = hd.rgb;
++        } else
++        {
++            vec2 tc2 = vTex / uTexel - 0.5;
++            vec2 ti = floor(tc2);
++            vec2 tf = tc2 - ti;
++            vec3 c00 = texture2D(uTexture, (ti + vec2(0.5, 0.5)) * uTexel).rgb;
++            vec3 c10 = texture2D(uTexture, (ti + vec2(1.5, 0.5)) * uTexel).rgb;
++            vec3 c01 = texture2D(uTexture, (ti + vec2(0.5, 1.5)) * uTexel).rgb;
++            vec3 c11 = texture2D(uTexture, (ti + vec2(1.5, 1.5)) * uTexel).rgb;
++            vec4 st4 = vec4(c00.r - max(c00.g, c00.b), c10.r - max(c10.g, c10.b), c01.r - max(c01.g, c01.b),
++                            c11.r - max(c11.g, c11.b));
++            st4 = 1.0 - smoothstep(0.06, 0.2, st4);
++            stone = mix(mix(st4.x, st4.y, tf.x), mix(st4.z, st4.w, tf.x), tf.y);
++            texColor = mix(texture2D(uTexture, vTex).rgb, (c00 + c10 + c01 + c11) * 0.25, 0.4);
++        }
+         // Towards plain lava the stones get fewer (share of lava with stones around the corners), no straight cut
+         stoneTh = 0.5 + 0.6 * (1.0 - smoothstep(0.55, 0.95, vGeom.w));
+         float saa = max(fwidth(stone), 0.02);
+@@ -286,7 +300,6 @@ void main()
+         // (next to the ground the texture itself goes on: no rim, no seam, the edges of the terrain stay as in the
+         // original; the nodes on the border keep their stones)
+         cover = max(cover, 1.0 - smoothstep(-foot, foot, s));
+-        vec3 texColor = mix(texture2D(uTexture, vTex).rgb, (c00 + c10 + c01 + c11) * 0.25, 0.4);
+         stoneColor = texColor * shade * uStoneTone;
+     }
+     // (the plates are left out only where the pixel is all stone)
+diff --git a/tests/s25Main/simple/testHdGround.cpp b/tests/s25Main/simple/testHdGround.cpp
+index 960184fef..1f01bd384 100644
+--- a/tests/s25Main/simple/testHdGround.cpp
++++ b/tests/s25Main/simple/testHdGround.cpp
+@@ -193,6 +193,29 @@ BOOST_AUTO_TEST_CASE(BrokenGroundBlocksAreRejected)
+     }
+ }
+ 
++BOOST_AUTO_TEST_CASE(StonesOfTheLavaBlock)
++{
++    BOOST_TEST(
++      hdg::parseLavaSpecs(parseJson(R"({"version": 1, "boden": [{"terrain": "a", "datei": "a.png"}]})")).empty());
++    const auto specs = hdg::parseLavaSpecs(parseJson(R"({"version": 1, "boden_lava": [
++        {"terrain": "wl_lavaManyStone", "datei": "lava/many.png", "px_pro_knoten": 168, "farbangleich": 0.5},
++        {"terrain": "wl_lavaFewStone", "datei": "lava/few.png"}]})"));
++    BOOST_TEST_REQUIRE(specs.size() == 2u);
++    BOOST_TEST(specs[0].terrain == "wl_lavaManyStone");
++    BOOST_TEST(specs[0].file == "lava/many.png");
++    BOOST_TEST(specs[0].pxPerNode == 168.f);
++    // (only terrain, file and texture pixels per node)
++    BOOST_TEST(specs[0].colorMatch == 0.f);
++    BOOST_TEST(specs[1].pxPerNode == hdg::DEFAULT_PX_PER_NODE);
++    for(const char* text :
++        {R"({"boden_lava": [{"datei": "a.png"}]})",
++         R"({"boden_lava": [{"terrain": "a", "datei": "a.png", "px_pro_knoten": 0}]})",
++         R"({"boden_lava": [{"terrain": "a", "datei": "a.png"}, {"terrain": "a", "datei": "b.png"}]})"})
++    {
++        BOOST_CHECK_THROW(hdg::parseLavaSpecs(parseJson(text)), std::runtime_error);
++    }
++}
++
+ BOOST_AUTO_TEST_CASE(OnlySquarePowerOfTwoTextures)
+ {
+     BOOST_TEST(hdg::isValidSize(512, 512));
+@@ -534,6 +557,39 @@ BOOST_FIXTURE_TEST_CASE(OnlyTheTerrainsOfTheMapAndEachImageOnce, FakeTextureGlFi
+     BOOST_TEST(hdg::find("wi_snow")->numMaterials == 1u);
+ }
+ 
++BOOST_FIXTURE_TEST_CASE(LavaTerrainsGetTheirHdStones, FakeTextureGlFixture)
++{
++    const rttr::test::TmpFolder tmp;
++    const bfs::path dir = tmp.get() / "a";
++    bfs::create_directories(dir);
++    bnw::ofstream(dir / "hd.json") << R"({"version": 1, "eintraege": [],
++        "boden": [{"terrain": "wl_alpPasture", "datei": "512.png"}],
++        "boden_lava": [{"terrain": "wl_lavaManyStone", "datei": "512.png", "px_pro_knoten": 168},
++                       {"terrain": "wl_lavaFewStone", "datei": "broken.png"},
++                       {"terrain": "wl_lava", "datei": "256.png"}]})";
++    const std::vector<std::string> terrains = {"wl_alpPasture", "wl_lavaManyStone", "wl_lavaFewStone"};
++
++    const GLuint before = FakeTextureGl::nextName;
++    BOOST_TEST(!hdg::sync(dir.string(), decode, terrains).empty());
++    const hdg::Tile* stones = hdg::findLava("wl_lavaManyStone");
++    BOOST_TEST_REQUIRE(stones);
++    BOOST_TEST(stones->size == 512u);
++    BOOST_TEST(stones->pxPerNode == 168.f);
++    // The stones are no ground of their terrain, and the image of the ground is read once
++    BOOST_TEST(!hdg::find("wl_lavaManyStone"));
++    BOOST_TEST(!hdg::findLava("wl_alpPasture"));
++    BOOST_TEST_REQUIRE(hdg::find("wl_alpPasture"));
++    BOOST_TEST(hdg::find("wl_alpPasture")->texture == stones->texture);
++    BOOST_TEST(FakeTextureGl::nextName - before == 1u);
++    // A broken image keeps the original stones, a terrain not on the map is not read
++    BOOST_TEST(!hdg::findLava("wl_lavaFewStone"));
++    BOOST_TEST(!hdg::findLava("wl_lava"));
++
++    // No package: the original stones
++    hdg::sync("", decode, terrains);
++    BOOST_TEST(!hdg::findLava("wl_lavaManyStone"));
++}
++
+ BOOST_FIXTURE_TEST_CASE(TexturesAreFilteredAnisotropicallyWhereTheDriverCan, FakeTextureGlFixture)
+ {
+     const rttr::test::TmpFolder tmp;
+diff --git a/tests/s25Main/simple/testLavaSurface.cpp b/tests/s25Main/simple/testLavaSurface.cpp
+index a21d53e11..efa05aca1 100644
+--- a/tests/s25Main/simple/testLavaSurface.cpp
++++ b/tests/s25Main/simple/testLavaSurface.cpp
+@@ -342,6 +342,8 @@ BOOST_AUTO_TEST_CASE(ShadersOfTheLava)
+                boost::test_tools::per_element());
+     // The breaks of the rim as the code uploads them
+     BOOST_TEST((fs.uniforms.at("uRimBreaks") == glslTest::Variable{"vec2", ls::NUM_RIM_BREAKS}));
++    // The HD stones as the lattice of the HD ground maps the ground position (hdGround::Lattice::uv, row major 2 x 2)
++    BOOST_TEST((fs.uniforms.at("uStoneHdUv") == glslTest::Variable{"vec4"}));
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()

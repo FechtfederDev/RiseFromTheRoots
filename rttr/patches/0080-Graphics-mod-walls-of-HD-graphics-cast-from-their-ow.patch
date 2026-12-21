@@ -1,0 +1,517 @@
+From 93058f92675be8d1c02d2d8de9039d669a1979ec Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 080/677] Graphics mod: walls of HD graphics cast from their
+ own foot (prototype)
+
+Level 2 of the switch cast_shadow_ground (default 0): a building whose HD entry has the field fuss_ohne_boden stands
+on the lower edge of its parts that are not ground (hdAssets::GroundMap, the ground mask kept on the CPU for these
+entries). Else the yard and the hay in front of the walls put its foot line on the front edge of the yard, and the
+walls behind cast as if high above it: a dark wedge on the ground right in front of them.
+---
+ libs/s25main/graphicsMod/CastShadow.cpp       | 78 ++++++++++++++-----
+ libs/s25main/graphicsMod/CastShadow.h         | 15 ++++
+ libs/s25main/graphicsMod/SpriteHook.cpp       |  1 +
+ libs/s25main/graphicsMod/frame/SpriteDraw.h   |  6 ++
+ .../graphicsMod/languages/graphicsMod.pot     |  2 +-
+ libs/s25main/graphicsMod/languages/rttr-de.po |  4 +-
+ libs/s25main/graphicsMod/light/switches.inc   |  4 +-
+ libs/s25main/hd/HdAssets.cpp                  | 30 +++++++
+ libs/s25main/hd/HdAssets.h                    | 22 ++++++
+ tests/s25Main/UI/testHdAssets.cpp             | 43 ++++++++++
+ tests/s25Main/simple/testCastShadow.cpp       | 22 ++++++
+ 11 files changed, 202 insertions(+), 25 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index 3ea41892e..f69652987 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -13,6 +13,7 @@
+ #include "graphicsMod/core/GlProgram.h"
+ #include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/frame/FrameContext.h"
++#include "hd/HdAssets.h"
+ #include "ogl/glBitmapItem.h"
+ #include "ogl/glSmartBitmap.h"
+ #include "libsiedler2/PixelBufferBGRA.h"
+@@ -54,6 +55,9 @@ namespace {
+     /// shadow falls to the right, that of eaves on the left lies under the body).
+     constexpr float BODY_FOOT_SLOPE = 0.6f;
+ 
++    /// Level of the setting "cast_shadow_ground" from which a body stands on its parts that are not ground
++    constexpr int GROUND_FOOT_LINE_LEVEL = 2;
++
+     /// Foot line of a body (Foot::Body) in rows above the origin of its bitmap, at the columns 0, BODY_STRIP, ...,
+     /// width: the lower edge of the columns, at least the median over all columns (the front edge of a yard stands
+     /// below the walls behind it), rising to the right at most BODY_FOOT_SLOPE. A wing further back casts from its own
+@@ -322,6 +326,8 @@ namespace {
+         size_t numItems;
+         Position origin;
+         Extent size;
++        /// GroundMap::id of the ground left out of the body, 0: none
++        unsigned groundId;
+         std::shared_ptr<const BodyFoot> foot;
+     };
+ 
+@@ -331,7 +337,10 @@ namespace {
+         return edges;
+     }
+ 
+-    std::shared_ptr<const BodyFoot> computeBodyFoot(const glSmartBitmap& bmp)
++    /// ground: the ground mask of the HD texture of the bitmap (texture coordinates texCoords), its texels are not part
++    /// of the body (nullptr: every texel above the alpha of the baked shadow is)
++    std::shared_ptr<const BodyFoot> computeBodyFoot(const glSmartBitmap& bmp, const hdAssets::GroundMap* ground,
++                                                    const std::array<PointF, 8>* texCoords)
+     {
+         auto foot = std::make_shared<BodyFoot>();
+         const Extent size = bmp.getSize();
+@@ -342,24 +351,26 @@ namespace {
+         const auto width = static_cast<uint16_t>(size.x), height = static_cast<uint16_t>(size.y);
+         libsiedler2::PixelBufferBGRA buffer(width, height);
+         bmp.drawTo(buffer);
+-        // Per column the rows above the origin of the row below its lowest pixel of the body (the baked shadow has
+-        // alpha 0x40), none for a column without body
+-        constexpr int NONE = std::numeric_limits<int>::min();
+-        const int originY = bmp.getOrigin().y;
+-        std::vector<int> columnRaises(width, NONE);
++        // The baked shadow has alpha 0x40
++        const auto isBody = [&](unsigned x, unsigned y) {
++            if(buffer.get(x, y).getAlpha() <= 0x40)
++                return false;
++            if(!ground || !texCoords)
++                return true;
++            const PointF& first = (*texCoords)[0];
++            const PointF& last = (*texCoords)[2];
++            const PointF texCoord(
++              first.x + ((last.x - first.x) * (static_cast<float>(x) + 0.5f) / static_cast<float>(width)),
++              first.y + ((last.y - first.y) * (static_cast<float>(y) + 0.5f) / static_cast<float>(height)));
++            return !ground->isGround(texCoord);
++        };
++        const std::vector<int> columnRaises = getLowerEdges(width, height, bmp.getOrigin().y, isBody);
+         std::vector<int> raises;
+         raises.reserve(width);
+-        for(uint16_t x = 0; x < width; ++x)
++        for(const int raise : columnRaises)
+         {
+-            for(uint16_t y = height; y-- > 0;)
+-            {
+-                if(buffer.get(x, y).getAlpha() > 0x40)
+-                {
+-                    columnRaises[x] = originY - (static_cast<int>(y) + 1);
+-                    raises.push_back(columnRaises[x]);
+-                    break;
+-                }
+-            }
++            if(raise != NO_EDGE)
++                raises.push_back(raise);
+         }
+         if(!raises.empty())
+         {
+@@ -387,14 +398,18 @@ namespace {
+         return foot;
+     }
+ 
+-    std::shared_ptr<const BodyFoot> bodyFoot(const glSmartBitmap& bmp)
++    std::shared_ptr<const BodyFoot> bodyFoot(const frame::SpriteTexture& texture)
+     {
++        const glSmartBitmap& bmp = *texture.smartBitmap;
+         const std::vector<glBitmapItem>& items = bmp.getItems();
+         const void* firstItem = items.empty() ? nullptr : items.front().bmp;
++        const hdAssets::GroundMap* ground = isGroundFootLine() ? texture.groundFootMap : nullptr;
++        const unsigned groundId = ground ? ground->id : 0;
+         BodyEdge& edge = bodyEdges()[&bmp];
+         if(!edge.foot || edge.firstItem != firstItem || edge.numItems != items.size() || edge.origin != bmp.getOrigin()
+-           || edge.size != bmp.getSize())
+-            edge = BodyEdge{firstItem, items.size(), bmp.getOrigin(), bmp.getSize(), computeBodyFoot(bmp)};
++           || edge.size != bmp.getSize() || edge.groundId != groundId)
++            edge = BodyEdge{firstItem,     items.size(), bmp.getOrigin(),
++                            bmp.getSize(), groundId,     computeBodyFoot(bmp, ground, texture.texCoords)};
+         return edge.foot;
+     }
+ 
+@@ -435,7 +450,7 @@ namespace {
+         }
+         if(body && texture.smartBitmap)
+         {
+-            q.bodyFoot = bodyFoot(*texture.smartBitmap);
++            q.bodyFoot = bodyFoot(texture);
+             if(q.bodyFoot->columns.size() < 2)
+                 q.bodyFoot.reset();
+             else
+@@ -923,6 +938,29 @@ bool isGroundLeftOut()
+     return entry && reg::value(reg::keyOf(*entry)) > 0;
+ }
+ 
++bool isGroundFootLine()
++{
++    return reg::value(reg::Key::cast_shadow_ground) >= GROUND_FOOT_LINE_LEVEL;
++}
++
++std::vector<int> getLowerEdges(const unsigned width, const unsigned height, const int originY,
++                               const std::function<bool(unsigned x, unsigned y)>& isBody)
++{
++    std::vector<int> edges(width, NO_EDGE);
++    for(unsigned x = 0; x < width; ++x)
++    {
++        for(unsigned y = height; y-- > 0;)
++        {
++            if(isBody(x, y))
++            {
++                edges[x] = originY - (static_cast<int>(y) + 1);
++                break;
++            }
++        }
++    }
++    return edges;
++}
++
+ float getHullPad(float heightAboveFoot)
+ {
+     return std::clamp(1.f - heightAboveFoot / HULL_PAD_HEIGHT, 0.f, 1.f);
+diff --git a/libs/s25main/graphicsMod/CastShadow.h b/libs/s25main/graphicsMod/CastShadow.h
+index ae6cc393e..5a2cc46eb 100644
+--- a/libs/s25main/graphicsMod/CastShadow.h
++++ b/libs/s25main/graphicsMod/CastShadow.h
+@@ -8,6 +8,9 @@
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/frame/SpriteDraw.h"
+ #include <glad/glad.h>
++#include <functional>
++#include <limits>
++#include <vector>
+ 
+ /// Cast shadows of the objects in the world instead of the shadow bitmaps of the original (graphics mod).
+ ///
+@@ -73,6 +76,18 @@ constexpr float BLUR_RADIUS = 7.f;
+ /// a fortress) cast none. Else the texels of a yard just above its front edge cast a dark shadow at no height, which
+ /// shows through the gaps of its frayed HD edge.
+ bool isGroundLeftOut();
++/// Level 2 of the setting: a body (Foot::Body) whose HD graphic asks for it (hdAssets::Texture::groundFootMap: the
++/// farm with its yard and hay in front of the walls) stands on the lower edge of its parts that are not ground. Else
++/// its foot line lies on the front edge of the yard, and the walls behind cast as if high above it: a dark wedge on
++/// the ground right in front of them.
++bool isGroundFootLine();
++
++/// Lower edge of each column of the image of a body (Foot::Body, width x height texels, its origin in row originY): the
++/// number of rows the row below the lowest texel of the column that belongs to the body (isBody(x, y), y from the
++/// top) lies above the origin, NO_EDGE for a column without such a texel
++constexpr int NO_EDGE = std::numeric_limits<int>::min();
++std::vector<int> getLowerEdges(unsigned width, unsigned height, int originY,
++                               const std::function<bool(unsigned x, unsigned y)>& isBody);
+ 
+ /// True if cast shadows are drawn now: switched on, the world look applies, not in the mask pass
+ bool isShown(const frame::FrameContext& context);
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index ec39bea40..480752f1d 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -117,6 +117,7 @@ Texture getTexture(const glSmartBitmap& bmp, unsigned texture, const std::array<
+             result.height = hdTex->heightTexture;
+             result.ground = hdTex->groundTexture;
+             result.geometryScale = hdTex->geometryScale;
++            result.groundFootMap = hdTex->groundFootMap.get();
+             result.groundBody = hdTex->groundBodyTexture;
+             result.groundShade = hdTex->groundShadeTexture;
+             hdAssets::extendToMargin(*hdTex, size, dstArea, srcArea);
+diff --git a/libs/s25main/graphicsMod/frame/SpriteDraw.h b/libs/s25main/graphicsMod/frame/SpriteDraw.h
+index adc184e16..7a152f0b9 100644
+--- a/libs/s25main/graphicsMod/frame/SpriteDraw.h
++++ b/libs/s25main/graphicsMod/frame/SpriteDraw.h
+@@ -9,6 +9,9 @@
+ #include <array>
+ 
+ class glSmartBitmap;
++namespace hdAssets {
++struct GroundMap;
++}
+ 
+ /// How a sprite is drawn: what the sprite hook of the adapter (graphicsMod::spriteHook) hands to the parts of the mod
+ /// that take part in drawing the sprites (the cast shadows collect their silhouettes). Kept apart from the sprite hook,
+@@ -41,6 +44,9 @@ struct SpriteTexture
+     unsigned height = 0;
+     unsigned ground = 0;
+     PointF geometryScale = PointF(1.f, 1.f);
++    /// HD replacement whose entry asks for it: its ground mask on the CPU (hdAssets::Texture::groundFootMap, nullptr:
++    /// none)
++    const hdAssets::GroundMap* groundFootMap = nullptr;
+     /// HD replacement with a ground color (hdAssets::getGroundColorTexel, 0: none): the texture without the ground
+     /// parts and the shade of the ground under them, in the same layout
+     unsigned groundBody = 0;
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 666aa0a86..26930a937 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -82,7 +82,7 @@ msgid "Cast shadows: softness (0 preset)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/light/switches.inc
+-msgid "Cast shadows: the ground parts of the HD graphics cast none (0 off)"
++msgid "Cast shadows: the ground parts of the HD graphics cast none (0 off, 2 walls on own foot)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/ModKeys.cpp
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index a1a180835..5621c7d09 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -82,8 +82,8 @@ msgid "Cast shadows: softness (0 preset)"
+ msgstr "Schlagschatten: Weichheit (0 Stufe)"
+ 
+ #: libs/s25main/graphicsMod/light/switches.inc
+-msgid "Cast shadows: the ground parts of the HD graphics cast none (0 off)"
+-msgstr "Schlagschatten: Bodenteile der HD-Grafiken werfen keinen (0 aus)"
++msgid "Cast shadows: the ground parts of the HD graphics cast none (0 off, 2 walls on own foot)"
++msgstr "Schlagschatten: Bodenteile der HD-Grafiken werfen keinen (0 aus, 2 auch Mauern auf eigenem Fuß)"
+ 
+ #: libs/s25main/graphicsMod/ModKeys.cpp
+ msgid "Coast"
+diff --git a/libs/s25main/graphicsMod/light/switches.inc b/libs/s25main/graphicsMod/light/switches.inc
+index 3472ef2c1..0e09f5751 100644
+--- a/libs/s25main/graphicsMod/light/switches.inc
++++ b/libs/s25main/graphicsMod/light/switches.inc
+@@ -22,9 +22,9 @@ GM_SWITCH(cast_shadow_length, Light, false, false, 0, 4, 0, 2, 2, Fixed, Accepte
+ GM_SWITCH(cast_shadow_soft, Light, false, true, 0, 4, 0x1f, 0, 0, Diagnosis, Diagnosis, "2026-10-24",
+           gettext_noop("Developer/diagnosis"), gettext_noop("Light"), gettext_noop("Shadow softness"), "cast_shadow",
+           gettext_noop("Cast shadows: softness (0 preset)"))
+-GM_SWITCH(cast_shadow_ground, Light, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-11-02",
++GM_SWITCH(cast_shadow_ground, Light, false, true, 0, 2, 0x07, 0, 1, Stages, Prototype, "2026-11-02",
+           gettext_noop("Light & shadow"), gettext_noop("Shadows"), gettext_noop("Ground without shadow"), "cast_shadow",
+-          gettext_noop("Cast shadows: the ground parts of the HD graphics cast none (0 off)"))
++          gettext_noop("Cast shadows: the ground parts of the HD graphics cast none (0 off, 2 walls on own foot)"))
+ GM_SWITCH(wall_light, Light, false, true, 0, 7, 0, 5, 5, Switch, Accepted, "2026-10-24",
+           gettext_noop("Light & shadow"), gettext_noop("Light"), gettext_noop("Wall light"), "",
+           gettext_noop("Wall light (0 off, 4 flatter, 5 level 2.5)"))
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 7404517bc..5446235f7 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -32,6 +32,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <locale>
++#include <memory>
+ #include <optional>
+ #include <set>
+ #include <sstream>
+@@ -86,6 +87,8 @@ namespace {
+         std::string heightMap, normalMap, groundMap;
+         /// Optional ground color (field "bodenfarbe", getGroundColorTexel): half the size of the image
+         std::string groundColorMap;
++        /// Field "fuss_ohne_boden": the ground mask is kept on the CPU (Texture::groundFootMap)
++        bool groundFoot = false;
+         bool isShadow = false;
+         /// Shadow only: index in State::specs of the building layer of the same entry (-1: none). The shadow is bound
+         /// only while that layer is bound, so several variants of the same graphic (an addon replaces the archive with
+@@ -344,6 +347,19 @@ namespace {
+         }
+     };
+ 
++    /// The ground mask of a sprite texture on the CPU, taking the values of the map
++    std::shared_ptr<const GroundMap> makeGroundMap(HalfMap&& ground, const PointF& scale)
++    {
++        static unsigned lastId = 0;
++        auto map = std::make_shared<GroundMap>();
++        map->id = ++lastId;
++        map->width = ground.width;
++        map->height = ground.height;
++        map->scale = scale;
++        map->values = std::move(ground.values);
++        return map;
++    }
++
+     /// The light map of a texture
+     HalfMap makeLightMap(const Extent& textureSize) { return HalfMap(textureSize, 1, LIGHT_NEUTRAL); }
+ 
+@@ -848,6 +864,7 @@ namespace {
+         HalfMap light = makeLightMap(bufSize);
+         GeometryMaps geometry(bufSize);
+         HalfMap groundColor = makeGroundColorMap(bufSize);
++        bool groundFoot = false;
+ 
+         // Same composition as glSmartBitmap::drawTo, in HD
+         for(const glBitmapItem& item : bmp.getItems())
+@@ -868,6 +885,7 @@ namespace {
+                 light.put(*layers.light, offset + layers.lightPos);
+             if(item.type != glBitmapItemType::ShadowBitmap)
+             {
++                groundFoot = groundFoot || (spec && spec->groundFoot);
+                 geometry.put(layers.height, layers.normal, layers.ground, offset + layers.lightPos);
+                 if(layers.groundColor)
+                     groundColor.put(*layers.groundColor, offset + layers.lightPos);
+@@ -916,6 +934,8 @@ namespace {
+         if(light.used)
+             result.lightTexture = light.upload(bufSize, result.lightScale);
+         geometry.upload(bufSize, result);
++        if(groundFoot && result.groundTexture)
++            result.groundFootMap = makeGroundMap(std::move(geometry.ground), result.geometryScale);
+         if(groundColor.used)
+             uploadGroundColor(buffer, groundColor, result);
+ 
+@@ -1187,6 +1207,7 @@ namespace {
+             readPath("normale", spec.normalMap);
+             readPath("bodenmaske", spec.groundMap);
+             readPath("bodenfarbe", spec.groundColorMap);
++            spec.groundFoot = entry.get<bool>("fuss_ohne_boden", false);
+             std::optional<LayerSpec> shadow;
+             if(const auto shadowNode = entry.get_child_optional("schatten"))
+             {
+@@ -1414,6 +1435,15 @@ unsigned getNumNormalMaps()
+     return state().numNormalMaps;
+ }
+ 
++bool GroundMap::isGround(const PointF& texCoord) const
++{
++    const float x = std::floor(texCoord.x * scale.x * static_cast<float>(width));
++    const float y = std::floor(texCoord.y * scale.y * static_cast<float>(height));
++    if(x < 0.f || y < 0.f || x >= static_cast<float>(width) || y >= static_cast<float>(height))
++        return false;
++    return values[(static_cast<size_t>(y) * width) + static_cast<size_t>(x)] >= GBUFFER_GROUND_MIN;
++}
++
+ unsigned getNumGroundMasks()
+ {
+     return state().numGroundMasks;
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 97e63c754..b02607fe5 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
++#include <memory>
+ #include <optional>
+ #include <string>
+ #include <vector>
+@@ -94,6 +95,23 @@ private:
+ bool areVariantsShown();
+ void setVariantsShown(bool shown);
+ 
++/// The ground mask of a sprite texture kept on the CPU (graphicsMod::castShadow: the lower edge of the parts of a body
++/// that are not ground), in the layout of Texture::groundTexture
++struct GroundMap
++{
++    /// Distinct for every map made while the game runs: what is made from a map remembers this instead of its address
++    unsigned id = 0;
++    unsigned width = 0, height = 0;
++    /// Texture coordinate of the sprite texture * scale = that of the map (Texture::geometryScale)
++    PointF scale = PointF(1.f, 1.f);
++    /// One byte per texel, rows from the top
++    std::vector<uint8_t> values;
++
++    /// True if the texel at the texture coordinate of the sprite texture is ground (GBUFFER_GROUND_MIN), false
++    /// outside the map
++    bool isGround(const PointF& texCoord) const;
++};
++
+ struct Texture
+ {
+     unsigned texture = 0;
+@@ -112,6 +130,10 @@ struct Texture
+     /// Ground mask in the same layout (0: none, see GBUFFER_GROUND_MIN): parts of the sprite that are ground
+     unsigned groundTexture = 0;
+     PointF geometryScale = PointF(1.f, 1.f);
++    /// The ground mask on the CPU if an entry of the sprite asks for it (field "fuss_ohne_boden", nullptr: none): the
++    /// sprite stands on the lower edge of its parts that are not ground (a yard in front of the walls of a farm), not
++    /// on that of its ground (the mound of a fortress stands up from the ground)
++    std::shared_ptr<const GroundMap> groundFootMap;
+     /// Ground color (0: none, see getGroundColorTexel): the texture without the ground parts and the shade of the
+     /// ground drawn under them, both in the layout of the texture
+     unsigned groundBodyTexture = 0;
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index 28645041d..e2a761768 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -1036,6 +1036,49 @@ BOOST_AUTO_TEST_CASE(GroundMask)
+     BOOST_TEST(hdAssets::getNumGroundMasks() == 0u);
+ }
+ 
++BOOST_AUTO_TEST_CASE(GroundFootMapOnlyWhenAsked)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    writePng(dir / "ground.png", PixelBufferBGRA(4, 3, ColorBGRA(0xFFFFFFFF)));
++    const auto withMask = [](std::string entryJson, const std::string& extra) {
++        entryJson.pop_back();
++        return entryJson + ", \"bodenmaske\": \"ground.png\"" + extra + "}";
++    };
++    writePackage(dir, withMask(entry("footarch", 1, "img.png", 2), ", \"fuss_ohne_boden\": true") + ", "
++                        + withMask(entry("maskarch", 1, "img.png", 2), ""));
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++
++    const std::array<const char*, 2> names = {"footarch", "maskarch"};
++    std::vector<std::unique_ptr<libsiedler2::Archiv>> archives;
++    for(const char* name : names)
++    {
++        archives.push_back(makeArchive());
++        hdAssets::onArchiveLoaded(ResourceId(name), *archives.back());
++    }
++    glSmartBitmap asked, notAsked;
++    asked.add(&dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archives[0])[1]));
++    notAsked.add(&dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archives[1])[1]));
++    {
++        const hdAssets::WorldScope world;
++        const hdAssets::Texture* tex = hdAssets::getTexture(asked);
++        BOOST_TEST_REQUIRE(tex);
++        // The mask is kept on the CPU: the sprite area is ground, beyond the map nothing is
++        BOOST_TEST_REQUIRE(tex->groundFootMap);
++        BOOST_TEST(tex->groundFootMap->id != 0u);
++        BOOST_TEST(tex->groundFootMap->isGround(tex->texCoords[0]));
++        BOOST_TEST(!tex->groundFootMap->isGround(PointF(-0.1f, 0.f)));
++        BOOST_TEST(!tex->groundFootMap->isGround(PointF(0.f, 1.5f)));
++        const hdAssets::Texture* other = hdAssets::getTexture(notAsked);
++        BOOST_TEST_REQUIRE(other);
++        BOOST_TEST(other->groundTexture != 0u);
++        BOOST_TEST(!other->groundFootMap);
++    }
++    asked.reset();
++    notAsked.reset();
++    hdAssets::unload();
++}
++
+ BOOST_AUTO_TEST_CASE(GroundColorTexels)
+ {
+     // Not ground: the body as it is, the ground under it kept where it shows through
+diff --git a/tests/s25Main/simple/testCastShadow.cpp b/tests/s25Main/simple/testCastShadow.cpp
+index b4ac7b4c6..d81291d83 100644
+--- a/tests/s25Main/simple/testCastShadow.cpp
++++ b/tests/s25Main/simple/testCastShadow.cpp
+@@ -11,6 +11,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <limits>
++#include <vector>
+ 
+ namespace cs = graphicsMod::castShadow;
+ 
+@@ -196,9 +197,30 @@ BOOST_AUTO_TEST_CASE(GroundIsLeftOutOnlyBySwitch)
+     const int before = reg::value(key);
+     reg::set(key, 0);
+     BOOST_TEST(!cs::isGroundLeftOut());
++    BOOST_TEST(!cs::isGroundFootLine());
+     reg::set(key, 1);
+     BOOST_TEST(cs::isGroundLeftOut());
++    BOOST_TEST(!cs::isGroundFootLine());
++    reg::set(key, 2);
++    BOOST_TEST(cs::isGroundLeftOut());
++    BOOST_TEST(cs::isGroundFootLine());
+     reg::set(key, before);
+ }
+ 
++BOOST_AUTO_TEST_CASE(LowerEdgesOfABodyWithoutItsGround)
++{
++    // A wall (columns 0-1, rows 0-5) behind a yard (columns 0-3, rows 6-7), the origin in row 8 below the yard
++    constexpr unsigned width = 5, height = 8;
++    constexpr int originY = 8;
++    const auto isWall = [](unsigned x, unsigned y) { return x < 2 && y < 6; };
++    const auto isYard = [](unsigned x, unsigned y) { return x < 4 && y >= 6; };
++    const std::vector<int> all =
++      cs::getLowerEdges(width, height, originY, [&](unsigned x, unsigned y) { return isWall(x, y) || isYard(x, y); });
++    BOOST_TEST(all == (std::vector<int>{0, 0, 0, 0, cs::NO_EDGE}), boost::test_tools::per_element());
++    // Without the yard the wall stands on its own lower edge, the columns of the yard alone have none
++    const std::vector<int> walls = cs::getLowerEdges(width, height, originY, isWall);
++    BOOST_TEST(walls == (std::vector<int>{2, 2, cs::NO_EDGE, cs::NO_EDGE, cs::NO_EDGE}),
++               boost::test_tools::per_element());
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

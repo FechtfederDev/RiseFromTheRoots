@@ -1,0 +1,377 @@
+From 9e9bf4bf02a01f464009db8864025ae5f9021cc3 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 555/677] Graphics mod: no more frames than the display shows,
+ fewer where they are not seen (prototype)
+
+---
+ libs/s25main/GameManager.cpp                 |   3 +-
+ libs/s25main/graphicsMod/GraphicsModMenu.cpp |   6 +
+ libs/s25main/graphicsMod/frame/DrawPace.cpp  | 117 ++++++++++++++++++
+ libs/s25main/graphicsMod/frame/DrawPace.h    |  64 ++++++++++
+ tests/s25Main/simple/testDrawPace.cpp        | 123 +++++++++++++++++++
+ 5 files changed, 312 insertions(+), 1 deletion(-)
+ create mode 100644 libs/s25main/graphicsMod/frame/DrawPace.cpp
+ create mode 100644 libs/s25main/graphicsMod/frame/DrawPace.h
+ create mode 100644 tests/s25Main/simple/testDrawPace.cpp
+
+diff --git a/libs/s25main/GameManager.cpp b/libs/s25main/GameManager.cpp
+index e9d766c6c..a0fae7c65 100644
+--- a/libs/s25main/GameManager.cpp
++++ b/libs/s25main/GameManager.cpp
+@@ -19,6 +19,7 @@
+ #include "files.h"
+ #include "graphicsMod/GlslWatch.h"
+ #include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/frame/DrawPace.h"
+ #include "network/GameClient.h"
+ #include "network/GameServer.h"
+ #include "ogl/glArchivItem_Bitmap.h"
+@@ -147,7 +148,7 @@ bool GameManager::run()
+                 log_.write(_("jump to gf %1% complete\n")) % targetSkipGF;
+             }
+         }
+-    } else if(!capture::skipDraw())
++    } else if(!capture::skipDraw() && graphicsMod::drawPace::isFrameDue(videoDriver_, settings_))
+     {
+         // Development: changed GLSL files of the graphics mod are read again before the frame (switch glsl_reload)
+         graphicsMod::glslWatch::poll();
+diff --git a/libs/s25main/graphicsMod/GraphicsModMenu.cpp b/libs/s25main/graphicsMod/GraphicsModMenu.cpp
+index 5fa223172..76caa09cd 100644
+--- a/libs/s25main/graphicsMod/GraphicsModMenu.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModMenu.cpp
+@@ -384,6 +384,12 @@ namespace graphicsMod { namespace menu {
+     const std::vector<ValuePage>& getValuePages()
+     {
+         static const std::vector<ValuePage> listed = {
++          {gettext_noop("Power saving"),
++           Key::power_saving,
++           {{Key::power_saving_max_fps, Key::power_saving_idle_fps, Key::power_saving_idle_s,
++             Key::power_saving_background_fps}},
++           {{gettext_noop("Highest frame rate (fps)"), gettext_noop("Without input (fps)"),
++             gettext_noop("Without input after (s)"), gettext_noop("In the background (fps)")}}},
+           {gettext_noop("Mud bank"),
+            Key::water_mud_bank,
+            {{Key::water_mud_bank_width_px, Key::water_mud_bank_shade_percent, Key::water_mud_bank_rings,
+diff --git a/libs/s25main/graphicsMod/frame/DrawPace.cpp b/libs/s25main/graphicsMod/frame/DrawPace.cpp
+new file mode 100644
+index 000000000..eb2abbe31
+--- /dev/null
++++ b/libs/s25main/graphicsMod/frame/DrawPace.cpp
+@@ -0,0 +1,117 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/frame/DrawPace.h"
++#include "Settings.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/DevConfig.h"
++#include "network/GameClient.h"
++#include <algorithm>
++#include <array>
++#include <thread>
++
++namespace graphicsMod::drawPace {
++
++namespace {
++    /// A frame rate of the display counts as near the wanted one from this much less to this much more (percent)
++    constexpr unsigned NEAR_MIN_PERCENT = 90;
++    constexpr unsigned NEAR_MAX_PERCENT = 125;
++    /// Fewest frames per second of a limit: below it a game seen looks broken
++    constexpr unsigned MIN_FPS = 10;
++    /// Frames per second without input in a paused game, where the world stands still (gameTime)
++    constexpr unsigned PAUSED_FPS = 15;
++
++    Clock::duration getPeriod(const unsigned fps)
++    {
++        return fps ? Clock::duration(std::chrono::seconds(1)) / fps : Clock::duration::zero();
++    }
++
++    /// Value of a switch that limits the frames per second
++    unsigned getFps(const reg::Key key)
++    {
++        const auto fps = static_cast<unsigned>(reg::value(key));
++        return fps ? std::max(fps, MIN_FPS) : 0;
++    }
++
++    Limits getLimits(const bool vsync)
++    {
++        Limits limits;
++        if(vsync)
++            limits.maxFps = getFps(reg::Key::power_saving_max_fps);
++        limits.backgroundFps = getFps(reg::Key::power_saving_background_fps);
++        const bool isPaused = GAMECLIENT.getState() == ClientState::Game && GAMECLIENT.isPaused();
++        limits.idleFps = isPaused ? PAUSED_FPS : getFps(reg::Key::power_saving_idle_fps);
++        limits.idleAfter = std::chrono::seconds(reg::value(reg::Key::power_saving_idle_s));
++        return limits;
++    }
++
++    Schedule frameSchedule;
++} // namespace
++
++unsigned fitToDisplay(const unsigned fps, const unsigned refreshRate)
++{
++    if(!fps || !refreshRate)
++        return fps;
++    const unsigned numRefreshes = std::max((refreshRate + fps / 2) / fps, 1u);
++    const unsigned fitted = refreshRate / numRefreshes;
++    if(numRefreshes == 1)
++    {
++        if(fitted * 100 <= fps * NEAR_MAX_PERCENT)
++            return fitted * NEAR_MAX_PERCENT / 100;
++    } else if(fitted * 100 >= fps * NEAR_MIN_PERCENT && fitted * 100 <= fps * NEAR_MAX_PERCENT)
++        return fitted;
++    return fps;
++}
++
++unsigned getTargetFps(const WindowState& window, const Limits& limits)
++{
++    const bool isIdle = window.timeSinceInput >= limits.idleAfter;
++    const std::array wanted = {limits.maxFps, window.isInBackground ? limits.backgroundFps : 0,
++                               isIdle ? limits.idleFps : 0, window.isHidden ? HIDDEN_FPS : 0};
++    unsigned result = 0;
++    for(const unsigned fps : wanted)
++    {
++        const unsigned fitted = fitToDisplay(fps, window.refreshRate);
++        if(fitted && (!result || fitted < result))
++            result = fitted;
++    }
++    return result;
++}
++
++Clock::duration Schedule::getWait(const Clock::time_point now, const unsigned fps) const
++{
++    return lastDue_ + getPeriod(fps) - now;
++}
++
++void Schedule::onFrame(const Clock::time_point now, const unsigned fps)
++{
++    // A late frame does not move the next ones, unless it is a whole frame late
++    const auto due = lastDue_ + getPeriod(fps);
++    lastDue_ = (now - due < getPeriod(fps)) ? due : now;
++}
++
++bool isFrameDue(const WindowState& window, const bool vsync)
++{
++    if(devConfig::isReproducible() || !reg::value(reg::Key::power_saving))
++        return true;
++    const unsigned fps = getTargetFps(window, getLimits(vsync));
++    const auto now = Clock::now();
++    const auto wait = frameSchedule.getWait(now, fps);
++    if(wait > Clock::duration::zero())
++    {
++        std::this_thread::sleep_for(std::min<Clock::duration>(wait, MAX_WAIT));
++        return false;
++    }
++    frameSchedule.onFrame(now, fps);
++    return true;
++}
++
++bool isFrameDue(const VideoDriverWrapper& video, const Settings& settings)
++{
++    // Frame rate 0 is the vertical sync of the display
++    return isFrameDue(windowDriver::getState(video.getDriver()), settings.video.framerate == 0);
++}
++
++} // namespace graphicsMod::drawPace
+diff --git a/libs/s25main/graphicsMod/frame/DrawPace.h b/libs/s25main/graphicsMod/frame/DrawPace.h
+new file mode 100644
+index 000000000..d6ff4b76a
+--- /dev/null
++++ b/libs/s25main/graphicsMod/frame/DrawPace.h
+@@ -0,0 +1,64 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "driver/WindowDriver.h"
++#include <chrono>
++
++class Settings;
++class VideoDriverWrapper;
++
++/// How often the game is drawn (switch power_saving): no faster than the display and the frame rate limit, slower
++/// while nothing is seen of it, while another window is used, without input in a paused game and, if the player wants,
++/// also while he only watches. Every frame costs the same power whether it is seen or not, and drawing is most of what
++/// the game takes from a battery. Only drawing waits: the game, the network and the input of the player go on at least
++/// every MAX_WAIT.
++namespace graphicsMod::drawPace {
++
++using Clock = std::chrono::steady_clock;
++
++/// Longest wait before the game goes on without a frame
++constexpr std::chrono::milliseconds MAX_WAIT{5};
++/// Frames per second of a minimized window: the windows of the game still need their timers
++constexpr unsigned HIDDEN_FPS = 5;
++
++/// Frames per second in each state, 0: as without that state
++struct Limits
++{
++    unsigned maxFps = 0;
++    unsigned backgroundFps = 0;
++    unsigned idleFps = 0;
++    std::chrono::milliseconds idleAfter{0};
++};
++
++/// Frame rate next to the wanted one that shows each frame equally long on the display (one, two, ... refreshes),
++/// the wanted one if none is near. Where every refresh may show a frame, the vertical sync sets the pace and the
++/// result leaves it some room: it only takes effect if the sync does not work.
++unsigned fitToDisplay(unsigned fps, unsigned refreshRate);
++/// Frames per second to draw in this state of the window, 0: no limit
++unsigned getTargetFps(const WindowState& window, const Limits& limits);
++
++/// Times of the frames, evenly spaced however late a single one is
++class Schedule
++{
++public:
++    // Not defaulted: the default constructor of the time point is not noexcept, the schedule is a static object
++    Schedule() noexcept {} // NOLINT(modernize-use-equals-default)
++    /// Time until the next frame is due, zero or less: now
++    Clock::duration getWait(Clock::time_point now, unsigned fps) const;
++    /// A frame is drawn now
++    void onFrame(Clock::time_point now, unsigned fps);
++
++private:
++    Clock::time_point lastDue_;
++};
++
++/// Whether the next frame is due now. If not, it waited up to MAX_WAIT for it. vsync: the player asked for the pace
++/// of the display, so the frame rate limit applies (else he chose a frame rate himself).
++bool isFrameDue(const WindowState& window, bool vsync);
++/// The same for the window of the video driver, with the vertical sync as set by the player
++bool isFrameDue(const VideoDriverWrapper& video, const Settings& settings);
++
++} // namespace graphicsMod::drawPace
+diff --git a/tests/s25Main/simple/testDrawPace.cpp b/tests/s25Main/simple/testDrawPace.cpp
+new file mode 100644
+index 000000000..c846dd4d3
+--- /dev/null
++++ b/tests/s25Main/simple/testDrawPace.cpp
+@@ -0,0 +1,123 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/frame/DrawPace.h"
++#include <boost/test/unit_test.hpp>
++
++namespace pace = graphicsMod::drawPace;
++namespace reg = graphicsMod::reg;
++using namespace std::chrono_literals;
++
++namespace {
++/// The player used the window on a display of 60 Hz just now
++WindowState activeWindow()
++{
++    WindowState window;
++    window.refreshRate = 60;
++    return window;
++}
++
++pace::Limits allLimits()
++{
++    pace::Limits limits;
++    limits.maxFps = 60;
++    limits.backgroundFps = 20;
++    limits.idleFps = 30;
++    limits.idleAfter = 3s;
++    return limits;
++}
++
++/// Frames drawn in a second of attempts every stepTime
++unsigned countFrames(const unsigned fps, const pace::Clock::duration stepTime)
++{
++    pace::Schedule schedule;
++    auto now = pace::Clock::time_point(1h);
++    const auto end = now + 1s;
++    unsigned numFrames = 0;
++    for(; now < end; now += stepTime)
++    {
++        if(schedule.getWait(now, fps) > pace::Clock::duration::zero())
++            continue;
++        schedule.onFrame(now, fps);
++        ++numFrames;
++    }
++    return numFrames;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(DrawPaceSuite)
++
++BOOST_AUTO_TEST_CASE(FrameRateDividesTheRefreshRateOfTheDisplay)
++{
++    BOOST_TEST(pace::fitToDisplay(60, 144) == 72u);
++    BOOST_TEST(pace::fitToDisplay(60, 120) == 60u);
++    BOOST_TEST(pace::fitToDisplay(60, 165) == 55u);
++    BOOST_TEST(pace::fitToDisplay(60, 240) == 60u);
++    BOOST_TEST(pace::fitToDisplay(30, 144) == 28u);
++    // No even pace near 60
++    BOOST_TEST(pace::fitToDisplay(60, 90) == 60u);
++    BOOST_TEST(pace::fitToDisplay(60, 100) == 60u);
++    BOOST_TEST(pace::fitToDisplay(60, 0) == 60u);
++    BOOST_TEST(pace::fitToDisplay(0, 144) == 0u);
++}
++
++BOOST_AUTO_TEST_CASE(DisplayNearTheLimitKeepsItsOwnPace)
++{
++    for(const unsigned refreshRate : {50u, 59u, 60u, 75u})
++        BOOST_TEST(pace::fitToDisplay(60, refreshRate) > refreshRate);
++}
++
++BOOST_AUTO_TEST_CASE(FewerFramesOnlyWhereTheyAreNotSeen)
++{
++    const pace::Limits limits = allLimits();
++    WindowState window = activeWindow();
++    BOOST_TEST(pace::getTargetFps(window, limits) > 60u);
++    window.timeSinceInput = limits.idleAfter - 1ms;
++    BOOST_TEST(pace::getTargetFps(window, limits) > 60u);
++    window.timeSinceInput = limits.idleAfter;
++    BOOST_TEST(pace::getTargetFps(window, limits) == 30u);
++    window.isInBackground = true;
++    BOOST_TEST(pace::getTargetFps(window, limits) == 20u);
++    window.isHidden = true;
++    BOOST_TEST(pace::getTargetFps(window, limits) == pace::HIDDEN_FPS);
++    // Without limits the display alone sets the pace
++    window.isHidden = false;
++    BOOST_TEST(pace::getTargetFps(window, pace::Limits()) == 0u);
++}
++
++BOOST_AUTO_TEST_CASE(FramesAreSpacedEvenly)
++{
++    // Attempts every 7 ms never hit the times of the frames, the rate holds nevertheless
++    BOOST_TEST(countFrames(30, 7ms) == 30u);
++    BOOST_TEST(countFrames(60, 7ms) == 60u);
++    // Every attempt without limit and while the game cannot keep up
++    BOOST_TEST(countFrames(0, 10ms) == 100u);
++    BOOST_TEST(countFrames(60, 50ms) == 20u);
++}
++
++BOOST_AUTO_TEST_CASE(ShorterPeriodIsDueAtOnce)
++{
++    pace::Schedule schedule;
++    const auto start = pace::Clock::time_point(1h);
++    schedule.onFrame(start, 5);
++    const auto now = start + 20ms;
++    BOOST_TEST((schedule.getWait(now, 5) > 0ms));
++    BOOST_TEST((schedule.getWait(now, 60) <= 0ms));
++}
++
++BOOST_AUTO_TEST_CASE(SwitchedOffEveryFrameIsDue)
++{
++    WindowState window = activeWindow();
++    window.isHidden = true;
++    reg::set(reg::Key::power_saving, 0);
++    BOOST_TEST(pace::isFrameDue(window, true));
++    BOOST_TEST(pace::isFrameDue(window, true));
++    reg::set(reg::Key::power_saving, 1);
++    pace::isFrameDue(window, true);
++    BOOST_TEST(!pace::isFrameDue(window, true));
++    reg::set(reg::Key::power_saving, reg::entry(reg::Key::power_saving).defaultValue);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

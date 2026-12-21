@@ -1,0 +1,523 @@
+From 616766b5a500c86199bacdb98a6cbe338a1aa19f Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 444/677] Graphics mod: with nothing chosen the goods and roads
+ view lights the whole road network of the player, a click on a good or a
+ category narrows it down and the same click again brings the network back
+ (register far_view_goods 16 none, the default)
+
+---
+ .../graphicsMod/farview/FarViewBlueprint.cpp  | 51 +++++++++++++---
+ .../graphicsMod/farview/FarViewBlueprint.h    |  5 ++
+ .../graphicsMod/farview/FarViewGoods.cpp      | 51 ++++++++++------
+ .../graphicsMod/farview/FarViewGoods.h        | 22 ++++---
+ .../graphicsMod/farview/FarViewSwitcher.cpp   |  2 +-
+ .../graphicsMod/languages/graphicsMod.pot     |  2 +-
+ libs/s25main/graphicsMod/languages/rttr-de.po |  4 +-
+ libs/s25main/graphicsMod/main/switches.inc    |  4 +-
+ .../integration/testFarViewGoodsNetwork.cpp   | 60 +++++++++++++++++++
+ tests/s25Main/simple/testFarView.cpp          | 51 ++++++++++++++--
+ 10 files changed, 205 insertions(+), 47 deletions(-)
+ create mode 100644 tests/s25Main/integration/testFarViewGoodsNetwork.cpp
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+index ea6745da7..0f19abf5e 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+@@ -7,6 +7,7 @@
+ #include "EventManager.h"
+ #include "GamePlayer.h"
+ #include "RoadSegment.h"
++#include "RttrForeachPt.h"
+ #include "buildings/noBaseBuilding.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
+@@ -25,6 +26,7 @@
+ #include <map>
+ #include <optional>
+ #include <queue>
++#include <set>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -88,6 +90,19 @@ namespace {
+         }
+     }
+ 
++    /// The gold of the segments: their edges and their ways for the threads
++    void addSegments(const GameWorldBase& world, const std::map<const RoadSegment*, float>& segments, Cache& c)
++    {
++        for(const auto& [segment, share] : segments)
++        {
++            addEdges(world, *segment, share, c.edges);
++            GoldSegment gold{{segment->getF1()->getPos()}, share};
++            for(unsigned i = 0; i < segment->getLength(); i++)
++                gold.nodes.push_back(world.getNeighbour(gold.nodes.back(), segment->getRoute(i)));
++            c.segments.push_back(std::move(gold));
++        }
++    }
++
+     void search(Cache& c, const GameWorldViewer& viewer)
+     {
+         c.edges.clear();
+@@ -97,6 +112,14 @@ namespace {
+             return;
+         // The segments of the gold roads with their share of the gold, the largest of the ways over them
+         std::map<const RoadSegment*, float> segments;
++        c.chainPlaces = goods::PlaceTable{};
++        if(c.goods.empty())
++        {
++            for(const RoadSegment* segment : getNetwork(world, c.player))
++                segments[segment] = 1.f;
++            addSegments(world, segments, c);
++            return;
++        }
+         // (the way back from the flag to the source of the ways, if the roads join them)
+         const auto addWay = [&segments](const std::map<const noFlag*, Way>& ways, const noFlag* to, const float share) {
+             for(auto it = ways.find(to); it != ways.end() && it->second.segment; it = ways.find(it->second.previous))
+@@ -106,7 +129,6 @@ namespace {
+         const GamePlayer& player = world.getPlayer(c.player);
+         const BuildingCount count = player.getBuildingRegister().getBuildingNums();
+         const auto has = [&count](const BuildingType type) { return count.buildings[type] > 0; };
+-        c.chainPlaces = goods::PlaceTable{};
+         // (the ways from a flag, once for all goods)
+         std::map<const noFlag*, std::map<const noFlag*, Way>> ways;
+         const auto waysFrom = [&](const noFlag* flag) -> const std::map<const noFlag*, Way>& {
+@@ -136,14 +158,7 @@ namespace {
+                 addWay(waysFrom(members[from].building->getFlag()), members[to].building->getFlag(), share);
+             }
+         }
+-        for(const auto& [segment, share] : segments)
+-        {
+-            addEdges(world, *segment, share, c.edges);
+-            GoldSegment gold{{segment->getF1()->getPos()}, share};
+-            for(unsigned i = 0; i < segment->getLength(); i++)
+-                gold.nodes.push_back(world.getNeighbour(gold.nodes.back(), segment->getRoute(i)));
+-            c.segments.push_back(std::move(gold));
+-        }
++        addSegments(world, segments, c);
+     }
+ } // namespace
+ 
+@@ -181,6 +196,24 @@ std::map<const noFlag*, Way> getWays(const noFlag& source)
+     return ways;
+ }
+ 
++std::set<const RoadSegment*> getNetwork(const GameWorldBase& world, const unsigned playerId)
++{
++    // (the player has no list of its flags, the map is small enough to look at each node once a search)
++    std::set<const RoadSegment*> segments;
++    RTTR_FOREACH_PT(MapPoint, world.getSize())
++    {
++        const auto* flag = world.getSpecObj<noFlag>(pt);
++        if(!flag || flag->getPlayer() != playerId)
++            continue;
++        for(const Direction dir : helpers::EnumRange<Direction>{})
++        {
++            if(const RoadSegment* segment = flag->getRoute(dir))
++                segments.insert(segment);
++        }
++    }
++    return segments;
++}
++
+ Params getParams()
+ {
+     const auto share = [](const reg::Key key) { return static_cast<float>(reg::value(key)) / 100.f; };
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+index ce9ae6926..8f1ed5129 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+@@ -8,9 +8,11 @@
+ #include "gameTypes/MapCoordinates.h"
+ #include "gameTypes/MapTypes.h"
+ #include <map>
++#include <set>
+ #include <utility>
+ #include <vector>
+ 
++class GameWorldBase;
+ class GameWorldViewer;
+ class noFlag;
+ class RoadSegment;
+@@ -80,6 +82,9 @@ struct Way
+ };
+ /// The shortest ways from a flag over the roads to all flags it reaches (not into a building at the end of a road)
+ std::map<const noFlag*, Way> getWays(const noFlag& source);
++/// The roads of the player, those to its buildings too: the whole network, gold while the goods and roads view shows
++/// no good
++std::set<const RoadSegment*> getNetwork(const GameWorldBase& world, unsigned playerId);
+ /// The place of a type of building in the chain of the goods and roads view of the last search (GoldRoads)
+ const goods::ChainPlace& getChainPlace(BuildingType type);
+ 
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+index 3bebb1480..12e2f6ec0 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+@@ -202,7 +202,9 @@ namespace {
+         const int value = reg::value(reg::Key::far_view_goods_category);
+         if(value >= 1 && value <= static_cast<int>(NUM_CATEGORIES))
+             return getGoodsOf(static_cast<Category>(value - 1));
+-        return {getGood()};
++        if(const std::optional<GoodType> good = getGood())
++            return {*good};
++        return {};
+     }
+ 
+     /// Starts a pick of the window from what is shown, so a click adds to it
+@@ -224,32 +226,31 @@ namespace {
+     {
+         switches::setByKey(reg::entry(reg::Key::far_view_goods_category).key, value);
+     }
++
++    /// A pick of the window without goods chooses nothing, in the registers too: the whole network shows, and what a
++    /// register chooses later shows again
++    void forgetEmptyPick()
++    {
++        if(picked() && picked()->empty())
++            resetChoice();
++    }
+ } // namespace
+ 
+-GoodType getGood()
++std::optional<GoodType> getGood()
+ {
+     const int value = reg::value(reg::Key::far_view_goods);
+-    return value >= 0 && value < static_cast<int>(CHOICES.size()) ? CHOICES[static_cast<size_t>(value)] : CHOICES[0];
+-}
+-
+-std::string getGoodName()
+-{
+-    const std::vector<GoodType> goods = getGoods();
+-    for(unsigned i = 0; i < NUM_CATEGORIES; ++i)
+-    {
+-        if(goods == getGoodsOf(static_cast<Category>(i)))
+-            return getCategoryName(static_cast<Category>(i));
+-    }
+-    return goods.empty() ? std::string() : _(WARE_NAMES[goods.front()]);
++    if(value >= 0 && value < static_cast<int>(CHOICES.size()))
++        return CHOICES[static_cast<size_t>(value)];
++    return std::nullopt;
+ }
+ 
+ void choose(const int step)
+ {
+     resetPicked();
+     setCategoryValue(0);
+-    const auto num = static_cast<int>(CHOICES.size());
+-    const auto at = std::ranges::find(CHOICES, getGood()) - CHOICES.begin();
+-    switches::setByKey(reg::entry(reg::Key::far_view_goods).key, static_cast<int>((((at + step) % num) + num) % num));
++    const auto num = static_cast<int>(NO_GOOD) + 1;
++    const int at = std::clamp(reg::value(reg::Key::far_view_goods), 0, static_cast<int>(NO_GOOD));
++    switches::setByKey(reg::entry(reg::Key::far_view_goods).key, (((at + step) % num) + num) % num);
+ }
+ 
+ ChainPlace getPlace(const GoodType good, const BuildingType type, const Depth depth)
+@@ -355,6 +356,7 @@ void toggleGood(const GoodType good)
+         goods.push_back(general);
+         sortGoods(goods);
+     }
++    forgetEmptyPick();
+ }
+ 
+ void toggleCategory(const Category category)
+@@ -370,6 +372,7 @@ void toggleCategory(const Category category)
+             goods.push_back(good);
+     }
+     sortGoods(goods);
++    forgetEmptyPick();
+ }
+ 
+ bool isCategoryChosen(const Category category)
+@@ -383,6 +386,13 @@ void resetPicked()
+     picked().reset();
+ }
+ 
++void resetChoice()
++{
++    resetPicked();
++    setCategoryValue(0);
++    switches::setByKey(reg::entry(reg::Key::far_view_goods).key, static_cast<int>(NO_GOOD));
++}
++
+ std::vector<GoodType> getGoods()
+ {
+     return picked() ? *picked() : getRegisterGoods();
+@@ -659,10 +669,15 @@ void drawThreads(const frame::FrameContext& context, const GameWorldBase& world)
+     glEnable(GL_BLEND);
+     // The threads shine: their light is added to the map
+     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
++    // (the whole network has threads only on the segments with a flag on the screen, there are too many off it)
++    const bool isNetwork = getGoods().empty();
++    const auto isDrawn = [&](const blueprint::GoldSegment& segment) {
++        return f.flags.contains(keyOf(segment.nodes.front())) || f.flags.contains(keyOf(segment.nodes.back()));
++    };
+     uiPainter::Batch batch;
+     for(const blueprint::GoldSegment& segment : blueprint::getGoldSegments())
+     {
+-        if(segment.nodes.size() < 2)
++        if(segment.nodes.size() < 2 || (isNetwork && !isDrawn(segment)))
+             continue;
+         // The first node of the way placed from a drawn flag: one of its ends, else any (those off the screen are not)
+         const auto placeFirst = [&]() {
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.h b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+index 007bc7fb0..dbadf3d99 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+@@ -36,12 +36,12 @@ constexpr std::array<GoodType, 16> CHOICES = {GoodType::Wood,  GoodType::Boards,
+                                               GoodType::Water, GoodType::Beer,   GoodType::Coal,   GoodType::IronOre,
+                                               GoodType::Iron,  GoodType::Gold,   GoodType::Coins,  GoodType::Sword};
+ 
+-/// The good chosen in the register, the first one for a value out of range
+-GoodType getGood();
+-/// Name of what is chosen in the language of the game: the good, or the category chosen in the window
+-std::string getGoodName();
+-/// Chooses the good of the register step places after (before for a negative step) the one there, round; what the
+-/// window chose gives way to it
++/// The value of the register far_view_goods after those of CHOICES: no good, the whole road network of the player
++constexpr unsigned NO_GOOD = CHOICES.size();
++/// The good chosen in the register, none for NO_GOOD (or a value out of range)
++std::optional<GoodType> getGood();
++/// Chooses the good of the register step places after (before for a negative step) the one there, round over the
++/// goods and NO_GOOD; what the window chose gives way to it
+ void choose(int step);
+ 
+ /// The categories of the goods in the window of the view
+@@ -79,10 +79,14 @@ void toggleGood(GoodType good);
+ void toggleCategory(Category category);
+ /// All goods of the category are shown (by the window or the category of the register far_view_goods_category)
+ bool isCategoryChosen(Category category);
+-/// Forgets the goods picked in the window, so the registers choose again (as at the start of a game)
++/// Forgets the goods picked in the window, so the registers choose again
+ void resetPicked();
+-/// The goods the view shows in the order of GOODS: those picked in the window (maybe none), else those of the category
+-/// of the register, else the good of the register. A shield stands for the shields of all nations.
++/// Forgets all that is chosen, in the window and in the registers: the view shows the whole road network again (as at
++/// the start of a game)
++void resetChoice();
++/// The goods the view shows in the order of GOODS: those picked in the window, else those of the category of the
++/// register, else the good of the register. A shield stands for the shields of all nations. None: the view shows the
++/// whole road network of the player instead of a chain (what it shows when it is entered).
+ std::vector<GoodType> getGoods();
+ /// The good is one the view shows (a shield of any nation for a chosen shield)
+ bool isChosen(GoodType good);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+index 3f1c1733e..e331148e9 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+@@ -227,7 +227,7 @@ void startGame(const bool sitesShown)
+ {
+     set(View::Off);
+     setSitesShown(sitesShown);
+-    goods::resetPicked();
++    goods::resetChoice();
+     clearChosenWorkshops();
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 39557aad3..9b475d40c 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2439,7 +2439,7 @@ msgid "Chosen good"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Goods and roads view: the good whose chain is shown, in the order of the chooser under the name of the view (key W, Shift+W back)"
++msgid "Goods and roads view: the good whose chain is shown, in the order of the chooser under the name of the view (key W, Shift+W back; 16 none: the whole road network)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index c7327ce52..f42135fcc 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2440,8 +2440,8 @@ msgid "Chosen good"
+ msgstr "Gewählte Ware"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Goods and roads view: the good whose chain is shown, in the order of the chooser under the name of the view (key W, Shift+W back)"
+-msgstr "Ansicht Waren und Wege: die Ware, deren Kette gezeigt wird, in der Reihenfolge der Auswahl unter dem Namen der Ansicht (Taste W, Umschalt+W zurück)"
++msgid "Goods and roads view: the good whose chain is shown, in the order of the chooser under the name of the view (key W, Shift+W back; 16 none: the whole road network)"
++msgstr "Ansicht Waren und Wege: die Ware, deren Kette gezeigt wird, in der Reihenfolge der Auswahl unter dem Namen der Ansicht (Taste W, Umschalt+W zurück; 16 keine: das ganze Wegenetz)"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+ msgid "Links before"
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index 36e720e4d..7414d5a84 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -266,10 +266,10 @@ GM_SWITCH(far_view_goods_plan, Main, false, true, 0, 1, 0x03, 1, 1, Stages, Prot
+           gettext_noop("Top level"), "", gettext_noop("Goods and roads as a plan"), "far_view_mode",
+           gettext_noop("Goods and roads view on the slate blue plan: the chain of a chosen good in the own land, the "
+                        "roads between its buildings in gold with threads (0 the light of the roads only)"))
+-GM_SWITCH(far_view_goods, Main, false, true, 0, 15, 0, 5, 5, Switch, Prototype, "2026-11-23",
++GM_SWITCH(far_view_goods, Main, false, true, 0, 16, 0, 16, 16, Switch, Prototype, "2026-11-23",
+           gettext_noop("Top level"), "", gettext_noop("Chosen good"), "far_view_goods_plan",
+           gettext_noop("Goods and roads view: the good whose chain is shown, in the order of the chooser under the "
+-                       "name of the view (key W, Shift+W back)"))
++                       "name of the view (key W, Shift+W back; 16 none: the whole road network)"))
+ GM_SWITCH(far_view_goods_category, Main, false, true, 0, 6, 0, 0, 0, Switch, Prototype, "2026-11-23",
+           gettext_noop("Top level"), "", gettext_noop("Chosen category"), "far_view_goods_plan",
+           gettext_noop("Goods and roads view: the category whose goods are all shown at once, chosen in the window of "
+diff --git a/tests/s25Main/integration/testFarViewGoodsNetwork.cpp b/tests/s25Main/integration/testFarViewGoodsNetwork.cpp
+new file mode 100644
+index 000000000..9935938a3
+--- /dev/null
++++ b/tests/s25Main/integration/testFarViewGoodsNetwork.cpp
+@@ -0,0 +1,60 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GamePlayer.h"
++#include "RoadSegment.h"
++#include "graphicsMod/farview/FarViewBlueprint.h"
++#include "worldFixtures/CreateEmptyWorld.h"
++#include "worldFixtures/WorldFixture.h"
++#include "nodeObjs/noFlag.h"
++#include <boost/test/unit_test.hpp>
++#include <set>
++#include <vector>
++
++namespace blueprint = graphicsMod::farView::blueprint;
++
++namespace {
++using NetworkFixture = WorldFixture<CreateEmptyWorld, 2, 40, 40>;
++
++/// The length of a road east from the flag of the headquarters
++constexpr unsigned ROAD_LENGTH = 4;
++
++/// A road of the player east from the flag of its headquarters
++const RoadSegment& buildRoad(NetworkFixture& fixture, const unsigned playerId)
++{
++    GameWorld& world = fixture.world;
++    const MapPoint flagPt = world.getNeighbour(world.getPlayer(playerId).getHQPos(), Direction::SouthEast);
++    world.BuildRoad(playerId, false, flagPt, std::vector<Direction>(ROAD_LENGTH, Direction::East));
++    const RoadSegment* road = world.getSpecObj<noFlag>(flagPt)->getRoute(Direction::East);
++    BOOST_TEST_REQUIRE(road);
++    return *road;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(FarViewGoodsNetworkSuite)
++
++BOOST_FIXTURE_TEST_CASE(TheNetworkHoldsAllRoadsOfThePlayerAndNoneOfOthers, NetworkFixture)
++{
++    const RoadSegment& own = buildRoad(*this, 0);
++    const RoadSegment& other = buildRoad(*this, 1);
++    const std::set<const RoadSegment*> network = blueprint::getNetwork(world, 0);
++    BOOST_TEST(network.count(&own) == 1u);
++    BOOST_TEST(network.count(&other) == 0u);
++    // The road from the flag into the headquarters is part of it
++    const MapPoint hqFlag = world.getNeighbour(world.getPlayer(0).getHQPos(), Direction::SouthEast);
++    const RoadSegment* intoHq = world.getSpecObj<noFlag>(hqFlag)->getRoute(Direction::NorthWest);
++    BOOST_TEST_REQUIRE(intoHq);
++    BOOST_TEST(network.count(intoHq) == 1u);
++    // The flag at the end of the road has no other roads: just the two
++    BOOST_TEST(network.size() == 2u);
++}
++
++BOOST_FIXTURE_TEST_CASE(APlayerWithoutRoadsHasOnlyTheOneIntoItsHeadquarters, NetworkFixture)
++{
++    buildRoad(*this, 1);
++    const std::set<const RoadSegment*> network = blueprint::getNetwork(world, 0);
++    BOOST_TEST(network.size() == 1u);
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testFarView.cpp b/tests/s25Main/simple/testFarView.cpp
+index d00411f49..5c08a6431 100644
+--- a/tests/s25Main/simple/testFarView.cpp
++++ b/tests/s25Main/simple/testFarView.cpp
+@@ -53,6 +53,14 @@ using graphicsMod::farView::ChainRole;
+ BOOST_AUTO_TEST_SUITE(FarViewSuite)
+ 
+ namespace {
++/// The goods the register far_view_goods chooses: its good, none for the whole network
++std::vector<GoodType> getRegisterGood()
++{
++    if(const std::optional<GoodType> good = goods::getGood())
++        return {*good};
++    return {};
++}
++
+ /// The views on, the building sites shown, a view chosen
+ void choose(const farView::View view)
+ {
+@@ -238,11 +246,15 @@ BOOST_AUTO_TEST_CASE(EveryGoodToChooseHasAProducerAndTheChooserGoesRound)
+             hasProducer = hasProducer || goods::getRole(good, type, {0, 1}) == ChainRole::Producer;
+         BOOST_TEST(hasProducer);
+     }
+-    BOOST_TEST(reg::entry(reg::Key::far_view_goods).maxValue + 1 == static_cast<int>(goods::CHOICES.size()));
++    // After the goods the chooser stops at none, the whole network
++    BOOST_TEST(reg::entry(reg::Key::far_view_goods).maxValue == static_cast<int>(goods::NO_GOOD));
++    BOOST_TEST(reg::entry(reg::Key::far_view_goods).defaultValue == static_cast<int>(goods::NO_GOOD));
+     reg::set(reg::Key::far_view_goods, 0);
+     goods::choose(-1);
++    BOOST_TEST(!goods::getGood());
++    goods::choose(-1);
+     BOOST_TEST((goods::getGood() == goods::CHOICES.back()));
+-    goods::choose(1);
++    goods::choose(2);
+     BOOST_TEST((goods::getGood() == goods::CHOICES.front()));
+     reg::set(reg::Key::far_view_goods, reg::entry(reg::Key::far_view_goods).defaultValue);
+ }
+@@ -396,7 +408,7 @@ BOOST_AUTO_TEST_CASE(ACategoryShowsAllItsGoodsAtOnce)
+     BOOST_TEST(goods::getGoods().empty());
+     // The keys and the arrows choose from the register again
+     goods::choose(0);
+-    BOOST_TEST((goods::getGoods() == std::vector<GoodType>{goods::getGood()}));
++    BOOST_TEST((goods::getGoods() == getRegisterGood()));
+ }
+ 
+ BOOST_AUTO_TEST_CASE(ClicksInTheWindowAddGoodsAndTakeThemOutAgain)
+@@ -428,7 +440,31 @@ BOOST_AUTO_TEST_CASE(ClicksInTheWindowAddGoodsAndTakeThemOutAgain)
+     goods::toggleGood(GoodType::Bread);
+     goods::choose(0);
+     BOOST_TEST(reg::value(reg::Key::far_view_goods_category) == 0);
+-    BOOST_TEST((goods::getGoods() == std::vector<GoodType>{goods::getGood()}));
++    BOOST_TEST((goods::getGoods() == getRegisterGood()));
++}
++
++BOOST_AUTO_TEST_CASE(WithNothingChosenTheWholeNetworkShowsAndAClickNarrowsItDown)
++{
++    goods::resetChoice();
++    BOOST_TEST(goods::getGoods().empty());
++    // A click on a good shows its chain, the same click again the whole network
++    goods::toggleGood(GoodType::Bread);
++    BOOST_TEST((goods::getGoods() == std::vector<GoodType>{GoodType::Bread}));
++    goods::toggleGood(GoodType::Bread);
++    BOOST_TEST(goods::getGoods().empty());
++    // So does a category
++    goods::toggleCategory(goods::Category::Metal);
++    BOOST_TEST(goods::isCategoryChosen(goods::Category::Metal));
++    goods::toggleCategory(goods::Category::Metal);
++    BOOST_TEST(goods::getGoods().empty());
++    BOOST_TEST(reg::value(reg::Key::far_view_goods) == static_cast<int>(goods::NO_GOOD));
++    // A scene chooses a good or a category over the registers, after clicks too
++    reg::set(reg::Key::far_view_goods, 5);
++    BOOST_TEST((goods::getGoods() == std::vector<GoodType>{GoodType::Bread}));
++    reg::set(reg::Key::far_view_goods_category, 1);
++    BOOST_TEST(goods::isCategoryChosen(goods::Category::BuildingMaterials));
++    goods::resetChoice();
++    BOOST_TEST(goods::getGoods().empty());
+ }
+ 
+ BOOST_AUTO_TEST_CASE(SwordAndShieldHaveTheSameChainWhateverIsInStock)
+@@ -619,10 +655,15 @@ BOOST_AUTO_TEST_CASE(EachGameStartsWithoutAView)
+     choose(farView::View::Military);
+     goods::toggleGood(GoodType::Ham);
+     farView::chooseWorkshop(BuildingType::Farm);
++    reg::set(reg::Key::far_view_goods, 5);
++    reg::set(reg::Key::far_view_goods_category, 2);
+     farView::switcher::startGame(true);
+     BOOST_TEST((farView::current() == farView::View::Off));
+     BOOST_TEST(farView::sitesShown());
+-    BOOST_TEST((goods::getGoods() == std::vector<GoodType>{goods::getGood()}));
++    // Nothing is chosen: the goods and roads view shows the whole network
++    BOOST_TEST(goods::getGoods().empty());
++    BOOST_TEST(reg::value(reg::Key::far_view_goods) == static_cast<int>(goods::NO_GOOD));
++    BOOST_TEST(reg::value(reg::Key::far_view_goods_category) == 0);
+     BOOST_TEST(!farView::hasChosenWorkshops());
+     reset();
+ }

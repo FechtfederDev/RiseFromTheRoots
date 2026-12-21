@@ -1,0 +1,2303 @@
+From 05598370cb048810b39ba370b972efd47c64f19f Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 607/677] Graphics mod: natural coast, the ground through the
+ shallows at every coast, a fine ripple with glitter and streaks of foam on
+ the open sea, torn surf along the water line, rivers and small lakes calmer
+ by the fetch of the wind, the waves end at the foot of stones at the water, a
+ pond laps gently instead of pulsing as one, the water lies level and its calm
+ rim keeps a little of the waves (prototype)
+
+---
+ libs/s25main/graphicsMod/TerrainHook.layers.h |   8 +-
+ libs/s25main/graphicsMod/TerrainHookWater.cpp | 106 ++++
+ libs/s25main/graphicsMod/WaterSurface.cpp     | 181 ++++++-
+ libs/s25main/graphicsMod/WaterSurface.h       | 131 ++++-
+ .../graphicsMod/water/ShoreDistance.cpp       | 290 ++++++++++-
+ .../graphicsMod/water/ShoreNatural.cpp        | 200 ++++++++
+ .../graphicsMod/water/WaterSurface.frag.glsl  |  35 +-
+ .../graphicsMod/water/WaterSurface.vert.glsl  |   4 +
+ libs/s25main/graphicsMod/water/natural.glsl   | 455 ++++++++++++++++++
+ libs/s25main/graphicsMod/water/surf.glsl      |  27 +-
+ libs/s25main/graphicsMod/water/switches.inc   |   2 +
+ .../simple/testGraphicsModValuePages.cpp      |   5 +
+ tests/s25Main/simple/testWaterSurface.cpp     | 256 ++++++++++
+ 13 files changed, 1659 insertions(+), 41 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/water/ShoreNatural.cpp
+ create mode 100644 libs/s25main/graphicsMod/water/natural.glsl
+
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index af7ef2d56..37aaa06dd 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -116,7 +116,7 @@ public:
+     ~Water() override;
+     void build() override;
+     void beginFrame(const frame::FrameContext& context) override;
+-    bool wantsNodes() const override { return fish_; }
++    bool wantsNodes() const override { return fish_ || stones_; }
+     void addNode(unsigned firstTriangle, const MapPos& posOffset) override;
+     bool hasOverlays() const override { return fish_; }
+     void draw(Stage stage) override;
+@@ -157,6 +157,12 @@ private:
+     std::unique_ptr<riverFlow::Field> waterRiver_;
+     /// This frame: the fish under the water surface are drawn (graphicsMod::waterFish)
+     bool fish_ = false;
++    /// This frame: the waves respect the stones at the water (water_natural stones). Per node the foot of its stone
++    /// as last seen (all 0: none), given to the shores when it changed
++    void addStone(const MapPt& pt);
++    bool stones_ = false;
++    bool stonesDirty_ = false;
++    std::vector<waterSurface::StoneFoot> stoneNodes_;
+ };
+ 
+ /// Ground (TerrainHookGround.cpp, its HD ground TerrainHookGroundHd.cpp, built per map by terrain/GroundSurface): the
+diff --git a/libs/s25main/graphicsMod/TerrainHookWater.cpp b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+index 1b78df148..34d74acfb 100644
+--- a/libs/s25main/graphicsMod/TerrainHookWater.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+@@ -2,10 +2,17 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "Loader.h"
+ #include "RttrForeachPt.h"
+ #include "graphicsMod/TerrainHook.layers.h"
+ #include "graphicsMod/WaterFish.h"
+ #include "graphicsMod/frame/FrameContext.h"
++#include "ogl/glSmartBitmap.h"
++#include "world/GameWorldBase.h"
++#include "world/GameWorldViewer.h"
++#include "nodeObjs/noBase.h"
++#include "nodeObjs/noGranite.h"
++#include "nodeObjs/noStaticObject.h"
+ #include "gameData/MapConsts.h"
+ #include <algorithm>
+ #include <chrono>
+@@ -33,6 +40,8 @@ TerrainHook::Water::~Water()
+ void TerrainHook::Water::build()
+ {
+     buildShore(view_, view_.numTriangles);
++    // (the new shores have no stones yet)
++    stoneNodes_.clear();
+ }
+ 
+ void TerrainHook::Water::beginFrame(const frame::FrameContext& context)
+@@ -40,6 +49,94 @@ void TerrainHook::Water::beginFrame(const frame::FrameContext& context)
+     // Fish under the water surface on the visible water nodes
+     fish_ = viewer_ && waterFish::beginFrame(context);
+     beginRiverFrame();
++    // Stones at the water: the feet of the stones seen on the nodes at the water, given to the shores when they changed
++    // (display only, the world is only read)
++    stones_ = viewer_ && context.isLookActive() && waterSurface::getNaturalCoast().stones && shore();
++    if(!stones_)
++        return;
++    if(stoneNodes_.size() != view_.numNodes())
++    {
++        stoneNodes_.assign(view_.numNodes(), waterSurface::StoneFoot{});
++        stonesDirty_ = true;
++    }
++    if(!stonesDirty_)
++        return;
++    std::vector<waterSurface::StoneFoot> stones;
++    for(const waterSurface::StoneFoot& foot : stoneNodes_)
++    {
++        if(foot.left > 0.f)
++            stones.push_back(foot);
++    }
++    for(waterSurface::ShoreDistance* shore : {waterShore_.get(), swampShore_.get(), floeShore_.get()})
++    {
++        if(shore)
++            shore->setStones(stones);
++    }
++    stonesDirty_ = false;
++}
++
++namespace {
++    /// Least half width of the foot of a stone in world pixels (the smallest pebbles)
++    constexpr float STONE_FOOT_MIN_PX = 5.f;
++    /// Extent of the sprite of a stone from its node in world pixels: to the left, to the right, above and below it,
++    /// all 0 if not loaded. Granite: the widest of its types at its size
++    std::array<float, 4> getStoneSprite(const noBase& object)
++    {
++        std::array<float, 4> extent = {{0.f, 0.f, 0.f, 0.f}};
++        const auto add = [&extent](const ITexture* bmp) {
++            if(!bmp)
++                return;
++            const Position origin = bmp->getOrigin();
++            const Extent size = bmp->getSize();
++            extent[0] = std::max(extent[0], static_cast<float>(std::max(origin.x, 0)));
++            extent[1] = std::max(extent[1], static_cast<float>(std::max(static_cast<int>(size.x) - origin.x, 0)));
++            extent[2] = std::max(extent[2], static_cast<float>(std::max(origin.y, 0)));
++            extent[3] = std::max(extent[3], static_cast<float>(std::max(static_cast<int>(size.y) - origin.y, 0)));
++        };
++        if(object.getGOT() == GO_Type::Granite)
++        {
++            const unsigned size = static_cast<const noGranite&>(object).getSize();
++            for(const auto& sizes : LOADER.granite_cache)
++                add(&sizes[size]);
++            return extent;
++        }
++        const auto& decoration = static_cast<const noStaticObject&>(object);
++        add(noStaticObject::getTextures(decoration.getItemFile(), decoration.getItemID()).bmp);
++        return extent;
++    }
++} // namespace
++
++void TerrainHook::Water::addStone(const MapPt& pt)
++{
++    const waterSurface::ShoreDistance* const shoreNear = shore();
++    // (only nodes at the water, and only what the player sees now: in the fog of war the stones last seen stay)
++    if(!shoreNear->isNearWater(pt.x, pt.y))
++        return;
++    const MapPoint mp(pt.x, pt.y);
++    if(viewer_->getVisibility(mp) != Visibility::Visible)
++        return;
++    const unsigned node = static_cast<unsigned>(pt.y) * view_.size.x + pt.x;
++    RTTR_Assert(node < stoneNodes_.size());
++    const noBase& object = *viewer_->getWorld().getNO(mp);
++    const GO_Type got = object.getGOT();
++    bool isStone = got == GO_Type::Granite;
++    if(got == GO_Type::Envobject || got == GO_Type::Staticobject)
++    {
++        const auto& decoration = static_cast<const noStaticObject&>(object);
++        isStone = waterSurface::isStoneDecoration(decoration.getItemFile(), decoration.getItemID());
++    }
++    waterSurface::StoneFoot foot;
++    if(isStone)
++    {
++        const std::array<float, 4> sprite = getStoneSprite(object);
++        foot = waterSurface::getStoneFoot(node, sprite[0], sprite[1], sprite[2], sprite[3], STONE_FOOT_MIN_PX);
++    }
++    const waterSurface::StoneFoot& was = stoneNodes_[node];
++    if(was.left != foot.left || was.right != foot.right || was.front != foot.front || was.back != foot.back)
++    {
++        stoneNodes_[node] = foot;
++        stonesDirty_ = true;
++    }
+ }
+ 
+ void TerrainHook::Water::addNode(unsigned firstTriangle, const MapPos& posOffset)
+@@ -47,6 +144,10 @@ void TerrainHook::Water::addNode(unsigned firstTriangle, const MapPos& posOffset
+     const MapView& r = view_;
+     const unsigned node = firstTriangle / 2;
+     const MapPt pt(static_cast<uint16_t>(node % r.size.x), static_cast<uint16_t>(node / r.size.x));
++    if(stones_)
++        addStone(pt);
++    if(!fish_)
++        return;
+     const MapPosF pos = r.vertexPos(pt) + MapPosF(posOffset);
+     waterFish::addNode(*viewer_, MapPoint(pt.x, pt.y), PointF(pos.x, pos.y));
+ }
+@@ -179,6 +280,10 @@ void TerrainHook::Water::buildShore(const MapView& desc, unsigned numTriangles)
+         }
+         return sand;
+     };
++    // Heights of the nodes for the level water (water_natural level)
++    static_assert(waterSurface::ShoreDistance::ALTITUDE_PX == static_cast<float>(MapView::HEIGHT_FACTOR),
++                  "the level water reads the heights as the terrain");
++    const std::vector<float> heights = getNodeHeights();
+     const auto build = [&](const std::vector<bool>& water, const std::vector<bool>& swamp) {
+         auto shore = std::make_unique<waterSurface::ShoreDistance>();
+         shore->build(size.x, size.y, water, isIce, swamp, nodeSand(water), nodeShare(water, rocky));
+@@ -232,6 +337,7 @@ void TerrainHook::Water::buildShore(const MapView& desc, unsigned numTriangles)
+             markEdges(b.top_down, b.top_down_offset, w1 && w4, r.neighbour(pt, MapDir::SouthWest), se);
+         }
+         shore->appendTriangles(edgeShore, edgeLand, edgeSwamp, edgeSurf);
++        shore->setLevelShade(heights);
+         return shore;
+     };
+     waterShore_ = build(isWater, std::vector<bool>());
+diff --git a/libs/s25main/graphicsMod/WaterSurface.cpp b/libs/s25main/graphicsMod/WaterSurface.cpp
+index c980e398b..19e5eb0d6 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.cpp
++++ b/libs/s25main/graphicsMod/WaterSurface.cpp
+@@ -86,12 +86,15 @@ namespace {
+         GLint trainBase = -1, trainRot = -1, trainShift = -1, trainK = -1, trainPhase = -1, waves = -1;
+         GLint swell = -1, swellK = -1, swellPhase = -1, swellDrift = -1, swellCapShift = -1;
+         GLint sea = -1, seaBase = -1, seaRot = -1, seaShift = -1;
++        GLint natural = -1, naturalCalm = -1, naturalStones = -1, stoneTexture = -1, stoneTextureSize = -1;
++        GLint naturalRim = -1, naturalLevel = -1;
++        GLint bodyFetchTexture = -1, bodyFetchTextureSize = -1;
+         GLint wake = -1, wakePts = -1;
+     };
+ 
+     /// Where the arrays per triangle corner of a shore distance lie in the buffer object of bindCornerArrays: the
+-    /// attributes (ShoreDistance::getCornerAttributes) from its start, then the share of swamp and the surf (offsets
+-    /// in bytes, CORNER_STRIDE per corner each; 0: not there)
++    /// attributes (ShoreDistance::getCornerAttributes) from its start, then the share of swamp with the level water and
++    /// the surf (offsets in bytes, CORNER_STRIDE per corner each; 0: not there)
+     struct CornerLayout
+     {
+         std::size_t swamp = 0, surf = 0;
+@@ -115,6 +118,11 @@ namespace {
+         /// Texture of the flow of the rivers (graphicsMod::riverFlow) and the build it was uploaded for
+         gl::Texture riverTexture;
+         unsigned riverSerial = 0;
++        gl::Texture stoneTexture;
++        unsigned stoneSerial = 0;
++        /// Fetch of the wind of the whole water per node (water_natural calm) and the build of the surf it is for
++        gl::Texture bodyFetchTexture;
++        unsigned bodyFetchSerial = 0;
+         /// Baked noise of the layers 1 and 2 for the streaks of the living mud (water_toxic 4, 5) and what it was baked
+         /// for
+         gl::Texture mudNoiseTexture;
+@@ -144,6 +152,10 @@ namespace {
+         s.cornerSerial = 0;
+         s.surfTexture.reset();
+         s.riverTexture.reset();
++        s.stoneTexture.reset();
++        s.stoneSerial = 0;
++        s.bodyFetchTexture.reset();
++        s.bodyFetchSerial = 0;
+         s.mudNoiseTexture.reset();
+         s.mudNoiseKey = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+         s.textureUnits = -1;
+@@ -247,6 +259,15 @@ namespace {
+             p.seaBase = glGetUniformLocation(program, "uSeaBase");
+             p.seaRot = glGetUniformLocation(program, "uSeaRot");
+             p.seaShift = glGetUniformLocation(program, "uSeaShift");
++            p.natural = glGetUniformLocation(program, "uNatural");
++            p.naturalCalm = glGetUniformLocation(program, "uNaturalCalm");
++            p.naturalRim = glGetUniformLocation(program, "uNaturalRim");
++            p.naturalLevel = glGetUniformLocation(program, "uNaturalLevel");
++            p.naturalStones = glGetUniformLocation(program, "uNaturalStones");
++            p.stoneTexture = glGetUniformLocation(program, "uStoneTexture");
++            p.stoneTextureSize = glGetUniformLocation(program, "uStoneTextureSize");
++            p.bodyFetchTexture = glGetUniformLocation(program, "uBodyFetchTexture");
++            p.bodyFetchTextureSize = glGetUniformLocation(program, "uBodyFetchTextureSize");
+             s.progs[parts] = std::move(p);
+             if(s.progs.size() == 1)
+                 LOG.write("Water surface shader ready\n");
+@@ -369,6 +390,19 @@ MudBank getMudBank()
+             static_cast<float>(reg::value(reg::Key::water_mud_bank_vary_percent)) / 100.f};
+ }
+ 
++NaturalCoast getNaturalCoast()
++{
++    if(reg::value(reg::Key::water_natural) == 0)
++        return {false, false, false, false, false, false, 0.f};
++    return {reg::value(reg::Key::water_natural_shallows) != 0,
++            reg::value(reg::Key::water_natural_sea) != 0,
++            reg::value(reg::Key::water_natural_surf) != 0,
++            reg::value(reg::Key::water_natural_calm) != 0,
++            reg::value(reg::Key::water_natural_stones) != 0,
++            reg::value(reg::Key::water_natural_level) != 0,
++            static_cast<float>(reg::value(reg::Key::water_natural_rim_percent)) / 100.f};
++}
++
+ FloePack getFloePack()
+ {
+     if(reg::value(reg::Key::water_floes_pack) == 0)
+@@ -606,9 +640,9 @@ const char* getVertexShader()
+ 
+ const char* getPartDefine(unsigned i)
+ {
+-    static constexpr std::array<const char*, NUM_PARTS> DEFINES = {{"WATER_WAVES", "WATER_SEA", "WATER_SURF",
+-                                                                    "WATER_SWAMP", "WATER_MUD", "WATER_RIVER",
+-                                                                    "WATER_WAKE", "WATER_FLOES", "WATER_SNOW"}};
++    static constexpr std::array<const char*, NUM_PARTS> DEFINES = {
++      {"WATER_WAVES", "WATER_SEA", "WATER_SURF", "WATER_SWAMP", "WATER_MUD", "WATER_RIVER", "WATER_WAKE", "WATER_FLOES",
++       "WATER_SNOW", "WATER_NATURAL"}};
+     return i < NUM_PARTS ? DEFINES[i] : "";
+ }
+ 
+@@ -686,13 +720,15 @@ namespace {
+             return s.cornerLayout;
+         const std::vector<float>& attributes = shore.getCornerAttributes();
+         const std::vector<float>& swamp = shore.getCornerSwamp();
++        const std::vector<float>& level = shore.getCornerLevel();
+         const std::vector<float>& surf = shore.getCornerSurf();
+         const std::size_t numCorners = attributes.size() / CORNER_FLOATS;
+         const std::size_t arrayBytes = numCorners * CORNER_FLOATS * sizeof(float);
+         RTTR_Assert(swamp.empty() || swamp.size() == numCorners);
++        RTTR_Assert(level.empty() || level.size() == numCorners * ShoreDistance::LEVEL_FLOATS);
+         CornerLayout layout;
+         std::size_t bytes = arrayBytes;
+-        if(!swamp.empty())
++        if(!swamp.empty() || !level.empty())
+         {
+             layout.swamp = bytes;
+             bytes += arrayBytes;
+@@ -706,11 +742,14 @@ namespace {
+         graphicsMod::streamArrays::bufferSubData(GL_ARRAY_BUFFER, 0, arrayBytes, attributes.data());
+         if(layout.swamp)
+         {
+-            // (share, 0, 0, 1): what a single float per corner gives the shader
++            // (share, shade of the node, level, 1): the share of swamp as a single float per corner would give it the
++            // shader, the level water (water_natural level, ShoreDistance::setLevelShade) on the free floats
+             std::vector<float> swampCorners(numCorners * CORNER_FLOATS, 0.f);
+             for(std::size_t i = 0; i < numCorners; i++)
+             {
+-                swampCorners[i * CORNER_FLOATS] = swamp[i];
++                swampCorners[i * CORNER_FLOATS] = swamp.empty() ? 0.f : swamp[i];
++                swampCorners[i * CORNER_FLOATS + 1] = level.empty() ? 1.f : level[i * ShoreDistance::LEVEL_FLOATS];
++                swampCorners[i * CORNER_FLOATS + 2] = level.empty() ? 0.f : level[i * ShoreDistance::LEVEL_FLOATS + 1];
+                 swampCorners[i * CORNER_FLOATS + 3] = 1.f;
+             }
+             graphicsMod::streamArrays::bufferSubData(GL_ARRAY_BUFFER, layout.swamp, arrayBytes, swampCorners.data());
+@@ -742,13 +781,15 @@ namespace {
+         const std::vector<uint16_t>& values = shore.getSurfTexture();
+         // (blue: the rock of the nearest shore, water_surf_rock)
+         const std::vector<uint8_t>& rock = shore.getSurfRockTexture();
++        // (alpha: the fetch of the wind, water_natural calm)
++        const std::vector<uint8_t>& fetch = shore.getSurfFetchTexture();
+         std::vector<uint8_t> texels(values.size() * 4u);
+         for(size_t i = 0; i < values.size(); i++)
+         {
+             texels[i * 4] = static_cast<uint8_t>(values[i] >> 8);
+             texels[i * 4 + 1] = static_cast<uint8_t>(values[i] & 0xFFu);
+             texels[i * 4 + 2] = i < rock.size() ? rock[i] : 0;
+-            texels[i * 4 + 3] = 255;
++            texels[i * 4 + 3] = i < fetch.size() ? fetch[i] : 255;
+         }
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(size[0]), static_cast<GLsizei>(size[1]), 0,
+                      GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+@@ -787,6 +828,10 @@ namespace {
+     constexpr GLenum MUD_NOISE_UNIT = GL_TEXTURE7;
+     /// Texture unit of the ice of the floes
+     constexpr GLenum FLOE_TEXTURE_UNIT = GL_TEXTURE8;
++    /// Texture unit of the field of the stones at the water (water_natural stones)
++    constexpr GLenum STONE_TEXTURE_UNIT = GL_TEXTURE9;
++    /// Texture unit of the fetch of the wind of the whole water (water_natural calm: ponds)
++    constexpr GLenum BODY_FETCH_TEXTURE_UNIT = GL_TEXTURE10;
+     /// The driver has this texture unit
+     bool hasTextureUnit(GLenum unit)
+     {
+@@ -798,6 +843,52 @@ namespace {
+         }
+         return s.textureUnits > static_cast<GLint>(unit - GL_TEXTURE0);
+     }
++    /// The field of the stones at the water (ShoreDistance::getStoneTexture), uploaded again when the stones changed,
++    /// filtered linearly by the hardware (8 bit channels each, no split values)
++    GLuint getStoneTexture(const ShoreDistance& shore)
++    {
++        State& s = state();
++        if(s.stoneTexture.isValid() && s.stoneSerial == shore.getStoneSerial())
++            return s.stoneTexture.get();
++        if(!s.stoneTexture.isValid())
++            s.stoneTexture.create();
++        GLint prev = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
++        glBindTexture(GL_TEXTURE_2D, s.stoneTexture.get());
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++        const auto size = shore.getStoneTextureSize();
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(size[0]), static_cast<GLsizei>(size[1]), 0,
++                     GL_RGBA, GL_UNSIGNED_BYTE, shore.getStoneTexture().data());
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev));
++        s.stoneSerial = shore.getStoneSerial();
++        return s.stoneTexture.get();
++    }
++    /// The fetch of the wind of the whole water per node (ShoreDistance::getBodyFetchTexture), uploaded again with the
++    /// surf, filtered linearly by the hardware
++    GLuint getBodyFetchTexture(const ShoreDistance& shore)
++    {
++        State& s = state();
++        if(s.bodyFetchTexture.isValid() && s.bodyFetchSerial == shore.getSurfSerial())
++            return s.bodyFetchTexture.get();
++        if(!s.bodyFetchTexture.isValid())
++            s.bodyFetchTexture.create();
++        GLint prev = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
++        glBindTexture(GL_TEXTURE_2D, s.bodyFetchTexture.get());
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++        const auto size = shore.getBodyFetchTextureSize();
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(size[0]), static_cast<GLsizei>(size[1]), 0,
++                     GL_RGBA, GL_UNSIGNED_BYTE, shore.getBodyFetchTexture().data());
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev));
++        s.bodyFetchSerial = shore.getSurfSerial();
++        return s.bodyFetchTexture.get();
++    }
+     /// Texels of the baked noise per lattice cell of the finer layer (the cells are smoothed, 8 keep the filtering
+     /// error of the linear lookup below a gray level), and the most texels per axis
+     constexpr unsigned MUD_NOISE_TEXELS = 8;
+@@ -903,6 +994,11 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+       landscape == Landscape::Winter && surfWinter >= static_cast<int>(SNOW_SHORE_STAGE) && surf.surf > 0.f;
+     if(snowShore)
+         parts |= PART_SNOW;
++    // (the mud of the wasteland is opaque: no ground through it, no ripple of open water)
++    const NaturalCoast natural =
++      profile.mud ? NaturalCoast{false, false, false, false, false, false, 0.f} : getNaturalCoast();
++    if(natural.shallows || natural.sea || natural.surf || natural.calm || natural.stones || natural.level)
++        parts |= PART_NATURAL;
+     const Program* prog = getProgram(parts);
+     if(!prog)
+         return;
+@@ -1119,12 +1215,56 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+             seaShifts[2 * k] = sh[0];
+             seaShifts[2 * k + 1] = sh[1];
+         }
+-        glUniform4f(prog->sea, 1.f, 1.f, 1.f, 0.f);
++        // (the ground through the shallows of the natural coast replaces the sand in front of beaches)
++        glUniform4f(prog->sea, 1.f, natural.shallows ? 0.f : 1.f, 1.f, 0.f);
+         glUniform2fv(prog->seaBase, NUM_SEA_LAYERS, seaCells.data());
+         glUniform2fv(prog->seaRot, NUM_SEA_LAYERS, seaRots.data());
+         glUniform2fv(prog->seaShift, NUM_SEA_LAYERS, seaShifts.data());
+     } else
+         glUniform4f(prog->sea, 0.f, 0.f, 0.f, 0.f);
++    if(parts & PART_NATURAL)
++    {
++        glUniform4f(prog->natural, natural.shallows ? 1.f : 0.f, natural.sea ? 1.f : 0.f, natural.surf ? 1.f : 0.f,
++                    landscape == Landscape::Winter ? 1.f : 0.f);
++        // (calm: ponds by the fetch of the whole water, only when the driver has a unit for it; without it no pond)
++        const bool body =
++          natural.calm && !shore.getBodyFetchTexture().empty() && hasTextureUnit(BODY_FETCH_TEXTURE_UNIT);
++        glUniform1f(prog->naturalCalm, natural.calm ? 1.f : 0.f);
++        glUniform1f(prog->naturalRim, natural.calm ? natural.rim : 0.f);
++        glUniform1f(prog->naturalLevel, natural.level && !shore.getCornerLevel().empty() ? 1.f : 0.f);
++        if(body)
++        {
++            bodyFetchBound_ = true;
++            const GLuint texture = getBodyFetchTexture(shore);
++            GLint unit = GL_TEXTURE0;
++            glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++            glActiveTexture(BODY_FETCH_TEXTURE_UNIT);
++            glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevBodyFetchTexture_);
++            glBindTexture(GL_TEXTURE_2D, texture);
++            glActiveTexture(static_cast<GLenum>(unit));
++            glUniform1i(prog->bodyFetchTexture, static_cast<GLint>(BODY_FETCH_TEXTURE_UNIT - GL_TEXTURE0));
++            const auto size = shore.getBodyFetchTextureSize();
++            glUniform2f(prog->bodyFetchTextureSize, static_cast<float>(size[0]), static_cast<float>(size[1]));
++        } else
++            glUniform2f(prog->bodyFetchTextureSize, 0.f, 0.f);
++        // (the field of the stones, only when there are stones in it and the driver has a unit for it)
++        const bool stones = natural.stones && !shore.getStones().empty() && hasTextureUnit(STONE_TEXTURE_UNIT);
++        glUniform1f(prog->naturalStones, stones ? 1.f : 0.f);
++        if(stones)
++        {
++            stonesBound_ = true;
++            const GLuint texture = getStoneTexture(shore);
++            GLint unit = GL_TEXTURE0;
++            glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++            glActiveTexture(STONE_TEXTURE_UNIT);
++            glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevStoneTexture_);
++            glBindTexture(GL_TEXTURE_2D, texture);
++            glActiveTexture(static_cast<GLenum>(unit));
++            glUniform1i(prog->stoneTexture, static_cast<GLint>(STONE_TEXTURE_UNIT - GL_TEXTURE0));
++            const auto size = shore.getStoneTextureSize();
++            glUniform2f(prog->stoneTextureSize, static_cast<float>(size[0]), static_cast<float>(size[1]));
++        }
++    }
+ 
+     // Shore distance per triangle corner on texture unit 1 from the buffer object of bindCornerArrays (the terrain
+     // may use buffer objects for its other arrays: their pointers are already set, binding another buffer does not
+@@ -1135,8 +1275,9 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+     glClientActiveTexture(GL_TEXTURE1);
+     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+     glTexCoordPointer(CORNER_SIZE, GL_FLOAT, CORNER_STRIDE, bufferOffset(0));
+-    // Share of swamp (or of the ice floes) per corner on unit 2 (without them a constant 0)
+-    swampArray_ = swamp || floeShare;
++    // Share of swamp (or of the ice floes) per corner on unit 2 with the level water (without them a constant 0)
++    const bool level = (parts & PART_NATURAL) != 0 && natural.level && !shore.getCornerLevel().empty();
++    swampArray_ = swamp || floeShare || level;
+     if(swampArray_)
+     {
+         RTTR_Assert(corners.swamp > 0);
+@@ -1258,6 +1399,22 @@ DrawScope::~DrawScope()
+         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevRiverTexture_));
+         glActiveTexture(static_cast<GLenum>(unit));
+     }
++    if(stonesBound_)
++    {
++        GLint unit = GL_TEXTURE0;
++        glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++        glActiveTexture(STONE_TEXTURE_UNIT);
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevStoneTexture_));
++        glActiveTexture(static_cast<GLenum>(unit));
++    }
++    if(bodyFetchBound_)
++    {
++        GLint unit = GL_TEXTURE0;
++        glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++        glActiveTexture(BODY_FETCH_TEXTURE_UNIT);
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevBodyFetchTexture_));
++        glActiveTexture(static_cast<GLenum>(unit));
++    }
+     if(mudNoiseBound_)
+     {
+         GLint unit = GL_TEXTURE0;
+diff --git a/libs/s25main/graphicsMod/WaterSurface.h b/libs/s25main/graphicsMod/WaterSurface.h
+index eb50a9ec8..4f324bb85 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.h
++++ b/libs/s25main/graphicsMod/WaterSurface.h
+@@ -148,6 +148,31 @@ struct MudBank
+     float vary;
+ };
+ MudBank getMudBank();
++/// Natural coast (setting "water_natural" with its parts "water_natural_shallows", "water_natural_sea",
++/// "water_natural_surf"): shallows: the ground shows through the shallow water at every kind of shore (sand, rock,
++/// grass, swamp, the gravel of the winter), how far out and how clearly by the openness of the water (the sea fully,
++/// lakes and rivers less, ponds keep their water color); sea: a fine ripple with glitter and whitecaps as narrow
++/// streaks along the crests instead of patches; surf: the foam of the surf torn along the water line instead of even
++/// lines of equal shore distance; calm ("water_natural_calm"): the waves, whitecaps and the surf grow with the fetch
++/// of the wind (ShoreDistance::getNodeFetch), rivers and small lakes get a fine ripple, the open sea stays as it is;
++/// stones ("water_natural_stones"): the waves respect the stones at the water (ShoreDistance::setStones), they end at
++/// their foot with a seam of white water, run through the gaps and are calmer behind them; level
++/// ("water_natural_level"): the water lies level, the light and dark the heights of the nodes under it give the terrain
++/// (World::recalcShadow) leave the water inside, its rim keeps the shade of the land (ShoreDistance::setLevelShade);
++/// rim ("water_natural_rim_percent"): what is left at least of the waves at the rim of ponds and calm water (share of
++/// the open coast, 0..1), so a calm shore still laps a little. The mud of the wasteland stays opaque. Off: all false,
++/// rim 0
++struct NaturalCoast
++{
++    bool shallows;
++    bool sea;
++    bool surf;
++    bool calm;
++    bool stones;
++    bool level;
++    float rim;
++};
++NaturalCoast getNaturalCoast();
+ /// Toxic look of the mud of the wasteland (setting "water_toxic"): now and then a bubble bursts on the surface or a
+ /// small fountain of gas appears, rare, random, fixed to the world, no noise in a still image, no effect on the game.
+ /// 0 as before (bit identical), 1 subtle, 2 clear, 3 strong. Events: the ground is divided into cells
+@@ -399,6 +424,24 @@ bool isShown(const graphicsMod::frame::FrameContext& context);
+ /// textures may get the same GL names)
+ void forgetTextureColors();
+ 
++/// A stone at the water (water_natural stones): its node and the ground it stands on, an ellipse around the node in
++/// ground pixels (x as drawn, y unfolded: rows times frame::GROUND_Y_SCALE) with a semi-axis per side (front: towards
++/// the viewer)
++struct StoneFoot
++{
++    unsigned node = 0;
++    float left = 0.f, right = 0.f, front = 0.f, back = 0.f;
++};
++/// True for the objects that count as stones for the waves (water_natural stones): granite, and of the decorations the
++/// stones of the map (file 0xFFFF: pebbles 502, rock 504, rock formation 511, heaps of stones 551 to 555); never cacti,
++/// bushes, grass or other decorations
++bool isStoneDecoration(unsigned file, unsigned id);
++/// The foot of a stone from the extent of its sprite around the node in world pixels (to the left, to the right,
++/// above and below it): a little narrower than the sprite to the sides, in front at most to the bottom of the sprite,
++/// behind as deep as the sprite is high (a flat pebble reaches not far back), never deeper than wide; at least minPx
++/// to each side
++StoneFoot getStoneFoot(unsigned node, float leftPx, float rightPx, float abovePx, float belowPx, float minPx);
++
+ /// Distance of each water triangle corner to the shore, as vertex attribute for the shader.
+ /// Map nodes are laid out as in RttR: rows of width nodes, odd rows shifted half a node to the right.
+ /// Triangle 2*i of node i has the corners (node, south west, south east), triangle 2*i+1 (node, south east, east).
+@@ -458,6 +501,40 @@ public:
+     /// The same per texel of the surf distance (getSurfTextureSize, interpolated between the nodes), 0..255: the
+     /// shader reads it from the blue channel of that texture
+     const std::vector<uint8_t>& getSurfRockTexture() const { return surfRock_; }
++    /// Fetch of the wind at a node (water_natural calm) in steps: the radius of the largest disc of water around it (a
++    /// river about half its width, a lake about half its size, the open sea MAX_DISTANCE), smoothed over the water
++    float getNodeFetch(unsigned x, unsigned y) const { return fetchNodes_[y * width_ + x]; }
++    /// Rounds of smoothing the fetch over the water nodes (each spreads it by about 0.7 node spacings)
++    static constexpr unsigned FETCH_SMOOTHING = 6;
++    /// The fetch per texel of the surf distance as getSurfRockTexture, 0..255 for 0..MAX_DISTANCE: the shader reads
++    /// it from the alpha channel of that texture
++    const std::vector<uint8_t>& getSurfFetchTexture() const { return surfFetch_; }
++    /// Fetch of the wind of the whole water a node belongs to (water_natural calm): the largest fetch of its connected
++    /// water nodes (a pond small, a bay of the sea MAX_DISTANCE like the sea), a land node that of the water nearest
++    /// to it. Water nodes are those off the shore (step distance 1 and more): a strait of a single row of
++    /// triangles parts two waters
++    float getNodeBodyFetch(unsigned x, unsigned y) const { return bodyFetchNodes_[y * width_ + x]; }
++    /// The same per node as an RGBA texture (getBodyFetchTextureSize), red 0..255 for 0..MAX_DISTANCE; built with the
++    /// surf (getSurfSerial)
++    const std::vector<uint8_t>& getBodyFetchTexture() const { return bodyFetch_; }
++    std::array<unsigned, 2> getBodyFetchTextureSize() const { return {{width_, height_}}; }
++    /// True if a node is water or a neighbour of a node with water (a stone there can stand at the water)
++    bool isNearWater(unsigned x, unsigned y) const { return nearWater_[y * width_ + x] != 0; }
++    /// The stones at the water (water_natural stones) as a field the shader reads, STONE_TEXELS per node spacing and
++    /// per row, RGBA: signed distance to the nearest foot (0.5 on its border, STONE_RANGE_PX ground pixels to 0 and 1),
++    /// how calm the water is in the lee of the stones (behind them, seen from the open water), how much the nearest
++    /// foot faces the open water. Empty without stones; built anew only when the set changes
++    void setStones(const std::vector<StoneFoot>& stones);
++    const std::vector<StoneFoot>& getStones() const { return stones_; }
++    const std::vector<uint8_t>& getStoneTexture() const { return stoneTexture_; }
++    std::array<unsigned, 2> getStoneTextureSize() const { return {{width_ * STONE_TEXELS, height_ * STONE_TEXELS}}; }
++    /// Changes with every new set of stones (the shader uploads the field again)
++    unsigned getStoneSerial() const { return stoneSerial_; }
++    /// Texels of the stone field per node spacing; ground pixels of its signed distance to each side of a foot; length
++    /// of the lee behind a stone in ground pixels
++    static constexpr unsigned STONE_TEXELS = 4;
++    static constexpr float STONE_RANGE_PX = 40.f;
++    static constexpr float STONE_LEE_PX = 90.f;
+     /// Exact signed distance at a point of the ground plane (node spacings, x across, y down from node (0, 0))
+     float getSurfDistanceAt(const std::vector<bool>& isWater, float px, float py) const;
+     /// The distance as the shader samples it from the texture at a point of the ground plane
+@@ -479,6 +556,21 @@ public:
+     float getNodeSwamp(unsigned x, unsigned y) const { return swampNodes_.empty() ? 0.f : swampNodes_[y * width_ + x]; }
+     /// Share of swamp per triangle corner (as getCornerValues, 1 float per corner), empty without swamp
+     const std::vector<float>& getCornerSwamp() const { return swampCorners_; }
++    /// Level water (water_natural level): from the heights of the nodes (world pixels, as TerrainHook::getNodeHeights)
++    /// per triangle corner the shade the terrain gives its node relative to level ground (getRelativeShade of
++    /// getShadowOf) and how level the water lies there: 1 at the nodes with water all around, 0 at the shore, so the
++    /// rim keeps the shade of the land; LEVEL_FLOATS per corner as getCornerValues, the appended triangles (1, 0).
++    /// Taken at the build: a node levelled later (a building site at the shore) keeps it
++    void setLevelShade(const std::vector<float>& heights);
++    static constexpr unsigned LEVEL_FLOATS = 2;
++    const std::vector<float>& getCornerLevel() const { return levelCorners_; }
++    /// World pixels of height per step of altitude (HEIGHT_FACTOR of the game)
++    static constexpr float ALTITUDE_PX = 5.f;
++    /// The shadow the terrain gives a node from the heights around it (World::recalcShadow: 0..128, 64 level), heights
++    /// in world pixels
++    static unsigned getShadowOf(const std::vector<float>& heights, unsigned width, unsigned height, unsigned node);
++    /// Shade of a node with this shadow relative to level ground (TerrainRenderer::updateVertexColor)
++    static float getRelativeShade(unsigned shadow);
+     /// Distance of a node to the nearest node touching a non-water triangle in steps, 0..MAX_DISTANCE
+     unsigned getNodeDistance(unsigned x, unsigned y) const { return nodeDistance_[y * width_ + x]; }
+     /// Smoothed distance in nodes (0 at the shore, at most MAX_DISTANCE), what the corners get
+@@ -522,6 +614,9 @@ public:
+     const graphicsMod::riverFlow::Field* getRiver() const { return river_; }
+ 
+ private:
++    /// A new serial for a build of a shore distance, unique among all of them
++    static unsigned nextSerial();
++
+     unsigned width_ = 0, height_ = 0;
+     const graphicsMod::riverFlow::Field* river_ = nullptr;
+     std::vector<unsigned char> nodeDistance_;
+@@ -532,12 +627,21 @@ private:
+     std::vector<float> attributes_;
+     std::vector<float> swampNodes_;
+     std::vector<float> swampCorners_;
++    std::vector<float> levelCorners_;
+     bool floeShare_ = false;
+     std::vector<float> surfNodes_;
+     std::vector<float> surfCorners_;
+     std::vector<uint16_t> surfTexture_;
+     std::vector<float> rockNodes_;
+     std::vector<uint8_t> surfRock_;
++    std::vector<float> fetchNodes_;
++    std::vector<uint8_t> surfFetch_;
++    std::vector<float> bodyFetchNodes_;
++    std::vector<uint8_t> bodyFetch_;
++    std::vector<uint8_t> nearWater_;
++    std::vector<StoneFoot> stones_;
++    std::vector<uint8_t> stoneTexture_;
++    unsigned stoneSerial_ = 0;
+     std::array<unsigned, 2> surfTextureSize_ = {{0, 0}};
+     unsigned surfSerial_ = 0;
+     unsigned serial_ = 0;
+@@ -825,17 +929,18 @@ double getTime();
+ /// from the switches and the landscape, not from what the frame shows, so a map keeps its variant.
+ enum Part : unsigned
+ {
+-    PART_WAVES = 1u << 0, ///< wave trains and swell with whitecaps (water_waves)
+-    PART_SEA = 1u << 1,   ///< colors and caustics of the natural sea (water_style 3 with the colors of water_surf)
+-    PART_SURF = 1u << 2,  ///< surf, swash, rocky shores (water_surf, water_swash, water_surf_rock, water_swash_edge)
+-    PART_SWAMP = 1u << 3, ///< swamp as water (water_swamp)
+-    PART_MUD = 1u << 4,   ///< mud of the wasteland with its shore and the toxic mud (water_mud_shore, water_toxic)
+-    PART_RIVER = 1u << 5, ///< flow of the rivers and its data view (water_river, water_river_view)
+-    PART_WAKE = 1u << 6,  ///< wake of the ships (water_wake)
+-    PART_FLOES = 1u << 7, ///< a few swaying ice floes (water_floes)
+-    PART_SNOW = 1u << 8,  ///< snow shores of the winter (water_surf_winter SNOW_SHORE_STAGE)
++    PART_WAVES = 1u << 0,   ///< wave trains and swell with whitecaps (water_waves)
++    PART_SEA = 1u << 1,     ///< colors and caustics of the natural sea (water_style 3 with the colors of water_surf)
++    PART_SURF = 1u << 2,    ///< surf, swash, rocky shores (water_surf, water_swash, water_surf_rock, water_swash_edge)
++    PART_SWAMP = 1u << 3,   ///< swamp as water (water_swamp)
++    PART_MUD = 1u << 4,     ///< mud of the wasteland with its shore and the toxic mud (water_mud_shore, water_toxic)
++    PART_RIVER = 1u << 5,   ///< flow of the rivers and its data view (water_river, water_river_view)
++    PART_WAKE = 1u << 6,    ///< wake of the ships (water_wake)
++    PART_FLOES = 1u << 7,   ///< a few swaying ice floes (water_floes)
++    PART_SNOW = 1u << 8,    ///< snow shores of the winter (water_surf_winter SNOW_SHORE_STAGE)
++    PART_NATURAL = 1u << 9, ///< natural coast: ground through the shallows, ripple, torn foam (water_natural)
+ };
+-constexpr unsigned NUM_PARTS = 9;
++constexpr unsigned NUM_PARTS = 10;
+ constexpr unsigned ALL_PARTS = (1u << NUM_PARTS) - 1u;
+ /// Name of the #define of part i (bit 1 << i), e.g. "WATER_SURF"
+ const char* getPartDefine(unsigned i);
+@@ -939,6 +1044,12 @@ private:
+     /// The texture of the flow of the rivers is bound on its unit (the texture bound there before is restored)
+     bool riverBound_ = false;
+     int prevRiverTexture_ = 0;
++    /// The field of the stones at the water is bound on its unit (water_natural stones, the texture before is restored)
++    bool stonesBound_ = false;
++    int prevStoneTexture_ = 0;
++    /// The fetch of the whole water is bound on its unit (water_natural calm, the texture before is restored)
++    bool bodyFetchBound_ = false;
++    int prevBodyFetchTexture_ = 0;
+     bool mudNoiseBound_ = false;
+     int prevMudNoiseTexture_ = 0;
+     /// The texture of the ice of the floes is bound on its unit (the texture bound there before is restored)
+diff --git a/libs/s25main/graphicsMod/water/ShoreDistance.cpp b/libs/s25main/graphicsMod/water/ShoreDistance.cpp
+index cab3fddcb..452865bff 100644
+--- a/libs/s25main/graphicsMod/water/ShoreDistance.cpp
++++ b/libs/s25main/graphicsMod/water/ShoreDistance.cpp
+@@ -5,27 +5,247 @@
+ // Core of the family water: distance to the shore per node and corner, the smooth surf distance and the water layer
+ // of the coast (waterSurface::ShoreDistance, appendShoreEdge). No GL.
+ 
++#include "RTTR_Assert.h"
+ #include "graphicsMod/WaterSurface.h"
+ #include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <cstdint>
+ #include <deque>
++#include <limits>
++#include <queue>
+ #include <stdexcept>
+ #include <vector>
+ 
+ namespace graphicsMod::waterSurface {
+ 
+ namespace {
+-    /// A new serial for a build of a shore distance, unique among all of them
+-    unsigned nextSerial()
++    /// Fetch of the wind a water passes on through a strait per edge between two nodes at its shores (step distance 0,
++    /// a water triangle at the edge): a bay behind a narrow strait belongs to the sea, a pond at the end of a brook of
++    /// several nodes stays a pond
++    constexpr float STRAIT_FETCH_PER_EDGE = 3.f;
++
++    /// Fetch of the wind of the whole water per node: the largest fetch of the connected water nodes (step distance 1
++    /// and more), reaching through straits less by STRAIT_FETCH_PER_EDGE per edge along the shore; a land node that of
++    /// the water nearest to it (the larger on a tie, 0 on a map without water)
++    std::vector<float> measureBodyFetch(const std::vector<bool>& isWater, const std::vector<unsigned char>& steps,
++                                        const std::vector<float>& fetch, unsigned width, unsigned height)
+     {
+-        static unsigned serial = 0;
+-        return ++serial;
++        const unsigned numNodes = width * height;
++        const auto neighbour = [&](unsigned node, unsigned dir) {
++            return math::neighbourIndex(node % width, node / width, dir, width, height);
++        };
++        std::vector<float> body(numNodes, 0.f);
++        std::vector<unsigned> component(numNodes, 0);
++        std::vector<unsigned> members;
++        std::vector<unsigned> stack;
++        unsigned count = 0;
++        for(unsigned start = 0; start < numNodes; start++)
++        {
++            if(steps[start] == 0 || component[start] != 0)
++                continue;
++            count++;
++            members.clear();
++            stack.assign(1, start);
++            component[start] = count;
++            float largest = 0.f;
++            while(!stack.empty())
++            {
++                const unsigned node = stack.back();
++                stack.pop_back();
++                members.push_back(node);
++                largest = std::max(largest, fetch[node]);
++                for(unsigned dir = 0; dir < 6; dir++)
++                {
++                    const unsigned nb = neighbour(node, dir);
++                    if(steps[nb] == 0 || component[nb] != 0)
++                        continue;
++                    component[nb] = count;
++                    stack.push_back(nb);
++                }
++            }
++            for(const unsigned node : members)
++                body[node] = largest;
++        }
++        // Through the straits: along the edges with water at them (node i: triangle 0 = (i, SW, SE), 1 = (i, SE, E)),
++        // the largest fetch first
++        const auto isWaterEdge = [&](unsigned node, unsigned dir) {
++            if(dir < 3)
++            {
++                node = neighbour(node, dir);
++                dir += 3;
++            }
++            if(dir == 3)
++                return isWater[node * 2 + 1] || isWater[neighbour(node, 2) * 2];
++            if(dir == 4)
++                return isWater[node * 2] || isWater[node * 2 + 1];
++            return isWater[node * 2] || isWater[neighbour(node, 0) * 2 + 1];
++        };
++        std::priority_queue<std::pair<float, unsigned>> open;
++        for(unsigned node = 0; node < numNodes; node++)
++        {
++            if(steps[node] != 0)
++                open.emplace(body[node], node);
++        }
++        std::vector<float> reached(numNodes, -1.f);
++        while(!open.empty())
++        {
++            const auto [value, node] = open.top();
++            open.pop();
++            if(value < reached[node])
++                continue;
++            reached[node] = value;
++            for(unsigned dir = 0; dir < 6; dir++)
++            {
++                if(!isWaterEdge(node, dir))
++                    continue;
++                const unsigned nb = neighbour(node, dir);
++                const float passed = (steps[node] == 0 && steps[nb] == 0) ? value - STRAIT_FETCH_PER_EDGE : value;
++                if(passed > reached[nb] && passed > 0.f)
++                {
++                    reached[nb] = passed;
++                    open.emplace(passed, nb);
++                }
++            }
++        }
++        for(unsigned node = 0; node < numNodes; node++)
++        {
++            if(steps[node] != 0)
++                body[node] = std::max(body[node], reached[node]);
++        }
++        // (the land takes the water nearest to it, ring by ring, the larger on a tie: the wet sand and the swash up
++        // the beach of the sea must not count as a pond)
++        constexpr unsigned UNREACHED = std::numeric_limits<unsigned>::max();
++        std::vector<unsigned> ring(numNodes, UNREACHED);
++        std::vector<unsigned> frontier;
++        std::vector<unsigned> next;
++        for(unsigned node = 0; node < numNodes; node++)
++        {
++            if(steps[node] == 0)
++                continue;
++            ring[node] = 0;
++            frontier.push_back(node);
++        }
++        for(unsigned current = 1; !frontier.empty(); current++)
++        {
++            next.clear();
++            for(const unsigned node : frontier)
++            {
++                for(unsigned dir = 0; dir < 6; dir++)
++                {
++                    const unsigned nb = neighbour(node, dir);
++                    if(ring[nb] == UNREACHED)
++                    {
++                        ring[nb] = current;
++                        next.push_back(nb);
++                    }
++                    if(ring[nb] == current)
++                        body[nb] = std::max(body[nb], body[node]);
++                }
++            }
++            frontier.swap(next);
++        }
++        return body;
++    }
++
++    /// Fetch of the wind at each node in steps: the radius of the largest disc of water that contains the node, a disc
++    /// being the nodes within the step distance of its middle to the shore. A river gets about half its width, a lake
++    /// about half its size, the open sea ShoreDistance::MAX_DISTANCE. Then smoothed over the water (the waves change
++    /// gradually where a river opens into the sea); nodes without water take the mean of their wet neighbours, so
++    /// the texture blends no zero into the water line
++    std::vector<float> measureFetch(const std::vector<unsigned char>& steps, unsigned width, unsigned height)
++    {
++        const unsigned numNodes = width * height;
++        const auto neighbour = [&](unsigned node, unsigned dir) {
++            return math::neighbourIndex(node % width, node / width, dir, width, height);
++        };
++        std::vector<unsigned char> fetch(numNodes, 0);
++        // (the discs of one radius at once, the largest first: a breadth-first search from all their middles)
++        std::vector<unsigned> visitedAt(numNodes, 0);
++        std::vector<unsigned> frontier;
++        std::vector<unsigned> next;
++        for(unsigned radius = ShoreDistance::MAX_DISTANCE; radius > 0; radius--)
++        {
++            frontier.clear();
++            for(unsigned node = 0; node < numNodes; node++)
++            {
++                if(steps[node] != radius)
++                    continue;
++                visitedAt[node] = radius;
++                fetch[node] = std::max(fetch[node], static_cast<unsigned char>(radius));
++                frontier.push_back(node);
++            }
++            for(unsigned step = 0; step < radius && !frontier.empty(); step++)
++            {
++                next.clear();
++                for(const unsigned node : frontier)
++                {
++                    for(unsigned dir = 0; dir < 6; dir++)
++                    {
++                        const unsigned nb = neighbour(node, dir);
++                        if(visitedAt[nb] == radius)
++                            continue;
++                        visitedAt[nb] = radius;
++                        fetch[nb] = std::max(fetch[nb], static_cast<unsigned char>(radius));
++                        next.push_back(nb);
++                    }
++                }
++                frontier.swap(next);
++            }
++        }
++        std::vector<float> value(fetch.begin(), fetch.end());
++        std::vector<float> smoothed(numNodes);
++        for(unsigned round = 0; round < ShoreDistance::FETCH_SMOOTHING; round++)
++        {
++            for(unsigned node = 0; node < numNodes; node++)
++            {
++                if(fetch[node] == 0)
++                {
++                    smoothed[node] = 0.f;
++                    continue;
++                }
++                float sum = 0.5f * value[node];
++                float weight = 0.5f;
++                for(unsigned dir = 0; dir < 6; dir++)
++                {
++                    const unsigned nb = neighbour(node, dir);
++                    if(fetch[nb] == 0)
++                        continue;
++                    sum += value[nb] / 12.f;
++                    weight += 1.f / 12.f;
++                }
++                smoothed[node] = sum / weight;
++            }
++            value.swap(smoothed);
++        }
++        for(unsigned node = 0; node < numNodes; node++)
++        {
++            if(fetch[node] != 0)
++                continue;
++            float sum = 0.f;
++            unsigned wet = 0;
++            for(unsigned dir = 0; dir < 6; dir++)
++            {
++                const unsigned nb = neighbour(node, dir);
++                if(fetch[nb] == 0)
++                    continue;
++                sum += value[nb];
++                wet++;
++            }
++            value[node] = wet ? sum / static_cast<float>(wet) : 0.f;
++        }
++        return value;
+     }
+ } // namespace
+ 
++unsigned ShoreDistance::nextSerial()
++{
++    static unsigned serial = 0;
++    return ++serial;
++}
++
+ void ShoreDistance::build(unsigned width, unsigned height, const std::vector<bool>& isWater,
+                           const std::vector<bool>& isIce, const std::vector<bool>& isSwamp,
+                           const std::vector<float>& nodeSand, const std::vector<float>& nodeRock)
+@@ -253,6 +473,34 @@ void ShoreDistance::build(unsigned width, unsigned height, const std::vector<boo
+         return value;
+     };
+     rockNodes_ = nodeRock.empty() ? std::vector<float>(numNodes, 0.f) : spreadFromShore(nodeRock);
++    fetchNodes_ = measureFetch(nodeDistance_, width, height);
++    bodyFetchNodes_ = measureBodyFetch(isWater, nodeDistance_, fetchNodes_, width, height);
++    bodyFetch_.assign(static_cast<size_t>(numNodes) * 4u, 0);
++    for(unsigned node = 0; node < numNodes; node++)
++    {
++        bodyFetch_[node * 4u] = static_cast<uint8_t>(
++          std::lround(std::clamp(bodyFetchNodes_[node] / static_cast<float>(MAX_DISTANCE), 0.f, 1.f) * 255.f));
++        bodyFetch_[node * 4u + 3u] = 255;
++    }
++    // (a node with a water triangle around it, and its neighbours: where a stone can stand at the water)
++    nearWater_.assign(numNodes, 0);
++    for(unsigned node = 0; node < numNodes; node++)
++    {
++        for(unsigned tri = 0; tri < 2; tri++)
++        {
++            if(!isWater[node * 2 + tri])
++                continue;
++            for(const unsigned c : corners(node, tri))
++            {
++                nearWater_[c] = 1;
++                for(unsigned dir = 0; dir < 6; dir++)
++                    nearWater_[math::neighbourIndex(c % width, c / width, dir, width, height)] = 1;
++            }
++        }
++    }
++    stones_.clear();
++    stoneTexture_.clear();
++    stoneSerial_ = nextSerial();
+     {
+         std::vector<float> sand(numNodes, 0.f);
+         std::vector<unsigned char> reach(nodeDistance_);
+@@ -336,6 +584,12 @@ void ShoreDistance::appendTriangles(const std::vector<float>& cornerValues, cons
+         else
+             swampCorners_.insert(swampCorners_.end(), swampValues.begin(), swampValues.end());
+     }
++    // (the appended triangles lie at the shore: the shade of the land)
++    for(size_t i = 0; !levelCorners_.empty() && i < cornerValues.size(); i++)
++    {
++        levelCorners_.push_back(1.f);
++        levelCorners_.push_back(0.f);
++    }
+     for(size_t i = 0; i < cornerValues.size(); i++)
+     {
+         attributes_.push_back(cornerValues[i]);
+@@ -389,6 +643,7 @@ void ShoreDistance::buildSurfDistance(const std::vector<bool>& isWater)
+     surfTextureSize_ = {{width * SURF_TEXELS, height * SURF_TEXELS}};
+     surfTexture_.assign(static_cast<size_t>(surfTextureSize_[0]) * surfTextureSize_[1], 0);
+     surfRock_.assign(surfTexture_.size(), 0);
++    surfFetch_.assign(surfTexture_.size(), 0);
+     for(unsigned j = 0; j < surfTextureSize_[1]; j++)
+     {
+         for(unsigned i = 0; i < surfTextureSize_[0]; i++)
+@@ -408,28 +663,33 @@ void ShoreDistance::buildSurfDistance(const std::vector<bool>& isWater)
+             const float v = std::clamp(0.5f + 0.5f * d / static_cast<float>(R), 0.f, 1.f);
+             surfTexture_[static_cast<size_t>(j) * surfTextureSize_[0] + i] =
+               static_cast<uint16_t>(std::lround(v * 65535.f));
+-            // Rock of the nearest shore: linear between the nodes of the two rows around the texel (odd rows are
+-            // shifted by half a node spacing)
++            // Rock of the nearest shore and the fetch of the wind: linear between the nodes of the two rows around the
++            // texel (odd rows are shifted by half a node spacing)
+             const float fy = py / SURF_ROW;
+             const int y0 = static_cast<int>(std::floor(fy));
+             const float ty = fy - static_cast<float>(y0);
+             float rock = 0.f;
++            float fetch = 0.f;
+             for(int k = 0; k < 2; k++)
+             {
+                 const int yy = y0 + k;
+-                const unsigned ry = static_cast<unsigned>((yy % static_cast<int>(height) + static_cast<int>(height))
+-                                                          % static_cast<int>(height));
++                const auto ry = static_cast<unsigned>((yy % static_cast<int>(height) + static_cast<int>(height))
++                                                      % static_cast<int>(height));
+                 const float fx = px - 0.5f * static_cast<float>(ry & 1u);
+                 const int x0 = static_cast<int>(std::floor(fx));
+                 const float tx = fx - static_cast<float>(x0);
+-                const auto at = [&](int xx) {
++                const auto at = [&](const std::vector<float>& field, int xx) {
+                     const int w = static_cast<int>(width);
+-                    return rockNodes_[ry * width + static_cast<unsigned>((xx % w + w) % w)];
++                    return field[ry * width + static_cast<unsigned>((xx % w + w) % w)];
+                 };
+-                rock += (k ? ty : 1.f - ty) * ((1.f - tx) * at(x0) + tx * at(x0 + 1));
++                const float wy = k ? ty : 1.f - ty;
++                rock += wy * ((1.f - tx) * at(rockNodes_, x0) + tx * at(rockNodes_, x0 + 1));
++                fetch += wy * ((1.f - tx) * at(fetchNodes_, x0) + tx * at(fetchNodes_, x0 + 1));
+             }
+             surfRock_[static_cast<size_t>(j) * surfTextureSize_[0] + i] =
+               static_cast<uint8_t>(std::lround(std::clamp(rock, 0.f, 1.f) * 255.f));
++            surfFetch_[static_cast<size_t>(j) * surfTextureSize_[0] + i] =
++              static_cast<uint8_t>(std::lround(std::clamp(fetch / static_cast<float>(MAX_DISTANCE), 0.f, 1.f) * 255.f));
+         }
+     }
+     surfSerial_ = nextSerial();
+@@ -543,6 +803,14 @@ void appendShoreEdge(std::vector<ShoreEdgeVertex>& out, const ShoreDistance& sho
+         v.sand = layer.sand[i];
+         v.swamp = shore.hasSwamp() ? shore.getCornerSwamp()[static_cast<size_t>(triangle) * 3 + i] : 0.f;
+         v.r = v.g = v.b = shade[i];
++        // (level water, water_natural level: the shade of the node relative to level ground and how level the water
++        // lies there on the free green and blue, ShoreDistance::setLevelShade)
++        const std::vector<float>& level = shore.getCornerLevel();
++        if(!level.empty())
++        {
++            v.g = level[(static_cast<size_t>(triangle) * 3 + i) * ShoreDistance::LEVEL_FLOATS];
++            v.b = level[(static_cast<size_t>(triangle) * 3 + i) * ShoreDistance::LEVEL_FLOATS + 1];
++        }
+         v.keep = 0.5f + 0.5f * layer.keep;
+         v.shore = attr[i * 4];
+         v.flowX = attr[i * 4 + 1];
+diff --git a/libs/s25main/graphicsMod/water/ShoreNatural.cpp b/libs/s25main/graphicsMod/water/ShoreNatural.cpp
+new file mode 100644
+index 000000000..1119587de
+--- /dev/null
++++ b/libs/s25main/graphicsMod/water/ShoreNatural.cpp
+@@ -0,0 +1,200 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Parts of the shore distance for the natural coast (water_natural): the feet of the stones at the water and the
++// shade of level ground under the water. No GL.
++
++#include "graphicsMod/WaterSurface.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <stdexcept>
++#include <vector>
++
++namespace graphicsMod::waterSurface {
++
++namespace {
++    /// Share of the extent of the sprite of a stone to the sides that is its foot (the sprite overhangs a little)
++    constexpr float STONE_FOOT_SHARE = 0.85f;
++    /// Share of the height of the sprite above its node that its foot reaches back on the ground
++    constexpr float STONE_FOOT_DEPTH = 0.8f;
++    /// Ground pixels per node spacing down the map (a row times the ground plane)
++    constexpr float ROW_GROUND_PX = ShoreDistance::SURF_ROW * frame::NODE_DX;
++    /// The lee of a stone: as wide as its foot right behind it, wider by this share of its length at its end; how calm
++    /// the water is right behind the foot
++    constexpr float STONE_LEE_SPREAD = 0.5f;
++    constexpr float STONE_LEE_CALM = 0.8f;
++} // namespace
++
++bool isStoneDecoration(unsigned file, unsigned id)
++{
++    constexpr unsigned MAP_OBJECTS = 0xFFFFu;
++    return file == MAP_OBJECTS && (id == 502 || id == 504 || id == 511 || (id >= 551 && id <= 555));
++}
++
++StoneFoot getStoneFoot(unsigned node, float leftPx, float rightPx, float abovePx, float belowPx, float minPx)
++{
++    StoneFoot foot;
++    foot.node = node;
++    foot.left = std::max(STONE_FOOT_SHARE * leftPx, minPx);
++    foot.right = std::max(STONE_FOOT_SHARE * rightPx, minPx);
++    const float wide = std::max(foot.left, foot.right);
++    foot.back = std::clamp(STONE_FOOT_DEPTH * abovePx * frame::GROUND_Y_SCALE, minPx, wide);
++    foot.front = std::clamp(belowPx * frame::GROUND_Y_SCALE, minPx, wide);
++    return foot;
++}
++
++void ShoreDistance::setStones(const std::vector<StoneFoot>& stones)
++{
++    const auto same = [](const StoneFoot& a, const StoneFoot& b) {
++        return a.node == b.node && a.left == b.left && a.right == b.right && a.front == b.front && a.back == b.back;
++    };
++    if(stones.size() == stones_.size() && std::equal(stones.begin(), stones.end(), stones_.begin(), same))
++        return;
++    stones_ = stones;
++    stoneSerial_ = nextSerial();
++    const auto size = getStoneTextureSize();
++    // (R: the signed distance, far from every foot 1; G: no lee; B: facing the sea; A unused)
++    stoneTexture_.assign(static_cast<size_t>(size[0]) * size[1] * 4, 0);
++    for(size_t i = 0; i < stoneTexture_.size(); i += 4)
++    {
++        stoneTexture_[i] = 255;
++        stoneTexture_[i + 2] = 255;
++        stoneTexture_[i + 3] = 255;
++    }
++    if(stones_.empty())
++        return;
++    const float mapW = static_cast<float>(width_) * frame::NODE_DX;
++    const float mapH = static_cast<float>(height_) * ROW_GROUND_PX;
++    std::vector<float> bestD(static_cast<size_t>(size[0]) * size[1], STONE_RANGE_PX);
++    for(const StoneFoot& stone : stones_)
++    {
++        RTTR_Assert(stone.node < width_ * height_);
++        const unsigned nx = stone.node % width_, ny = stone.node / width_;
++        const float cx = (static_cast<float>(nx) + 0.5f * static_cast<float>(ny & 1u)) * frame::NODE_DX;
++        const float cy = static_cast<float>(ny) * ROW_GROUND_PX;
++        // Towards the open water: to the neighbours that are water all around, else away from the nearest shore
++        std::array<float, 2> sea = {{0.f, 0.f}};
++        for(unsigned dir = 0; dir < 6; dir++)
++        {
++            const unsigned nb = math::neighbourIndex(nx, ny, dir, width_, height_);
++            if(nodeDistance_[nb] == 0)
++                continue;
++            const unsigned bx = nb % width_, by = nb / width_;
++            float dx = (static_cast<float>(bx) + 0.5f * static_cast<float>(by & 1u)) * frame::NODE_DX - cx;
++            float dy = static_cast<float>(by) * ROW_GROUND_PX - cy;
++            dx -= mapW * std::round(dx / mapW);
++            dy -= mapH * std::round(dy / mapH);
++            sea[0] += dx;
++            sea[1] += dy;
++        }
++        if(std::hypot(sea[0], sea[1]) < 1e-3f)
++            sea = {{-flow_[stone.node * 2], -flow_[stone.node * 2 + 1]}};
++        const float seaLen = std::hypot(sea[0], sea[1]);
++        const bool hasSea = seaLen > 1e-3f;
++        if(hasSea)
++            sea = {{sea[0] / seaLen, sea[1] / seaLen}};
++        const float reach = std::max(stone.left, stone.right) + STONE_LEE_PX + STONE_RANGE_PX;
++        const int x0 = static_cast<int>(std::floor((cx - reach) / frame::NODE_DX * STONE_TEXELS));
++        const int x1 = static_cast<int>(std::ceil((cx + reach) / frame::NODE_DX * STONE_TEXELS));
++        const int y0 = static_cast<int>(std::floor((cy - reach) / ROW_GROUND_PX * STONE_TEXELS));
++        const int y1 = static_cast<int>(std::ceil((cy + reach) / ROW_GROUND_PX * STONE_TEXELS));
++        for(int ty = y0; ty <= y1; ty++)
++        {
++            const float gy = (static_cast<float>(ty) + 0.5f) / STONE_TEXELS * ROW_GROUND_PX - cy;
++            const unsigned row = math::wrapIndex(ty, size[1]);
++            for(int tx = x0; tx <= x1; tx++)
++            {
++                const float gx = (static_cast<float>(tx) + 0.5f) / STONE_TEXELS * frame::NODE_DX - cx;
++                const size_t texel = static_cast<size_t>(row) * size[0] + math::wrapIndex(tx, size[0]);
++                // Signed distance to the ellipse of the foot (scaled by its semi-axes on each side)
++                const float ax = gx < 0.f ? stone.left : stone.right;
++                const float ay = gy < 0.f ? stone.back : stone.front;
++                const float k = std::hypot(gx / ax, gy / ay);
++                const float d = k > 1e-4f ? (k - 1.f) * std::hypot(gx, gy) / k : -std::min(ax, ay);
++                uint8_t* t = &stoneTexture_[texel * 4];
++                if(d < bestD[texel])
++                {
++                    bestD[texel] = d;
++                    t[0] =
++                      static_cast<uint8_t>(std::lround(std::clamp(0.5f + 0.5f * d / STONE_RANGE_PX, 0.f, 1.f) * 255.f));
++                    const float facing = hasSea ? (gx * sea[0] + gy * sea[1]) / std::max(std::hypot(gx, gy), 1.f) : 1.f;
++                    t[2] = static_cast<uint8_t>(std::lround(math::smoothstep(-0.4f, 0.5f, facing) * 255.f));
++                }
++                if(!hasSea || d <= 0.f)
++                    continue;
++                // The lee: behind the stone seen from the open water, as wide as the foot, a little wider further back
++                const float along = -(gx * sea[0] + gy * sea[1]);
++                const float across = std::abs(gx * sea[1] - gy * sea[0]);
++                const float half = 0.5f * (stone.left + stone.right);
++                if(along <= 0.f || along >= STONE_LEE_PX)
++                    continue;
++                const float spread = half * (1.f + STONE_LEE_SPREAD * along / STONE_LEE_PX);
++                const float lee = STONE_LEE_CALM * (1.f - along / STONE_LEE_PX)
++                                  * (1.f - math::smoothstep(0.6f * spread, spread, across));
++                t[1] = std::max(t[1], static_cast<uint8_t>(std::lround(std::clamp(lee, 0.f, 1.f) * 255.f)));
++            }
++        }
++    }
++}
++
++unsigned ShoreDistance::getShadowOf(const std::vector<float>& heights, unsigned width, unsigned height, unsigned node)
++{
++    // World::recalcShadow: 64 + 9 a - 3 b - 6 c - 9 d with the altitudes (height / ALTITUDE_PX) of north east, two to
++    // the west, west and south west of west, each minus that of the node
++    const unsigned x = node % width, y = node / width;
++    const auto west = [&](unsigned n) { return math::neighbourIndex(n % width, n / width, 0, width, height); };
++    const unsigned northEast = math::neighbourIndex(x, y, 2, width, height), w = west(node), farWest = west(w),
++                   southWestWest = west(math::neighbourIndex(x, y, 5, width, height));
++    const float h = heights[node];
++    const float s = 64.f
++                    + (9.f * (heights[northEast] - h) - 3.f * (heights[farWest] - h) - 6.f * (heights[w] - h)
++                       - 9.f * (heights[southWestWest] - h))
++                        / ALTITUDE_PX;
++    return static_cast<unsigned>(std::lround(std::clamp(s, 0.f, 128.f)));
++}
++
++float ShoreDistance::getRelativeShade(unsigned shadow)
++{
++    const auto shade = [](float s) { return -1.f / (256.f * 256.f) * s * s + 1.f / 90.f * s + 0.38f; };
++    return shade(static_cast<float>(shadow)) / shade(64.f);
++}
++
++void ShoreDistance::setLevelShade(const std::vector<float>& heights)
++{
++    const unsigned width = width_, height = height_, numNodes = width * height;
++    if(heights.size() != numNodes)
++        throw std::invalid_argument("ShoreDistance: one height per node");
++    // Corners of the triangles of node i as in build: 0 = (i, SW, SE), 1 = (i, SE, E)
++    const auto corners = [&](unsigned node, unsigned tri) {
++        const unsigned x = node % width, y = node / width;
++        return std::array<unsigned, 3>{{node, math::neighbourIndex(x, y, tri == 0 ? 5 : 4, width, height),
++                                        math::neighbourIndex(x, y, tri == 0 ? 4 : 3, width, height)}};
++    };
++    std::vector<float> shade(numNodes);
++    for(unsigned node = 0; node < numNodes; node++)
++        shade[node] = getRelativeShade(getShadowOf(heights, width, height, node));
++    levelCorners_.assign(corners_.size() * LEVEL_FLOATS, 0.f);
++    for(unsigned node = 0; node < numNodes; node++)
++    {
++        for(unsigned tri = 0; tri < 2; tri++)
++        {
++            const auto c = corners(node, tri);
++            for(unsigned i = 0; i < 3; i++)
++            {
++                const unsigned idx = (node * 2 + tri) * 3 + i;
++                levelCorners_[idx * LEVEL_FLOATS] = shade[c[i]];
++                levelCorners_[idx * LEVEL_FLOATS + 1] = nodeDistance_[c[i]] > 0 ? 1.f : 0.f;
++            }
++        }
++    }
++    for(size_t idx = static_cast<size_t>(numNodes) * 2 * 3; idx < corners_.size(); idx++)
++        levelCorners_[idx * LEVEL_FLOATS] = 1.f;
++    serial_ = nextSerial();
++}
++
++} // namespace graphicsMod::waterSurface
+diff --git a/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl b/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl
+index 4df2154d9..f24ddc03e 100644
+--- a/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl
+@@ -19,6 +19,7 @@
+ #define WATER_WAKE 1
+ #define WATER_FLOES 1
+ #define WATER_SNOW 1
++#define WATER_NATURAL 1
+ #endif
+ // Docking points of the parts: while the core includes their files, WATER_AT names the point (the order
+ // is the core's, a part cannot change it)
+@@ -43,6 +44,7 @@
+ #define WATER_AT_FOAM 19
+ #define WATER_AT_EDGE_FOAM 20
+ #define WATER_AT_EDGE_SWASH_PASS 21
++#define WATER_AT_SHADE 22
+ uniform vec2 uPeriod;
+ uniform vec2 uBase[6];
+ uniform vec2 uRot[6];
+@@ -134,6 +136,12 @@ const float ICE_CALM_FADE = 0.08;
+ 
+ 
+ 
++#if WATER_NATURAL
++// water_natural (water/natural.glsl): slope of the large wave layers and of the fine chop added to the fine ones (sea),
++// share of the large and of the fine layers left on calm water (calm), set before the layers are computed; (1, 0, 1, 1)
++// as before
++vec4 naturalSlope = vec4(1.0, 0.0, 1.0, 1.0);
++#endif
+ // Wave layers at p, drifting with the sea (drift 1) or not (0), weighted by w into grad, swell and detail; waves of the
+ // given height, drifting as the water (swampSet 0) or as the swamp (1)
+ void waveLayers(vec2 p, float drift, float footprint, float w, float height, float swampSet, inout vec2 grad,
+@@ -149,7 +157,15 @@ void waveLayers(vec2 p, float drift, float footprint, float w, float height, flo
+             continue;
+         vec2 shift = swampSet > 0.5 ? uSwampShift[k] : uShift[k];
+         vec3 n = worldNoise(p * perPx + drift * shift, uBase[k], uRot[k]);
+-        grad += w * height * STEEPNESS * (1.0 + 0.2 * float(k)) * cellPx * fade * n.yz * perPx;
++        float steep = 1.0 + 0.2 * float(k);
++#if WATER_NATURAL
++        // (the large folds weaker, the fine layers steeper by the chop: as an own layer of the same size would add)
++        if(swampSet < 0.5)
++            steep = k < 3 ? steep * naturalSlope.x * naturalSlope.z
++                          : sqrt(steep * steep * naturalSlope.x * naturalSlope.x + naturalSlope.y * naturalSlope.y)
++                              * naturalSlope.w;
++#endif
++        grad += w * height * STEEPNESS * steep * cellPx * fade * n.yz * perPx;
+         if(k == 1)
+             swell += w * n.x;
+         if(k == 3)
+@@ -175,6 +191,7 @@ void waveLayers(vec2 p, float drift, float footprint, float w, float height, flo
+ #include "water/wake.glsl"
+ #include "water/floes.glsl"
+ #include "water/snowShore.glsl"
++#include "water/natural.glsl"
+ #undef WATER_AT
+ 
+ void main()
+@@ -224,6 +241,7 @@ void main()
+     float riverCalm = 0.0;
+ #define WATER_AT WATER_AT_OPEN
+ #include "water/surf.glsl"
++#include "water/natural.glsl"
+ #undef WATER_AT
+ #define WATER_AT WATER_AT_FIELD
+ #include "water/river.glsl"
+@@ -326,6 +344,7 @@ void main()
+         // (at least what a screen pixel covers: a hard edge stays smooth, no steps)
+         float soft = max(coastA.w, 0.7 * fwidth(edgeV));
+ #define WATER_AT WATER_AT_EDGE_LINE
++#include "water/natural.glsl"
+ #include "water/surf.glsl"
+ #undef WATER_AT
+         alpha = smoothstep(-soft, soft, edgeD);
+@@ -334,6 +353,7 @@ void main()
+ #undef WATER_AT
+ #define WATER_AT WATER_AT_EDGE_SWASH
+ #include "water/surf.glsl"
++#include "water/natural.glsl"
+ #undef WATER_AT
+         // Flat beach: thin, clear water at the front over the sand, its width broken up (flat spots); wider and
+         // clearer with the swash (no hard edge where the water meets the sand)
+@@ -397,6 +417,7 @@ void main()
+     // Flowing water (water_river 2, 3): the water runs down the river instead of surging towards its banks
+     float flowing = 0.0;
+ #define WATER_AT WATER_AT_FLOW
++#include "water/natural.glsl"
+ #include "water/river.glsl"
+ #include "water/floes.glsl"
+ #undef WATER_AT
+@@ -411,6 +432,7 @@ void main()
+ #define WATER_AT WATER_AT_FLOW_SHIFT
+ #include "water/river.glsl"
+ #include "water/floes.glsl"
++#include "water/natural.glsl"
+ #undef WATER_AT
+     if(swamp < 1.0)
+     {
+@@ -438,6 +460,7 @@ void main()
+ #include "water/surf.glsl"
+ #include "water/river.glsl"
+ #include "water/wake.glsl"
++#include "water/natural.glsl"
+ #undef WATER_AT
+     vec3 normal = normalize(vec3(-grad, 1.0));
+     vec3 light = normalize(SUN_LIGHT);
+@@ -474,6 +497,7 @@ void main()
+ #include "water/sea.glsl"
+ #include "water/surf.glsl"
+ #include "water/floes.glsl"
++#include "water/natural.glsl"
+ #undef WATER_AT
+     body *= 0.84 + 0.32 * dot(normal, light) + lift;
+ 
+@@ -489,6 +513,7 @@ void main()
+ #define WATER_AT WATER_AT_LIGHT
+ #include "water/surf.glsl"
+ #include "water/swamp.glsl"
++#include "water/natural.glsl"
+ #undef WATER_AT
+ 
+     // Foam on the crests of the wave trains, broken up by the small waves
+@@ -512,6 +537,10 @@ void main()
+         float line = 1.0 - smoothstep(0.6, 0.6 + max(footprint, 1.0), px);
+         float pieces = smoothstep(0.05, 0.35, detail + 0.35 * swell);
+         float foam = line * band * pieces;
++#if WATER_NATURAL
++        // (water_natural surf: no lines of equal shore distance, the torn surf follows the water line instead)
++        foam *= 1.0 - uNatural.z;
++#endif
+         color = mix(color, foamColor, foam * 0.5 * uFoam * (1.0 - 0.3 * uDark));
+     }
+ #define WATER_AT WATER_AT_FOAM
+@@ -519,6 +548,7 @@ void main()
+ #include "water/surf.glsl"
+ #include "water/wake.glsl"
+ #include "water/floes.glsl"
++#include "water/natural.glsl"
+ #undef WATER_AT
+     // Ice floes: kept from the texture where it is light (the water between them is dark there), a soft edge over one
+     // step of the texture colors; fixed to the world with the texture coordinates
+@@ -528,6 +558,9 @@ void main()
+         float floe = smoothstep(0.24, 0.34, dot(floeTex, vec3(0.3, 0.55, 0.15)));
+         color = mix(color, floeTex, floe);
+     }
++#define WATER_AT WATER_AT_SHADE
++#include "water/natural.glsl"
++#undef WATER_AT
+ 
+     if(uEdge > 0.5)
+     {
+diff --git a/libs/s25main/graphicsMod/water/WaterSurface.vert.glsl b/libs/s25main/graphicsMod/water/WaterSurface.vert.glsl
+index a93d62ed7..5dd948b36 100644
+--- a/libs/s25main/graphicsMod/water/WaterSurface.vert.glsl
++++ b/libs/s25main/graphicsMod/water/WaterSurface.vert.glsl
+@@ -16,6 +16,9 @@ varying vec4 vEdge;
+ varying vec4 vKeep;
+ varying vec4 vGeom;
+ varying vec4 vSurf;
++// Level water (water_natural level): the shade of the node relative to level ground and how level the water lies there
++// (ShoreDistance::setLevelShade), on unit 2 with the share of swamp, in the water layer of the coast on green and blue
++varying vec2 vLevel;
+ void main()
+ {
+     gl_Position = ftransform();
+@@ -32,4 +35,5 @@ void main()
+     // Share of swamp: the water layer of the coast carries it with its other values on unit 0, the triangles of the
+     // terrain on unit 2
+     vSwamp = uEdge > 0.5 ? gl_MultiTexCoord0.w : gl_MultiTexCoord2.x;
++    vLevel = uEdge > 0.5 ? gl_Color.gb : gl_MultiTexCoord2.yz;
+ }
+diff --git a/libs/s25main/graphicsMod/water/natural.glsl b/libs/s25main/graphicsMod/water/natural.glsl
+new file mode 100644
+index 000000000..6270269e9
+--- /dev/null
++++ b/libs/s25main/graphicsMod/water/natural.glsl
+@@ -0,0 +1,455 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Building block of the family water: the natural coast (water_natural; waterSurface::PART_NATURAL). The ground shows
++// through the shallow water at every kind of shore, the open sea gets a fine ripple with glitter and whitecaps as
++// narrow streaks along the crests, the foam of the surf is torn along the water line.
++#if WATER_NATURAL
++#if WATER_AT == WATER_AT_DECL
++// (ground through the shallows, ripple of the open sea, torn surf, 1 in the winter), 0 = off
++uniform vec4 uNatural;
++// 1: the waves grow with the fetch of the wind (calm rivers and small lakes), 0 = off
++uniform float uNaturalCalm;
++// Fetch of the wind in nodes (alpha of the surf texture, 0..ShoreDistance::MAX_DISTANCE) up to which the water is calm
++// and from which it is as open as the sea; what is left of the swell and the whitecaps, of the surf, of the large wave
++// layers and of the fine ones on calm water
++const float NATURAL_FETCH_MAX = 24.0;
++const vec2 NATURAL_FETCH = vec2(3.0, 8.0);
++const float NATURAL_CALM_SWELL = 0.15;
++const float NATURAL_CALM_SURF = 0.5;
++const float NATURAL_CALM_FOLDS = 0.5;
++const float NATURAL_CALM_RIPPLE = 1.0;
++// What is left of the sheen of the fine ripple on calm water
++const float NATURAL_CALM_SHEEN = 0.8;
++// The surge in a pond: fetch of the wind of the whole water (ShoreDistance::getBodyFetchTexture, one texel per node,
++// 0..1 for 0..NATURAL_FETCH_MAX; size 0 without it) in nodes up to which the water is a pond and from which the surge
++// is as before (a larger lake has a shore long enough for the phase of the coast to vary along it, a bay of the sea is
++// part of the sea), what is left of the waves carried towards the shore and back and of the water line running up and
++// back (and of the sheet of the swash) in a pond, and the cycles its phase varies by per unit of the still noise on top
++// of the coast's (a pond laps gently, its shore never runs in and out as one, its water does not pulse)
++uniform sampler2D uBodyFetchTexture;
++uniform vec2 uBodyFetchTextureSize;
++const vec2 NATURAL_POND_FETCH = vec2(2.5, 4.5);
++// A calm bay of the sea: fetch of the wind of its water in nodes from which it is part of the sea and from which fully,
++// and what is left of the surf, of the swell and of the large wave layers there instead of NATURAL_CALM_SURF,
++// NATURAL_CALM_SWELL and NATURAL_CALM_FOLDS (the swell of the sea still runs in gently)
++const vec2 NATURAL_SEA_FETCH = vec2(8.0, 16.0);
++const float NATURAL_BAY_SURF = 0.6;
++const float NATURAL_BAY_SWELL = 0.35;
++const float NATURAL_BAY_FOLDS = 0.75;
++const float NATURAL_POND_SURGE = 0.15;
++const float NATURAL_POND_LINE = 0.35;
++const float NATURAL_POND_SPREAD = 1.5;
++// How open the water is for the wind (0 a river or pond, 1 the open sea; 1 without water_natural calm), and the
++// openness of the water for its waves before the calm took its share
++float naturalOpen = 1.0;
++float naturalOpenWater = 1.0;
++// How much of a pond the water is (0 from NATURAL_POND_FETCH.y on), what is left of the surge there (the waves carried,
++// the water line) and the shift of its phase in cycles ((1, 1, 0) outside ponds)
++float naturalPond = 0.0;
++// How much of the sea the calm water is (0 inland, 1 a bay of the sea from NATURAL_SEA_FETCH.y on)
++float naturalSea = 0.0;
++vec3 naturalSurge = vec3(1.0, 1.0, 0.0);
++// The rim of calm water (water_natural rim): share of the waves of the open coast left there at least (0 = as the calm
++// says), nodes of surf distance up to which it holds fully and from which no longer, and its weight here (the share
++// times the closeness to the water line)
++uniform float uNaturalRim;
++const vec2 NATURAL_RIM_NODES = vec2(0.25, 0.75);
++float naturalRim = 0.0;
++// Level water (water_natural level): 1 the water lies level. vLevel: the shade the terrain gives the node relative to
++// level ground and how level the water lies there (1 inside the water, 0 at its shore: the rim keeps the shade of the
++// land; ShoreDistance::setLevelShade)
++uniform float uNaturalLevel;
++varying vec2 vLevel;
++// 1: the waves respect the stones at the water (ShoreDistance::setStones), 0 = off. Their field: STONE_TEXELS texels per
++// node spacing and row, (signed distance to the nearest foot, lee, facing the sea) (ShoreDistance::getStoneTexture)
++uniform float uNaturalStones;
++uniform sampler2D uStoneTexture;
++uniform vec2 uStoneTextureSize;
++const float NATURAL_STONE_TEXELS = 4.0;
++const float NATURAL_STONE_RANGE_PX = 40.0;
++// The seam of white water at the foot of a stone: ground pixels wide at calm water and where the surf is full, how
++// white; ground pixels in front of the foot where the incoming water piles up and how white it gets there; the size of
++// the grain of the seam in ground pixels
++const vec2 NATURAL_SEAM_PX = vec2(2.5, 5.0);
++const float NATURAL_SEAM = 0.85;
++const float NATURAL_PILE_PX = 12.0;
++const float NATURAL_PILE = 0.35;
++const float NATURAL_SEAM_GRAIN_PX = 2.5;
++// Around the stones (set where the water opens): how calm the water is (1 under the foot, up to the lee in the
++// texture behind it), the seam of white water, the distance to the nearest foot in ground pixels
++float naturalStoneCalm = 0.0;
++float naturalStoneSeam = 0.0;
++// How far the ground shows (nodes from the water line in which its share falls to 1/e) and how clearly at the water
++// line: in a pond (openness 0) and on the open sea (openness 1); a pond keeps the color of its water in the middle
++const vec2 NATURAL_REACH_NODES = vec2(0.3, 2.4);
++const vec2 NATURAL_CLEAR = vec2(0.45, 0.85);
++// Flowing water carries silt: share of the clearness left where a river flows at full strength
++const float NATURAL_RIVER_CLEAR = 0.55;
++// Reach per kind of shore (sand, grass, rock, swamp): a beach shelves gently, the silt of a swamp hides the ground
++const vec4 NATURAL_KIND_REACH = vec4(1.0, 0.75, 0.85, 0.4);
++// Colors of the ground under the water (before the water takes the red): sand, silt of a grass shore, algae on it,
++// stones of a rocky shore, mud of a swamp, the gravel of the winter
++const vec3 NATURAL_SAND = vec3(0.74, 0.66, 0.5);
++const vec3 NATURAL_SILT = vec3(0.64, 0.58, 0.44);
++const vec3 NATURAL_ALGAE = vec3(0.38, 0.44, 0.24);
++const vec3 NATURAL_STONE = vec3(0.66, 0.64, 0.58);
++const vec3 NATURAL_MUD = vec3(0.3, 0.25, 0.16);
++const vec3 NATURAL_GRAVEL = vec3(0.56, 0.58, 0.58);
++// What the water lets through of the ground per channel close to the water line and deeper (squared), and the light
++// of the clear shallows: they turn a light cyan instead of green or beige, so the water line keeps its contrast
++// against sand and grass alike by the hue while the ground still shows
++const vec3 NATURAL_TINT = vec3(0.18, 0.72, 0.95);
++const float NATURAL_THROUGH = 1.3;
++// Scree on the ground of a rocky shore and pebbles in the silt: soft rounded stones of two layers of gradient noise
++// (no cells, so no pattern of slabs), lit from the side of the sun, of low contrast, fading out with the depth; the
++// stones fade to their mean where they get smaller than a few screen pixels (NATURAL_STONE_PX)
++const float NATURAL_STONE_PX = 9.0;
++const float NATURAL_SCREE = 0.15;
++// The kind of the ground changes from scree to silt over a few nodes: the rock of the shores around (offsets in node
++// spacings) blended, the border meandering with the still noise, so no line shows under the water
++const float NATURAL_ROCK_SPREAD = 1.3;
++// Grass shores show the ground less clearly right at the water line (share of the clearness taken, nodes from the
++// water line where it is back in full): the bank keeps its contrast against the green, the shallows further out stay
++// light
++const float NATURAL_GRASS_CLEAR = 0.85;
++const float NATURAL_GRASS_BANK = 0.8;
++// A strait wider than about two nodes keeps a deep middle: depth added there (share of the distance) where the shores
++// on both sides cancel the slope of the surf distance
++const float NATURAL_CHANNEL = 1.0;
++// The details of the ground are only computed where it shows clearly enough (share of the clearness)
++const vec2 NATURAL_DETAIL = vec2(0.06, 0.18);
++// Caustics on the ground: strength, faded out zoomed out
++const float NATURAL_CAUSTIC = 0.22;
++// Ripple of the open sea: share of the slope of the large wave layers left (the silky folds), slope of the fine chop
++// added to each of the three fine layers (as steep as an own layer of that size: no extra noise to compute)
++const float NATURAL_SILK = 0.75;
++const float NATURAL_CHOP = 2.6;
++// Glitter of the sun on the fine chop: sharpness of the lobe and strength
++const float NATURAL_GLITTER_POWER = 160.0;
++const float NATURAL_GLITTER = 0.55;
++// Whitecaps: half width in ground pixels of the streak along the crest of a wave the foam is narrowed to
++const float NATURAL_CAP_HALF_PX = 3.5;
++// Torn surf: the foam hugs the water line (nodes of surf distance where it is full and where only a rest is left)
++// and is torn into pieces of about NATURAL_TEAR_PX ground pixels
++const vec2 NATURAL_SURF_BAND = vec2(0.45, 1.0);
++const float NATURAL_SURF_REST = 0.45;
++const float NATURAL_TEAR_PX = 26.0;
++// Shade of the scree at g (-1..1): the stones are the rounded highs of two noise layers (10 and 5 ground pixels), lit
++// from the side of the sun; coarse 1 for the scree of a rocky shore, 0 for the pebbles in the silt
++float naturalScree(vec2 g, float coarse)
++{
++    vec3 a = worldNoise(g * uBase[4] / uPeriod + vec2(11.0, 37.0), uBase[4], uRot[4].yx);
++    vec3 b = worldNoise(g * uBase[5] / uPeriod + vec2(41.0, 19.0), uBase[5], uRot[5].yx);
++    vec2 w = mix(vec2(0.5, 1.0), vec2(1.0, 0.45), coarse);
++    float h = w.x * a.x + w.y * b.x;
++    // (the slope per lattice cell: the derivatives are per base unit)
++    vec2 slope = w.x * a.yz * length(uRot[4]) + w.y * b.yz * length(uRot[5]);
++    float lit = -dot(slope, normalize(SUN_LIGHT.xy));
++    return clamp(0.6 * (2.0 * smoothstep(-0.35, 0.45, h) - 1.0) + 0.25 * lit, -1.0, 1.0);
++}
++#endif
++#if WATER_AT == WATER_AT_OPEN
++#if WATER_SURF
++    // Calm inland water (water_natural calm): the swell, its whitecaps, the wave trains and the surf grow with the fetch
++    // of the wind, a river or a small lake keeps a fine ripple and a gentle shore, the open sea stays as it is
++    if(uNaturalCalm > 0.0 && uSurf.x > 0.0)
++    {
++        float fetch = surfLinear(vSurf.zw).a * NATURAL_FETCH_MAX;
++        naturalOpen = smoothstep(NATURAL_FETCH.x, NATURAL_FETCH.y, fetch);
++        naturalOpenWater = openWater;
++        float calmSurf = NATURAL_CALM_SURF;
++        float calmSwell = NATURAL_CALM_SWELL;
++        if(uBodyFetchTextureSize.x > 0.0)
++        {
++            float body = texture2D(uBodyFetchTexture,
++                                   (vec2(vSurf.z, vSurf.w / SURF_ROW) + 0.5) / uBodyFetchTextureSize).r
++                         * NATURAL_FETCH_MAX;
++            naturalPond = 1.0 - smoothstep(NATURAL_POND_FETCH.x, NATURAL_POND_FETCH.y, body);
++            naturalSea = smoothstep(NATURAL_SEA_FETCH.x, NATURAL_SEA_FETCH.y, body);
++            calmSurf = mix(NATURAL_CALM_SURF, NATURAL_BAY_SURF, naturalSea);
++            calmSwell = mix(NATURAL_CALM_SWELL, NATURAL_BAY_SWELL, naturalSea);
++        }
++        // (the rim keeps at least uNaturalRim of the waves of the open coast: a calm shore still laps a little; 0 there
++        // without it, so max() changes nothing)
++        naturalRim = uNaturalRim * (1.0 - smoothstep(NATURAL_RIM_NODES.x, NATURAL_RIM_NODES.y, surfD));
++        if(naturalPond > 0.0)
++            naturalSurge = vec3(mix(1.0, NATURAL_POND_SURGE, naturalPond),
++                                max(mix(1.0, NATURAL_POND_LINE, naturalPond), uNaturalRim),
++                                NATURAL_POND_SPREAD * naturalPond * stillB);
++        if(naturalOpen < 1.0)
++        {
++            float calmW = 1.0 - naturalOpen;
++            openWater *= max(1.0 - (1.0 - calmSwell) * calmW, naturalRim);
++            surfOpen *= max(1.0 - (1.0 - calmSurf) * calmW, naturalRim);
++        }
++    }
++#endif
++    // Stones at the water (water_natural stones): the water ends at their foot instead of running under them, piles up
++    // in front of it with a narrow, grainy seam of white water in the rhythm of the surf, runs through the gaps and is
++    // calmer in their lee; the stronger the surf there, the wider the seam (at calm water hardly more than a line)
++    if(uNaturalStones > 0.0)
++    {
++        vec4 field = texture2D(uStoneTexture,
++                               vec2(vSurf.z, vSurf.w / SURF_ROW) * NATURAL_STONE_TEXELS / uStoneTextureSize);
++        if(field.r < 0.99 || field.g > 0.0)
++        {
++            float stoneD = (2.0 * field.r - 1.0) * NATURAL_STONE_RANGE_PX;
++            float under = 1.0 - smoothstep(-2.0, 0.0, stoneD);
++            naturalStoneCalm = max(under, field.g);
++            float surfW = clamp(surfOpen, 0.0, 1.0);
++            // (the water arrives with the surge: the same phase as the coast)
++            float wash = 0.5 + 0.5 * sin(6.2831853 * (uFlowPhase + SURGE_SPREAD * (stillA + 0.5 * stillB)));
++            float facing = mix(0.25, 1.0, field.b);
++            float width = mix(NATURAL_SEAM_PX.x, NATURAL_SEAM_PX.y, surfW) * (0.7 + 0.6 * wash)
++                          * (0.8 + 0.4 * smoothstep(-0.5, 0.5, stillB));
++            float grain = 0.5 + 0.5 * foamGrain(vGround, NATURAL_SEAM_GRAIN_PX);
++            float seam = (1.0 - smoothstep(0.3 * width, width, stoneD)) * (0.6 + 0.4 * wash);
++            float pile = (1.0 - smoothstep(0.0, NATURAL_PILE_PX, stoneD)) * field.b * surfW * wash * NATURAL_PILE;
++            naturalStoneSeam = (1.0 - under) * facing * smoothstep(0.2, 0.6, grain + 0.3 * seam)
++                               * max(NATURAL_SEAM * seam * mix(0.7, 1.0, surfW), pile);
++        }
++    }
++#endif
++#if WATER_AT == WATER_AT_EDGE_LINE
++    // (a pond: the water line runs up and back less, at other times along the shore; the same mean line)
++    if(naturalPond > 0.0)
++    {
++        surgeUp = 0.5 + 0.5 * naturalSurge.y * sin(phase + 6.2831853 * naturalSurge.z);
++        edgeLine = coastA.x - coastA.y * surgeUp;
++        edgeD = edgeV - edgeLine;
++    }
++#endif
++#if WATER_AT == WATER_AT_FLOW
++    // (a pond: the waves are hardly carried towards the shore and back, at other times along the shore; at its rim at
++    // least what water_natural rim leaves)
++    if(naturalPond > 0.0)
++    {
++        surge = max(naturalSurge.x, naturalRim)
++                * sin(6.2831853 * (uFlowPhase + SURGE_SPREAD * (stillA + 0.5 * stillB) + naturalSurge.z));
++        carry = SURGE_PX * surge * coast * vFlow;
++    }
++#endif
++#if WATER_AT == WATER_AT_EDGE_SWASH
++    // (a pond: the sheet of the swash only a faint lapping at the line)
++    if(naturalPond > 0.0)
++    {
++        swashAmount *= naturalSurge.y;
++        swashA *= naturalSurge.y;
++        swashFoam *= naturalSurge.y;
++        swashCarpet *= naturalSurge.y;
++        swashWet *= naturalSurge.y;
++    }
++    // (the swash ends at the foot of a stone and is calmer in its lee)
++    if(naturalStoneCalm > 0.0)
++    {
++        float keep = 1.0 - naturalStoneCalm;
++        swashAmount *= keep;
++        swashA *= keep;
++        swashFoam *= keep;
++        swashCarpet *= keep;
++        swashWet *= keep;
++    }
++#endif
++#if WATER_AT == WATER_AT_FLOW_SHIFT
++    // Ripple of the open sea (water_natural sea): the large folds weaker, the fine layers carry a chop as steep as two
++    // layers of their size together (waveLayers); in ponds and in a swamp nothing changes, a little less at the coast
++    if(uNatural.y > 0.0)
++    {
++        // (the layers are weighted by the share of open water against the swamp already)
++        float chopW = openWater * mix(0.6, 1.0, smoothstep(0.08, 0.4, vShore) * (1.0 - coast));
++        naturalSlope.xy = vec2(1.0 - (1.0 - NATURAL_SILK) * chopW * (1.0 - swamp), NATURAL_CHOP * chopW);
++    }
++    // (calm water: the large folds much weaker, the fine ripple a little)
++    if(naturalOpen < 1.0)
++    {
++        float calmW = 1.0 - naturalOpen;
++        float calmFolds = mix(NATURAL_CALM_FOLDS, NATURAL_BAY_FOLDS, naturalSea);
++        naturalSlope.zw = vec2(1.0 - (1.0 - calmFolds) * calmW, 1.0 - (1.0 - NATURAL_CALM_RIPPLE) * calmW);
++    }
++#endif
++#if WATER_AT == WATER_AT_NORMAL
++    // (the sheen of the fine ripple stays on calm water, only the waves of the open water were taken)
++    if(naturalOpen < 1.0)
++        openWater = naturalOpenWater * (1.0 - (1.0 - NATURAL_CALM_SHEEN) * (1.0 - naturalOpen));
++    // (the surf, the whitecaps and the waves end at the foot of a stone and are calmer in its lee)
++    if(naturalStoneCalm > 0.0)
++    {
++        float keep = 1.0 - naturalStoneCalm;
++#if WATER_SURF
++        surfAmount *= keep;
++        surfFoam *= keep;
++        surfSpray *= keep;
++        surfZone *= keep;
++#endif
++        capDens *= keep;
++        crest *= keep;
++        grad *= 1.0 - 0.7 * naturalStoneCalm;
++    }
++    if(uNatural.y > 0.0)
++    {
++#if WATER_WAVES
++        // Whitecaps as narrow streaks along the crest of the highest wave there, not patches over the whole pile
++        if(capDens > 0.0)
++        {
++            // (the distance to the crest in ground pixels from the phase: a ribbon of the same width at every wave
++            // length; at least about a screen pixel wide zoomed out, so it never breaks into dots)
++            float halfPx = max(NATURAL_CAP_HALF_PX, 0.8 * footprint);
++            float top = 0.0;
++            for(int i = 0; i < 4; i++)
++            {
++                float theta = dot(uSwellK[i], vGround) - uSwellPhase[i] + (1.1 + 0.3 * float(i)) * still
++                              + 0.8 * ((i == 1 || i == 3) ? stillA : stillB);
++                float off = mod(theta - 1.5707963 + 3.1415927, 6.2831853) - 3.1415927;
++                float px = abs(off) / length(uSwellK[i]);
++                top = max(top, exp(-px * px / (halfPx * halfPx)));
++            }
++            // (zoomed out fewer: no flecks like scraps of paper)
++            capDens *= top * (1.0 - 0.3 * smoothstep(1.0, 2.0, footprint));
++        }
++#endif
++    }
++#if WATER_SURF
++    // Torn surf (water_natural surf): the foam hugs the water line and is torn into pieces, out there only a rest of
++    // it on the breaking crests
++    if(uNatural.z > 0.0 && surfAmount > 0.0)
++    {
++        float sdN = surfD + 0.1 * stillA + 0.05 * detail;
++        float hug = mix(NATURAL_SURF_REST, 1.0, 1.0 - smoothstep(NATURAL_SURF_BAND.x, NATURAL_SURF_BAND.y, sdN));
++        // (the larger pieces from the small waves themselves, the finer ones from an own layer: the foam tears where
++        // the water moves)
++        vec2 tp = p + 6.0 * vec2(detail, swell);
++        float tearB = worldNoise(tp * uBase[4] / uPeriod + vec2(7.0, 23.0), uBase[4], uRot[4]).x;
++        // (close to the water line only small holes, out there pieces)
++        float torn = smoothstep(-0.15 - 0.4 * hug, 0.2 - 0.25 * hug, 0.7 * detail + 0.3 * tearB);
++        surfFoam *= hug * torn;
++        surfSpray *= hug;
++        surfZone *= hug * mix(0.5, 1.0, torn);
++    }
++#endif
++#endif
++#if WATER_AT == WATER_AT_COLOR
++    // Ground through the shallow water (water_natural shallows): at every coast, its kind from the nearest shore
++    // (sand of a beach, silt with algae and pebbles at grass, stones at rock, mud in a swamp, gravel in the winter),
++    // how far out and how clearly from the openness of the water: the sea fully, lakes and rivers less, a pond only at
++    // its rim
++    if(uNatural.x > 0.0)
++    {
++        float open01 = clamp(vSurf.y, 0.0, 1.0);
++        // (the smooth surf distance close to the shore, the land distance further out: the surf distance ends at a few
++        // nodes)
++        float dN = vLand * UNIT_NODES;
++        if(uSurf.x > 0.0)
++            dN = mix(max(surfD, 0.0), dN, smoothstep(2.0, 2.9, surfD));
++        float sandK = clamp(vSurf.x, 0.0, 1.0);
++        // (the rock of the shores around blended over a few nodes, the border meandering: scree turns into silt
++        // gradually, no line under the water)
++        float rockWide = rock;
++#if WATER_SURF
++        if(uSurf.x > 0.0)
++        {
++            vec2 q = vSurf.zw;
++            // (only where rock and other shores meet: the spread field is exactly 0 or 1 away from them)
++            if(uSurfRock.x <= 0.0)
++                rockWide = surfRock(q);
++            if(rockWide > 0.0 && rockWide < 1.0)
++            {
++                vec2 dx = vec2(NATURAL_ROCK_SPREAD, 0.0);
++                vec2 dy = vec2(0.0, NATURAL_ROCK_SPREAD);
++                rockWide = 0.2
++                           * (rockWide + surfRock(q + dx) + surfRock(q - dx) + surfRock(q + dy) + surfRock(q - dy));
++            }
++        }
++#endif
++        float rockK = smoothstep(0.08, 0.6, rockWide + 0.15 * stillA) * (1.0 - sandK);
++        float grassK = max(1.0 - sandK - rockK, 0.0);
++        vec4 kindW = vec4(sandK, grassK, rockK, 0.0) * (1.0 - swamp) + vec4(0.0, 0.0, 0.0, swamp);
++        float reach = mix(NATURAL_REACH_NODES.x, NATURAL_REACH_NODES.y, open01) * dot(kindW, NATURAL_KIND_REACH)
++                      * (1.0 + 0.3 * still) * (1.0 - 0.2 * uNatural.w);
++        float clearMax = mix(NATURAL_CLEAR.x, NATURAL_CLEAR.y, open01)
++                         * (1.0 - NATURAL_GRASS_CLEAR * kindW.y * (1.0 - smoothstep(0.1, NATURAL_GRASS_BANK, dN)));
++#if WATER_RIVER
++        clearMax *= mix(1.0, NATURAL_RIVER_CLEAR, flowing);
++#endif
++        // (a strait: on the ridge of the surf distance between two shores the ground lies deeper, from about two
++        // nodes of width on; wider bays and straits are deep in the middle anyway)
++        if(uSurf.x > 0.0)
++        {
++            float ridge = (1.0 - smoothstep(0.15, 0.55, length(surfGrad))) * smoothstep(0.8, 1.2, surfD)
++                          * (1.0 - smoothstep(1.7, 2.3, surfD));
++            dN *= 1.0 + NATURAL_CHANNEL * ridge;
++        }
++        float clearN = clearMax * exp(-dN / max(reach, 0.05)) * (1.0 - ice);
++        if(clearN > 0.004)
++        {
++            vec2 gp = vGround - 3.0 * grad;
++            // (the details only where the ground shows clearly enough: further out its mean color)
++            float detailW = smoothstep(NATURAL_DETAIL.x, NATURAL_DETAIL.y, clearN);
++            float g1 = 0.0;
++            float g2 = 0.0;
++            if(detailW > 0.0)
++            {
++                g1 = detailW * worldNoise(gp * uBase[2] / uPeriod + vec2(23.0, 17.0), uBase[2], uRot[2]).x;
++                g2 = detailW * worldNoise(gp * uBase[3] / uPeriod + vec2(29.0, 5.0), uBase[3], uRot[3].yx).x;
++            }
++            // (the deeper, the more of the red the water takes, and the fainter the stones)
++            float deeper = smoothstep(0.0, 1.5, dN / max(reach, 0.05));
++            float screeW = detailW * (1.0 - smoothstep(0.25, 0.6, footprint / NATURAL_STONE_PX)) * (1.0 - 0.6 * deeper);
++            float cobble = 0.87;
++            if(screeW > 0.0 && kindW.z + 0.5 * kindW.y > 0.05)
++                cobble += NATURAL_SCREE * screeW * naturalScree(gp, rockK);
++            vec3 sandG = NATURAL_SAND * (0.94 + 0.14 * g1 + 0.09 * g2);
++            // (the large still noise: patches of algae on silt and on the stones, bare places between them)
++            float algae = smoothstep(-0.15, 0.5, g1 + 0.7 * stillB);
++            vec3 siltG = mix(NATURAL_SILT, NATURAL_ALGAE, 0.45 * algae) * (0.92 + 0.12 * g2);
++            siltG = mix(siltG, NATURAL_STONE * cobble, 0.35 * smoothstep(0.2, 0.6, g2 - 0.5 * g1));
++            vec3 rockG = mix(NATURAL_STONE * cobble, NATURAL_ALGAE * cobble, 0.3 * algae);
++            vec3 mudG = NATURAL_MUD * (0.9 + 0.15 * g1);
++            if(uNatural.w > 0.0)
++            {
++                sandG = mix(sandG, NATURAL_GRAVEL * (0.95 + 0.1 * g1), 0.6);
++                siltG = NATURAL_GRAVEL * cobble * (0.92 + 0.1 * g2);
++                rockG = NATURAL_GRAVEL * cobble * 0.9;
++            }
++            vec3 ground = kindW.x * sandG + kindW.y * siltG + kindW.z * rockG + kindW.w * mudG;
++            // Caustics: a slow net of light, only where the ground is clear, faded out zoomed out
++            float caustic = NATURAL_CAUSTIC * (1.0 - smoothstep(0.1, 0.25, footprint / 15.0))
++                            * smoothstep(0.1, 0.5, clearN) * (1.0 - swamp);
++            if(caustic > 0.0)
++            {
++                vec3 c1 = worldNoise(gp * uBase[3] / uPeriod + uShift[3] + vec2(3.0, 41.0), uBase[3], uRot[3]);
++                vec3 c2 = worldNoise(gp * uBase[4] / uPeriod - uShift[4] + vec2(17.0, 9.0), uBase[4], uRot[4].yx);
++                float w1 = max(0.08, 0.9 * length(c1.yz * uBase[3] / uPeriod) * footprint);
++                float w2 = max(0.08, 0.9 * length(c2.yz * uBase[4] / uPeriod) * footprint);
++                float net = max(exp(-c1.x * c1.x / (w1 * w1)), 0.7 * exp(-c2.x * c2.x / (w2 * w2)));
++                ground *= 1.0 + caustic * (net - 0.2);
++            }
++            vec3 seen = NATURAL_THROUGH * ground * mix(NATURAL_TINT, NATURAL_TINT * NATURAL_TINT, deeper);
++            body = mix(body, seen, min(clearN, 1.0));
++        }
++    }
++#endif
++#if WATER_AT == WATER_AT_FOAM
++    // The seam of white water at the foot of the stones
++    if(naturalStoneSeam > 0.0)
++        color = mix(color, foamColor * 1.05, min(naturalStoneSeam, 1.0) * (1.0 - 0.3 * uDark));
++#endif
++#if WATER_AT == WATER_AT_SHADE
++    // Level water (water_natural level): inside the water the shade of level ground instead of that of the heights of
++    // the nodes under it (the terrain shades every node by the slope of its heights, World::recalcShadow: a pond on
++    // uneven nodes showed light and dark patches the waves drift across as if the water ran down them); the fog of war
++    // stays, it is the share of the shade of the node (vLevel.x) that the terrain gives
++    if(uNaturalLevel > 0.0 && vLevel.y > 0.0)
++        color *= mix(1.0, 1.0 / max(vLevel.x, 0.2), vLevel.y);
++#endif
++#if WATER_AT == WATER_AT_LIGHT
++    // Glitter of the sun on the fine chop (water_natural sea), soft and faded out zoomed out so no pixel blinks
++    if(uNatural.y > 0.0)
++    {
++        float glitterW = (1.0 - swamp) * openWater * (1.0 - 0.6 * coast) * (1.0 - smoothstep(0.8, 1.8, footprint));
++        float g = pow(max(dot(normal, normalize(light + view)), 0.0), NATURAL_GLITTER_POWER);
++        color += vec3(1.0, 0.96, 0.86) * g * NATURAL_GLITTER * glitterW * (1.0 - 0.5 * uDark);
++    }
++#endif
++#endif
+diff --git a/libs/s25main/graphicsMod/water/surf.glsl b/libs/s25main/graphicsMod/water/surf.glsl
+index 3453a0dd4..2ad4b2bbb 100644
+--- a/libs/s25main/graphicsMod/water/surf.glsl
++++ b/libs/s25main/graphicsMod/water/surf.glsl
+@@ -86,18 +86,23 @@ float surfHeight(float q)
+ {
+     return mix(pow(1.0 - q, 2.0), 1.0, smoothstep(0.7, 1.0, q));
+ }
+-// Rock of the nearest shore (water_surf_rock): the blue channel of the surf texture, linear between the texels
+-float surfRock(vec2 pos)
++// The surf texture linear between the texels (its blue and alpha channel: rock and fetch of the wind)
++vec4 surfLinear(vec2 pos)
+ {
+     vec2 t = vec2(pos.x, pos.y / SURF_ROW) * SURF_TEXELS - 0.5;
+     vec2 i = floor(t);
+     vec2 f = t - i;
+-    float a = texture2D(uSurfTexture, (i + 0.5) / uSurfTextureSize).b;
+-    float b = texture2D(uSurfTexture, (i + vec2(1.5, 0.5)) / uSurfTextureSize).b;
+-    float c = texture2D(uSurfTexture, (i + vec2(0.5, 1.5)) / uSurfTextureSize).b;
+-    float d = texture2D(uSurfTexture, (i + 1.5) / uSurfTextureSize).b;
++    vec4 a = texture2D(uSurfTexture, (i + 0.5) / uSurfTextureSize);
++    vec4 b = texture2D(uSurfTexture, (i + vec2(1.5, 0.5)) / uSurfTextureSize);
++    vec4 c = texture2D(uSurfTexture, (i + vec2(0.5, 1.5)) / uSurfTextureSize);
++    vec4 d = texture2D(uSurfTexture, (i + 1.5) / uSurfTextureSize);
+     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+ }
++// Rock of the nearest shore (water_surf_rock): the blue channel of the surf texture, linear between the texels
++float surfRock(vec2 pos)
++{
++    return surfLinear(pos).b;
++}
+ // Single waves (waterSurface::SURF_LACE_FROM_NODES, SURF_LACE_OPEN_FROM, SURF_LACE_GATE): reach of the surf in nodes,
+ // from which openness of the water the surf shows (ponds, small lakes: none), the share of the shore a wave breaks on
+ const float SURF_LACE_FROM = 1.25;
+@@ -128,6 +133,10 @@ const float SURF_LACE_WAVES = 16.0;
+         {
+             // (the phase of the swash: 0 when the crest of the surf reaches the water line)
+             float tauR = fract(uFlowPhase + SURGE_SPREAD * (stillA + 0.5 * stillB) + (0.12 * stillA + 0.06 * stillB) / SURF_WAVE);
++#if WATER_NATURAL
++            // (a pond, water_natural calm: at other times along the shore)
++            tauR = fract(tauR + naturalSurge.z);
++#endif
+             rockHit = fract(tauR + ROCK_LEAD);
+             float rise = smoothstep(0.0, ROCK_RISE, rockHit);
+             float fall = 1.0 - smoothstep(ROCK_RISE, ROCK_FALL, rockHit);
+@@ -206,6 +215,9 @@ const float SURF_LACE_WAVES = 16.0;
+             float lineHere = (coastA.x - 0.5 * coastA.y - 0.5 - coastA.z * lineMeander) / SWASH_SHARE_PER_NODE;
+             swashX = SURGE_SPREAD * (lineA + 0.5 * lobeB) + (0.12 * lineA + 0.06 * lobeB + lineHere) / SURF_WAVE;
+         }
++#if WATER_NATURAL
++        swashX += naturalSurge.z;
++#endif
+         float swashXRate = length(vec2(dFdx(swashX), dFdy(swashX)))
+                            / max(length(vec2(dFdx(vGround.x), dFdy(vGround.x))), 1e-4);
+         // (fades out before the end of the water layer, by the smooth distance into the land: no cut along the
+@@ -349,6 +361,9 @@ const float SURF_LACE_WAVES = 16.0;
+         if(surfAmount > 0.0 && sd < surfFrom)
+         {
+             float u = sd / SURF_WAVE + SURF_PER_CYCLE * (uFlowPhase + SURGE_SPREAD * (stillA + 0.5 * stillB));
++#if WATER_NATURAL
++            u += SURF_PER_CYCLE * naturalSurge.z;
++#endif
+             float q = fract(u);
+             // (on the beach under the sheet of the swash that follows the crest: the foam it carries, see above)
+             if(swashCrestQ >= 0.0)
+diff --git a/libs/s25main/graphicsMod/water/switches.inc b/libs/s25main/graphicsMod/water/switches.inc
+index cd35e1fe0..329fdf86c 100644
+--- a/libs/s25main/graphicsMod/water/switches.inc
++++ b/libs/s25main/graphicsMod/water/switches.inc
+@@ -143,6 +143,8 @@ GM_SWITCH(water_natural_stones, Water, false, true, 0, 1, 0, 1, 1, Switch, Proto
+ GM_SWITCH(water_natural_level, Water, false, true, 0, 1, 0, 1, 1, Switch, Prototype, "2026-12-13",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Natural coast"), "water_natural",
+           gettext_noop("Natural coast: the water lies level, the heights of the nodes under it shade it no longer"))
++GM_VALUE_PAGE(water_natural, 25, Listed, gettext_noop("Natural coast"))
++GM_SLIDER(water_natural_rim_percent, water_natural, gettext_noop("Waves at the rim of calm water"))
+ GM_SWITCH(water_natural_rim_percent, Water, false, true, 0, 100, 0, 70, 70, Switch, Prototype, "2026-12-13",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Natural coast"), "water_natural",
+           gettext_noop("Natural coast: what is left at least of the waves at the rim of ponds and calm water, in "
+diff --git a/tests/s25Main/simple/testGraphicsModValuePages.cpp b/tests/s25Main/simple/testGraphicsModValuePages.cpp
+index 43d07d531..d22b19e79 100644
+--- a/tests/s25Main/simple/testGraphicsModValuePages.cpp
++++ b/tests/s25Main/simple/testGraphicsModValuePages.cpp
+@@ -82,6 +82,11 @@ BOOST_AUTO_TEST_CASE(PagesAsShown)
+          {"water_mud_bank_soft_px", "Softness", "0 px", "6 px"},
+          {"water_mud_bank_vary_percent", "Variation", "0 %", "100 %"},
+        }},
++      {"Natural coast",
++       "water_natural",
++       {
++         {"water_natural_rim_percent", "Waves at the rim of calm water", "0 %", "100 %"},
++       }},
+       {"Sun, wall light and grass",
+        "wall_light",
+        {
+diff --git a/tests/s25Main/simple/testWaterSurface.cpp b/tests/s25Main/simple/testWaterSurface.cpp
+index 383cfee9b..1bdabc778 100644
+--- a/tests/s25Main/simple/testWaterSurface.cpp
++++ b/tests/s25Main/simple/testWaterSurface.cpp
+@@ -1598,6 +1598,8 @@ const std::array<std::set<std::string>, ws::NUM_PARTS> PART_UNIFORMS = {{
+   {"uWake", "uWakePts"},
+   {"uFloeLook", "uFloeMean", "uFloePack", "uFloeTexture", "uFloeTint", "uFloeUv"},
+   {"uCoastSnow", "uSnowShore"},
++  {"uBodyFetchTexture", "uBodyFetchTextureSize", "uNatural", "uNaturalCalm", "uNaturalLevel", "uNaturalRim",
++   "uNaturalStones", "uStoneTexture", "uStoneTextureSize"},
+ }};
+ /// vec4 per kind of shore in uCoast and in uCoastSwamp, uCoastSnow (the profile of the coast)
+ constexpr unsigned VEC4_PER_COAST_PROFILE = 3;
+@@ -1830,6 +1832,257 @@ BOOST_AUTO_TEST_CASE(FloePackFromItsSettings)
+     BOOST_TEST((fs.uniforms.at("uFloePack") == glslTest::Variable{"vec4", 0}));
+ }
+ 
++BOOST_AUTO_TEST_CASE(NaturalCoastFromItsSettings)
++{
++    // The natural coast is off without its switch (the default), whatever its parts say; on, each part follows its own
++    // switch
++    namespace ws = graphicsMod::waterSurface;
++    namespace reg = graphicsMod::reg;
++    using K = reg::Key;
++    BOOST_TEST(reg::entry(K::water_natural).defaultValue == 0);
++    const std::array<K, 8> keys = {{K::water_natural, K::water_natural_shallows, K::water_natural_sea,
++                                    K::water_natural_surf, K::water_natural_calm, K::water_natural_stones,
++                                    K::water_natural_level, K::water_natural_rim_percent}};
++    std::array<int, 8> prev{};
++    for(unsigned i = 0; i < keys.size(); i++)
++        prev[i] = reg::value(keys[i]);
++    reg::set(K::water_natural, 0);
++    for(unsigned i = 1; i < keys.size(); i++)
++        reg::set(keys[i], 1);
++    const ws::NaturalCoast off = ws::getNaturalCoast();
++    BOOST_TEST(!off.shallows);
++    BOOST_TEST(!off.sea);
++    BOOST_TEST(!off.surf);
++    BOOST_TEST(!off.calm);
++    BOOST_TEST(!off.stones);
++    BOOST_TEST(!off.level);
++    BOOST_TEST(off.rim == 0.f);
++    reg::set(K::water_natural, 1);
++    reg::set(K::water_natural_sea, 0);
++    reg::set(K::water_natural_rim_percent, 25);
++    const ws::NaturalCoast on = ws::getNaturalCoast();
++    BOOST_TEST(on.shallows);
++    BOOST_TEST(!on.sea);
++    BOOST_TEST(on.surf);
++    BOOST_TEST(on.calm);
++    BOOST_TEST(on.stones);
++    BOOST_TEST(on.level);
++    BOOST_TEST(on.rim == 0.25f);
++    // (the waves at the rim of calm water: a little is left by default, in percent)
++    BOOST_TEST(reg::entry(K::water_natural_rim_percent).defaultValue == 70);
++    BOOST_TEST(reg::entry(K::water_natural_rim_percent).maxValue == 100);
++    for(unsigned i = 0; i < keys.size(); i++)
++        reg::set(keys[i], prev[i]);
++}
++
++BOOST_AUTO_TEST_CASE(FetchOfTheWindGrowsWithTheWater)
++{
++    // A wide sea (rows 0..29) and a river of three rows of nodes in the land below (rows 40..42): the river gets about
++    // half its width, the sea the most; the beach of the sea as open as the sea; the texture carries it on alpha
++    using graphicsMod::waterSurface::ShoreDistance;
++    const unsigned w = 64, h = 64;
++    std::vector<bool> isWater = triangleFlags(w, h, false);
++    setRows(isWater, 0, 30, w, true);
++    setRows(isWater, 40, 43, w, true);
++    ShoreDistance shore;
++    shore.build(w, h, isWater);
++    const float sea = shore.getNodeFetch(20, 14);
++    const float beach = shore.getNodeFetch(20, 29);
++    const float river = shore.getNodeFetch(20, 41);
++    BOOST_TEST(sea > 10.f);
++    BOOST_TEST(beach > 0.9f * sea);
++    BOOST_TEST(river > 0.5f);
++    BOOST_TEST(river < 3.f);
++    // Smooth: neighbours along the river and the sea differ little
++    BOOST_TEST(std::abs(shore.getNodeFetch(21, 41) - river) < 0.2f);
++    const std::vector<uint8_t>& texture = shore.getSurfFetchTexture();
++    const auto size = shore.getSurfTextureSize();
++    BOOST_TEST_REQUIRE(texture.size() == static_cast<size_t>(size[0]) * size[1]);
++    const auto texel = [&](unsigned x, unsigned y) {
++        // (the texel at the node: SURF_TEXELS per node spacing and per row)
++        return texture[static_cast<size_t>(y * ShoreDistance::SURF_TEXELS) * size[0] + x * ShoreDistance::SURF_TEXELS];
++    };
++    BOOST_TEST(texel(20, 14) > texel(20, 41));
++    BOOST_TEST(texel(20, 41) < 40u);
++}
++
++BOOST_AUTO_TEST_CASE(APondIsSmallWaterABayIsPartOfTheSea)
++{
++    // A wide sea (rows 0..29) with a bay of five columns reaching down into the land (rows 30..44) and a pond of five
++    // by five nodes beside it: the bay is narrow as the pond, but its water belongs to the sea
++    using graphicsMod::waterSurface::ShoreDistance;
++    const unsigned w = 64, h = 64;
++    std::vector<bool> isWater = triangleFlags(w, h, false);
++    setRows(isWater, 0, 30, w, true);
++    for(unsigned y = 30; y < 45; y++)
++    {
++        for(unsigned x = 10; x < 15; x++)
++            setNode(isWater, x, y, w, true);
++    }
++    for(unsigned y = 38; y < 43; y++)
++    {
++        for(unsigned x = 40; x < 45; x++)
++            setNode(isWater, x, y, w, true);
++    }
++    ShoreDistance shore;
++    shore.build(w, h, isWater);
++    const float sea = shore.getNodeBodyFetch(20, 14);
++    BOOST_TEST(sea > 10.f);
++    // (the end of the bay: its own fetch is small, the fetch of its water the sea's)
++    BOOST_TEST(shore.getNodeFetch(12, 42) < 3.f);
++    BOOST_TEST(shore.getNodeBodyFetch(12, 42) == sea);
++    BOOST_TEST(shore.getNodeBodyFetch(42, 40) < 3.f);
++    BOOST_TEST(shore.getNodeBodyFetch(42, 40) == shore.getNodeBodyFetch(41, 39));
++    // (land takes the water nearest to it: the beach up from the sea is no pond, the land around the pond is)
++    BOOST_TEST(shore.getNodeBodyFetch(30, 33) == sea);
++    BOOST_TEST(shore.getNodeBodyFetch(42, 46) == shore.getNodeBodyFetch(42, 40));
++    // The texture: one RGBA texel per node, the fetch on red
++    const std::vector<uint8_t>& texture = shore.getBodyFetchTexture();
++    const auto size = shore.getBodyFetchTextureSize();
++    BOOST_TEST_REQUIRE(texture.size() == static_cast<size_t>(size[0]) * size[1] * 4u);
++    BOOST_TEST(texture[(42u * w + 12u) * 4u] > 100u);
++    BOOST_TEST(texture[(40u * w + 42u) * 4u] < 32u);
++}
++
++BOOST_AUTO_TEST_CASE(LevelWaterTakesTheShadeOfLevelGround)
++{
++    // A lake of nine by nine nodes in land whose heights rise by a step of altitude per column to the east: the terrain
++    // shades every node by the slope (World::recalcShadow), the level water takes the shade of level ground inside the
++    // lake (relative shade over the shade of the node, level 1) and keeps that of the land at its shore (level 0)
++    using graphicsMod::waterSurface::ShoreDistance;
++    const unsigned w = 32, h = 32;
++    std::vector<bool> isWater = triangleFlags(w, h, false);
++    for(unsigned y = 10; y < 19; y++)
++    {
++        for(unsigned x = 10; x < 19; x++)
++            setNode(isWater, x, y, w, true);
++    }
++    std::vector<float> heights(w * h);
++    for(unsigned i = 0; i < heights.size(); i++)
++        heights[i] = ShoreDistance::ALTITUDE_PX * static_cast<float>(i % w);
++    // (level ground: shadow 64 and the shade of level ground; a step up to the east: 64 + 9 a - 3 * (-2) - 6 * (-1)
++    // - 9 d from the neighbours north east (a: 0 in an even row, 1 in an odd one), two west, west, south west of west
++    // (d: -2 in an even row, -1 in an odd one))
++    const std::vector<float> flat(w * h, 30.f);
++    BOOST_TEST(ShoreDistance::getShadowOf(flat, w, h, 14 * w + 14) == 64u);
++    BOOST_TEST(ShoreDistance::getRelativeShade(64) == 1.f);
++    BOOST_TEST(ShoreDistance::getShadowOf(heights, w, h, 14 * w + 14) == 64u + 6u + 6u + 18u);
++    BOOST_TEST(ShoreDistance::getShadowOf(heights, w, h, 15 * w + 14) == 64u + 9u + 6u + 6u + 9u);
++    BOOST_TEST(ShoreDistance::getRelativeShade(94) > 1.2f);
++    BOOST_TEST(ShoreDistance::getRelativeShade(10) < 0.6f);
++    ShoreDistance shore;
++    shore.build(w, h, isWater);
++    std::vector<float> edges(6, 0.5f);
++    shore.appendTriangles(edges);
++    shore.setLevelShade(heights);
++    const std::vector<float>& level = shore.getCornerLevel();
++    BOOST_TEST_REQUIRE(level.size() == shore.getCornerValues().size() * ShoreDistance::LEVEL_FLOATS);
++    // (first corner of the first triangle of a node: the node itself)
++    const auto at = [&](unsigned x, unsigned y) { return &level[(y * w + x) * 2 * 3 * ShoreDistance::LEVEL_FLOATS]; };
++    BOOST_TEST(at(14, 14)[0] == ShoreDistance::getRelativeShade(94));
++    BOOST_TEST(at(14, 14)[1] == 1.f);
++    BOOST_TEST_REQUIRE(shore.getNodeDistance(10, 14) == 0u);
++    BOOST_TEST(at(10, 14)[1] == 0.f);
++    BOOST_TEST(at(2, 2)[1] == 0.f);
++    // (the appended triangles lie at the shore)
++    BOOST_TEST(level[level.size() - 2] == 1.f);
++    BOOST_TEST(level.back() == 0.f);
++    BOOST_CHECK_THROW(shore.setLevelShade(std::vector<float>(3)), std::invalid_argument);
++}
++
++BOOST_AUTO_TEST_CASE(ABayBehindANarrowStraitIsPartOfTheSea)
++{
++    // A sea (rows 0..29) with two waters of seven by seven nodes below it: a bay behind a strait one node wide and two
++    // rows long, a pond at the end of a brook one node wide and twelve rows long. Without a node of open water between
++    // their shores both are waters of their own, the fetch of the sea reaches through the short strait only
++    using graphicsMod::waterSurface::ShoreDistance;
++    const unsigned w = 64, h = 64;
++    std::vector<bool> isWater = triangleFlags(w, h, false);
++    setRows(isWater, 0, 30, w, true);
++    const auto setBlock = [&](unsigned x0, unsigned y0, unsigned size) {
++        for(unsigned y = y0; y < y0 + size; y++)
++        {
++            for(unsigned x = x0; x < x0 + size; x++)
++                setNode(isWater, x, y, w, true);
++        }
++    };
++    for(unsigned y = 30; y < 32; y++)
++        setNode(isWater, 10, y, w, true);
++    setBlock(7, 32, 7);
++    for(unsigned y = 30; y < 42; y++)
++        setNode(isWater, 40, y, w, true);
++    setBlock(37, 42, 7);
++    ShoreDistance shore;
++    shore.build(w, h, isWater);
++    BOOST_TEST_REQUIRE(shore.getNodeDistance(10, 31) == 0u);
++    BOOST_TEST_REQUIRE(shore.getNodeDistance(40, 36) == 0u);
++    const float sea = shore.getNodeBodyFetch(20, 14);
++    BOOST_TEST(sea > 10.f);
++    // (the bay is narrow as a pond, the fetch of its water nearly the sea's)
++    BOOST_TEST(shore.getNodeFetch(10, 35) < 4.f);
++    BOOST_TEST(shore.getNodeBodyFetch(10, 35) > sea - 10.f);
++    BOOST_TEST(shore.getNodeBodyFetch(10, 35) > 4.5f);
++    // (the pond keeps its own)
++    BOOST_TEST(shore.getNodeBodyFetch(40, 45) < 4.5f);
++    BOOST_TEST(shore.getNodeBodyFetch(40, 45) == shore.getNodeBodyFetch(38, 47));
++}
++
++BOOST_AUTO_TEST_CASE(WavesRespectTheStonesAtTheWater)
++{
++    namespace ws = graphicsMod::waterSurface;
++    using ws::ShoreDistance;
++    // Stones are granite (not here) and the stones among the decorations of the map, never cacti, bushes or grass
++    for(const unsigned id : {502u, 504u, 511u, 551u, 555u})
++        BOOST_TEST(ws::isStoneDecoration(0xFFFF, id));
++    for(const unsigned id : {500u, 503u, 510u, 512u, 513u, 514u, 542u, 556u})
++        BOOST_TEST(!ws::isStoneDecoration(0xFFFF, id));
++    BOOST_TEST(!ws::isStoneDecoration(1, 504));
++    // The foot: a little narrower than the sprite, never below the least size, in front and behind at most as deep as
++    // wide; a flat pebble reaches not far back
++    const ws::StoneFoot small = ws::getStoneFoot(3, 2.f, 2.f, 2.f, 1.f, 5.f);
++    BOOST_TEST(small.left == 5.f);
++    BOOST_TEST(small.front == 5.f);
++    BOOST_TEST(small.back == 5.f);
++    const ws::StoneFoot wide = ws::getStoneFoot(3, 40.f, 30.f, 80.f, 60.f, 5.f);
++    BOOST_TEST(wide.left < 40.f);
++    BOOST_TEST(wide.left > wide.right);
++    BOOST_TEST(wide.front == wide.back);
++    const ws::StoneFoot flat = ws::getStoneFoot(3, 20.f, 20.f, 6.f, 2.f, 5.f);
++    BOOST_TEST(flat.back < flat.left);
++
++    // A sea in the upper half, a beach below; a stone on the shore node (10, 16): under its foot the distance is
++    // negative, beside it the water is far from any foot, behind it (towards the land) the lee, its sea side faces
++    // the sea
++    const unsigned w = 32, h = 32;
++    std::vector<bool> isWater = triangleFlags(w, h, false);
++    setRows(isWater, 0, 16, w, true);
++    ShoreDistance shore;
++    shore.build(w, h, isWater);
++    BOOST_TEST(shore.isNearWater(10, 16));
++    BOOST_TEST(shore.isNearWater(10, 17));
++    BOOST_TEST(!shore.isNearWater(10, 24));
++    const unsigned serial = shore.getStoneSerial();
++    shore.setStones({ws::getStoneFoot(16 * w + 10, 30.f, 30.f, 40.f, 20.f, 5.f)});
++    BOOST_TEST(shore.getStoneSerial() != serial);
++    const auto size = shore.getStoneTextureSize();
++    BOOST_TEST_REQUIRE(shore.getStoneTexture().size() == static_cast<size_t>(size[0]) * size[1] * 4);
++    // (the texel at a point of the map in node spacings: x across, y in rows)
++    const auto texel = [&](float x, float row, unsigned channel) {
++        const unsigned tx = static_cast<unsigned>(x * ShoreDistance::STONE_TEXELS);
++        const unsigned ty = static_cast<unsigned>(row * ShoreDistance::STONE_TEXELS);
++        return shore.getStoneTexture()[(static_cast<size_t>(ty) * size[0] + tx) * 4 + channel];
++    };
++    BOOST_TEST(texel(10.f, 16.f, 0) < 128u);
++    BOOST_TEST(texel(4.f, 16.f, 0) == 255u);
++    BOOST_TEST(texel(10.f, 15.3f, 2) > texel(10.f, 16.7f, 2));
++    BOOST_TEST(texel(10.f, 17.5f, 1) > 0u);
++    BOOST_TEST(texel(10.f, 13.f, 1) == 0u);
++    // The same set again changes nothing (no new upload)
++    const unsigned withStone = shore.getStoneSerial();
++    shore.setStones({ws::getStoneFoot(16 * w + 10, 30.f, 30.f, 40.f, 20.f, 5.f)});
++    BOOST_TEST(shore.getStoneSerial() == withStone);
++}
++
+ BOOST_AUTO_TEST_CASE(MudBankFromItsSettings)
+ {
+     // The sunken mud is on by default and off with its switch; on, the width of the bank and the spacing of the lines
+@@ -1907,6 +2160,9 @@ BOOST_AUTO_TEST_CASE(ShaderConstantsMatchTheCode)
+       {"SURF_LACE_GATE", SURF_LACE_GATE},
+       {"SURF_LACE_WAVES", static_cast<float>(SURF_LACE_WAVES)},
+       {"SURF_ROW", ShoreDistance::SURF_ROW},
++      {"NATURAL_FETCH_MAX", static_cast<float>(ShoreDistance::MAX_DISTANCE)},
++      {"NATURAL_STONE_TEXELS", static_cast<float>(ShoreDistance::STONE_TEXELS)},
++      {"NATURAL_STONE_RANGE_PX", ShoreDistance::STONE_RANGE_PX},
+       {"SURF_TEXELS", static_cast<float>(ShoreDistance::SURF_TEXELS)},
+       {"SURF_RADIUS", static_cast<float>(ShoreDistance::SURF_DISTANCE_RADIUS)},
+       {"SWASH_RUN", SWASH_RUN},

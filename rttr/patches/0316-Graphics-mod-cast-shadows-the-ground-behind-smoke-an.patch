@@ -1,0 +1,172 @@
+From 1e8da785f0e4b27266e17eaaab609b1fefc16fad Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 316/677] Graphics mod: cast shadows: the ground behind smoke
+ and fire keeps its shadow
+
+The effects of the objects (smoke, fire) are drawn over the ground after its
+snapshot, so the composite took every pixel they touched, even at the lowest
+alpha, for an object and left out the shadow on the ground there: the whole
+reach of a plume lit up the shadowed grass behind it, wider than the visible
+smoke. Their cover now goes into the alpha of the snapshot of the ground (also
+without the shadows on the objects, which copy it from there). Where the frame
+is only the effects over the ground, the ground behind them takes its shadow,
+the effects themselves stay as drawn.
+---
+ libs/s25main/graphicsMod/CastShadow.cpp       | 45 +++++++++++++------
+ .../light/CastShadow.composite.frag.glsl      | 23 +++++++++-
+ 2 files changed, 52 insertions(+), 16 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index da2be3797..a0551b71d 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -259,7 +259,7 @@ namespace {
+         std::vector<ReceiveRun> receiveRuns;
+         /// getReceivedTexture holds the shadow on the objects of this frame
+         bool hasReceived = false;
+-        /// Its alpha takes on the effects of this frame (getEffectCover), cleared when the objects began
++        /// The alpha of the snapshot of the ground takes on the effects of this frame (getEffectCover)
+         bool hasCover = false;
+         GLint coverPrevFbo = 0;
+         Gl gl;
+@@ -538,12 +538,12 @@ namespace {
+ 
+     unsigned fine(unsigned value) { return std::min(value, MAX_FINE); }
+ 
+-    // getEffectCover: the alpha of the effects into that of the buffer of the shadow on the objects
++    // getEffectCover: the alpha of the effects into that of the snapshot of the ground (cleared when the objects began)
+     void bindCover()
+     {
+         State& s = state();
+         glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &s.coverPrevFbo);
+-        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.receivedShadowFbo.get());
++        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.groundFbo.get());
+         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+     }
+     void blendCover() { glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
+@@ -884,6 +884,8 @@ namespace {
+         GLint prevFbo = 0;
+         glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
+         gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.groundFbo.get());
++        // (its alpha keeps the cover of the effects)
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+         glEnableClientState(GL_COLOR_ARRAY);
+         glVertexPointer(2, GL_FLOAT, 0, s.receiverPos.data());
+         glTexCoordPointer(2, GL_FLOAT, 0, s.receiverTexCoords.data());
+@@ -913,6 +915,7 @@ namespace {
+         }
+         glAlphaFunc(GL_GREATER, 0.f);
+         glDisableClientState(GL_COLOR_ARRAY);
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+         glBindTexture(GL_TEXTURE_2D, 0);
+         VIDEODRIVER.bindTexture(0);
+@@ -1405,9 +1408,23 @@ namespace {
+     {
+         Gl& gl = s.gl;
+         buildReceiveVertices(s, p);
+-        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.receivedShadowFbo.get());
+-        if(!s.hasCover)
++        if(s.hasCover)
++        {
++            // The cover of the effects from the snapshot of the ground into the alpha, the colour cleared
++            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.groundFbo.get());
++            glBindTexture(GL_TEXTURE_2D, gl.receivedShadow.get());
++            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, gl.width, gl.height);
++            glBindTexture(GL_TEXTURE_2D, 0);
++            VIDEODRIVER.bindTexture(0);
++            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.receivedShadowFbo.get());
++            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+             clearBuffer(GL_COLOR_BUFFER_BIT);
++            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        } else
++        {
++            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.receivedShadowFbo.get());
++            clearBuffer(GL_COLOR_BUFFER_BIT);
++        }
+         s.hasReceived = true;
+         if(s.receiveVertices.empty())
+             return;
+@@ -1776,15 +1793,15 @@ void beginObjects(const frame::FrameContext& context)
+     glBindTexture(GL_TEXTURE_2D, 0);
+     VIDEODRIVER.bindTexture(0);
+     s.active = true;
+-    s.hasCover = s.receiving && !captureMask::isActive() && ensureReceive(s.gl);
+-    if(s.hasCover)
+-    {
+-        GLint prevFbo = 0;
+-        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
+-        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.receivedShadowFbo.get());
+-        clearBuffer(GL_COLOR_BUFFER_BIT);
+-        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+-    }
++    s.hasCover = !captureMask::isActive();
++    // No cover of the effects yet (the composite reads it from the alpha)
++    GLint prevFbo = 0;
++    glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++    s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.groundFbo.get());
++    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
++    clearBuffer(GL_COLOR_BUFFER_BIT);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+ }
+ 
+ void endObjects()
+diff --git a/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl b/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
+index f0158ba06..dd43b368f 100644
+--- a/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
++++ b/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
+@@ -4,6 +4,7 @@
+ 
+ #version 120
+ uniform sampler2D uFrame;
++// The frame before the objects; a: cover of the effects (smoke, fire) drawn over it later
+ uniform sampler2D uGround;
+ uniform sampler2D uSharp;
+ uniform sampler2D uSoft;
+@@ -19,6 +20,8 @@ uniform sampler2D uBuildingSoft;
+ uniform float uReceivedOn;
+ uniform sampler2D uReceived;
+ varying vec2 vUv;
++// Rounding of the frame and of the cover to 8 bits
++const float EFFECT_TOLERANCE = 1.5 / 255.0;
+ float isGround(vec2 uv)
+ {
+     vec3 d = abs(texture2D(uFrame, uv).rgb - texture2D(uGround, uv).rgb);
+@@ -40,11 +43,23 @@ float shadowOfBuildings(vec3 sharp, vec3 soft)
+                                       : (soft.r > 0.5 / 255.0 ? clamp(soft.g / soft.r, 0.0, 1.0) : 1.0);
+     return mix(sharp.r, soft.r, smoothstep(0.0, BUILDING_BLURRED_FROM, far));
+ }
++// 1 if the frame is only effects with the given cover over the ground: then frame - (1 - cover) * ground is their
++// colour times their alpha, between 0 and the cover
++float isGroundUnderEffects(vec3 frame, vec3 groundColor, float cover)
++{
++    vec3 effects = frame - (1.0 - cover) * groundColor;
++    return step(-EFFECT_TOLERANCE, min(effects.r, min(effects.g, effects.b)))
++           * step(max(effects.r, max(effects.g, effects.b)), cover + EFFECT_TOLERANCE);
++}
+ void main()
+ {
+     vec4 frame = texture2D(uFrame, vUv);
+-    vec3 d = abs(frame.rgb - texture2D(uGround, vUv).rgb);
++    vec4 groundTexel = texture2D(uGround, vUv);
++    vec3 d = abs(frame.rgb - groundTexel.rgb);
+     float ground = 1.0 - step(0.5 / 255.0, max(d.r, max(d.g, d.b)));
++    float cover = groundTexel.a;
++    if(cover > 0.0 && ground < 0.5)
++        ground = isGroundUnderEffects(frame.rgb, groundTexel.rgb, cover);
+     vec3 sharp = texture2D(uSharp, vUv).rgb;
+     vec3 soft = texture2D(uSoft, vUv).rgb;
+     float shadow = shadowOf(sharp, soft, uSoftOn);
+@@ -63,5 +78,9 @@ void main()
+         vec4 received = texture2D(uReceived, vUv);
+         dark = max(dark, received.r * (1.0 - received.a));
+     }
+-    gl_FragColor = vec4(frame.rgb * (1.0 - dark), frame.a);
++    // Under the effects only the ground behind them takes the shadow
++    if(cover > 0.0 && ground > 0.5)
++        gl_FragColor = vec4(frame.rgb - dark * (1.0 - cover) * groundTexel.rgb, frame.a);
++    else
++        gl_FragColor = vec4(frame.rgb * (1.0 - dark), frame.a);
+ }

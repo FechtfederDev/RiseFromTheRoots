@@ -1,0 +1,696 @@
+From db91198d30d4fb18611419f554a436f525494bff Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 024/677] Graphics mod: terrain shadow
+
+---
+ libs/s25main/graphicsMod/RegisterFamilies.inc |   1 +
+ libs/s25main/graphicsMod/TerrainShadow.cpp    | 287 ++++++++++++++++++
+ libs/s25main/graphicsMod/TerrainShadow.h      | 127 ++++++++
+ libs/s25main/graphicsMod/light/switches.inc   |  11 +
+ libs/s25main/graphicsMod/terrain/switches.inc |   3 +
+ tests/s25Main/simple/testTerrainShadow.cpp    | 206 +++++++++++++
+ 6 files changed, 635 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/TerrainShadow.cpp
+ create mode 100644 libs/s25main/graphicsMod/TerrainShadow.h
+ create mode 100644 libs/s25main/graphicsMod/light/switches.inc
+ create mode 100644 tests/s25Main/simple/testTerrainShadow.cpp
+
+diff --git a/libs/s25main/graphicsMod/RegisterFamilies.inc b/libs/s25main/graphicsMod/RegisterFamilies.inc
+index 5c6dda2a6..94e865fad 100644
+--- a/libs/s25main/graphicsMod/RegisterFamilies.inc
++++ b/libs/s25main/graphicsMod/RegisterFamilies.inc
+@@ -8,3 +8,4 @@
+ #include "graphicsMod/sprites/switches.inc"
+ #include "graphicsMod/terrain/switches.inc"
+ #include "graphicsMod/water/switches.inc"
++#include "graphicsMod/light/switches.inc"
+diff --git a/libs/s25main/graphicsMod/TerrainShadow.cpp b/libs/s25main/graphicsMod/TerrainShadow.cpp
+new file mode 100644
+index 000000000..22306b423
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainShadow.cpp
+@@ -0,0 +1,287 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/TerrainShadow.h"
++#include "CaptureMask.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "gameData/MapConsts.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <cmath>
++
++namespace graphicsMod::terrainShadow {
++
++namespace {
++    struct State
++    {
++        Stats stats;
++    };
++    State& state()
++    {
++        static State s;
++        return s;
++    }
++
++    /// Rays per node: the slope of the sun ray spread by +-SOFT_PER_DISTANCE (the sun is not a point). The mean of
++    /// their shadow heights is the shadow height, their spread the soft edge: both change continuously over the map.
++    constexpr unsigned NUM_RAYS = 4;
++    constexpr std::array<float, NUM_RAYS> RAY_SPREAD = {-1.f, -1.f / 3.f, 1.f / 3.f, 1.f};
++    /// A ray starts below the ground by this much: farther down nothing changes for the ground or the objects
++    constexpr float FLOOR = -2.f * MIN_SOFT;
++    /// Terrain touching the sun ray is still lit: the shadow height lies this much below the highest blocking point
++    constexpr float GRAZE = MIN_SOFT / 2.f;
++
++    /// Node position on the flat map (getNodePos without heights)
++    std::array<float, 2> flatPos(int x, int y)
++    {
++        return {{static_cast<float>(x * TR_W + ((y & 1) ? TR_W / 2 : 0)), static_cast<float>(y * TR_H)}};
++    }
++} // namespace
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::terrain_shadow).maxValue);
++void setLevel(unsigned level)
++{
++    reg::set(reg::Key::terrain_shadow, static_cast<int>(std::min(level, MAX_LEVEL)));
++}
++
++unsigned getLevel()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::terrain_shadow));
++}
++
++bool isShown(const frame::FrameContext& context)
++{
++    return static_cast<unsigned>(reg::value(reg::Key::terrain_shadow)) > 0 && context.isLookActive()
++           && !captureMask::isActive();
++}
++
++bool isFieldWanted(const frame::FrameContext& context)
++{
++    // The shadow heights are built for the objects of the wall light also without the shadow on the ground
++    return reg::value(reg::Key::wall_light_sun_height) > 0
++           || (static_cast<unsigned>(reg::value(reg::Key::terrain_shadow)) > 0 && context.isLookActive());
++}
++
++float getLit(const NodeShadow& s, float h)
++{
++    return std::clamp((h - s.height) / std::max(s.soft, 1e-3f) + 0.5f, 0.f, 1.f);
++}
++
++float getGroundFactor(float lit, float nodeShade, unsigned level)
++{
++    if(level == 0 || !(lit < 1.f))
++        return 1.f;
++    // In the shadow the ground loses the direct sun: it ends at the shade of the level; a slope already darker by the
++    // shading of the original stays as it is (no double darkening)
++    const float shadow = std::min(1.f, SHADE[std::min(level, MAX_LEVEL)] / std::max(nodeShade, 1e-3f));
++    return 1.f - (1.f - std::max(lit, 0.f)) * (1.f - shadow);
++}
++
++float getNodeShade(unsigned shadow)
++{
++    // TerrainRenderer::updateVertexColor
++    const auto color = [](float s) { return -1.f / (256.f * 256.f) * s * s + 1.f / 90.f * s + 0.38f; };
++    return color(static_cast<float>(std::min(shadow, 128u))) / color(64.f);
++}
++
++float Field::heightAt(int x, int y) const
++{
++    return heights_[math::wrapIndex(y, height_) * width_ + math::wrapIndex(x, width_)];
++}
++
++float Field::getTerrainHeight(float x, float y) const
++{
++    // Band between the rows y0 and y0 + 1; sheared so that the nodes of both rows lie on whole numbers u: the cell
++    // [i, i + 1] holds two triangles of the renderer (TerrainRenderer: (pt, SW, SE) and (pt, SE, E))
++    const float fy = y / static_cast<float>(TR_H);
++    const int y0 = static_cast<int>(std::floor(fy));
++    const float v = fy - static_cast<float>(y0);
++    const bool odd = (y0 & 1) != 0;
++    const float shift = odd ? -0.5f : 0.5f;
++    const float u = (x - (odd ? (static_cast<float>(TR_W) / 2.f) : 0.f)) / static_cast<float>(TR_W) - shift * v;
++    const int i = static_cast<int>(std::floor(u));
++    const float a = u - static_cast<float>(i);
++    const float t0 = heightAt(i, y0), t1 = heightAt(i + 1, y0);
++    const float b0 = heightAt(i, y0 + 1), b1 = heightAt(i + 1, y0 + 1);
++    if(!odd)
++    {
++        // Diagonal from the bottom left to the top right
++        if(a + v <= 1.f)
++            return t0 + a * (t1 - t0) + v * (b0 - t0);
++        return b1 + (1.f - a) * (b0 - b1) + (1.f - v) * (t1 - b1);
++    }
++    // Diagonal from the top left to the bottom right
++    if(a >= v)
++        return t0 + a * (t1 - t0) + v * (b1 - t1);
++    return t0 + v * (b0 - t0) + a * (b1 - b0);
++}
++
++NodeShadow Field::computeNode(unsigned x, unsigned y) const
++{
++    const std::array<float, 2> dir = frame::getSunOnScreen();
++    const std::array<float, 2> p = flatPos(static_cast<int>(x), static_cast<int>(y));
++    const float h0 = heights_[y * width_ + x];
++    const float slope = 1.f / length_;
++    std::array<float, NUM_RAYS> slopes{}, best{};
++    for(unsigned k = 0; k < NUM_RAYS; k++)
++    {
++        slopes[k] = slope * (1.f + SOFT_PER_DISTANCE * RAY_SPREAD[k]);
++        best[k] = FLOOR;
++    }
++    // The flattest ray reaches farthest; stop where even it is above all terrain
++    const float flattest = slopes[0];
++    for(float d = STEP;; d += STEP)
++    {
++        const float room = maxHeight_ - h0 - *std::min_element(best.begin(), best.end());
++        if(d * flattest > room)
++            break;
++        const float t = getTerrainHeight(p[0] + (dir[0] * d), p[1] + (dir[1] * d)) - h0;
++        for(unsigned k = 0; k < NUM_RAYS; k++)
++            best[k] = std::max(best[k], t - d * slopes[k]);
++    }
++    NodeShadow s;
++    float sum = 0.f;
++    for(const float b : best)
++        sum += b;
++    // The nearest samples see the ground of the node itself below the ray (flat ground: -STEP / length): grazing
++    // terrain is lit, the soft edge lies below it
++    s.height = sum / static_cast<float>(NUM_RAYS) - GRAZE;
++    s.soft = MIN_SOFT + (*std::max_element(best.begin(), best.end()) - *std::min_element(best.begin(), best.end()));
++    return s;
++}
++
++void Field::build(unsigned width, unsigned height, const std::vector<float>& heights, float length)
++{
++    width_ = width;
++    height_ = height;
++    length_ = std::max(length, 0.1f);
++    heights_ = heights;
++    heights_.resize(static_cast<size_t>(width_) * height_, 0.f);
++    maxHeight_ = heights_.empty() ? 0.f : *std::max_element(heights_.begin(), heights_.end());
++    nodes_.assign(heights_.size(), NodeShadow());
++    for(unsigned y = 0; y < height_; y++)
++        for(unsigned x = 0; x < width_; x++)
++            nodes_[y * width_ + x] = computeNode(x, y);
++}
++
++unsigned Field::update(const std::vector<unsigned>& changed, const std::vector<float>& heights)
++{
++    if(nodes_.empty() || heights.size() != heights_.size())
++        return 0;
++    heights_ = heights;
++    maxHeight_ = *std::max_element(heights_.begin(), heights_.end());
++    const float minHeight = *std::min_element(heights_.begin(), heights_.end());
++    const std::array<float, 2> dir = frame::getSunOnScreen();
++    const float flattest = (1.f / length_) * (1.f + SOFT_PER_DISTANCE * RAY_SPREAD[0]);
++    // A node whose ray can reach a changed node lies behind it, against the direction of the sun, at most this far
++    const float reach = (maxHeight_ - minHeight - FLOOR) / flattest + static_cast<float>(TR_W);
++    std::vector<bool> marked(nodes_.size(), false);
++    const auto mark = [&](int x, int y) {
++        // The node and its two rings of neighbours (rays passing the triangles around the changed node)
++        for(int dy = -2; dy <= 2; dy++)
++            for(int dx = -3; dx <= 3; dx++)
++                marked[math::wrapIndex(y + dy, height_) * width_ + math::wrapIndex(x + dx, width_)] = true;
++    };
++    // Half a row per step along the ray: whole pixels, so i * step is exact
++    const float step = static_cast<float>(TR_H) / 2.f;
++    for(const unsigned c : changed)
++    {
++        if(c >= nodes_.size())
++            continue;
++        const std::array<float, 2> p = flatPos(static_cast<int>(c % width_), static_cast<int>(c / width_));
++        for(unsigned i = 0; static_cast<float>(i) * step <= reach; i++)
++        {
++            const float d = static_cast<float>(i) * step;
++            const float fx = p[0] - (dir[0] * d), fy = p[1] - (dir[1] * d);
++            const int y = static_cast<int>(std::lround(fy / static_cast<float>(TR_H)));
++            const int x = static_cast<int>(
++              std::lround((fx - ((y & 1) ? (static_cast<float>(TR_W) / 2.f) : 0.f)) / static_cast<float>(TR_W)));
++            mark(x, y);
++        }
++    }
++    unsigned count = 0;
++    for(unsigned i = 0; i < nodes_.size(); i++)
++    {
++        if(!marked[i])
++            continue;
++        nodes_[i] = computeNode(i % width_, i / width_);
++        count++;
++    }
++    return count;
++}
++
++unsigned Field::getShadowValue(unsigned node) const
++{
++    // World::recalcShadow on the heights (altitude = height / HEIGHT_FACTOR)
++    const int x = static_cast<int>(node % width_), y = static_cast<int>(node / width_);
++    const bool odd = (y & 1) != 0;
++    const float h = heights_[node];
++    const float a = heightAt(x + (odd ? 1 : 0), y - 1) - h; // north east
++    const float b = heightAt(x - 2, y) - h;                 // getNeighbour2 0
++    const float c = heightAt(x - 1, y) - h;                 // west
++    const float d = heightAt(x - (odd ? 1 : 2), y + 1) - h; // getNeighbour2 11
++    const float s = 64.f + (9.f * a - 3.f * b - 6.f * c - 9.f * d) / static_cast<float>(HEIGHT_FACTOR);
++    return static_cast<unsigned>(std::lround(std::clamp(s, 0.f, 128.f)));
++}
++
++Stats getStats()
++{
++    return state().stats;
++}
++
++void setBuildStats(bool built, unsigned shadedNodes, float buildMs)
++{
++    Stats& s = state().stats;
++    s.built = built;
++    s.shadedNodes = shadedNodes;
++    s.buildMs = buildMs;
++}
++
++void setUpdateStats(float updateMs, unsigned nodes, unsigned shadedNodes)
++{
++    Stats& s = state().stats;
++    s.updateMs = updateMs;
++    s.updateNodes = nodes;
++    s.shadedNodes = shadedNodes;
++}
++
++void drawGround(const std::vector<std::array<float, 2>>& positions, const std::vector<float>& factors)
++{
++    state().stats.triangles = static_cast<unsigned>(positions.size() / 3);
++    if(positions.empty() || factors.size() != positions.size())
++        return;
++    std::vector<std::array<GLfloat, 3>> colors(factors.size());
++    for(unsigned i = 0; i < factors.size(); i++)
++        colors[i] = {{factors[i], factors[i], factors[i]}};
++    GLint blendSrc = GL_SRC_ALPHA, blendDst = GL_ONE_MINUS_SRC_ALPHA;
++    glGetIntegerv(GL_BLEND_SRC, &blendSrc);
++    glGetIntegerv(GL_BLEND_DST, &blendDst);
++    const GLboolean blend = glIsEnabled(GL_BLEND);
++    const GLboolean texture = glIsEnabled(GL_TEXTURE_2D);
++    const GLboolean colorArray = glIsEnabled(GL_COLOR_ARRAY);
++    const GLboolean texArray = glIsEnabled(GL_TEXTURE_COORD_ARRAY);
++    // image = image * factor
++    glEnable(GL_BLEND);
++    glBlendFunc(GL_DST_COLOR, GL_ZERO);
++    glDisable(GL_TEXTURE_2D);
++    glEnableClientState(GL_VERTEX_ARRAY);
++    glEnableClientState(GL_COLOR_ARRAY);
++    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++    glVertexPointer(2, GL_FLOAT, 0, positions.data());
++    glColorPointer(3, GL_FLOAT, 0, colors.data());
++    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(positions.size()));
++    if(texArray)
++        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    if(!colorArray)
++        glDisableClientState(GL_COLOR_ARRAY);
++    if(texture)
++        glEnable(GL_TEXTURE_2D);
++    if(!blend)
++        glDisable(GL_BLEND);
++    glBlendFunc(static_cast<GLenum>(blendSrc), static_cast<GLenum>(blendDst));
++}
++
++} // namespace graphicsMod::terrainShadow
+diff --git a/libs/s25main/graphicsMod/TerrainShadow.h b/libs/s25main/graphicsMod/TerrainShadow.h
+new file mode 100644
+index 000000000..433470a8e
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainShadow.h
+@@ -0,0 +1,127 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "RTTR_Assert.h"
++#include <array>
++#include <cstdint>
++#include <vector>
++
++namespace graphicsMod::frame {
++struct FrameContext;
++}
++
++/// Cast shadow of the terrain (graphics mod): long shadows of the mountains, buildings on a shaded slope lit only at
++/// the top. The sun stands still, so once per map every node is tested along the direction
++/// of the sun: up to which height above its ground does the terrain block the sun (horizon test of any length on the
++/// height field, in world pixels with HEIGHT_FACTOR)? That is the shadow height of the node, together with the width of
++/// its soft edge (penumbra, growing with the distance to the blocking terrain). Ground in the shadow (height 0 below
++/// the shadow height) is darkened after the terrain and the roads are drawn; objects can be lit per pixel by their
++/// height above their foot (graphicsMod::wallLight).
++///
++/// The direction of the sun on the ground is that of the cast shadows of the objects (frame::SUN_X and SUN_Y: the
++/// light comes from the front left). Its elevation is lower than the one of the shadows of the original
++/// sprites: with that steep sun no hill of the maps would throw a shadow at all. The length of the shadow per pixel of
++/// height is fixed (LENGTH).
++///
++/// The shadow heights are kept per node and computed again only where the game changes heights (the leveller at
++/// construction sites): for the nodes in the shadow direction behind the changed node. Display only: nothing in game
++/// state, savegames, replays or network changes. Without the setting nothing is computed or drawn.
++namespace graphicsMod::terrainShadow {
++
++/// Setting "terrain_shadow": 0 off (default, bit identical), 1..3 darkness of the ground in the shadow of the terrain
++/// (brightness relative to flat ground: SHADE)
++constexpr unsigned MAX_LEVEL = 3;
++constexpr std::array<float, MAX_LEVEL + 1> SHADE = {1.f, 0.7f, 0.55f, 0.43f};
++void setLevel(unsigned level);
++unsigned getLevel();
++/// Length of the shadow on the ground per pixel of height (a general length for the shadows of all objects may
++/// follow)
++constexpr float LENGTH = 2.5f;
++/// True if the ground shadow is drawn now: level > 0, the world look applies and not the mask pass of the capture mode
++bool isShown(const frame::FrameContext& context);
++/// True if the shadow heights are wanted this frame: for the ground (isShown) or for the objects (wallLight)
++bool isFieldWanted(const frame::FrameContext& context);
++
++/// Soft edge: width of the penumbra at the blocking terrain (pixels of height) and its growth per pixel of distance on
++/// the ground, relative to the slope of the sun ray (the sun is not a point; a wide edge keeps steps away)
++constexpr float MIN_SOFT = 6.f;
++constexpr float SOFT_PER_DISTANCE = 0.25f;
++/// Step of the horizon test on the ground in pixels
++constexpr float STEP = 6.f;
++
++/// Shadow of one node: up to this height above the ground (world pixels, negative: the sun has room) the terrain
++/// blocks the sun, with a soft edge of this width
++struct NodeShadow
++{
++    float height = -1e4f;
++    float soft = MIN_SOFT;
++};
++/// Share of the sun at a height h above the ground (0 shadow, 1 sun): linear over the soft edge
++float getLit(const NodeShadow& s, float h);
++/// Brightness factor of the ground at a node (multiplies the image): towards the shade of the level where the node is
++/// in shadow, never darker than that through the slope shading of the original (nodeShade: groundShade of the node,
++/// 1 flat), no factor above 1
++float getGroundFactor(float lit, float nodeShade, unsigned level);
++/// Brightness of the slope shading of the original at a node relative to flat ground, from its shadow value 0..128 as
++/// TerrainRenderer::updateVertexColor (the same as wallLight::groundShade)
++float getNodeShade(unsigned shadow);
++
++/// Shadow heights of a map (wrapping around like the map). Heights per node in world pixels (altitude *
++/// HEIGHT_FACTOR), index y * width + x.
++class Field
++{
++public:
++    void build(unsigned width, unsigned height, const std::vector<float>& heights, float length);
++    /// Heights changed at these nodes (new heights of all nodes): only the nodes whose ray may cross them again
++    /// (returns how many nodes were computed)
++    unsigned update(const std::vector<unsigned>& changed, const std::vector<float>& heights);
++    bool empty() const { return nodes_.empty(); }
++    unsigned getWidth() const { return width_; }
++    unsigned getHeight() const { return height_; }
++    float getShadowLength() const { return length_; }
++    const NodeShadow& get(unsigned node) const
++    {
++        RTTR_Assert(node < nodes_.size());
++        return nodes_[node];
++    }
++    /// Height of the terrain at a point of the flat map (x, y in pixels without the heights), linear on the triangles
++    float getTerrainHeight(float x, float y) const;
++    /// The horizon test of one node
++    NodeShadow computeNode(unsigned x, unsigned y) const;
++    /// Slope shading of the original at a node from the heights (World::recalcShadow), 0..128
++    unsigned getShadowValue(unsigned node) const;
++
++private:
++    float heightAt(int x, int y) const;
++    unsigned width_ = 0, height_ = 0;
++    float length_ = 0.f;
++    float maxHeight_ = 0.f;
++    std::vector<float> heights_;
++    std::vector<NodeShadow> nodes_;
++};
++
++/// Statistics (control channel)
++struct Stats
++{
++    /// Field built for the map shown, its nodes in shadow at the ground (lit < 1)
++    bool built = false;
++    unsigned shadedNodes = 0;
++    /// CPU time of the last full build and of the last update after a change of heights (ms), nodes computed then
++    float buildMs = 0.f;
++    float updateMs = 0.f;
++    unsigned updateNodes = 0;
++    /// Triangles darkened in the last frame
++    unsigned triangles = 0;
++};
++Stats getStats();
++void setBuildStats(bool built, unsigned shadedNodes, float buildMs);
++void setUpdateStats(float updateMs, unsigned nodes, unsigned shadedNodes);
++
++/// Darkens the image under the triangles (positions in world pixels, three per triangle, one factor per corner) by
++/// multiplying with the factors. Fixed function, GL state as before afterwards.
++void drawGround(const std::vector<std::array<float, 2>>& positions, const std::vector<float>& factors);
++
++} // namespace graphicsMod::terrainShadow
+diff --git a/libs/s25main/graphicsMod/light/switches.inc b/libs/s25main/graphicsMod/light/switches.inc
+new file mode 100644
+index 000000000..d5e95a3bb
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/switches.inc
+@@ -0,0 +1,11 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Rows of the register of the graphics mod (graphicsMod/Register.h) for this family, one per switch, the texts
++// in English (the translations are in graphicsMod/languages):
++// GM_SWITCH(key, tab, onOff, saved, min, max, menuStages, default, onValue, art, status, date, group, subgroup,
++//           menuItem, dependsOn, text)
++GM_SWITCH(wall_light_sun_height, Light, false, false, 0, 3, 0, 1, 1, Internal, Accepted, "2026-10-24",
++          gettext_noop("Light & shadow"), gettext_noop("Light"), gettext_noop("Wall light: fine values"), "wall_light",
++          gettext_noop("Wall light: objects in the mountain shadow by height (0 off, 1 soft, 2/3 steps)"))
+diff --git a/libs/s25main/graphicsMod/terrain/switches.inc b/libs/s25main/graphicsMod/terrain/switches.inc
+index 99c81bbda..0cfb421dc 100644
+--- a/libs/s25main/graphicsMod/terrain/switches.inc
++++ b/libs/s25main/graphicsMod/terrain/switches.inc
+@@ -28,6 +28,9 @@ GM_SWITCH(terrain_detail_style, Terrain, false, false, 0, 3, 0, 1, 1, Fixed, Acc
+ GM_SWITCH(terrain_zoom_soft, Terrain, false, true, 0, 3, 0, 2, 2, Switch, Accepted, "2026-10-24",
+           gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Ground shader"), "terrain",
+           gettext_noop("Soft when zoomed in"))
++GM_SWITCH(terrain_shadow, Terrain, false, true, 0, 3, 0, 2, 2, Switch, Accepted, "2026-10-24",
++          gettext_noop("Light & shadow"), gettext_noop("Shadows"), gettext_noop("Shadows"), "terrain",
++          gettext_noop("Shadow of the mountains on the ground (0 off)"))
+ GM_SWITCH(snow, Terrain, false, true, 0, 3, 0, 1, 1, Switch, Accepted, "2026-10-24",
+           gettext_noop("Mountains"), gettext_noop("Common"), gettext_noop("Snow"), "", gettext_noop("Snow"))
+ GM_SWITCH(terrain_lava_ground, Terrain, false, true, 0, 3, 0, 2, 2, Switch, Accepted, "2026-10-24",
+diff --git a/tests/s25Main/simple/testTerrainShadow.cpp b/tests/s25Main/simple/testTerrainShadow.cpp
+new file mode 100644
+index 000000000..27bc1dffa
+--- /dev/null
++++ b/tests/s25Main/simple/testTerrainShadow.cpp
+@@ -0,0 +1,206 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/TerrainShadow.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "gameData/MapConsts.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++namespace ts = graphicsMod::terrainShadow;
++
++namespace {
++constexpr unsigned W = 32, H = 32;
++
++std::vector<float> flatMap(float height = 50.f)
++{
++    return std::vector<float>(W * H, height);
++}
++
++/// Flat map with one square block of nodes raised by `rise` pixels
++std::vector<float> blockMap(unsigned x0, unsigned y0, unsigned size, float rise)
++{
++    std::vector<float> h = flatMap();
++    for(unsigned y = y0; y < y0 + size; y++)
++        for(unsigned x = x0; x < x0 + size; x++)
++            h[y * W + x] += rise;
++    return h;
++}
++
++float flatX(unsigned x, unsigned y)
++{
++    return static_cast<float>(x * TR_W + ((y & 1) ? TR_W / 2 : 0));
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(TerrainShadowSuite)
++
++BOOST_AUTO_TEST_CASE(FlatGroundIsLit)
++{
++    ts::Field field;
++    field.build(W, H, flatMap(), 2.5f);
++    for(unsigned i = 0; i < W * H; i++)
++    {
++        BOOST_TEST(ts::getLit(field.get(i), 0.f) == 1.f);
++        // Only the nearest samples of the ground below the rays widen the edge a bit
++        BOOST_TEST(field.get(i).soft < ts::MIN_SOFT + 2.f);
++        BOOST_TEST(field.getShadowValue(i) == 64u);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(HeightOnTheTriangles)
++{
++    std::vector<float> h(W * H);
++    for(unsigned y = 0; y < H; y++)
++        for(unsigned x = 0; x < W; x++)
++            h[y * W + x] = static_cast<float>((x * 7 + y * 13) % 17) * 5.f;
++    ts::Field field;
++    field.build(W, H, h, 2.5f);
++    const auto at = [&](unsigned x, unsigned y) { return h[(y % H) * W + (x % W)]; };
++    for(unsigned y = 2; y < 6; y++)
++    {
++        for(unsigned x = 2; x < 6; x++)
++        {
++            // On the nodes
++            BOOST_TEST(field.getTerrainHeight(flatX(x, y), static_cast<float>(y * TR_H)) == at(x, y),
++                       boost::test_tools::tolerance(1e-3f));
++            // Centroid of the triangle (pt, SW, SE) and of (pt, SE, E) as the renderer draws them
++            const unsigned sw = (y & 1) ? x : x - 1, se = (y & 1) ? x + 1 : x;
++            const float cx1 = (flatX(x, y) + flatX(sw, y + 1) + flatX(se, y + 1)) / 3.f;
++            const float cy1 = (static_cast<float>(y * TR_H) + 2.f * static_cast<float>((y + 1) * TR_H)) / 3.f;
++            BOOST_TEST(field.getTerrainHeight(cx1, cy1) == (at(x, y) + at(sw, y + 1) + at(se, y + 1)) / 3.f,
++                       boost::test_tools::tolerance(1e-3f));
++            const float cx2 = (flatX(x, y) + flatX(se, y + 1) + flatX(x + 1, y)) / 3.f;
++            const float cy2 = (2.f * static_cast<float>(y * TR_H) + static_cast<float>((y + 1) * TR_H)) / 3.f;
++            BOOST_TEST(field.getTerrainHeight(cx2, cy2) == (at(x, y) + at(se, y + 1) + at(x + 1, y)) / 3.f,
++                       boost::test_tools::tolerance(1e-3f));
++        }
++    }
++    // Wraps around the map
++    BOOST_TEST(field.getTerrainHeight(flatX(1, 2) + static_cast<float>(W * TR_W), static_cast<float>(2 * TR_H))
++                 == at(1, 2),
++               boost::test_tools::tolerance(1e-3f));
++}
++
++BOOST_AUTO_TEST_CASE(ShadowBehindABlock)
++{
++    // Block of 4x4 nodes 100 px high; the sun is at the front left (screen: left and down), the shadow falls to the
++    // right and up
++    const float rise = 100.f, length = 2.5f;
++    ts::Field field;
++    field.build(W, H, blockMap(10, 16, 4, rise), length);
++    // Right behind the block (one node to the right on its top row): deep in the shadow
++    const ts::NodeShadow& behind = field.get(16 * W + 14);
++    BOOST_TEST(behind.height > 0.f);
++    BOOST_TEST(ts::getLit(behind, 0.f) == 0.f);
++    // Its shadow height is about the block minus the rise of the ray to the block, with the soft edge from the spread
++    BOOST_TEST(behind.height < rise);
++    BOOST_TEST(behind.soft > ts::MIN_SOFT);
++    // In front of the block (sun side: left and below) everything is lit
++    for(unsigned x = 4; x < 10; x++)
++        BOOST_TEST(ts::getLit(field.get(21 * W + x), 0.f) == 1.f);
++    // The shadow height falls with the distance behind the block, and ends
++    float last = behind.height;
++    unsigned x = 15;
++    for(; x < W; x++)
++    {
++        const ts::NodeShadow& s = field.get(16 * W + x);
++        if(s.height <= 0.f)
++            break;
++        BOOST_TEST(s.height <= last + 1e-3f);
++        last = s.height;
++    }
++    BOOST_TEST(x < W);
++    // A longer shadow per pixel of height reaches farther
++    ts::Field longer;
++    longer.build(W, H, blockMap(10, 16, 4, rise), 4.f);
++    BOOST_TEST(longer.get(16 * W + 16).height > field.get(16 * W + 16).height);
++    // The top of an object standing behind the block gets the sun: lit above the shadow height
++    BOOST_TEST(ts::getLit(behind, behind.height + behind.soft) == 1.f);
++    BOOST_TEST(ts::getLit(behind, behind.height) == 0.5f);
++}
++
++BOOST_AUTO_TEST_CASE(ContinuousOverTheMap)
++{
++    // A ridge: the shadow heights of neighbouring nodes change smoothly (no steps from the sampling)
++    std::vector<float> h = flatMap();
++    for(unsigned y = 0; y < H; y++)
++        for(unsigned x = 8; x < 12; x++)
++            h[y * W + x] += 150.f - 30.f * std::abs(static_cast<float>(x) - 9.5f);
++    ts::Field field;
++    field.build(W, H, h, 2.5f);
++    for(unsigned y = 4; y < 28; y++)
++    {
++        const float a = field.get(y * W + 14).height, b = field.get((y + 1) * W + 14).height;
++        BOOST_TEST(std::abs(a - b) < 40.f);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(UpdateEqualsBuild)
++{
++    std::vector<float> h = blockMap(10, 16, 4, 100.f);
++    ts::Field field;
++    field.build(W, H, h, 2.5f);
++    // The leveller lowers two nodes of the block and raises one far away
++    h[17 * W + 12] -= 60.f;
++    h[18 * W + 13] -= 40.f;
++    h[4 * W + 25] += 30.f;
++    const unsigned computed = field.update({17 * W + 12, 18 * W + 13, 4 * W + 25}, h);
++    BOOST_TEST(computed > 0u);
++    BOOST_TEST(computed < W * H);
++    ts::Field fresh;
++    fresh.build(W, H, h, 2.5f);
++    for(unsigned i = 0; i < W * H; i++)
++    {
++        BOOST_TEST(field.get(i).height == fresh.get(i).height);
++        BOOST_TEST(field.get(i).soft == fresh.get(i).soft);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(SlopeShadingAsTheOriginal)
++{
++    // World::recalcShadow: 64 + 9 * NE - 3 * (x-2) - 6 * W - 9 * (south west, two away), in altitude units
++    std::vector<float> h = flatMap(50.f);
++    const unsigned x = 10, y = 11;                   // odd row
++    h[(y - 1) * W + (x + 1)] += 2.f * HEIGHT_FACTOR; // north east
++    h[y * W + (x - 1)] += 1.f * HEIGHT_FACTOR;       // west
++    h[(y + 1) * W + (x - 1)] += 3.f * HEIGHT_FACTOR; // getNeighbour2 11
++    ts::Field field;
++    field.build(W, H, h, 2.5f);
++    BOOST_TEST(field.getShadowValue(y * W + x) == static_cast<unsigned>(64 + 18 - 6 - 27));
++    BOOST_TEST(ts::getNodeShade(64) == 1.f);
++    BOOST_TEST(ts::getNodeShade(0) < 0.4f);
++}
++
++BOOST_AUTO_TEST_CASE(GroundFactor)
++{
++    // Off or in the sun: nothing changes
++    BOOST_TEST(ts::getGroundFactor(0.f, 1.f, 0) == 1.f);
++    BOOST_TEST(ts::getGroundFactor(1.f, 1.f, 3) == 1.f);
++    // Flat ground in the shadow: the shade of the level
++    for(unsigned level = 1; level <= ts::MAX_LEVEL; level++)
++        BOOST_TEST(ts::getGroundFactor(0.f, 1.f, level) == ts::SHADE[level], boost::test_tools::tolerance(1e-5f));
++    // A sunny slope (brighter than flat) loses more, a slope already darker than the shade nothing
++    BOOST_TEST(ts::getGroundFactor(0.f, 1.2f, 2) < ts::SHADE[2]);
++    BOOST_TEST(ts::getGroundFactor(0.f, 0.4f, 2) == 1.f);
++    // Half shadow: half way
++    BOOST_TEST(ts::getGroundFactor(0.5f, 1.f, 2) == 1.f - 0.5f * (1.f - ts::SHADE[2]),
++               boost::test_tools::tolerance(1e-5f));
++    // Levels get darker; the length is level 2 of the removed setting "terrain_shadow_length"
++    for(unsigned level = 1; level < ts::MAX_LEVEL; level++)
++        BOOST_TEST(ts::SHADE[level + 1] < ts::SHADE[level]);
++    BOOST_TEST(ts::LENGTH == 2.5f);
++}
++
++BOOST_AUTO_TEST_CASE(Switches)
++{
++    ts::setLevel(9);
++    BOOST_TEST(ts::getLevel() == ts::MAX_LEVEL);
++    ts::setLevel(0);
++    BOOST_TEST(!ts::isShown(graphicsMod::frame::current()));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

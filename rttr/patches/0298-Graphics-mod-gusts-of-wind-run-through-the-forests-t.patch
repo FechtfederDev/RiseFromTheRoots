@@ -1,0 +1,659 @@
+From 5e037474d1a791f1f562ccd53b417db746839821 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 298/677] Graphics mod: gusts of wind run through the forests,
+ the crowns lean and the leaves turn lighter (prototype)
+
+---
+ libs/s25main/CMakeLists.txt                  |   1 +
+ libs/s25main/graphicsMod/ObjectHook.cpp      |   2 +
+ libs/s25main/graphicsMod/ObjectHook.h        |   3 +
+ libs/s25main/graphicsMod/SpriteHook.cpp      |  23 ++
+ libs/s25main/graphicsMod/wind/ForestWind.cpp | 212 +++++++++++++++++++
+ libs/s25main/graphicsMod/wind/ForestWind.h   | 105 +++++++++
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp |  13 +-
+ tests/s25Main/simple/testForestWind.cpp      | 179 ++++++++++++++++
+ 8 files changed, 537 insertions(+), 1 deletion(-)
+ create mode 100644 libs/s25main/graphicsMod/wind/ForestWind.cpp
+ create mode 100644 libs/s25main/graphicsMod/wind/ForestWind.h
+ create mode 100644 tests/s25Main/simple/testForestWind.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index 95bf93605..2fd4bd282 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -87,6 +87,7 @@ AddDirectory(graphicsMod/lavafoot)
+ AddDirectory(graphicsMod/lavaglow)
+ AddDirectory(graphicsMod/maplook)
+ AddDirectory(graphicsMod/millsails)
++AddDirectory(graphicsMod/wind)
+ AddDirectory(graphicsMod/roadglow)
+ AddDirectory(graphicsMod/roadtraffic)
+ AddDirectory(graphicsMod/terrain)
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index c9ccbf39b..5afb7d16b 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -550,6 +550,8 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+             && (obj.getGOT() == GO_Type::Envobject || obj.getGOT() == GO_Type::Staticobject
+                 || obj.getGOT() == GO_Type::Granite))
+         decoVariant_.emplace(pt);
++    if(obj.getGOT() == GO_Type::Tree && forestWind::isOn())
++        wind_.emplace(pt.x, pt.y, world.getWidth(), world.getHeight());
+     if(captureMask::layerOf(obj) == captureMask::Layer::Nature)
+         lavaFoot_.emplace(world, pt);
+     if(canSmoke(obj))
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index cff69fad2..60c563e4a 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -15,6 +15,7 @@
+ #include "graphicsMod/farview/FarViewGame.h"
+ #include "graphicsMod/lavafoot/LavaFoot.h"
+ #include "graphicsMod/millsails/MillSails.h"
++#include "graphicsMod/wind/ForestWind.h"
+ #include "hd/HdAssets.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include <optional>
+@@ -102,6 +103,8 @@ private:
+     std::optional<hdAssets::NodeVariantScope> decoVariant_;
+     /// Granite and the decoration of the map standing in lava
+     std::optional<lavaFoot::NodeScope> lavaFoot_;
++    /// A tree leaning in the gusts
++    std::optional<forestWind::TreeScope> wind_;
+     UnwindCheck unwind_;
+ };
+ 
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index 8bb41acb5..fc30d4a5b 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -16,6 +16,7 @@
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/lavafoot/LavaFoot.h"
+ #include "graphicsMod/maplook/MapLook.h"
++#include "graphicsMod/wind/ForestWind.h"
+ #include "hd/HdAssets.h"
+ #include "ogl/glArchivItem_BitmapBase.h"
+ #include "ogl/glBitmapItem.h"
+@@ -47,6 +48,28 @@ namespace {
+             if(lavaFoot::draw(texture, numVertices, arrays, minAlpha))
+                 return;
+         }
++        // A tree in a gust: its body in strips that lean, the lighter leaves added on top
++        if(!shadow && numVertices == QUAD_VERTICES && forestWind::currentSway())
++        {
++            forestWind::Strips strips;
++            if(forestWind::shear(arrays, numVertices, strips))
++            {
++                Arrays leaning = arrays;
++                leaning.vertices = strips.vertices.data();
++                leaning.texCoords = strips.texCoords.data();
++                // (a constant color stays one, the batch leaves it as the current color)
++                if(arrays.colors)
++                    leaning.colors = strips.colors.data();
++                spriteBatch::add(texture, static_cast<GLsizei>(strips.numVertices), leaning, minAlpha);
++                if(!strips.lightColors.empty() && spriteBatch::canShade())
++                {
++                    leaning.colors = strips.lightColors.data();
++                    spriteBatch::add(texture, static_cast<GLsizei>(strips.numVertices), leaning, 0.f,
++                                     spriteBatch::Blend::add);
++                }
++                return;
++            }
++        }
+         spriteBatch::add(texture, numVertices, arrays, minAlpha);
+     }
+ } // namespace
+diff --git a/libs/s25main/graphicsMod/wind/ForestWind.cpp b/libs/s25main/graphicsMod/wind/ForestWind.cpp
+new file mode 100644
+index 000000000..44d74e8c2
+--- /dev/null
++++ b/libs/s25main/graphicsMod/wind/ForestWind.cpp
+@@ -0,0 +1,212 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/wind/ForestWind.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/clouds/CloudShadow.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "gameData/MapConsts.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++
++namespace graphicsMod::forestWind {
++
++namespace {
++    constexpr double PI = 3.14159265358979323846;
++
++    /// One of the travelling waves: its turn against the wind, its wavelength in units of the gust distance, its weight
++    struct Wave
++    {
++        float turnDeg, lengthFactor, weight;
++    };
++    constexpr std::array<Wave, 3> WAVES = {{{0.f, 1.f, 1.f}, {18.f, 0.72f, 0.7f}, {-14.f, 1.4f, 0.8f}}};
++
++    float smoothstep(float a, float b, float x)
++    {
++        const float t = std::clamp((x - a) / (b - a), 0.f, 1.f);
++        return t * t * (3.f - 2.f * t);
++    }
++
++    /// Strength of the gusts at a time (0 .. 1)
++    float getGust(const PointF& pos, const PointF& mapSize, double seconds, const Params& params)
++    {
++        // (wave numbers in whole turns over the map: no seam where the map wraps)
++        const float lengthPx = 2.f * params.widthNodes * static_cast<float>(TR_W);
++        const PointF wind = cloudShadow::WIND_DIRECTION;
++        float sum = 0.f, weights = 0.f;
++        for(const Wave& wave : WAVES)
++        {
++            const float turn = wave.turnDeg * static_cast<float>(PI) / 180.f;
++            const float dx = wind.x * std::cos(turn) - wind.y * std::sin(turn);
++            const float dy = wind.x * std::sin(turn) + wind.y * std::cos(turn);
++            const float length = lengthPx * wave.lengthFactor;
++            float nx = std::round(mapSize.x / length * dx);
++            float ny = std::round(mapSize.y / length * dy);
++            // (at least one turn over the map along the way of the wave)
++            if(nx == 0.f && ny == 0.f)
++            {
++                if(std::abs(dx) >= std::abs(dy))
++                    nx = dx < 0.f ? -1.f : 1.f;
++                else
++                    ny = dy < 0.f ? -1.f : 1.f;
++            }
++            const double kx = 2. * PI * nx / mapSize.x, ky = 2. * PI * ny / mapSize.y;
++            // (the wave travels along (kx, ky) at the speed of the gusts)
++            const double speedPx = static_cast<double>(params.speedNodesPerSec) * TR_W;
++            const double omega = std::sqrt(kx * kx + ky * ky) * speedPx;
++            const double phase = kx * pos.x + ky * pos.y - omega * seconds;
++            sum += wave.weight * static_cast<float>(std::cos(phase));
++            weights += wave.weight;
++        }
++        return smoothstep(-0.15f, 0.55f, sum / weights);
++    }
++
++    float lerp(float a, float b, float t) { return a + (b - a) * t; }
++} // namespace
++
++Params getParams()
++{
++    Params p;
++    p.tiltDeg = static_cast<float>(reg::value(reg::Key::wind_forest_tilt_deg));
++    p.speedNodesPerSec = static_cast<float>(reg::value(reg::Key::wind_forest_speed_nodes_s));
++    p.widthNodes = static_cast<float>(reg::value(reg::Key::wind_forest_width_nodes));
++    p.recoil = static_cast<float>(reg::value(reg::Key::wind_forest_recoil_percent)) / 100.f;
++    p.brighten = static_cast<float>(reg::value(reg::Key::wind_forest_brighten_percent)) / 100.f;
++    return p;
++}
++
++bool isOn()
++{
++    return reg::value(reg::Key::wind_forest) != 0 && !reg::isFailed(reg::Key::wind_forest);
++}
++
++PointF getGroundPos(const int nodeX, const int nodeY)
++{
++    // (odd rows lie half a node to the right)
++    return PointF((static_cast<float>(nodeX) + ((nodeY & 1) ? 0.5f : 0.f)) * static_cast<float>(TR_W),
++                  static_cast<float>(nodeY) * static_cast<float>(TR_H) * frame::GROUND_Y_SCALE);
++}
++
++PointF getGroundSize(const unsigned width, const unsigned height)
++{
++    return PointF(static_cast<float>(width) * static_cast<float>(TR_W),
++                  static_cast<float>(height) * static_cast<float>(TR_H) * frame::GROUND_Y_SCALE);
++}
++
++Sway getSway(const PointF& groundPos, const PointF& mapSize, const double seconds, const Params& params)
++{
++    RTTR_Assert(mapSize.x > 0.f && mapSize.y > 0.f);
++    Sway sway;
++    sway.gust = getGust(groundPos, mapSize, seconds, params);
++    const float before = getGust(groundPos, mapSize, seconds - RECOIL_LAG_S, params);
++    sway.lean = sway.gust - params.recoil * before;
++    return sway;
++}
++
++bool makeStrips(const frame::SpriteArrays& in, const Sway& sway, const Params& params, const float direction,
++                Strips& out)
++{
++    const GLfloat* v = in.vertices;
++    // The two long edges of the upright rectangle: cyclic edges whose ends differ in y
++    constexpr float EPS = 0.01f;
++    int e = -1;
++    for(int i = 0; i < 2; i++)
++    {
++        const GLfloat *a = v + i * 2, *b = v + (i + 1) * 2, *c = v + (i + 2) * 2, *d = v + ((i + 3) % 4) * 2;
++        if(std::abs(a[1] - b[1]) > EPS && std::abs(a[0] - b[0]) < EPS && std::abs(c[1] - d[1]) > EPS
++           && std::abs(c[0] - d[0]) < EPS && std::abs(a[1] - d[1]) < EPS && std::abs(b[1] - c[1]) < EPS)
++        {
++            e = i;
++            break;
++        }
++    }
++    if(e < 0)
++        return false;
++    const int ia = e, ib = e + 1, ic = (e + 2) % 4, id = (e + 3) % 4;
++    const float top = std::min(v[ia * 2 + 1], v[ib * 2 + 1]);
++    const float bottom = std::max(v[ia * 2 + 1], v[ib * 2 + 1]);
++    const float height = bottom - top;
++    if(height < 1.f)
++        return false;
++    const float tilt = std::tan(params.tiltDeg * static_cast<float>(PI) / 180.f);
++    const float reach = direction * height * tilt * sway.lean;
++    const bool light = params.brighten * sway.gust >= MIN_BRIGHT;
++
++    const auto colorAt = [&in](const int idx, const int comp) {
++        return static_cast<float>(in.colors ? in.colors[idx * 4 + comp] : in.color[static_cast<size_t>(comp)]);
++    };
++    out.vertices.clear();
++    out.texCoords.clear();
++    out.colors.clear();
++    out.lightColors.clear();
++    out.numVertices = 0;
++    // The corners of the strip boundary k: on the edge a -> b and on the edge d -> c
++    const auto point = [&](const int from, const int to, const float t) {
++        const float y = lerp(v[from * 2 + 1], v[to * 2 + 1], t);
++        const float h = std::clamp((bottom - y) / height, 0.f, 1.f);
++        const float dx = reach * std::pow(h, HEIGHT_EXPONENT);
++        out.vertices.push_back(lerp(v[from * 2], v[to * 2], t) + dx);
++        out.vertices.push_back(y);
++        out.texCoords.push_back(lerp(in.texCoords[from * 2], in.texCoords[to * 2], t));
++        out.texCoords.push_back(lerp(in.texCoords[from * 2 + 1], in.texCoords[to * 2 + 1], t));
++        for(int comp = 0; comp < 4; comp++)
++            out.colors.push_back(static_cast<GLubyte>(std::lround(lerp(colorAt(from, comp), colorAt(to, comp), t))));
++        if(light)
++        {
++            out.lightColors.insert(out.lightColors.end(), {TINT[0], TINT[1], TINT[2]});
++            out.lightColors.push_back(
++              static_cast<GLubyte>(std::lround(255.f * std::clamp(params.brighten * sway.gust * h, 0.f, 1.f))));
++        }
++    };
++    for(unsigned k = 0; k < NUM_STRIPS; k++)
++    {
++        const float t0 = static_cast<float>(k) / NUM_STRIPS, t1 = static_cast<float>(k + 1) / NUM_STRIPS;
++        point(ia, ib, t0);
++        point(ia, ib, t1);
++        point(id, ic, t1);
++        point(id, ic, t0);
++        out.numVertices += 4;
++    }
++    return true;
++}
++
++namespace {
++    std::optional<Sway> current;
++}
++
++TreeScope::TreeScope(const int nodeX, const int nodeY, const unsigned mapWidth, const unsigned mapHeight)
++    : prev_(current)
++{
++    current.reset();
++    if(!isOn() || mapWidth == 0 || mapHeight == 0)
++        return;
++    current =
++      getSway(getGroundPos(nodeX, nodeY), getGroundSize(mapWidth, mapHeight), cloudShadow::getSeconds(), getParams());
++}
++
++TreeScope::~TreeScope()
++{
++    current = prev_;
++}
++
++const std::optional<Sway>& currentSway()
++{
++    return current;
++}
++
++bool shear(const frame::SpriteArrays& in, const GLsizei numVertices, Strips& out)
++{
++    if(!current || numVertices != 4 || !in.vertices || !in.texCoords)
++        return false;
++    // (a gust and a lean that do not show: the sprite as it is)
++    const Params params = getParams();
++    if(std::abs(current->lean) * params.tiltDeg < 0.02f && params.brighten * current->gust < MIN_BRIGHT)
++        return false;
++    // The wind blows towards the left on the screen (cloudShadow::WIND_DIRECTION)
++    return makeStrips(in, *current, params, cloudShadow::WIND_DIRECTION.x < 0.f ? -1.f : 1.f, out);
++}
++
++} // namespace graphicsMod::forestWind
+diff --git a/libs/s25main/graphicsMod/wind/ForestWind.h b/libs/s25main/graphicsMod/wind/ForestWind.h
+new file mode 100644
+index 000000000..7173a399f
+--- /dev/null
++++ b/libs/s25main/graphicsMod/wind/ForestWind.h
+@@ -0,0 +1,105 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "graphicsMod/frame/SpriteDraw.h"
++#include <glad/glad.h>
++#include <optional>
++#include <vector>
++
++/// Gusts running through the forests (graphics mod, prototype): a wide field of gusts moves over the map with the wind
++/// of the clouds (cloudShadow::WIND_DIRECTION); the crowns of the trees lean with the wind while a gust passes, swing
++/// back a little after it, and the leaves show their lighter underside in it. The trunks stay where they are: a
++/// sprite is cut into strips across and each strip moves the more the higher it is (the move grows with the square of
++/// the height above the foot).
++///
++/// The field is a pure function of the position of the node on the ground plane (x, y * frame::GROUND_Y_SCALE) and the
++/// time, a sum of three travelling waves whose wave numbers fit the map a whole number of times, so the gusts run on
++/// over the border of the map without a seam, and no tree has a phase of its own: one sees a wave go through the
++/// forest. Time as the clouds (cloudShadow::getSeconds: real time, with reproducible frames the time of the game).
++///
++/// Display only: the sprites of the trees keep their texture, only the corners of the quads of the body move (the mask
++/// pass, shadows and the object list keep the sprite as the original draws it). Without the setting "wind_forest" (the
++/// default 0) nothing changes.
++namespace graphicsMod::forestWind {
++
++/// The values of the settings in their units
++struct Params
++{
++    /// Largest lean of the crown against the vertical (degrees)
++    float tiltDeg = 9.f;
++    /// Speed of the gusts over the ground (nodes per second)
++    float speedNodesPerSec = 4.f;
++    /// Width of a gust across its way (nodes); the gusts follow each other at twice this distance
++    float widthNodes = 9.f;
++    /// Share of the lean the crown swings back beyond upright after the gust (0 .. 1)
++    float recoil = 0.3f;
++    /// Brightening of the leaves in the middle of a gust (0 .. 1: share of their colour added at the top)
++    float brighten = 0.5f;
++};
++/// The settings now; unchanged defaults without register entries are the values above
++Params getParams();
++/// True if the setting is on
++bool isOn();
++
++/// Time the swing back lags behind the gust (seconds)
++constexpr double RECOIL_LAG_S = 0.8;
++/// Strips a sprite is cut into across, and the exponent of the weight of the height of a strip
++constexpr unsigned NUM_STRIPS = 4;
++constexpr float HEIGHT_EXPONENT = 2.f;
++/// Gusts weaker than this brighten nothing
++constexpr float MIN_BRIGHT = 0.04f;
++/// Tint of the added light (display colour: a little yellow, the underside of leaves)
++constexpr GLubyte TINT[3] = {255, 252, 210};
++
++/// The position of a node on the ground plane in world pixels and the size of the map the same way
++PointF getGroundPos(int nodeX, int nodeY);
++PointF getGroundSize(unsigned width, unsigned height);
++
++/// What a tree gets at a time: gust (0 .. 1, strength of the gust at the node) and lean (-recoil .. 1, the lean in
++/// units of the largest lean, negative while it swings back)
++struct Sway
++{
++    float gust = 0.f;
++    float lean = 0.f;
++};
++/// The field at a point of the ground plane at a time; mapSize in the same plane (period of the waves)
++Sway getSway(const PointF& groundPos, const PointF& mapSize, double seconds, const Params& params);
++
++/// The sprite of the body as a strip of quads leaning to the side of the wind
++struct Strips
++{
++    std::vector<GLfloat> vertices, texCoords;
++    std::vector<GLubyte> colors;
++    /// The same quads with the tint for the added light (alpha: brightening)
++    std::vector<GLubyte> lightColors;
++    unsigned numVertices = 0;
++};
++/// Cuts the quad (4 vertices, upright rectangle as the sprite classes draw them) into NUM_STRIPS strips and moves them
++/// by the lean; false if the quad is no upright rectangle (nothing changes). lightAlpha: brightening at the top (0 ..
++/// 1), rising with the height. direction: +1 right, -1 left.
++bool makeStrips(const frame::SpriteArrays& in, const Sway& sway, const Params& params, float direction, Strips& out);
++
++/// While an instance exists, the quads of the bodies collected (spriteHook::collect) lean in the wind of the node. Set
++/// around trees by the object hook.
++class TreeScope
++{
++public:
++    TreeScope(int nodeX, int nodeY, unsigned mapWidth, unsigned mapHeight);
++    ~TreeScope();
++    TreeScope(const TreeScope&) = delete;
++    TreeScope& operator=(const TreeScope&) = delete;
++
++private:
++    std::optional<Sway> prev_;
++};
++/// The sway of the tree being drawn (nullopt: outside a tree or switched off)
++const std::optional<Sway>& currentSway();
++/// Strips for the sprite of the tree being drawn if it sways in this gust: its quads and the quads of the added light
++/// (empty lightColors: no brightening). false: draw the sprite as it is.
++bool shear(const frame::SpriteArrays& in, GLsizei numVertices, Strips& out);
++
++} // namespace graphicsMod::forestWind
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index f04d07744..e17f87243 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -110,7 +110,7 @@ struct SliderPage
+     std::vector<graphicsMod::reg::Key> values;
+     std::vector<const char*> names;
+ };
+-const std::array<SliderPage, 5> sliderPages = {{
++const std::array<SliderPage, 6> sliderPages = {{
+   {gettext_noop("Mud bank"),
+    graphicsMod::reg::Key::water_mud_bank,
+    {{graphicsMod::reg::Key::water_mud_bank_width_px, graphicsMod::reg::Key::water_mud_bank_shade_percent,
+@@ -128,6 +128,13 @@ const std::array<SliderPage, 5> sliderPages = {{
+    {{graphicsMod::reg::Key::lava_glow_reach_nodes, graphicsMod::reg::Key::lava_glow_strength_percent,
+      graphicsMod::reg::Key::lava_glow_flicker_percent, graphicsMod::reg::Key::lava_glow_period_s}},
+    {{gettext_noop("Reach"), gettext_noop("Strength"), gettext_noop("Flicker depth"), gettext_noop("Flicker period")}}},
++  {gettext_noop("Wind in the forests"),
++   graphicsMod::reg::Key::wind_forest,
++   {{graphicsMod::reg::Key::wind_forest_tilt_deg, graphicsMod::reg::Key::wind_forest_speed_nodes_s,
++     graphicsMod::reg::Key::wind_forest_width_nodes, graphicsMod::reg::Key::wind_forest_recoil_percent,
++     graphicsMod::reg::Key::wind_forest_brighten_percent}},
++   {{gettext_noop("Lean"), gettext_noop("Speed of the gusts"), gettext_noop("Width of a gust"),
++     gettext_noop("Swing back"), gettext_noop("Lighter leaves")}}},
+   {gettext_noop("Far view military"),
+    graphicsMod::reg::Key::far_view,
+    {{graphicsMod::reg::Key::far_view_military_look, graphicsMod::reg::Key::far_view_aura_edge_px,
+@@ -295,6 +302,10 @@ std::string getSliderText(const graphicsMod::reg::Key key, const int value)
+     };
+     if(endsWith("_px"))
+         return helpers::toString(value) + " px";
++    if(endsWith("_deg"))
++        return helpers::toString(value) + " \u00b0";
++    if(endsWith("_nodes_s"))
++        return helpers::toString(value) + " " + _("nodes") + "/s";
+     if(endsWith("_ms"))
+         return helpers::toString(value) + " ms";
+     if(endsWith("_percent"))
+diff --git a/tests/s25Main/simple/testForestWind.cpp b/tests/s25Main/simple/testForestWind.cpp
+new file mode 100644
+index 000000000..5f616e4ec
+--- /dev/null
++++ b/tests/s25Main/simple/testForestWind.cpp
+@@ -0,0 +1,179 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/wind/ForestWind.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <array>
++#include <cmath>
++
++namespace fw = graphicsMod::forestWind;
++namespace reg = graphicsMod::reg;
++
++namespace {
++/// All switches of the wind at their defaults before and after each test
++struct Defaults
++{
++    Defaults() { reset(); }
++    ~Defaults() { reset(); }
++    static void reset()
++    {
++        for(const reg::Key key : {reg::Key::wind_forest, reg::Key::wind_forest_tilt_deg,
++                                  reg::Key::wind_forest_speed_nodes_s, reg::Key::wind_forest_width_nodes,
++                                  reg::Key::wind_forest_recoil_percent, reg::Key::wind_forest_brighten_percent})
++            reg::set(key, reg::entry(key).defaultValue);
++    }
++};
++
++/// A sprite of 40 x 80 with its foot at y = 100 (screen y down), texture 0..1
++struct Quad
++{
++    std::array<GLfloat, 8> v = {{50, 20, 50, 100, 90, 100, 90, 20}};
++    std::array<GLfloat, 8> t = {{0, 0, 0, 1, 1, 1, 1, 0}};
++    graphicsMod::frame::SpriteArrays arrays()
++    {
++        graphicsMod::frame::SpriteArrays a;
++        a.vertices = v.data();
++        a.texCoords = t.data();
++        return a;
++    }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(ForestWindSuite, Defaults)
++
++BOOST_AUTO_TEST_CASE(OffByDefault)
++{
++    // Default 0: no tree leans, the picture is as before
++    BOOST_TEST(reg::entry(reg::Key::wind_forest).defaultValue == 0);
++    BOOST_TEST(!fw::isOn());
++    reg::set(reg::Key::wind_forest, 1);
++    BOOST_TEST(fw::isOn());
++    // Outside a scope of a tree, nothing leans
++    BOOST_TEST(!fw::currentSway().has_value());
++    {
++        const fw::TreeScope scope(3, 4, 64, 64);
++        BOOST_TEST(fw::currentSway().has_value());
++    }
++    BOOST_TEST(!fw::currentSway().has_value());
++}
++
++BOOST_AUTO_TEST_CASE(ValuesInTheirUnits)
++{
++    // Defaults: lean 9 degrees, gusts 4 nodes per second, 9 nodes wide, swing back 30 %, brightening 50 %
++    const fw::Params p = fw::getParams();
++    BOOST_TEST(p.tiltDeg == 9.f);
++    BOOST_TEST(p.speedNodesPerSec == 4.f);
++    BOOST_TEST(p.widthNodes == 9.f);
++    BOOST_TEST(p.recoil == 0.3f);
++    BOOST_TEST(p.brighten == 0.5f);
++    reg::set(reg::Key::wind_forest_tilt_deg, 12);
++    BOOST_TEST(fw::getParams().tiltDeg == 12.f);
++}
++
++BOOST_AUTO_TEST_CASE(FieldRepeatsWithTheMapAndTravels)
++{
++    const fw::Params params = fw::getParams();
++    const PointF size = fw::getGroundSize(128, 128);
++    float maxGust = 0.f, minGust = 1.f;
++    for(int i = 0; i < 40; i++)
++    {
++        const PointF p = fw::getGroundPos(i * 3, i * 5 % 128);
++        const double t = i * 0.37;
++        const fw::Sway a = fw::getSway(p, size, t, params);
++        // Without a seam where the map wraps
++        const fw::Sway b = fw::getSway(PointF(p.x + size.x, p.y + size.y), size, t, params);
++        BOOST_TEST(std::abs(a.gust - b.gust) < 1e-3f);
++        BOOST_TEST(a.gust >= 0.f);
++        BOOST_TEST(a.gust <= 1.f);
++        BOOST_TEST(a.lean <= 1.f);
++        BOOST_TEST(a.lean >= -params.recoil - 1e-4f);
++        maxGust = std::max(maxGust, a.gust);
++        minGust = std::min(minGust, a.gust);
++    }
++    // Gusts and calm both occur
++    BOOST_TEST(maxGust > 0.6f);
++    BOOST_TEST(minGust < 0.05f);
++    // One place sees gust and calm over time (a wave passes), not the same at all times
++    float lo = 1.f, hi = 0.f;
++    for(int i = 0; i < 400; i++)
++    {
++        const fw::Sway s = fw::getSway(fw::getGroundPos(10, 10), size, i * 0.25, params);
++        lo = std::min(lo, s.gust);
++        hi = std::max(hi, s.gust);
++    }
++    BOOST_TEST(hi - lo > 0.5f);
++}
++
++BOOST_AUTO_TEST_CASE(TrunkStaysAndCrownLeansWithTheWind)
++{
++    Quad quad;
++    fw::Strips strips;
++    fw::Params params;
++    fw::Sway sway;
++    sway.gust = 1.f;
++    sway.lean = 1.f;
++    BOOST_REQUIRE(fw::makeStrips(quad.arrays(), sway, params, -1.f, strips));
++    BOOST_TEST(strips.numVertices == 4u * fw::NUM_STRIPS);
++    BOOST_TEST(strips.vertices.size() == strips.numVertices * 2u);
++    BOOST_TEST(strips.texCoords.size() == strips.numVertices * 2u);
++    BOOST_TEST(strips.colors.size() == strips.numVertices * 4u);
++    BOOST_TEST(strips.lightColors.size() == strips.numVertices * 4u);
++    float lowestX = 0.f, topX = 0.f, topY = 1e9f, footY = -1e9f;
++    for(unsigned i = 0; i < strips.numVertices; i++)
++    {
++        const float x = strips.vertices[i * 2], y = strips.vertices[i * 2 + 1];
++        // The left edge of the sprite stays at 50 at the foot and moves left at the top (square of the height)
++        if(x < 70.f && y >= footY)
++        {
++            footY = y;
++            lowestX = x;
++        }
++        if(x < 70.f && y <= topY)
++        {
++            topY = y;
++            topX = x;
++        }
++    }
++    BOOST_TEST(footY == 100.f);
++    BOOST_TEST(lowestX == 50.f);
++    BOOST_TEST(topY == 20.f);
++    // 80 px high: 80 * tan(lean) px to the left
++    BOOST_TEST(topX == 50.f - 80.f * std::tan(params.tiltDeg * 3.14159265f / 180.f),
++               boost::test_tools::tolerance(1e-3));
++    // The tint of the light grows with the height: none at the foot, the brightening at the top
++    for(unsigned i = 0; i < strips.numVertices; i++)
++    {
++        const float y = strips.vertices[i * 2 + 1];
++        const auto alpha = static_cast<float>(strips.lightColors[i * 4 + 3]);
++        BOOST_TEST(alpha == std::lround(255.f * params.brighten * (100.f - y) / 80.f),
++                   boost::test_tools::tolerance(0.01));
++    }
++    // Same texture area: the strips cover 0..1
++    BOOST_TEST(*std::min_element(strips.texCoords.begin(), strips.texCoords.end()) == 0.f);
++    BOOST_TEST(*std::max_element(strips.texCoords.begin(), strips.texCoords.end()) == 1.f);
++}
++
++BOOST_AUTO_TEST_CASE(NoGustNoLightAndSlantedQuadsStay)
++{
++    Quad quad;
++    fw::Strips strips;
++    const fw::Params params;
++    fw::Sway calm;
++    BOOST_REQUIRE(fw::makeStrips(quad.arrays(), calm, params, -1.f, strips));
++    BOOST_TEST(strips.lightColors.empty());
++    for(unsigned i = 0; i < strips.numVertices; i++)
++        BOOST_TEST(strips.vertices[i * 2] >= 49.99f);
++    // A quad that is no upright rectangle is left alone
++    quad.v = {{50, 20, 60, 100, 90, 100, 90, 20}};
++    fw::Sway gust;
++    gust.gust = gust.lean = 1.f;
++    BOOST_TEST(!fw::makeStrips(quad.arrays(), gust, params, -1.f, strips));
++    // Without a tree no sprite is cut
++    quad.v = {{50, 20, 50, 100, 90, 100, 90, 20}};
++    BOOST_TEST(!fw::shear(quad.arrays(), 4, strips));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

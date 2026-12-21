@@ -1,0 +1,741 @@
+From 633e2c5cdd55a068556b55fb3f717de1e6f4e26f Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 565/677] Graphics mod: the loading screen shows the tree of
+ the main menu, its picture in a frame and a bar of the progress with the
+ steps of the loading (prototype)
+
+With the tree of the main menu the loading screen draws the tree with the
+title, the name of the map as heading and the steps of the loading in the
+column of the buttons, the picture of the loading screen in its proportions in
+the frame of a plate on the right and below it a bar of the progress as a
+meander with the percentage. It docks at the hook of the desktop background:
+the lines of the steps tell the part of the loading, the HD textures report
+themselves. It draws itself in between while the textures are loaded and saves
+the time of each part for the next loading. Without the tree, in reproducible
+runs or with the switch off the loading screen stays the one of RttR.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ .../graphicsMod/ui/UiLoadingScreen.cpp        | 339 ++++++++++++++++++
+ libs/s25main/graphicsMod/ui/UiLoadingScreen.h |  52 +++
+ .../graphicsMod/ui/UiMenuTreeControls.cpp     |  63 ++--
+ .../graphicsMod/ui/UiMenuTreeControls.h       |   9 +
+ libs/s25main/graphicsMod/ui/UiMenus.cpp       |  30 +-
+ libs/s25main/graphicsMod/ui/UiMenus.h         |   4 +
+ tests/s25Main/simple/testUiLoadingScreen.cpp  | 110 ++++++
+ 7 files changed, 572 insertions(+), 35 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/ui/UiLoadingScreen.cpp
+ create mode 100644 libs/s25main/graphicsMod/ui/UiLoadingScreen.h
+ create mode 100644 tests/s25Main/simple/testUiLoadingScreen.cpp
+
+diff --git a/libs/s25main/graphicsMod/ui/UiLoadingScreen.cpp b/libs/s25main/graphicsMod/ui/UiLoadingScreen.cpp
+new file mode 100644
+index 000000000..54ee34703
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ui/UiLoadingScreen.cpp
+@@ -0,0 +1,339 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "UiLoadingScreen.h"
++#include "Loader.h"
++#include "RttrConfig.h"
++#include "UiFont.h"
++#include "UiMenuTree.h"
++#include "UiMenuTreeControls.h"
++#include "UiOrnament.h"
++#include "UiSettingsPage.h"
++#include "UiTheme.h"
++#include "WindowManager.h"
++#include "controls/ctrlText.h"
++#include "desktops/dskGameLoader.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/DevConfig.h"
++#include "ogl/FontStyle.h"
++#include "ogl/glArchivItem_Bitmap.h"
++#include "ogl/glFont.h"
++#include "s25util/Log.h"
++#include <boost/nowide/fstream.hpp>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <memory>
++#include <optional>
++#include <string>
++
++namespace graphicsMod::uiLoadingScreen {
++
++namespace {
++    namespace tok = uiTokens;
++    using loadProgress::Clock;
++    using uiPainter::RectF;
++
++    /// The durations of the last loading, read at the next one
++    constexpr const char* DURATIONS_FILE = "<RTTR_USERDATA>/LoadingTimes.txt";
++
++    /// Measures on the canvas of the tree (pixels of its height of 2160): room around the picture for its frame, height
++    /// of the bar, space between the picture and the bar for the number of the progress, and the size of that number
++    constexpr float FRAME_ROOM = 40.f;
++    constexpr float BAR_HEIGHT = 30.f;
++    constexpr float BAR_GAP = 100.f;
++    constexpr float PERCENT_SIZE = 40.f;
++    constexpr float PERCENT_GAP = 16.f;
++    /// Opacity of the meander of the bar where the loading has not come yet
++    constexpr float BAR_TRACK_ALPHA = 0.3f;
++    /// Light at the head of the bar in the colour of the sap of the tree, its radius in heights of the bar
++    constexpr tok::Rgba HEAD_COLOR(0xf1, 0xc5, 0x84, 0x99);
++    constexpr float HEAD_RADIUS = 1.5f;
++    constexpr tok::Rgba BRONZE_LIGHT(0xd8, 0xb7, 0x80, 0xff);
++    /// The steps of the loading are the rows of the column of the main menu, from its first button on, 30 units of the
++    /// layout of RttR apart
++    constexpr int FIRST_ROW_TOP = 180;
++    constexpr int ROW_PITCH = 30;
++    /// Symbols of the steps: the map pinned at the wall, the chiefs at the table, the crate spread out, the world glued
++    /// together, off we go
++    constexpr std::array<uiMenuTree::Symbol, 5> STEP_SYMBOLS{uiMenuTree::Symbol::Map, uiMenuTree::Symbol::People,
++                                                             uiMenuTree::Symbol::Tiles, uiMenuTree::Symbol::Puzzle,
++                                                             uiMenuTree::Symbol::Forward};
++    /// The earlier steps are quieter than the latest one
++    constexpr float EARLIER_ALPHA = 0.75f;
++    /// Texts of dskGameLoader: the name of the map and after it the lines of its steps
++    constexpr unsigned ID_MAP_TITLE = 10;
++    constexpr unsigned ID_FIRST_LINE = 11;
++    constexpr unsigned NUM_LINES = 5;
++    /// Lines shown before the textures are loaded: the map loaded, the chiefs assembled
++    constexpr unsigned LINES_BEFORE_TEXTURES = 2;
++
++    loadProgress::Durations readDurations()
++    {
++        boost::nowide::ifstream file(RTTRCONFIG.expandPath(DURATIONS_FILE));
++        if(file)
++        {
++            if(const std::optional<loadProgress::Durations> d = loadProgress::read(file))
++                return *d;
++        }
++        return loadProgress::getDefaultDurations();
++    }
++
++    void writeDurations(const loadProgress::Durations& durations)
++    {
++        boost::nowide::ofstream file(RTTRCONFIG.expandPath(DURATIONS_FILE));
++        if(file)
++            loadProgress::write(file, durations);
++    }
++
++    float getAspect(const glArchivItem_Bitmap& picture)
++    {
++        return picture.getHeight() ? static_cast<float>(picture.getWidth()) / static_cast<float>(picture.getHeight()) :
++                                     1.f;
++    }
++} // namespace
++
++bool isShown()
++{
++    return reg::value(reg::Key::ui_loading_screen) != 0 && uiMenuTree::isShown();
++}
++
++Layout getLayout(const RectF& room, const float columnLeft, const float canvasScale, const float pictureAspect)
++{
++    const float frame = FRAME_ROOM * canvasScale;
++    const float barTop = room.bottom - (BAR_HEIGHT * canvasScale);
++    // The picture as large as it fits above the bar, in the middle of the room
++    const RectF space(room.left + frame, room.top + frame, room.right - frame, barTop - (BAR_GAP * canvasScale));
++    const float height = std::min(space.getHeight(), space.getWidth() / pictureAspect);
++    const float width = height * pictureAspect;
++    const float left = (space.left + space.right - width) / 2.f;
++    const RectF picture(left, space.top, left + width, space.top + height);
++    return Layout{picture, RectF(columnLeft, barTop, picture.right, room.bottom)};
++}
++
++std::optional<loadProgress::Part> getRunningPart(const unsigned numLinesDone)
++{
++    if(numLinesDone == LINES_BEFORE_TEXTURES)
++        return loadProgress::Part::Archives;
++    if(numLinesDone == LINES_BEFORE_TEXTURES + 1)
++        return loadProgress::Part::World;
++    return std::nullopt;
++}
++
++bool isLoaded(const unsigned numLinesDone)
++{
++    return numLinesDone >= LINES_BEFORE_TEXTURES + 2;
++}
++
++namespace {
++    /// The loading followed on the loading screen now
++    struct Session
++    {
++        explicit Session(const Desktop& loader) : loader(&loader), tracker(readDurations(), Clock::now()) {}
++
++        /// Only to know the desktop again, never used through
++        const Desktop* loader;
++        loadProgress::Tracker tracker;
++        /// Takes the reports of the HD textures and draws the screen in between while the loading runs
++        std::optional<loadProgress::Scope> scope;
++        loadProgress::Clock::duration drawTime{};
++        unsigned numDrawn = 0;
++    };
++
++    std::unique_ptr<Session>& session()
++    {
++        static std::unique_ptr<Session> s;
++        return s;
++    }
++
++    bool isDrawingInBetween = false;
++
++    /// Lines of the steps the loading screen of RttR shows now
++    unsigned getNumLinesDone(const Desktop& loader)
++    {
++        unsigned numDone = 0;
++        for(unsigned i = 0; i < NUM_LINES; ++i)
++        {
++            const auto* line = loader.getCtrl<ctrlText>(ID_FIRST_LINE + i);
++            if(line && !line->getText().empty())
++                numDone = i + 1;
++        }
++        return numDone;
++    }
++
++    /// Draws the current desktop and shows it at once, from inside a step of the loading
++    void drawInBetween(Session& s)
++    {
++        // Reproducible frames come from the main loop only
++        if(isDrawingInBetween || !isShown() || devConfig::isReproducible())
++            return;
++        Desktop* desktop = WINDOWMANAGER.getCurrentDesktop();
++        if(!desktop || desktop != s.loader)
++            return;
++        isDrawingInBetween = true;
++        const Clock::time_point start = Clock::now();
++        VIDEODRIVER.clearScreen();
++        desktop->draw();
++        VIDEODRIVER.swapBuffers();
++        s.drawTime += Clock::now() - start;
++        ++s.numDrawn;
++        isDrawingInBetween = false;
++    }
++
++    void finish(Session& s)
++    {
++        s.scope.reset();
++        s.tracker.finish(Clock::now());
++        const loadProgress::Durations& d = s.tracker.getMeasured();
++        LOG.write("Loading screen: archives %1% ms, HD textures %2% ms, packing %3% ms, world %4% ms; drawn %5% times "
++                  "in between in %6% ms\n")
++          % std::lround(d.at(loadProgress::Part::Archives)) % std::lround(d.at(loadProgress::Part::HdTextures))
++          % std::lround(d.at(loadProgress::Part::Packing)) % std::lround(d.at(loadProgress::Part::World)) % s.numDrawn
++          % std::lround(std::chrono::duration<float, std::milli>(s.drawTime).count());
++        // Reproducible frames do not depend on an earlier loading
++        if(isShown() && !devConfig::isReproducible())
++            writeDurations(d);
++    }
++
++    /// Follows the loading shown by the desktop, a new loading begins a new session
++    void followLoading(const Desktop& loader)
++    {
++        const unsigned numDone = getNumLinesDone(loader);
++        std::unique_ptr<Session>& s = session();
++        if(!s || s->loader != &loader || (s->tracker.isFinished() && !isLoaded(numDone)))
++            s = std::make_unique<Session>(loader);
++        const std::optional<loadProgress::Part> current = s->tracker.getPart();
++        if(isLoaded(numDone))
++        {
++            if(!s->tracker.isFinished())
++                finish(*s);
++        } else if(const std::optional<loadProgress::Part> part = getRunningPart(numDone);
++                  part && (!current || *current < *part))
++        {
++            s->tracker.enter(*part, Clock::now());
++            if(!s->scope)
++            {
++                Session* followed = s.get();
++                s->scope.emplace(s->tracker, [followed]() { drawInBetween(*followed); });
++            }
++        }
++    }
++
++    void drawSteps(const Desktop& loader, const RectF& visible, const float alpha)
++    {
++        if(!NormalFont)
++            return;
++        // The lines tell the steps done, the latest one stands out
++        const unsigned numShown = std::min<unsigned>(getNumLinesDone(loader), STEP_SYMBOLS.size());
++        for(unsigned i = 0; i < numShown; ++i)
++        {
++            const auto* line = loader.getCtrl<ctrlText>(ID_FIRST_LINE + i);
++            if(!line)
++                continue;
++            const bool isLatest = i + 1 == numShown;
++            const float lineAlpha = (isLatest ? 1.f : EARLIER_ALPHA) * alpha;
++            const RectF row = uiMenuTree::getColumnButtonRect(visible, FIRST_ROW_TOP + static_cast<int>(i) * ROW_PITCH);
++            const int middle = static_cast<int>(std::lround((row.top + row.bottom) / 2.f));
++            uiMenuTree::drawSymbolAndText(
++              visible, DrawPoint(static_cast<int>(row.left), middle), STEP_SYMBOLS[i],
++              tok::withAlpha(BRONZE_LIGHT, lineAlpha), *NormalFont, line->getText(),
++              tok::toArgb(tok::withAlpha(isLatest ? tok::TEXT : tok::TEXT_QUIET, lineAlpha)));
++        }
++    }
++
++    void drawBar(const loadProgress::Tracker& tracker, const RectF& bar, const float alpha)
++    {
++        const float scale = uiPainter::getScale();
++        uiPainter::strokeRoundRect(bar.grown(tok::LINE_WIDTH), 0.f, tok::LINE_WIDTH, tok::withAlpha(tok::LINE, alpha));
++        uiOrnament::meander(bar, tok::withAlpha(tok::ORNAMENT, BAR_TRACK_ALPHA * alpha));
++        const float head = uiPainter::snap(bar.left + (bar.getWidth() * tracker.getFraction()), scale);
++        if(head <= bar.left)
++            return;
++        {
++            const uiPainter::ScissorScope done(RectF(bar.left, bar.top, head, bar.bottom));
++            uiOrnament::meander(bar, tok::withAlpha(BRONZE_LIGHT, alpha));
++        }
++        if(!tracker.isFinished())
++            uiPainter::glow(PointF(head, (bar.top + bar.bottom) / 2.f), HEAD_RADIUS * bar.getHeight(),
++                            tok::withAlpha(HEAD_COLOR, alpha));
++    }
++
++    void draw(const Desktop& loader, const glArchivItem_Bitmap& picture, const loadProgress::Tracker& tracker)
++    {
++        const RectF visible = uiMenuTree::getVisible(loader.getSize());
++        const float scale = uiPainter::getScale();
++        {
++            // The tree stands still while the rest enters
++            const uiTheme::SteadyScope steady;
++            uiMenuTree::draw(visible, 1.f);
++            uiSettingsPage::drawTreeFooter(loader);
++        }
++        const uiTheme::EntranceScope entrance;
++        const float alpha = uiTheme::getEntranceAlpha();
++        if(const auto* title = loader.getCtrl<ctrlText>(ID_MAP_TITLE); title && !title->getText().empty())
++            uiMenuTree::drawColumnHeading(visible, title->getText(), alpha);
++        drawSteps(loader, visible, alpha);
++
++        const RectF column = uiMenuTree::getColumnButtonRect(visible, FIRST_ROW_TOP);
++        const float canvasScale = visible.getHeight() / uiSettingsPage::design::CANVAS_HEIGHT;
++        const Layout layout =
++          getLayout(uiMenuTree::getChronicleRoom(visible), column.left, canvasScale, getAspect(picture));
++        const RectF place = uiPainter::snap(layout.picture, scale);
++        // Transparent pixels of the picture are black like on the loading screen of RttR
++        uiPainter::fillRect(place, tok::withAlpha(tok::Rgba(0, 0, 0, 0xff), alpha));
++        // The picture is the background of the desktop, which draws it unchanged
++        const_cast<glArchivItem_Bitmap&>(picture).drawFull( // NOLINT(cppcoreguidelines-pro-type-const-cast)
++          Rect(DrawPoint(static_cast<int>(std::lround(place.left)), static_cast<int>(std::lround(place.top))),
++               Extent(static_cast<unsigned>(std::lround(place.getWidth())),
++                      static_cast<unsigned>(std::lround(place.getHeight())))),
++          tok::toArgb(tok::withAlpha(tok::Rgba(0xff, 0xff, 0xff, 0xff), alpha)));
++        uiSettingsPage::drawPlateFrame(uiSettingsPage::Geometry(visible, uiSettingsPage::getControlLineHeight()),
++                                       place);
++        drawBar(tracker, uiPainter::snap(layout.bar, scale), alpha);
++
++        // The part done as a whole number of per cent, below 100 until the loading is done
++        const auto percent = tracker.isFinished() ? 100 : std::min(99, static_cast<int>(tracker.getFraction() * 100.f));
++        const float size = PERCENT_SIZE * canvasScale;
++        uiTheme::drawLabel(uiFont::Face::Text, size,
++                           DrawPoint(static_cast<int>(layout.bar.right),
++                                     static_cast<int>(layout.bar.top - (PERCENT_GAP * canvasScale) - size)),
++                           std::to_string(percent) + " %", FontStyle::RIGHT | FontStyle::TOP,
++                           tok::toArgb(tok::withAlpha(tok::TEXT_QUIET, alpha)));
++    }
++
++    /// The texts of RttR only on its loading screen
++    void showTextsOfRttr(Desktop& loader, const bool show)
++    {
++        if(auto* title = loader.getCtrl<Window>(ID_MAP_TITLE))
++            title->setVisible(show);
++        for(unsigned i = 0; i < NUM_LINES; ++i)
++        {
++            if(auto* line = loader.getCtrl<Window>(ID_FIRST_LINE + i))
++                line->setVisible(show);
++        }
++    }
++} // namespace
++
++bool follow(Desktop& desktop)
++{
++    if(!dynamic_cast<const dskGameLoader*>(&desktop))
++    {
++        // Another desktop: the loading is over or was given up
++        session().reset();
++        return false;
++    }
++    followLoading(desktop);
++    const bool isNew = isShown();
++    showTextsOfRttr(desktop, !isNew);
++    return isNew;
++}
++
++void draw(const Desktop& loader, const glArchivItem_Bitmap& picture)
++{
++    if(const std::unique_ptr<Session>& s = session(); s && s->loader == &loader)
++        draw(loader, picture, s->tracker);
++}
++
++} // namespace graphicsMod::uiLoadingScreen
+diff --git a/libs/s25main/graphicsMod/ui/UiLoadingScreen.h b/libs/s25main/graphicsMod/ui/UiLoadingScreen.h
+new file mode 100644
+index 000000000..6e74a2e13
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ui/UiLoadingScreen.h
+@@ -0,0 +1,52 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "UiPainter.h"
++#include "graphicsMod/core/LoadProgress.h"
++#include <optional>
++
++class Desktop;
++class glArchivItem_Bitmap;
++
++/// The loading screen of a game in the style of the main menu as a tree (switch ui_loading_screen): the tree at the
++/// left, the name of the map above the column and the steps of the loading in it, the picture of the loading screen of
++/// RttR in a frame beside the column and a bar of the progress below both. The bar shows how much of the loading is
++/// done (loadProgress): while a long step of the loading runs, the screen is drawn again from inside it now and then.
++/// Display only: the steps of the loading and their order stay those of RttR. Without the tree the screen of RttR
++/// stays.
++namespace graphicsMod::uiLoadingScreen {
++
++/// The switch is on and the main menu shows its tree
++bool isShown();
++
++/// Places of the picture and the bar on the visible part of the desktop
++struct Layout
++{
++    uiPainter::RectF picture;
++    uiPainter::RectF bar;
++};
++/// room: room beside the column of buttons (uiMenuTree::getChronicleRoom), columnLeft: left edge of the column,
++/// canvasScale: units of the desktop per pixel of the canvas of the tree, pictureAspect: width over height of the
++/// picture. The picture keeps its aspect, the bar runs below it from the column to the right edge of the picture.
++Layout getLayout(const uiPainter::RectF& room, float columnLeft, float canvasScale, float pictureAspect);
++
++/// The loading screen of RttR (dskGameLoader) tells each step done in a line of text: the map was loaded, the chiefs
++/// assembled, the textures loaded, the world put together, off we go. The part of the loading running while
++/// numLinesDone lines show: the textures (from the archives on) after the second line, the world after the third one,
++/// none before them.
++std::optional<loadProgress::Part> getRunningPart(unsigned numLinesDone);
++/// The game is loaded when the line of the world shows
++bool isLoaded(unsigned numLinesDone);
++
++/// For the hook of the background of a desktop (uiTheme::drawDesktopBackground). On the loading screen of a game it
++/// follows the loading by the lines of its steps and the reports of the HD textures, draws the desktop again from
++/// inside a long step and keeps the durations of the parts for the next loading. Returns whether the new screen is
++/// shown on the desktop; then the texts of RttR are hidden.
++bool follow(Desktop& desktop);
++/// The new loading screen on the ground of the menus: the tree, the steps, the picture in its frame and the bar
++void draw(const Desktop& loader, const glArchivItem_Bitmap& picture);
++
++} // namespace graphicsMod::uiLoadingScreen
+diff --git a/libs/s25main/graphicsMod/ui/UiMenuTreeControls.cpp b/libs/s25main/graphicsMod/ui/UiMenuTreeControls.cpp
+index d55698d65..f44956b81 100644
+--- a/libs/s25main/graphicsMod/ui/UiMenuTreeControls.cpp
++++ b/libs/s25main/graphicsMod/ui/UiMenuTreeControls.cpp
+@@ -94,20 +94,26 @@ void SymbolButton::drawContent() const
+     const float scale = uiPainter::getScale();
+     uiPainter::strokeRoundRect(uiPainter::snap(uiPainter::toRectF(Rect(getDrawPos(), getSize())), scale), tok::RADIUS,
+                                tok::LINE_WIDTH, tok::withAlpha(OUTLINE_COLOR, alpha));
+-    // The symbols in a column at the left, each text left-aligned beside its symbol
+-    const uiPainter::RectF visible = getVisible(getParent()->getSize());
+-    const float symbolWidth = getSymbolWidth(visible);
+-    const float gap = getSymbolGap(visible);
+     const bool isPressed = state == ButtonState::Pressed || isChecked;
+     const int offset = isPressed ? static_cast<int>(contentOffset) : 0;
+     const DrawPoint origin = getDrawPos() + DrawPoint(offset, offset);
+-    const float symbolCentre = static_cast<float>(origin.x) + (SYMBOL_COLUMN * symbolWidth);
+     const int middle = origin.y + static_cast<int>(getSize().y / 2u);
+     const bool isAccent = getTexture() == TextureColor::Red1 || getTexture() == TextureColor::Red2;
+     const tok::Rgba color = tok::withAlpha(isAccent ? SYMBOL_ON_ACCENT_COLOR : SYMBOL_COLOR, alpha);
+-    drawSymbol(symbol_, visible, symbolCentre, static_cast<float>(middle), color);
+-    font->draw(DrawPoint(static_cast<int>(symbolCentre + (symbolWidth / 2.f) + gap), middle), text,
+-               FontStyle::LEFT | FontStyle::VCENTER, GetCurrentTextColor());
++    drawSymbolAndText(getVisible(getParent()->getSize()), DrawPoint(origin.x, middle), symbol_, color, *font, text,
++                      GetCurrentTextColor());
++}
++
++void drawSymbolAndText(const uiPainter::RectF& visible, const DrawPoint& leftMiddle, const Symbol symbol,
++                       const tok::Rgba symbolColor, const glFont& font, const std::string& text,
++                       const unsigned textColor)
++{
++    // The symbols in a column at the left, each text left-aligned beside its symbol
++    const float symbolWidth = getSymbolWidth(visible);
++    const float symbolCentre = static_cast<float>(leftMiddle.x) + (SYMBOL_COLUMN * symbolWidth);
++    drawSymbol(symbol, visible, symbolCentre, static_cast<float>(leftMiddle.y), symbolColor);
++    font.draw(DrawPoint(static_cast<int>(symbolCentre + (symbolWidth / 2.f) + getSymbolGap(visible)), leftMiddle.y),
++              text, FontStyle::LEFT | FontStyle::VCENTER, textColor);
+ }
+ 
+ TreePicture::TreePicture(Window* parent, unsigned id, std::string heading)
+@@ -140,25 +146,32 @@ void TreePicture::drawImpl()
+         chronicleMenu::draw(getChronicleRoom(visible), isContinued_ ? 1.f : alpha);
+     }
+     if(!heading_.empty())
++        drawColumnHeading(visible, heading_, alpha);
++}
++
++void drawColumnHeading(const uiPainter::RectF& visible, const std::string& heading, const float alpha)
++{
++    const uiPainter::RectF first = getColumnButtonRect(visible, FIRST_BUTTON_TOP);
++    const float row = getColumnButtonRect(visible, FIRST_BUTTON_TOP + ORIGINAL_ROW).top - first.top;
++    float size = HEADING_SIZE_ROWS * row;
++    // A heading wider than the column is made smaller until it fits
++    if(const auto width = uiTheme::getLabelWidth(uiFont::Face::Title, size, heading);
++       width && *width > first.getWidth())
++        size *= first.getWidth() / *width;
++    const float middle = first.top - (HEADING_ROWS_ABOVE * row);
++    const DrawPoint pos(static_cast<int>(first.left), static_cast<int>(middle - (size / 2.f)));
++    const tok::Rgba color = tok::withAlpha(HEADING_COLOR, alpha);
++    uiTheme::drawLabel(uiFont::Face::Title, size, pos, heading, FontStyle::LEFT | FontStyle::TOP,
++                       makeColor(color.a, color.r, color.g, color.b));
++    if(const auto width = uiTheme::getLabelWidth(uiFont::Face::Title, size, heading))
+     {
+-        const uiPainter::RectF first = getColumnButtonRect(visible, FIRST_BUTTON_TOP);
+-        const float row = getColumnButtonRect(visible, FIRST_BUTTON_TOP + ORIGINAL_ROW).top - first.top;
+-        const float size = HEADING_SIZE_ROWS * row;
+-        const float middle = first.top - (HEADING_ROWS_ABOVE * row);
+-        const DrawPoint pos(static_cast<int>(first.left), static_cast<int>(middle - (size / 2.f)));
+-        const tok::Rgba color = tok::withAlpha(HEADING_COLOR, alpha);
+-        uiTheme::drawLabel(uiFont::Face::Title, size, pos, heading_, FontStyle::LEFT | FontStyle::TOP,
+-                           makeColor(color.a, color.r, color.g, color.b));
+-        if(const auto width = uiTheme::getLabelWidth(uiFont::Face::Title, size, heading_))
++        const float scale = uiPainter::getScale();
++        const float left = first.left + *width + (HEADING_LINE_GAP * size);
++        if(left < first.right)
+         {
+-            const float scale = uiPainter::getScale();
+-            const float left = first.left + *width + (HEADING_LINE_GAP * size);
+-            if(left < first.right)
+-            {
+-                uiPainter::fillRect(
+-                  uiPainter::snap(uiPainter::RectF(left, middle, first.right, middle + tok::LINE_WIDTH), scale),
+-                  tok::withAlpha(HEADING_LINE_COLOR, alpha));
+-            }
++            uiPainter::fillRect(
++              uiPainter::snap(uiPainter::RectF(left, middle, first.right, middle + tok::LINE_WIDTH), scale),
++              tok::withAlpha(HEADING_LINE_COLOR, alpha));
+         }
+     }
+ }
+diff --git a/libs/s25main/graphicsMod/ui/UiMenuTreeControls.h b/libs/s25main/graphicsMod/ui/UiMenuTreeControls.h
+index bf597bd19..215fea315 100644
+--- a/libs/s25main/graphicsMod/ui/UiMenuTreeControls.h
++++ b/libs/s25main/graphicsMod/ui/UiMenuTreeControls.h
+@@ -75,6 +75,15 @@ private:
+ /// The visible part of the desktop of the size in units
+ uiPainter::RectF getVisible(const Extent& desktopSize);
+ 
++/// Draws the symbol in the column of the symbols of a button of the column whose left edge and vertical middle are
++/// leftMiddle, and the text left-aligned beside it
++void drawSymbolAndText(const uiPainter::RectF& visible, const DrawPoint& leftMiddle, Symbol symbol,
++                       uiTokens::Rgba symbolColor, const glFont& font, const std::string& text, unsigned textColor);
++
++/// Draws the heading above the column of buttons beside the tree: inscription capitals in bronze with a hairline after
++/// them to the right edge of the column, smaller where the heading is wider than the column
++void drawColumnHeading(const uiPainter::RectF& visible, const std::string& heading, float alpha);
++
+ /// Rectangle of a button of the column in units of the desktop (see getButtonRect), its edges on lines of the grid of
+ /// the background
+ uiPainter::RectF getColumnButtonRect(const uiPainter::RectF& visible, int originalTop);
+diff --git a/libs/s25main/graphicsMod/ui/UiMenus.cpp b/libs/s25main/graphicsMod/ui/UiMenus.cpp
+index 28422a882..7520276dd 100644
+--- a/libs/s25main/graphicsMod/ui/UiMenus.cpp
++++ b/libs/s25main/graphicsMod/ui/UiMenus.cpp
+@@ -7,9 +7,12 @@
+ #include "UiCharts.h"
+ #include "UiFont.h"
+ #include "UiFooter.h"
++#include "UiLoadingScreen.h"
+ #include "UiOrnament.h"
+ #include "UiSplash.h"
+ #include "UiTheme.h"
++#include "WindowManager.h"
++#include "desktops/Desktop.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/chronicle/ChronicleMenu.h"
+ #include "graphicsMod/core/DevConfig.h"
+@@ -257,6 +260,14 @@ float getDesktopFrameBottom(const RectF& desktop, const bool hasStatusLine)
+     return getFrameBottom(desktop, hasStatusLine) - FRAME_INNER;
+ }
+ 
++void drawDesktopGround(const RectF& desktop, const RectF& onScreen, const bool hasStatusLine, const float scale)
++{
++    uiPainter::fillRect(desktop, tok::GROUND);
++    uiPainter::grid(desktop, tok::GRID_FINE_STEP, tok::GRID_FINE, scale);
++    uiPainter::grid(desktop, tok::GRID_MAJOR_STEP, tok::GRID_MAJOR, scale);
++    drawDesktopFrame(onScreen, hasStatusLine, scale);
++}
++
+ bool drawTitle(const RectF& logo)
+ {
+     const float alpha = uiTheme::getEntranceAlpha();
+@@ -280,10 +291,7 @@ bool drawSplash(const RectF& desktop)
+     if(!uiTheme::hasFonts())
+         return false;
+     const float scale = uiPainter::getScale();
+-    uiPainter::fillRect(desktop, tok::GROUND);
+-    uiPainter::grid(desktop, tok::GRID_FINE_STEP, tok::GRID_FINE, scale);
+-    uiPainter::grid(desktop, tok::GRID_MAJOR_STEP, tok::GRID_MAJOR, scale);
+-    drawDesktopFrame(desktop, false, scale);
++    drawDesktopGround(desktop, desktop, false, scale);
+ 
+     const float centreX = (desktop.left + desktop.right) / 2.f;
+     const float titleSize = desktop.getHeight() * SPLASH_TITLE_HEIGHT;
+@@ -418,14 +426,16 @@ namespace {
+ 
+ bool drawDesktopBackground(const Rect& rect, const glArchivItem_Bitmap& original)
+ {
++    // The loading screen of a game follows the loading also when the screen of RttR is shown
++    if(Desktop* desktop = WINDOWMANAGER.getCurrentDesktop(); desktop && uiLoadingScreen::follow(*desktop))
++    {
++        uiMenus::drawDesktopGround(toRectF(rect), getFrameRect(rect), false, uiPainter::getScale());
++        uiLoadingScreen::draw(*desktop, original);
++        return true;
++    }
+     if(!isActive() || !isMenuBackground(original))
+         return false;
+-    const float scale = uiPainter::getScale();
+-    const RectF r = toRectF(rect);
+-    uiPainter::fillRect(r, tok::GROUND);
+-    uiPainter::grid(r, tok::GRID_FINE_STEP, tok::GRID_FINE, scale);
+-    uiPainter::grid(r, tok::GRID_MAJOR_STEP, tok::GRID_MAJOR, scale);
+-    uiMenus::drawDesktopFrame(getFrameRect(rect), hasStatusLine(original), scale);
++    uiMenus::drawDesktopGround(toRectF(rect), getFrameRect(rect), hasStatusLine(original), uiPainter::getScale());
+     return true;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/ui/UiMenus.h b/libs/s25main/graphicsMod/ui/UiMenus.h
+index 3d9cb812c..309746ee8 100644
+--- a/libs/s25main/graphicsMod/ui/UiMenus.h
++++ b/libs/s25main/graphicsMod/ui/UiMenus.h
+@@ -16,6 +16,10 @@ namespace graphicsMod::uiMenus {
+ void drawDesktopFrame(const uiPainter::RectF& desktop, bool hasStatusLine, float scale);
+ /// The inner, lower hairline of that frame
+ float getDesktopFrameBottom(const uiPainter::RectF& desktop, bool hasStatusLine);
++/// Ground of the plan over the desktop, slate with its fine and its coarse grid, and the frame (drawDesktopFrame)
++/// around the part of it on the screen
++void drawDesktopGround(const uiPainter::RectF& desktop, const uiPainter::RectF& onScreen, bool hasStatusLine,
++                       float scale);
+ 
+ /// Title of the title page in place of the logo of RttR: the name in inscription capitals, a terracotta stroke and the
+ /// subtitle (an HD mod for RttR). False without the fonts of the theme.
+diff --git a/tests/s25Main/simple/testUiLoadingScreen.cpp b/tests/s25Main/simple/testUiLoadingScreen.cpp
+new file mode 100644
+index 000000000..699443796
+--- /dev/null
++++ b/tests/s25Main/simple/testUiLoadingScreen.cpp
+@@ -0,0 +1,110 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/ui/UiLoadingScreen.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <array>
++
++namespace reg = graphicsMod::reg;
++namespace screen = graphicsMod::uiLoadingScreen;
++using graphicsMod::uiPainter::RectF;
++
++namespace {
++/// The pictures of the loading screens of RttR are 640 x 480
++constexpr float PICTURE_ASPECT = 4.f / 3.f;
++constexpr float TOLERANCE = 0.01f;
++
++/// Room beside the column of the tree (on the canvas 1680 to 3760 wide, 560 to 1800 high, the right edge kept off a
++/// narrower screen) and the left edge of the column at 660 of the canvas: units of 4K with a GUI scale of 210 %,
++/// 1080p at 150 %, the Steam Deck at 100 % and the smallest desktop of RttR
++struct Display
++{
++    float width, height;
++};
++constexpr std::array<Display, 4> DISPLAYS{
++  {{3840.f / 2.1f, 2160.f / 2.1f}, {1280.f, 720.f}, {1280.f, 800.f}, {800.f, 600.f}}};
++constexpr float CANVAS_HEIGHT = 2160.f;
++constexpr float CANVAS_WIDTH = 3840.f;
++
++RectF getRoom(const Display& s, float scale)
++{
++    const float right = std::min(3760.f * scale, s.width - (CANVAS_WIDTH - 3760.f) * scale);
++    return RectF(1680.f * scale, 560.f * scale, right, 1800.f * scale);
++}
++
++bool isInside(const RectF& r, const RectF& outer)
++{
++    return r.left >= outer.left - TOLERANCE && r.right <= outer.right + TOLERANCE && r.top >= outer.top - TOLERANCE
++           && r.bottom <= outer.bottom + TOLERANCE;
++}
++
++struct Defaults
++{
++    ~Defaults() { reg::set(reg::Key::ui_loading_screen, reg::entry(reg::Key::ui_loading_screen).defaultValue); }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(UiLoadingScreen, Defaults)
++
++BOOST_AUTO_TEST_CASE(OnByDefaultButShownWithTheTreeOfTheNewInterfaceOnly)
++{
++    BOOST_TEST(reg::entry(reg::Key::ui_loading_screen).defaultValue == 1);
++    // The tests run without the new interface: the loading screen of RttR stays
++    BOOST_TEST(!screen::isShown());
++    reg::set(reg::Key::ui_loading_screen, 0);
++    BOOST_TEST(!screen::isShown());
++}
++
++BOOST_AUTO_TEST_CASE(PictureKeepsItsAspectInTheRoomAndTheBarRunsBelowFromTheColumn)
++{
++    for(const Display& s : DISPLAYS)
++    {
++        const float scale = s.height / CANVAS_HEIGHT;
++        const RectF room = getRoom(s, scale);
++        const float columnLeft = 660.f * scale;
++        const screen::Layout layout = screen::getLayout(room, columnLeft, scale, PICTURE_ASPECT);
++        BOOST_TEST(layout.picture.getWidth() / layout.picture.getHeight() == PICTURE_ASPECT,
++                   boost::test_tools::tolerance(TOLERANCE));
++        BOOST_TEST(isInside(layout.picture, room));
++        // Large enough to be seen: at least half of the height of the room
++        BOOST_TEST(layout.picture.getHeight() >= room.getHeight() / 2.f);
++        // The picture stands in the middle of the room
++        BOOST_TEST(layout.picture.left - room.left == room.right - layout.picture.right,
++                   boost::test_tools::tolerance(TOLERANCE * s.width));
++        BOOST_TEST(layout.bar.left == columnLeft);
++        BOOST_TEST(layout.bar.right == layout.picture.right);
++        BOOST_TEST(layout.bar.bottom == room.bottom);
++        BOOST_TEST(layout.bar.top > layout.picture.bottom);
++        BOOST_TEST(layout.bar.getHeight() > 0.f);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(AWidePictureFillsTheWidthOfTheRoom)
++{
++    const Display& s = DISPLAYS[3];
++    const float scale = s.height / CANVAS_HEIGHT;
++    const RectF room = getRoom(s, scale);
++    const screen::Layout layout = screen::getLayout(room, 0.f, scale, 4.f);
++    BOOST_TEST(layout.picture.getWidth() / layout.picture.getHeight() == 4.f, boost::test_tools::tolerance(TOLERANCE));
++    BOOST_TEST(isInside(layout.picture, room));
++    BOOST_TEST(layout.picture.getWidth() > room.getWidth() * 0.9f);
++}
++
++BOOST_AUTO_TEST_CASE(TheLinesOfTheStepsTellThePartOfTheLoading)
++{
++    using Part = graphicsMod::loadProgress::Part;
++    // The name of the map, the map loaded and the chiefs assembled come before the textures
++    BOOST_TEST(!screen::getRunningPart(0).has_value());
++    BOOST_TEST(!screen::getRunningPart(1).has_value());
++    BOOST_TEST((screen::getRunningPart(2) == Part::Archives));
++    BOOST_TEST((screen::getRunningPart(3) == Part::World));
++    BOOST_TEST(!screen::getRunningPart(4).has_value());
++    BOOST_TEST(!screen::isLoaded(3));
++    BOOST_TEST(screen::isLoaded(4));
++    BOOST_TEST(screen::isLoaded(5));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

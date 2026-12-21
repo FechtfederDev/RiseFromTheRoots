@@ -1,0 +1,225 @@
+From 48e867e5b1bceaf55bb76fb540c29d4974e7850f Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 627/677] Graphics mod: the floating symbols of the
+ construction aid are drawn after the world look, so cloud shadows and the
+ look do not fall on them
+
+---
+ libs/s25main/graphicsMod/FloatingAid.cpp   | 21 ++++++++++++++
+ libs/s25main/graphicsMod/FloatingAid.h     | 13 +++++++++
+ libs/s25main/graphicsMod/ObjectHook.cpp    | 21 ++++----------
+ libs/s25main/graphicsMod/WorldViewHook.cpp | 33 ++++++++++++++++++++++
+ tests/s25Main/simple/testFloatingAid.cpp   | 19 +++++++++++++
+ 5 files changed, 91 insertions(+), 16 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/FloatingAid.cpp b/libs/s25main/graphicsMod/FloatingAid.cpp
+index 463652bd4..4e2966fb7 100644
+--- a/libs/s25main/graphicsMod/FloatingAid.cpp
++++ b/libs/s25main/graphicsMod/FloatingAid.cpp
+@@ -12,6 +12,7 @@
+ #include "s25util/colors.h"
+ #include <algorithm>
+ #include <cmath>
++#include <utility>
+ 
+ namespace graphicsMod::floatingAid {
+ 
+@@ -105,4 +106,24 @@ std::optional<Symbol> getSymbol(const glArchivItem_Bitmap& bmp, const MapPoint p
+     return symbol;
+ }
+ 
++namespace {
++    std::vector<Deferred>& deferredSymbols()
++    {
++        static std::vector<Deferred> symbols;
++        return symbols;
++    }
++} // namespace
++
++void defer(Symbol symbol, const Position& origin)
++{
++    deferredSymbols().push_back({std::move(symbol), origin});
++}
++
++std::vector<Deferred> takeDeferred()
++{
++    std::vector<Deferred> symbols;
++    symbols.swap(deferredSymbols());
++    return symbols;
++}
++
+ } // namespace graphicsMod::floatingAid
+diff --git a/libs/s25main/graphicsMod/FloatingAid.h b/libs/s25main/graphicsMod/FloatingAid.h
+index 7d983f511..d6bc7a5b5 100644
+--- a/libs/s25main/graphicsMod/FloatingAid.h
++++ b/libs/s25main/graphicsMod/FloatingAid.h
+@@ -8,6 +8,7 @@
+ #include "gameTypes/MapCoordinates.h"
+ #include <array>
+ #include <optional>
++#include <vector>
+ 
+ class glArchivItem_Bitmap;
+ 
+@@ -99,5 +100,17 @@ struct Symbol
+ /// The floating symbol of bmp drawn with its origin at origin in color as the construction aid of node pt; nothing if
+ /// it does not float (switch off, no HD graphics, no ground part)
+ std::optional<Symbol> getSymbol(const glArchivItem_Bitmap& bmp, MapPoint pt, const Position& origin, unsigned color);
++/// A symbol kept for the image of the world being drawn, with the foot of its bitmap
++struct Deferred
++{
++    Symbol symbol;
++    Position origin;
++};
++/// Keeps symbol until the look of the world is applied (objectHook::ConstructionAidScope): the symbols are signs of
++/// the interface, not things of the world, so worldViewHook::DrawScope::endObjects draws them after the look (cloud
++/// shadows, light, colour balance) over the objects
++void defer(Symbol symbol, const Position& origin);
++/// The symbols kept by defer since the last call, in their order; none are kept afterwards
++std::vector<Deferred> takeDeferred();
+ 
+ } // namespace graphicsMod::floatingAid
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 565cfff38..2d3860b49 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -964,24 +964,13 @@ ConstructionAidScope::FloatingSymbols::FloatingSymbols(const MapPoint pt) : pt_(
+ bool ConstructionAidScope::FloatingSymbols::replace(const glArchivItem_Bitmap& bmp, const Position& origin,
+                                                     const unsigned color)
+ {
+-    const std::optional<floatingAid::Symbol> symbol = floatingAid::getSymbol(bmp, pt_, origin, color);
++    std::optional<floatingAid::Symbol> symbol = floatingAid::getSymbol(bmp, pt_, origin, color);
+     if(!symbol)
+         return false;
+-    for(const floatingAid::Layer* layer : {&symbol->shadow, &symbol->body})
+-    {
+-        spriteHook::Texture texture;
+-        texture.texture = layer->texture;
+-        texture.texSize = symbol->texSize;
+-        texture.margin = symbol->margin;
+-        texture.hd = true;
+-        texture.foot = origin;
+-        spriteHook::Arrays arrays;
+-        arrays.vertices = &layer->vertices[0].x;
+-        arrays.texCoords = &layer->texCoords[0].x;
+-        arrays.color = {static_cast<GLubyte>(getRed(layer->color)), static_cast<GLubyte>(getGreen(layer->color)),
+-                        static_cast<GLubyte>(getBlue(layer->color)), static_cast<GLubyte>(getAlpha(layer->color))};
+-        spriteHook::drawQuad(texture, arrays);
+-    }
++    // In an image of the world the symbol waits until the look is applied (floatingAid::defer); a mask leaves it out,
++    // it is drawn over the image after the look, the world below it is the ground
++    if(!captureMask::isActive())
++        floatingAid::defer(std::move(*symbol), origin);
+     return true;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index 6b9631473..3840643cd 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -3,15 +3,18 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/WorldViewHook.h"
++#include "CaptureMask.h"
+ #include "GamePlayer.h"
+ #include "Loader.h"
+ #include "RTTR_Assert.h"
+ #include "WindowManager.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/FarViewHooks.h"
++#include "graphicsMod/FloatingAid.h"
+ #include "graphicsMod/FrameStats.h"
+ #include "graphicsMod/NewLook.h"
+ #include "graphicsMod/OverlayFont.h"
++#include "graphicsMod/SpriteHook.h"
+ #include "graphicsMod/ViewVisibility.h"
+ #include "graphicsMod/farview/FarViewEconomyPanel.h"
+ #include "graphicsMod/farview/FarViewGame.h"
+@@ -33,6 +36,7 @@
+ #include "world/GameWorldView.h"
+ #include "world/GameWorldViewer.h"
+ #include "gameData/MapConsts.h"
++#include "s25util/colors.h"
+ #include <algorithm>
+ #include <vector>
+ 
+@@ -52,6 +56,28 @@ namespace {
+     }
+ } // namespace
+ 
++namespace {
++    /// The shadow of a floating symbol of the construction aid, then its body, with the sprite hook
++    void drawFloatingSymbol(const floatingAid::Symbol& symbol, const Position& origin)
++    {
++        for(const floatingAid::Layer* layer : {&symbol.shadow, &symbol.body})
++        {
++            spriteHook::Texture texture;
++            texture.texture = layer->texture;
++            texture.texSize = symbol.texSize;
++            texture.margin = symbol.margin;
++            texture.hd = true;
++            texture.foot = origin;
++            spriteHook::Arrays arrays;
++            arrays.vertices = &layer->vertices[0].x;
++            arrays.texCoords = &layer->texCoords[0].x;
++            arrays.color = {static_cast<GLubyte>(getRed(layer->color)), static_cast<GLubyte>(getGreen(layer->color)),
++                            static_cast<GLubyte>(getBlue(layer->color)), static_cast<GLubyte>(getAlpha(layer->color))};
++            spriteHook::drawQuad(texture, arrays);
++        }
++    }
++} // namespace
++
+ DrawScope::DrawScope(GameWorldView& view)
+     : view_(view), profileWorld_(frameProfile::World), profile_(std::in_place, frameProfile::LookBegin), look_(view)
+ {
+@@ -111,6 +137,13 @@ void DrawScope::endObjects()
+     profile_.reset();
+     profile_.emplace(frameProfile::Look);
+     look_.finish();
++    // The floating symbols of the construction aid over the world and its look (signs of the interface); a mask pass
++    // of the look draws the world again inside finish, its symbols wait for the image they belong to
++    if(!captureMask::isActive())
++    {
++        for(const floatingAid::Deferred& deferred : floatingAid::takeDeferred())
++            drawFloatingSymbol(deferred.symbol, deferred.origin);
++    }
+     // The map of the far view onto the world with its look
+     mapLook::apply(frame::current());
+     // The threads of the goods and roads view over the map
+diff --git a/tests/s25Main/simple/testFloatingAid.cpp b/tests/s25Main/simple/testFloatingAid.cpp
+index a3dcbce93..cc66b3a0e 100644
+--- a/tests/s25Main/simple/testFloatingAid.cpp
++++ b/tests/s25Main/simple/testFloatingAid.cpp
+@@ -9,6 +9,7 @@
+ #include <boost/test/unit_test.hpp>
+ #include <algorithm>
+ #include <set>
++#include <vector>
+ 
+ namespace fa = graphicsMod::floatingAid;
+ namespace reg = graphicsMod::reg;
+@@ -148,4 +149,22 @@ BOOST_AUTO_TEST_CASE(OnlyHdSymbolsWithAShadowFloat)
+     BOOST_TEST(!fa::getSymbol(bmp, MapPoint(3, 4), Position(10, 10), COLOR_WHITE));
+ }
+ 
++BOOST_AUTO_TEST_CASE(DeferredSymbolsAreTakenOnceInTheirOrder)
++{
++    // The symbols wait for the look of the image (drawn after it, without cloud shadows), each only once
++    BOOST_TEST(fa::takeDeferred().empty());
++    fa::Symbol first;
++    first.body.texture = 1;
++    fa::Symbol second;
++    second.body.texture = 2;
++    fa::defer(first, Position(5, 6));
++    fa::defer(second, Position(7, 8));
++    const std::vector<fa::Deferred> taken = fa::takeDeferred();
++    BOOST_TEST_REQUIRE(taken.size() == 2u);
++    BOOST_TEST(taken[0].symbol.body.texture == 1u);
++    BOOST_TEST((taken[0].origin == Position(5, 6)));
++    BOOST_TEST(taken[1].symbol.body.texture == 2u);
++    BOOST_TEST(fa::takeDeferred().empty());
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

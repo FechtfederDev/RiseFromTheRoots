@@ -1,0 +1,455 @@
+From 46f647481f7173100acc8058348d86a89cc6c3c6 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 414/677] Graphics mod: in the military view as a plan an own
+ soldier fighting keeps his colours and his light at his side of the fight as
+ one walking; the fight draws its soldiers itself, so the sprite hook tells it
+ the sprites one by one by the colour of their player (prototype)
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/graphicsMod/SpriteHook.cpp       |  15 +++
+ libs/s25main/graphicsMod/SpriteHook.h         |  25 ++++
+ .../graphicsMod/farview/FarViewGame.cpp       | 110 +++++++++++++++++-
+ .../s25main/graphicsMod/farview/FarViewGame.h |  56 ++++++++-
+ .../integration/testFarViewMapTable.cpp       |  86 ++++++++++++++
+ 5 files changed, 284 insertions(+), 8 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index 7036d4054..843a4f472 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -30,6 +30,7 @@ namespace {
+     /// Vertices of the quad of the body of a sprite (the quad of its player color follows)
+     constexpr GLsizei QUAD_VERTICES = 4;
+     Replacement* currentReplacement = nullptr;
++    Observer* currentObserver = nullptr;
+     std::optional<Position> currentFoot;
+     PointF currentAttachmentShift(0.f, 0.f);
+ 
+@@ -126,6 +127,16 @@ bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, const unsig
+     return currentReplacement && currentReplacement->replace(bmp, origin, color);
+ }
+ 
++ObserveScope::ObserveScope(Observer& observer) : prev_(currentObserver)
++{
++    currentObserver = &observer;
++}
++
++ObserveScope::~ObserveScope()
++{
++    currentObserver = prev_;
++}
++
+ Texture getTexture(glArchivItem_BitmapBase& bmp)
+ {
+     Texture result;
+@@ -200,6 +211,8 @@ Texture getTexture(const glSmartBitmap& bmp, unsigned texture, const std::array<
+ void draw(const Texture& texture, GLsizei numVertices, unsigned playerColor, bool shadow, const Arrays* arrays)
+ {
+     RTTR_Assert(numVertices > 0 && numVertices % 4 == 0); // quads
++    if(currentObserver)
++        currentObserver->onSprite(playerColor, arrays, numVertices);
+     // Rendered fire and smoke collected under this sprite are drawn before it
+     effectBatch::beforeSprite(arrays, numVertices, texture.texture);
+     // Object list of the mask pass: the sprite as the mask pass draws it, before the cast shadows leave out the shadows
+@@ -236,6 +249,8 @@ bool collect(const Texture& texture, GLsizei numVertices, unsigned playerColor,
+     RTTR_Assert(arrays.vertices && arrays.texCoords);
+     if(!spriteBatch::isCollecting())
+         return false;
++    if(currentObserver)
++        currentObserver->onSprite(playerColor, &arrays, numVertices);
+     // As draw(): fire and smoke under it before it (they draw the batch before them; the color array of the sprite
+     // is not set up, nothing to switch), the object list, the cast shadows
+     Arrays noColorArray = arrays;
+diff --git a/libs/s25main/graphicsMod/SpriteHook.h b/libs/s25main/graphicsMod/SpriteHook.h
+index 5ad0ea1ee..8cf93d870 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.h
++++ b/libs/s25main/graphicsMod/SpriteHook.h
+@@ -101,6 +101,31 @@ Texture getTexture(const glSmartBitmap& bmp, unsigned texture, const std::array<
+ /// The vertex arrays the sprite class set up for the draw (graphicsMod::frame::SpriteArrays)
+ using Arrays = frame::SpriteArrays;
+ 
++/// Told of each sprite before it is drawn (draw, collect), set by the object hook of the adapter round an object that
++/// draws the sprites of several players and lights them one by one (a fight)
++class Observer
++{
++public:
++    /// A sprite in playerColor (0: none, a shadow or a bitmap without the layer of the player color) is drawn from
++    /// numVertices vertices of arrays (nullptr: not known)
++    virtual void onSprite(unsigned playerColor, const Arrays* arrays, GLsizei numVertices) = 0;
++
++protected:
++    ~Observer() = default;
++};
++/// While an instance exists, draw() and collect() tell observer of each sprite
++class ObserveScope
++{
++public:
++    explicit ObserveScope(Observer& observer);
++    ~ObserveScope();
++    ObserveScope(const ObserveScope&) = delete;
++    ObserveScope& operator=(const ObserveScope&) = delete;
++
++private:
++    Observer* prev_;
++};
++
+ /// Draws the sprite from the current vertex arrays (replaces glDrawArrays(GL_QUADS, 0, numVertices)): 4 vertices for
+ /// the body, 8 with the player color layer. shadow: the bitmap is a shadow (BobType::BitmapShadow), an HD shadow has
+ /// its strength in the alpha of the texture. arrays: the vertex arrays set up for this draw (nullptr: asked from GL).
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index ffc3b3c4d..014174215 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -37,6 +37,7 @@
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldViewer.h"
+ #include "nodeObjs/noBase.h"
++#include "nodeObjs/noFighting.h"
+ #include "nodeObjs/noFlag.h"
+ #include "gameTypes/GO_Type.h"
+ #include "gameTypes/JobTypes.h"
+@@ -471,32 +472,129 @@ bool glowsFlags()
+     return showsRoadLight();
+ }
+ 
++std::optional<SoldierLight> getSoldierLight(const militaryPlan::Params& plan, const unsigned viewerId,
++                                            const unsigned ownerId, const PointF& foot)
++{
++    // Only the own soldiers: where those of others walk is no business of the viewer
++    if(!isOwnLand(viewerId, ownerId + 1u))
++        return std::nullopt;
++    return SoldierLight{1.f, militaryPlan::getSoldierSpot(plan, foot.x, foot.y)};
++}
++
++namespace {
++    /// Pixels of the world a fighter stands left or right of the node of his fight, as noFighting::Draw puts his armour
++    constexpr int FIGHTER_SIDE_PX = 12;
++} // namespace
++
++FightLight::FightLight(const DrawPoint& pos, std::vector<Fighter> fighters) : pos_(pos), fighters_(std::move(fighters))
++{}
++
++void FightLight::onSprite(const unsigned playerColor, const spriteHook::Arrays* arrays, const GLsizei numVertices)
++{
++    // (a sprite without a player colour, the armour of a fighter, belongs to the fighter drawn before it)
++    if(playerColor == 0)
++        return;
++    const auto fighter =
++      std::ranges::find_if(fighters_, [playerColor](const Fighter& f) { return f.color == playerColor; });
++    if(fighter == fighters_.end())
++    {
++        current_.reset();
++        mapLook::setHighlight(false);
++        return;
++    }
++    const auto index = static_cast<size_t>(std::distance(fighters_.begin(), fighter));
++    current_ = index;
++    if(fighter->light)
++        mapLook::setHighlight(true, 0.f, fighter->light->highlight);
++    else
++        mapLook::setHighlight(false);
++    if(std::ranges::any_of(drawn_, [index](const Drawn& d) { return d.fighter == index; }))
++        return;
++    // The side of his sprite: the middle of the quad of its body
++    bool isLeft = drawn_.empty();
++    if(arrays && arrays->vertices && numVertices >= 4)
++    {
++        const GLfloat* v = arrays->vertices;
++        isLeft = (v[0] + v[2] + v[4] + v[6]) / 4.f < static_cast<float>(pos_.x);
++    }
++    drawn_.push_back(Drawn{index, isLeft});
++}
++
++float FightLight::getHighlight() const
++{
++    return current_ && fighters_[*current_].light ? fighters_[*current_].light->highlight : 0.f;
++}
++
++std::vector<Spot> FightLight::getSpots() const
++{
++    std::vector<Spot> spots;
++    for(size_t i = 0; i < drawn_.size(); i++)
++    {
++        const std::optional<SoldierLight>& light = fighters_[drawn_[i].fighter].light;
++        if(!light)
++            continue;
++        const bool isLeft = drawn_.size() > 1 ? i == 0 : drawn_[i].isLeft;
++        Spot spot = light->spot;
++        spot.x += static_cast<float>(isLeft ? -FIGHTER_SIDE_PX : FIGHTER_SIDE_PX);
++        spots.push_back(spot);
++    }
++    return spots;
++}
++
+ SoldierScope::SoldierScope(const frame::FrameContext& context, const noBase& figure, const DrawPoint& pos)
+ {
+     // (called for every figure drawn: the cheap tests first)
+     if(!showsMilitaryPlan() || !context.world.viewer || !mapLook::isGlowing(context))
+         return;
++    const GameWorldViewer& viewer = *context.world.viewer;
++    const militaryPlan::Params plan = militaryPlan::getParams();
+     switch(figure.getGOT())
+     {
+         case GO_Type::NofAttacker:
+         case GO_Type::NofDefender:
+         case GO_Type::NofAggressivedefender:
+         case GO_Type::NofPassivesoldier: break;
++        case GO_Type::Fighting:
++        {
++            const auto& fight = static_cast<const noFighting&>(figure);
++            const PointF foot(static_cast<float>(pos.x), static_cast<float>(pos.y));
++            std::vector<FightLight::Fighter> fighters;
++            for(unsigned player = 0; player < viewer.getWorld().getNumPlayers(); player++)
++            {
++                if(fight.isSoldierOfPlayer(static_cast<unsigned char>(player)))
++                    fighters.push_back(FightLight::Fighter{viewer.getWorld().getPlayer(player).color,
++                                                           getSoldierLight(plan, viewer.getPlayerId(), player, foot)});
++            }
++            if(std::ranges::none_of(fighters, [](const FightLight::Fighter& f) { return f.light.has_value(); }))
++                return;
++            fight_.emplace(pos, std::move(fighters));
++            observe_.emplace(*fight_);
++            return;
++        }
+         default: return;
+     }
+     const auto& soldier = static_cast<const noFigure&>(figure);
+-    // Only the own soldiers: where those of others walk is no business of the viewer
+-    isLit_ = isOwnLand(context.world.viewer->getPlayerId(), soldier.getPlayer() + 1u);
++    const DrawPoint drawn = getDrawnPos(soldier, pos, isSoldierStanding(soldier));
++    const std::optional<SoldierLight> light =
++      getSoldierLight(plan, viewer.getPlayerId(), soldier.getPlayer(),
++                      PointF(static_cast<float>(drawn.x), static_cast<float>(drawn.y)));
++    isLit_ = light.has_value();
+     if(!isLit_)
+         return;
+-    mapLook::setHighlight(true);
+-    const DrawPoint drawn = getDrawnPos(soldier, pos, isSoldierStanding(soldier));
+-    overlay::add(militaryPlan::getSoldierSpot(militaryPlan::getParams(), static_cast<float>(drawn.x),
+-                                              static_cast<float>(drawn.y)));
++    mapLook::setHighlight(true, 0.f, light->highlight);
++    overlay::add(light->spot);
+ }
+ 
+ SoldierScope::~SoldierScope()
+ {
++    if(fight_)
++    {
++        observe_.reset();
++        for(const Spot& spot : fight_->getSpots())
++            overlay::add(spot);
++        mapLook::setHighlight(false);
++        return;
++    }
+     if(isLit_)
+         mapLook::setHighlight(false);
+ }
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.h b/libs/s25main/graphicsMod/farview/FarViewGame.h
+index d52bb154d..1ceeaf725 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.h
+@@ -11,6 +11,7 @@
+ #include "gameTypes/MapCoordinates.h"
+ #include <cstdint>
+ #include <optional>
++#include <vector>
+ 
+ class GameWorldBase;
+ enum class GO_Type : uint16_t;
+@@ -24,6 +25,9 @@ enum class Visibility : uint8_t;
+ namespace graphicsMod::frame {
+ struct FrameContext;
+ }
++namespace graphicsMod::farView::militaryPlan {
++struct Params;
++}
+ 
+ namespace graphicsMod::farView {
+ 
+@@ -84,9 +88,55 @@ private:
+     bool isLit_ = false;
+ };
+ 
++/// How the military view as a plan lights a soldier: he keeps his colours as much as highlight (above 0 to 1) and has
++/// spot round him
++struct SoldierLight
++{
++    float highlight;
++    Spot spot;
++};
++/// How the military view as a plan lights a soldier of the player ownerId with his foot at foot for the viewer: an own
++/// soldier keeps his colours and has the light of the plan (militaryPlan::getSoldierSpot); std::nullopt: not lit
++std::optional<SoldierLight> getSoldierLight(const militaryPlan::Params& plan, unsigned viewerId, unsigned ownerId,
++                                            const PointF& foot);
++
++/// The two soldiers of a fight are drawn by the fight at its node (GO_Type::Fighting), not as figures. Told of the
++/// sprites of the fight one by one, it highlights those of each fighter (by the colour of his player, a sprite without
++/// one as the sprite before it: his armour) as he is lit and keeps where he is drawn for his spot.
++class FightLight final : public spriteHook::Observer
++{
++public:
++    /// A fighter drawn in the colour of his player, lit as light (with his foot at the node; std::nullopt: not lit)
++    struct Fighter
++    {
++        unsigned color;
++        std::optional<SoldierLight> light;
++    };
++    /// The fight drawn at pos (its node)
++    FightLight(const DrawPoint& pos, std::vector<Fighter> fighters);
++    void onSprite(unsigned playerColor, const spriteHook::Arrays* arrays, GLsizei numVertices) override;
++    /// How much the sprite told last is highlighted, 0 not
++    float getHighlight() const;
++    /// The spots of the lit fighters drawn so far, each at his side of the node: of two the one drawn first stands left
++    /// (as the fight draws them), a single one (dying) at the side his sprite is drawn
++    std::vector<Spot> getSpots() const;
++
++private:
++    struct Drawn
++    {
++        size_t fighter;
++        bool isLeft;
++    };
++    DrawPoint pos_;
++    std::vector<Fighter> fighters_;
++    std::vector<Drawn> drawn_;
++    std::optional<size_t> current_;
++};
++
+ /// GameWorldView draws a figure at pos: in the military view as a plan an own soldier walking (to a building, to an
+-/// attack, to defend) keeps his colour and glows where he is drawn (walking, as far on his way as his Draw puts him).
+-/// While it lives, what is drawn is highlighted.
++/// attack, to defend) keeps his colour and glows where he is drawn (walking, as far on his way as his Draw puts him),
++/// an own soldier fighting the same at his side of the fight (FightLight). While it lives, what is drawn of him is
++/// highlighted.
+ class SoldierScope
+ {
+ public:
+@@ -97,6 +147,8 @@ public:
+ 
+ private:
+     bool isLit_ = false;
++    std::optional<FightLight> fight_;
++    std::optional<spriteHook::ObserveScope> observe_;
+ };
+ 
+ /// The object is one of the buildings the plan look of the far view highlights for the viewer (a player number): an
+diff --git a/tests/s25Main/integration/testFarViewMapTable.cpp b/tests/s25Main/integration/testFarViewMapTable.cpp
+index 4ae93bda1..61c12b4b6 100644
+--- a/tests/s25Main/integration/testFarViewMapTable.cpp
++++ b/tests/s25Main/integration/testFarViewMapTable.cpp
+@@ -6,6 +6,7 @@
+ #include "buildings/nobMilitary.h"
+ #include "factories/BuildingFactory.h"
+ #include "figures/nofPassiveSoldier.h"
++#include "graphicsMod/SpriteHook.h"
+ #include "graphicsMod/farview/FarViewGame.h"
+ #include "graphicsMod/farview/FarViewMapTable.h"
+ #include "graphicsMod/farview/FarViewMilitaryPlan.h"
+@@ -15,8 +16,10 @@
+ #include "gameTypes/MapTypes.h"
+ #include "gameData/MilitaryConsts.h"
+ #include <boost/test/unit_test.hpp>
++#include <array>
+ #include <memory>
+ #include <optional>
++#include <vector>
+ 
+ namespace farView = graphicsMod::farView;
+ namespace mapTable = graphicsMod::farView::mapTable;
+@@ -81,6 +84,39 @@ std::optional<farView::Spot> markOf(const GameWorld& world, const noBaseBuilding
+ {
+     return farView::getEnemyMark(world, getMarkParams(), VIEWER, visibility, building, FOOT);
+ }
++
++/// The military view as a plan without the map table
++const militaryPlan::Params PLAN{1.f, 0.2f, 1.f};
++/// Where a fight is drawn in the tests (its node) and the quads of the bodies of its fighters left and right of it
++const DrawPoint FIGHT(100, 200);
++constexpr std::array<GLfloat, 8> LEFT_QUAD{80.f, 180.f, 80.f, 200.f, 96.f, 200.f, 96.f, 180.f};
++constexpr std::array<GLfloat, 8> RIGHT_QUAD{104.f, 180.f, 104.f, 200.f, 120.f, 200.f, 120.f, 180.f};
++
++/// The players of a fight in colours of their own, as the game gives every player one
++struct FightFixture : EnemyFixture
++{
++    FightFixture()
++    {
++        world.getPlayer(VIEWER).color = 0xFF0079DBu;
++        world.getPlayer(ENEMY).color = 0xFF9A75BEu;
++    }
++};
++
++graphicsMod::spriteHook::Arrays arraysOf(const std::array<GLfloat, 8>& quad)
++{
++    graphicsMod::spriteHook::Arrays arrays;
++    arrays.vertices = quad.data();
++    arrays.texCoords = quad.data();
++    return arrays;
++}
++
++/// The fighters of a fight of the viewer against the enemy (the viewer drawn first), as the plan lights them
++std::vector<farView::FightLight::Fighter> getFighters(const GameWorld& world)
++{
++    const PointF foot(static_cast<float>(FIGHT.x), static_cast<float>(FIGHT.y));
++    return {{world.getPlayer(VIEWER).color, farView::getSoldierLight(PLAN, VIEWER, VIEWER, foot)},
++            {world.getPlayer(ENEMY).color, farView::getSoldierLight(PLAN, VIEWER, ENEMY, foot)}};
++}
+ } // namespace
+ 
+ BOOST_AUTO_TEST_SUITE(FarViewMapTableSuite)
+@@ -181,4 +217,54 @@ BOOST_FIXTURE_TEST_CASE(TheMarkOfAnEnemyIsTheSameWhateverItsTroopsAndLiesAsTheOw
+     BOOST_TEST((onCatapult->kind == farView::SpotKind::EnemyMark));
+ }
+ 
++BOOST_FIXTURE_TEST_CASE(AnOwnSoldierFightingKeepsHisLightAtHisSideOfTheFight, FightFixture)
++{
++    const auto ownColor = world.getPlayer(VIEWER).color;
++    const auto enemyColor = world.getPlayer(ENEMY).color;
++    const PointF foot(static_cast<float>(FIGHT.x), static_cast<float>(FIGHT.y));
++    const std::optional<farView::SoldierLight> walking = farView::getSoldierLight(PLAN, VIEWER, VIEWER, foot);
++    BOOST_TEST_REQUIRE(walking.has_value());
++    farView::FightLight fight(FIGHT, getFighters(world));
++    const auto left = arraysOf(LEFT_QUAD);
++    const auto right = arraysOf(RIGHT_QUAD);
++    // The own fighter keeps his colours as walking, his armour (no player colour) with him, the enemy not
++    fight.onSprite(ownColor, &left, 4);
++    BOOST_TEST(fight.getHighlight() == walking->highlight);
++    fight.onSprite(0, nullptr, 4);
++    BOOST_TEST(fight.getHighlight() == walking->highlight);
++    fight.onSprite(enemyColor, &right, 8);
++    BOOST_TEST(fight.getHighlight() == 0.f);
++    // His light as walking, at his side of the fight
++    const std::vector<farView::Spot> spots = fight.getSpots();
++    BOOST_TEST_REQUIRE(spots.size() == 1u);
++    BOOST_TEST(spots[0].x < foot.x);
++    BOOST_TEST(spots[0].y == walking->spot.y);
++    BOOST_TEST(spots[0].radius == walking->spot.radius);
++    BOOST_TEST(spots[0].strength == walking->spot.strength);
++    BOOST_TEST(spots[0].color == walking->spot.color);
++    // Drawn second he stands right: the fight draws its left fighter first, whatever his sprite of the frame
++    farView::FightLight second(FIGHT, getFighters(world));
++    second.onSprite(enemyColor, &right, 8);
++    second.onSprite(ownColor, &left, 8);
++    BOOST_TEST_REQUIRE(second.getSpots().size() == 1u);
++    BOOST_TEST(second.getSpots()[0].x > foot.x);
++    BOOST_TEST(second.getSpots()[0].x - foot.x == foot.x - spots[0].x);
++}
++
++BOOST_FIXTURE_TEST_CASE(AnOwnSoldierDyingInAFightKeepsHisLightAtTheSideOfHisSprite, FightFixture)
++{
++    // The winner left the fight: only the dying one is drawn
++    farView::FightLight fight(FIGHT, getFighters(world));
++    const auto right = arraysOf(RIGHT_QUAD);
++    fight.onSprite(world.getPlayer(VIEWER).color, &right, 8);
++    BOOST_TEST(fight.getHighlight() > 0.f);
++    BOOST_TEST_REQUIRE(fight.getSpots().size() == 1u);
++    BOOST_TEST(fight.getSpots()[0].x > static_cast<float>(FIGHT.x));
++    // A dying enemy: no light
++    farView::FightLight enemy(FIGHT, getFighters(world));
++    enemy.onSprite(world.getPlayer(ENEMY).color, &right, 8);
++    BOOST_TEST(enemy.getHighlight() == 0.f);
++    BOOST_TEST(enemy.getSpots().empty());
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

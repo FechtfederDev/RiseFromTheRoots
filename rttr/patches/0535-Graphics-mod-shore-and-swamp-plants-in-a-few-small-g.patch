@@ -1,0 +1,556 @@
+From 7e6c2c11f625bfbf4276efd62be358b56b9b1643 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 535/677] Graphics mod: shore and swamp plants in a few small
+ groups instead of evenly spread (prototype)
+
+A field over the map (graphicsMod/terrain/DecoClusters) gives each node
+a factor on the density of the reeds, rushes and sedges: high in a few
+small groups on a coarse lattice of cells fixed to the map, low between
+them, its mean over the map is the amount set. The plant layer
+multiplies the threshold of each clump with the factor at its root and
+leaves the nodes next to small objects of the map free. Without
+deco_clusters the plants are spread as before.
+---
+ libs/s25main/graphicsMod/GraphicsModMenu.cpp  |   7 +
+ libs/s25main/graphicsMod/GroundDecoration.cpp |   4 +-
+ libs/s25main/graphicsMod/GroundDecoration.h   |   3 +-
+ .../s25main/graphicsMod/TerrainHookPlants.cpp |  50 +++++-
+ .../graphicsMod/terrain/DecoClusters.cpp      | 146 ++++++++++++++++++
+ .../graphicsMod/terrain/DecoClusters.h        |  55 +++++++
+ tests/s25Main/simple/testDecoClusters.cpp     | 105 +++++++++++++
+ tests/s25Main/simple/testGroundDecoration.cpp |   9 +-
+ 8 files changed, 367 insertions(+), 12 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/terrain/DecoClusters.cpp
+ create mode 100644 libs/s25main/graphicsMod/terrain/DecoClusters.h
+ create mode 100644 tests/s25Main/simple/testDecoClusters.cpp
+
+diff --git a/libs/s25main/graphicsMod/GraphicsModMenu.cpp b/libs/s25main/graphicsMod/GraphicsModMenu.cpp
+index cd23a0c6a..c62a4d99b 100644
+--- a/libs/s25main/graphicsMod/GraphicsModMenu.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModMenu.cpp
+@@ -391,6 +391,13 @@ namespace graphicsMod { namespace menu {
+            {{gettext_noop("Lean"), gettext_noop("Rigid trunk"), gettext_noop("Speed of the gusts"),
+              gettext_noop("Width of a gust"), gettext_noop("Swing back"), gettext_noop("Lighter leaves"),
+              gettext_noop("Gust gap")}}},
++          {gettext_noop("Plants in groups"),
++           Key::deco_clusters,
++           {{Key::deco_clusters_amount_percent, Key::deco_clusters_single_percent, Key::deco_clusters_radius_nodes,
++             Key::deco_clusters_spacing_nodes, Key::deco_clusters_keep_off}},
++           {{gettext_noop("Amount (percent)"), gettext_noop("Standing alone (percent)"),
++             gettext_noop("Radius of a group (nodes)"), gettext_noop("Distance of the groups (nodes)"),
++             gettext_noop("Free next to map decoration (0 off, 1 on)")}}},
+           {gettext_noop("Far zoom shadows"),
+            Key::far_zoom_shadows,
+            {{Key::far_zoom_cast_shadow, Key::cast_shadow_receive_batch}},
+diff --git a/libs/s25main/graphicsMod/GroundDecoration.cpp b/libs/s25main/graphicsMod/GroundDecoration.cpp
+index 925508543..f88fa7395 100644
+--- a/libs/s25main/graphicsMod/GroundDecoration.cpp
++++ b/libs/s25main/graphicsMod/GroundDecoration.cpp
+@@ -13,6 +13,7 @@
+ #include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/core/StreamArrays.h"
+ #include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/terrain/DecoClusters.h"
+ #include "s25util/Log.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+@@ -856,7 +857,8 @@ void addSwampClumps(std::vector<SwampClump>& clumps, unsigned triangle,
+         most = std::max(most, c[0] + c[1] + c[2]);
+     if(most <= 0.f)
+         return;
+-    const float maxFactor = getSwampDensityFactor(MAX_SWAMP);
++    // (also the clumps that only grow in the dense groups of decoClusters)
++    const float maxFactor = getSwampDensityFactor(MAX_SWAMP) * decoClusters::MAX_GAIN;
+     constexpr unsigned n = SWAMP_SLOTS_SIDE;
+     // One place in each small triangle (upright ones: i + j < n, upside down ones: i + j < n - 1)
+     struct Place
+diff --git a/libs/s25main/graphicsMod/GroundDecoration.h b/libs/s25main/graphicsMod/GroundDecoration.h
+index f332660ea..874839aec 100644
+--- a/libs/s25main/graphicsMod/GroundDecoration.h
++++ b/libs/s25main/graphicsMod/GroundDecoration.h
+@@ -271,7 +271,8 @@ struct SwampClump
+     bool rim = false;
+ };
+ /// Adds the clumps of a triangle (random from the triangle number, the same on every platform) from the profiles of
+-/// its corners (getSwampNodeProfile) in the order of the corners as drawn. Only clumps that grow at the densest stage.
++/// its corners (getSwampNodeProfile) in the order of the corners as drawn. Only clumps that grow at the densest stage
++/// in the densest groups (decoClusters::MAX_GAIN).
+ /// saltOffset: another set of places and values on the same triangle (the tufts on the rim of the land)
+ void addSwampClumps(std::vector<SwampClump>& clumps, unsigned triangle,
+                     const std::array<std::array<float, SWAMP_FLOATS>, 3>& corners, unsigned saltOffset = 0);
+diff --git a/libs/s25main/graphicsMod/TerrainHookPlants.cpp b/libs/s25main/graphicsMod/TerrainHookPlants.cpp
+index 67b39aa24..c8276bc6c 100644
+--- a/libs/s25main/graphicsMod/TerrainHookPlants.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookPlants.cpp
+@@ -2,10 +2,12 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "graphicsMod/Register.h"
+ #include "graphicsMod/TerrainHook.layers.h"
+ #include "graphicsMod/core/FrameProfile.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/terrain/ClumpOrder.h"
++#include "graphicsMod/terrain/DecoClusters.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+ #include <chrono>
+@@ -35,12 +37,18 @@ struct SwampPlantsData
+     /// Density factor the order was built for (the far zoom simplification thins the plants out)
+     float builtFactor = -1.f;
+     std::unique_ptr<clumpOrder::ClumpOrder> order;
++    /// The groups the order was built with: off, or the factor per node of the shape in clusterParams
++    bool builtClusters = false;
++    std::vector<float> clusterField;
++    decoClusters::Params clusterParams{};
+     std::vector<unsigned> nodes;
+     std::vector<unsigned> nodeStamp;
+     std::vector<groundDecoration::SwampVertex> vertices;
+     /// Per node: blocked by the game, known at all (as DecorationData)
+     std::vector<bool> blocked;
+     std::vector<bool> blockedKnown;
++    /// Per node: the object the game shows there (only asked while the plants keep off the decoration of the map)
++    std::vector<tallGrass::Obstacle> obstacles;
+     unsigned stamp = 0;
+ };
+ 
+@@ -337,6 +345,7 @@ std::unique_ptr<SwampPlantsData> TerrainHook::Plants::buildPlants(const MapView&
+     data->nodeStamp.assign(numNodes, 0u);
+     data->blocked.assign(numNodes, false);
+     data->blockedKnown.assign(numNodes, false);
++    data->obstacles.assign(numNodes, tallGrass::Obstacle::None);
+     return data;
+ }
+ 
+@@ -345,9 +354,23 @@ void TerrainHook::Plants::drawSwampPlants(SwampPlantsData& sp, unsigned stage, f
+     const frameProfile::Scope profile(frameProfile::Plants);
+     const MapView& r = view_;
+     const auto start = std::chrono::steady_clock::now();
++    // In a few small groups instead of evenly spread: the factor of the groups per node (made anew when their shape
++    // changes)
++    const bool clusters = decoClusters::isEnabled();
++    bool clustersChanged = clusters != sp.builtClusters;
++    if(clusters)
++    {
++        const decoClusters::Params params = decoClusters::getParams();
++        if(sp.clusterField.empty() || params != sp.clusterParams)
++        {
++            sp.clusterField = decoClusters::makeField(r.size.x, r.size.y, params);
++            sp.clusterParams = params;
++            clustersChanged = true;
++        }
++    }
+     // The clumps of the visible triangles back to front (by the height of the root on the screen), kept while the same
+     // triangles are visible and over the frames for those that stay visible (clumpOrder)
+-    if(sp.visible != sp.builtFor || stage != sp.builtStage || factor != sp.builtFactor) //-V550
++    if(sp.visible != sp.builtFor || stage != sp.builtStage || factor != sp.builtFactor || clustersChanged) //-V550
+     {
+         sp.nodes.clear();
+         for(const auto& it : sp.visible)
+@@ -361,7 +384,7 @@ void TerrainHook::Plants::drawSwampPlants(SwampPlantsData& sp, unsigned stage, f
+                 }
+             }
+         }
+-        if(stage != sp.builtStage || factor != sp.builtFactor) //-V550
++        if(stage != sp.builtStage || factor != sp.builtFactor || clustersChanged) //-V550
+             sp.order->clear();
+         sp.order->update(sp.visible, [&](unsigned tri, const MapPos& offset, clumpOrder::Clumps& out) {
+             for(unsigned c = sp.firstClump[tri]; c < sp.firstClump[tri + 1]; c++)
+@@ -371,9 +394,16 @@ void TerrainHook::Plants::drawSwampPlants(SwampPlantsData& sp, unsigned stage, f
+                 // only at the fourth; the swamp has neither and stages up to 2)
+                 if(clump.rim && stage < groundDecoration::COAST_RIM)
+                     continue;
+-                if(clump.presence >= factor * (stage >= groundDecoration::COAST_SCALED ? clump.lake : 1.f))
+-                    continue;
+                 const float b2 = 1.f - clump.b0 - clump.b1;
++                float gain = 1.f;
++                if(clusters)
++                {
++                    const auto corners = terrainSurface::getCorners(r.size.x, r.size.y, tri);
++                    gain = clump.b0 * sp.clusterField[corners[0]] + clump.b1 * sp.clusterField[corners[1]]
++                           + b2 * sp.clusterField[corners[2]];
++                }
++                if(clump.presence >= factor * gain * (stage >= groundDecoration::COAST_SCALED ? clump.lake : 1.f))
++                    continue;
+                 const float y = clump.b0 * r.corner(tri, 0).y + clump.b1 * r.corner(tri, 1).y + b2 * r.corner(tri, 2).y
+                                 + static_cast<float>(offset.y);
+                 out.emplace_back(y, c);
+@@ -382,10 +412,16 @@ void TerrainHook::Plants::drawSwampPlants(SwampPlantsData& sp, unsigned stage, f
+         sp.builtFor = sp.visible;
+         sp.builtStage = stage;
+         sp.builtFactor = factor;
++        sp.builtClusters = clusters;
+     }
+     const std::vector<std::pair<unsigned, MapPos>>& order = sp.order->getOrder();
+-    // Left out where the game shows something on the ground (as the grass)
+-    game_.refreshBlocked(sp.nodes, sp.blocked, sp.blockedKnown);
++    // Left out where the game shows something on the ground (as the grass), with the groups also next to the
++    // decoration placed on the map (its bushes, reeds and stones stay readable)
++    const bool keepOff = clusters && reg::value(reg::Key::deco_clusters_keep_off) != 0;
++    game_.refreshBlocked(sp.nodes, sp.blocked, sp.blockedKnown, nullptr, keepOff ? &sp.obstacles : nullptr);
++    const auto isFree = [&sp, keepOff](unsigned node) {
++        return !sp.blocked[node] && (!keepOff || sp.obstacles[node] != tallGrass::Obstacle::Small);
++    };
+     // Four vertices per clump around its root on its triangle (positions, shading and the free share of the corners
+     // weighted at the root: follows the heights and the shading of the map)
+     sp.vertices.resize(order.size() * 4);
+@@ -402,7 +438,7 @@ void TerrainHook::Plants::drawSwampPlants(SwampPlantsData& sp, unsigned stage, f
+             x += b[i] * r.corner(tri, i).x;
+             y += b[i] * r.corner(tri, i).y;
+             shade += b[i] * r.shade(tri, i);
+-            free += sp.blocked[corners[i]] ? 0.f : b[i];
++            free += isFree(corners[i]) ? b[i] : 0.f;
+         }
+         const std::array<float, 3> ext = groundDecoration::getSwampClumpExtent(clump.kind, clump.height);
+         const float kind = static_cast<float>(static_cast<unsigned>(clump.kind));
+diff --git a/libs/s25main/graphicsMod/terrain/DecoClusters.cpp b/libs/s25main/graphicsMod/terrain/DecoClusters.cpp
+new file mode 100644
+index 000000000..6299e70ed
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/DecoClusters.cpp
+@@ -0,0 +1,146 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/terrain/DecoClusters.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace graphicsMod::decoClusters {
++
++namespace {
++    /// Rows of the map are this many nodes apart (odd rows shifted half a node), so the groups are round on the map
++    constexpr float ROW_NODES = 0.8660254f;
++    /// Share of the cells of the lattice that hold a group (the others leave a larger gap)
++    constexpr float ACTIVE_SHARE = 0.65f;
++    /// The radius of each group varies by this share around the radius set
++    constexpr float RADIUS_SPREAD = 0.35f;
++    /// The core of a group (weight 1) reaches this share of its radius, the rim fades out to the radius
++    constexpr float CORE_SHARE = 0.45f;
++    /// A smaller second blob at the rim of each group (its radius and distance from the centre as shares of the
++    /// radius of the group), so the groups are not round discs
++    constexpr float SATELLITE_RADIUS = 0.6f;
++    constexpr float SATELLITE_DISTANCE = 0.85f;
++    /// The centre of a group keeps this share of its cell free on each side, so neighbouring groups rarely merge
++    constexpr float CENTRE_MARGIN = 0.2f;
++    /// Bounds of the search for the factor in the cores of the groups: steps of the bisection (far below a percent of
++    /// the amount) and the largest factor tried (the far rims of the groups weigh some thousandths)
++    constexpr unsigned SEARCH_STEPS = 24;
++    constexpr float MAX_INSIDE = 1e4f;
++    /// Salts of the hash of the cells
++    constexpr uint32_t SALT_ACTIVE = 0, SALT_X = 1, SALT_Y = 2, SALT_RADIUS = 3, SALT_ANGLE = 4;
++    constexpr math::GridHash hash(math::HASH_KEYS_C);
++
++    float shortest(float d, float period) { return d - period * std::round(d / period); }
++
++    float blob(float dx, float dy, float radius)
++    {
++        const float d = std::sqrt(dx * dx + dy * dy);
++        return 1.f - math::smoothstep(CORE_SHARE * radius, radius, d);
++    }
++} // namespace
++
++bool Params::operator==(const Params& other) const
++{
++    return math::isSameBits(this, &other, 1);
++}
++
++bool isEnabled()
++{
++    return reg::value(reg::Key::deco_clusters) != 0;
++}
++
++Params getParams()
++{
++    constexpr float percent = 100.f;
++    return Params{static_cast<float>(reg::value(reg::Key::deco_clusters_amount_percent)) / percent,
++                  static_cast<float>(reg::value(reg::Key::deco_clusters_single_percent)) / percent,
++                  static_cast<float>(reg::value(reg::Key::deco_clusters_radius_nodes)),
++                  static_cast<float>(reg::value(reg::Key::deco_clusters_spacing_nodes))};
++}
++
++float getGroupWeight(unsigned x, unsigned y, unsigned width, unsigned height, float radiusNodes, float spacingNodes)
++{
++    const float periodX = static_cast<float>(width), periodY = static_cast<float>(height) * ROW_NODES;
++    // (a whole number of cells across the map, so the lattice wraps with it)
++    const auto cellsX = static_cast<unsigned>(std::max(1.f, std::round(periodX / spacingNodes)));
++    const auto cellsY = static_cast<unsigned>(std::max(1.f, std::round(periodY / spacingNodes)));
++    const float cellW = periodX / static_cast<float>(cellsX), cellH = periodY / static_cast<float>(cellsY);
++    const float px = static_cast<float>(x) + ((y & 1u) ? 0.5f : 0.f), py = static_cast<float>(y) * ROW_NODES;
++    const auto cx = static_cast<int>(std::floor(px / cellW)), cy = static_cast<int>(std::floor(py / cellH));
++    float weight = 0.f;
++    for(int dy = -1; dy <= 1; dy++)
++    {
++        for(int dx = -1; dx <= 1; dx++)
++        {
++            const unsigned i = math::wrapIndex(cx + dx, cellsX), j = math::wrapIndex(cy + dy, cellsY);
++            if(hash.unit(i, j, SALT_ACTIVE) >= ACTIVE_SHARE)
++                continue;
++            const auto centre = [i, j](unsigned cell, uint32_t salt) {
++                return static_cast<float>(cell) + CENTRE_MARGIN + (1.f - 2.f * CENTRE_MARGIN) * hash.unit(i, j, salt);
++            };
++            const float centreX = centre(i, SALT_X) * cellW, centreY = centre(j, SALT_Y) * cellH;
++            const float radius = radiusNodes * (1.f + RADIUS_SPREAD * (2.f * hash.unit(i, j, SALT_RADIUS) - 1.f));
++            const float ox = shortest(px - centreX, periodX), oy = shortest(py - centreY, periodY);
++            const float angle = 2.f * math::PI * hash.unit(i, j, SALT_ANGLE);
++            const float sx = SATELLITE_DISTANCE * radius * std::cos(angle),
++                        sy = SATELLITE_DISTANCE * radius * std::sin(angle);
++            weight = std::max({weight, blob(ox, oy, radius), blob(ox - sx, oy - sy, SATELLITE_RADIUS * radius)});
++        }
++    }
++    return weight;
++}
++
++std::vector<float> makeField(unsigned width, unsigned height, const Params& params)
++{
++    const size_t numNodes = static_cast<size_t>(width) * height;
++    std::vector<float> field(numNodes);
++    double sum = 0.;
++    for(unsigned y = 0; y < height; y++)
++    {
++        for(unsigned x = 0; x < width; x++)
++        {
++            const float w = getGroupWeight(x, y, width, height, params.radiusNodes, params.spacingNodes);
++            field[static_cast<size_t>(y) * width + x] = w;
++            sum += w;
++        }
++    }
++    const float mean = numNodes > 0 ? static_cast<float>(sum / static_cast<double>(numNodes)) : 0.f;
++    // (no group on the map at all, or the groups cover all of it: the amount spread evenly)
++    if(mean <= 0.f || mean >= 1.f)
++    {
++        std::fill(field.begin(), field.end(), std::min(params.amount, MAX_GAIN));
++        return field;
++    }
++    const float outside = std::min(MAX_GAIN, params.amount * params.single / (1.f - mean));
++    const auto meanFor = [&field, outside](float inside) {
++        double result = 0.;
++        for(const float w : field)
++            result += std::min(MAX_GAIN, outside + (inside - outside) * w);
++        return result / static_cast<double>(field.size());
++    };
++    // The factor in the cores of the groups that gives the amount: where the cores are full (MAX_GAIN), the soft rims
++    // of the groups take the rest
++    float low = params.amount * (1.f - params.single) / mean, high = low;
++    while(meanFor(high) < params.amount && high < MAX_INSIDE)
++    {
++        low = high;
++        high *= 2.f;
++    }
++    for(unsigned step = 0; step < SEARCH_STEPS; step++)
++    {
++        const float middle = 0.5f * (low + high);
++        if(meanFor(middle) < params.amount)
++            low = middle;
++        else
++            high = middle;
++    }
++    for(float& f : field)
++        f = std::min(MAX_GAIN, outside + (high - outside) * f);
++    return field;
++}
++
++} // namespace graphicsMod::decoClusters
+diff --git a/libs/s25main/graphicsMod/terrain/DecoClusters.h b/libs/s25main/graphicsMod/terrain/DecoClusters.h
+new file mode 100644
+index 000000000..cf775d99f
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/DecoClusters.h
+@@ -0,0 +1,55 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <vector>
++
++/// Groups of the procedural plants (reeds, rushes and sedges at the coast and in the swamp): spread evenly at random
++/// over the land, plants look planted. In nature most of them stand in a few small dense groups, some stand alone, and
++/// much of the ground between them is free; maps decorated by hand keep their own bushes and reeds readable that way.
++/// A field over the map gives each node a factor on the density of the plants: high inside the groups, low between
++/// them, its mean over the map is the amount set. The groups sit on a coarse lattice of cells fixed to the map (one
++/// candidate centre per cell, some cells empty, all from an integer hash of the cell), so the field wraps with the map,
++/// is the same on every platform and stays the same while scrolling and zooming.
++///
++/// Display only: nothing in game state, savegames, replays or network changes. Setting "deco_clusters" (on by
++/// default) with its values deco_clusters_*; off the plants are spread as before.
++namespace graphicsMod::decoClusters {
++
++/// Shape of the groups
++struct Params
++{
++    /// Mean factor on the density over the map (1: as many plants as without groups)
++    float amount;
++    /// Share of the amount that stands outside the groups as single plants
++    float single;
++    /// Radius of a group in nodes
++    float radiusNodes;
++    /// Distance between the candidate centres of the groups in nodes
++    float spacingNodes;
++
++    bool operator==(const Params& other) const;
++    bool operator!=(const Params& other) const { return !(*this == other); }
++};
++
++/// True if the plants grow in groups (setting deco_clusters)
++bool isEnabled();
++/// The shape set in the settings (deco_clusters_amount_percent, _single_percent, _radius_nodes, _spacing_nodes)
++Params getParams();
++
++/// Largest factor of the field: inside a group the plants grow at most this much denser than without groups (where
++/// they are dense already, the places of a triangle are full before, a higher factor would only shrink the groups)
++constexpr float MAX_GAIN = 2.f;
++
++/// Weight of the groups at node (x, y) of a map of width x height nodes: 1 in the core of a group, 0 between the groups
++/// (all sizes above 0, as the settings allow)
++float getGroupWeight(unsigned x, unsigned y, unsigned width, unsigned height, float radiusNodes, float spacingNodes);
++
++/// Factor on the density per node (index y * width + x), at most MAX_GAIN: amount * single / (1 - mean weight) between
++/// the groups, rising with the weight to the cores of the groups so that the mean over the map is the amount (unless
++/// the groups are full everywhere)
++std::vector<float> makeField(unsigned width, unsigned height, const Params& params);
++
++} // namespace graphicsMod::decoClusters
+diff --git a/tests/s25Main/simple/testDecoClusters.cpp b/tests/s25Main/simple/testDecoClusters.cpp
+new file mode 100644
+index 000000000..804308fbb
+--- /dev/null
++++ b/tests/s25Main/simple/testDecoClusters.cpp
+@@ -0,0 +1,105 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/terrain/DecoClusters.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <cmath>
++#include <numeric>
++#include <vector>
++
++namespace dc = graphicsMod::decoClusters;
++namespace reg = graphicsMod::reg;
++
++namespace {
++struct DefaultSettings
++{
++    DefaultSettings() { reg::resetToDefaults(); }
++    ~DefaultSettings() { reg::resetToDefaults(); }
++};
++constexpr unsigned MAP_WIDTH = 96;
++constexpr unsigned MAP_HEIGHT = 80;
++constexpr dc::Params SHAPE{0.4f, 0.15f, 2.f, 6.f};
++
++float mean(const std::vector<float>& v)
++{
++    return std::accumulate(v.begin(), v.end(), 0.f) / static_cast<float>(v.size());
++}
++float shareAbove(const std::vector<float>& v, float limit)
++{
++    return static_cast<float>(std::count_if(v.begin(), v.end(), [limit](float f) { return f > limit; }))
++           / static_cast<float>(v.size());
++}
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(DecoClustersSuite, DefaultSettings)
++
++BOOST_AUTO_TEST_CASE(ParamsComeFromTheSettings)
++{
++    BOOST_TEST(dc::isEnabled());
++    const dc::Params p = dc::getParams();
++    BOOST_TEST(p.amount == 0.5f);
++    BOOST_TEST(p.single == 0.15f);
++    BOOST_TEST(p.radiusNodes == 3.f);
++    BOOST_TEST(p.spacingNodes == 6.f);
++    reg::set(reg::Key::deco_clusters_radius_nodes, 2);
++    BOOST_TEST((dc::getParams() != p));
++    reg::set(reg::Key::deco_clusters, 0);
++    BOOST_TEST(!dc::isEnabled());
++}
++
++BOOST_AUTO_TEST_CASE(FieldKeepsTheAmountInFewDenseGroups)
++{
++    const std::vector<float> field = dc::makeField(MAP_WIDTH, MAP_HEIGHT, SHAPE);
++    BOOST_TEST_REQUIRE(field.size() == MAP_WIDTH * MAP_HEIGHT);
++    // The mean over the map is the amount
++    BOOST_TEST(mean(field) == SHAPE.amount, boost::test_tools::tolerance(0.01f));
++    BOOST_TEST(*std::max_element(field.begin(), field.end()) <= dc::MAX_GAIN);
++    // Most of the plants stand in the groups, which cover a small share of the map: much denser there
++    BOOST_TEST(shareAbove(field, SHAPE.amount) < 0.3f);
++    BOOST_TEST(*std::max_element(field.begin(), field.end()) > 4.f * SHAPE.amount);
++    // Between the groups only the single plants: far below the amount on most of the map
++    BOOST_TEST(shareAbove(field, 0.5f * SHAPE.amount) < 0.35f);
++    // (the single plants spread over the free ground: a bit more than their share of the amount there)
++    const float singleOnly = *std::min_element(field.begin(), field.end());
++    BOOST_TEST(singleOnly >= SHAPE.amount * SHAPE.single);
++    BOOST_TEST(singleOnly < 1.5f * SHAPE.amount * SHAPE.single);
++}
++
++BOOST_AUTO_TEST_CASE(FullGroupsGrowToKeepTheAmount)
++{
++    // Few groups far apart: their cores are full (MAX_GAIN), their rims take the rest of the amount
++    const dc::Params farApart{0.2f, 0.15f, 2.f, 10.f};
++    const std::vector<float> field = dc::makeField(MAP_WIDTH, MAP_HEIGHT, farApart);
++    BOOST_TEST(*std::max_element(field.begin(), field.end()) == dc::MAX_GAIN);
++    BOOST_TEST(mean(field) == farApart.amount, boost::test_tools::tolerance(0.02f));
++}
++
++BOOST_AUTO_TEST_CASE(FieldIsFixedToTheMapAndWraps)
++{
++    BOOST_TEST(dc::makeField(MAP_WIDTH, MAP_HEIGHT, SHAPE) == dc::makeField(MAP_WIDTH, MAP_HEIGHT, SHAPE));
++    // Without single plants nothing grows between the groups
++    const std::vector<float> none = dc::makeField(MAP_WIDTH, MAP_HEIGHT, dc::Params{0.4f, 0.f, 2.f, 6.f});
++    BOOST_TEST(*std::min_element(none.begin(), none.end()) == 0.f);
++    // Across the edge of the map the weights continue: neighbours there differ no more than anywhere inside
++    const auto weight = [](unsigned x, unsigned y) {
++        return dc::getGroupWeight(x, y, MAP_WIDTH, MAP_HEIGHT, 2.f, 6.f);
++    };
++    float seam = 0.f, inner = 0.f;
++    for(unsigned y = 0; y < MAP_HEIGHT; y++)
++    {
++        seam = std::max(seam, std::abs(weight(MAP_WIDTH - 1, y) - weight(0, y)));
++        for(unsigned x = 0; x + 1 < MAP_WIDTH; x++)
++            inner = std::max(inner, std::abs(weight(x, y) - weight(x + 1, y)));
++    }
++    BOOST_TEST(seam <= inner);
++    // Larger groups cover more of the map
++    const auto covered = [](float radius) {
++        return shareAbove(dc::makeField(MAP_WIDTH, MAP_HEIGHT, dc::Params{0.4f, 0.f, radius, 6.f}), 0.f);
++    };
++    BOOST_TEST(covered(3.f) > covered(2.f));
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testGroundDecoration.cpp b/tests/s25Main/simple/testGroundDecoration.cpp
+index ff5c3a3a7..f72317da6 100644
+--- a/tests/s25Main/simple/testGroundDecoration.cpp
++++ b/tests/s25Main/simple/testGroundDecoration.cpp
+@@ -435,15 +435,18 @@ BOOST_AUTO_TEST_CASE(SwampClumpsFollowTheDensityAndAreFixed)
+     for(const auto& clump : sparse)
+     {
+         BOOST_TEST((clump.kind == gd::SwampPlant::Sedge));
+-        stage1 += clump.presence < gd::getSwampDensityFactor(1) ? 1u : 0u;
++        const bool grows = clump.presence < gd::getSwampDensityFactor(1);
++        stage1 += grows ? 1u : 0u;
+         stage2 += clump.presence < gd::getSwampDensityFactor(2) ? 1u : 0u;
+-        b0 += clump.b0;
++        b0 += grows ? clump.b0 : 0.f;
+     }
+     BOOST_TEST_REQUIRE(stage1 > 0u);
+     // (density 0.6 at corner 0 only: a mean of 0.2 over the triangle, 16 places)
+     BOOST_TEST(stage1 / 200.f == 0.2f * 16.f, boost::test_tools::tolerance(0.15f));
+     BOOST_TEST(stage2 > stage1);
+-    BOOST_TEST(b0 / sparse.size() > 0.45f);
++    BOOST_TEST(b0 / static_cast<float>(stage1) > 0.45f);
++    // Kept for the dense groups: more clumps than grow at the densest stage
++    BOOST_TEST(sparse.size() > stage2);
+     BOOST_TEST(gd::getSwampDensityFactor(0) == 0.f);
+     // The quad holds the clump
+     const auto ext = gd::getSwampClumpExtent(gd::SwampPlant::Sedge, 5.f);

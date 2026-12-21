@@ -1,0 +1,1030 @@
+From eedd8b8e146dd4aefae84ce5aa6731b9b1db007b Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 034/677] Graphics mod: object hook in the game world view
+
+---
+ libs/s25main/figures/nofBuildingWorker.cpp    |   7 -
+ libs/s25main/graphicsMod/ObjectHook.cpp       | 588 ++++++++++++++++++
+ libs/s25main/graphicsMod/ObjectHook.h         | 157 +++++
+ libs/s25main/nodeObjs/noFire.cpp              |  10 +-
+ libs/s25main/nodeObjs/noFire.h                |   6 +
+ libs/s25main/nodeObjs/noTree.h                |   2 +
+ libs/s25main/world/GameWorldView.h            |   4 +
+ .../s25Main/integration/testShipWakeWorld.cpp | 150 +++++
+ 8 files changed, 914 insertions(+), 10 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/ObjectHook.cpp
+ create mode 100644 libs/s25main/graphicsMod/ObjectHook.h
+ create mode 100644 tests/s25Main/integration/testShipWakeWorld.cpp
+
+diff --git a/libs/s25main/figures/nofBuildingWorker.cpp b/libs/s25main/figures/nofBuildingWorker.cpp
+index 56ab64b55..f573e0dc9 100644
+--- a/libs/s25main/figures/nofBuildingWorker.cpp
++++ b/libs/s25main/figures/nofBuildingWorker.cpp
+@@ -3,7 +3,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "nofBuildingWorker.h"
+-#include "CaptureMask.h"
+ #include "EventManager.h"
+ #include "GamePlayer.h"
+ #include "Loader.h"
+@@ -13,7 +12,6 @@
+ #include "Ware.h"
+ #include "buildings/nobBaseWarehouse.h"
+ #include "buildings/nobUsual.h"
+-#include "figures/nofWorkman.h"
+ #include "helpers/MaxEnumValue.h"
+ #include "world/GameWorld.h"
+ #include "nodeObjs/noFlag.h"
+@@ -78,11 +76,6 @@ void nofBuildingWorker::abrogateWorkplace()
+ 
+ void nofBuildingWorker::draw(DrawPoint drawPt)
+ {
+-    // Workers inside the building draw its animations (mill sails, catapult, ...): they belong to the building
+-    const bool drawsBuilding = (state == State::Work && dynamic_cast<const nofWorkman*>(this))
+-                               || state == State::CatapultTargetBuilding || state == State::CatapultBackoff;
+-    const captureMask::ScopedLayer maskLayer(drawsBuilding ? captureMask::Layer::Building :
+-                                                             captureMask::layerOf(getGOT()));
+     switch(state)
+     {
+         case State::FigureWork:
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+new file mode 100644
+index 000000000..ba750f382
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -0,0 +1,588 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/ObjectHook.h"
++#include "EventManager.h"
++#include "FoWObject.h"
++#include "GamePlayer.h"
++#include "Loader.h"
++#include "RTTR_Assert.h"
++#include "TerrainRenderer.h"
++#include "buildings/noBuilding.h"
++#include "figures/nofBuildingWorker.h"
++#include "figures/nofWorkman.h"
++#include "graphicsMod/EffectBatch.h"
++#include "graphicsMod/Fire.h"
++#include "graphicsMod/GameTime.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/ShipWake.h"
++#include "graphicsMod/Smoke.h"
++#include "graphicsMod/SpriteBatch.h"
++#include "graphicsMod/SpriteHook.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include "hd/HdAssets.h"
++#include "network/GameClient.h"
++#include "ogl/glArchivItem_Bitmap.h"
++#include "ogl/glSmartBitmap.h"
++#include "world/GameWorldBase.h"
++#include "world/GameWorldView.h"
++#include "world/GameWorldViewer.h"
++#include "nodeObjs/noBase.h"
++#include "nodeObjs/noCoordBase.h"
++#include "nodeObjs/noFire.h"
++#include "nodeObjs/noShip.h"
++#include "nodeObjs/noTree.h"
++#include "gameTypes/GO_Type.h"
++#include "gameData/MapConsts.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <typeinfo>
++
++namespace graphicsMod::objectHook {
++
++namespace {
++    const frame::FrameContext& frameContext() { return frame::current(); }
++
++    /// Steps of the animation of a fire per step of the original, for the fraction of its frame (fire::draw)
++    constexpr unsigned FIRE_FRAME_STEPS = 16;
++
++    /// Nodes the strips of the G-buffer margin reach beyond the sprites: one for the remainder of the division, one
++    /// for the shift of the nodes (odd rows by half a node, walking figures by up to a node)
++    constexpr int MARGIN_EXTRA_NODES = 2;
++
++    /// The effects of the mod that replace sprites of the original in the object drawn now (one node object at a
++    /// time): the smoke sprites of working buildings and charcoal piles become rendered plumes, the fire sprites of a
++    /// noFire the charred heap the rendered fire burns on (or the burning sprite without its dark smoke)
++    class ObjectEffects final : public spriteHook::Replacement
++    {
++    public:
++        /// Before the objects of an image (the sprites of the original are looked up again on first use)
++        void beginObjects() { haveSprites_ = false; }
++        /// The object at its node smokes: plume number n of it gets the seed smoke::getSeed(pt.x, pt.y, n)
++        void beginSmoke(const MapPoint pt)
++        {
++            RTTR_Assert(!fire_); // after endObject of a fire
++            lookUpSprites();
++            fire_ = nullptr;
++            pt_ = pt;
++            numPlumes_ = 0;
++        }
++        /// The fire burns (fire::isActive)
++        void beginFire(const GameWorldBase& world, const noFire& fire, const DrawPoint& pos)
++        {
++            RTTR_Assert(!fire_); // fires do not nest
++            lookUpSprites();
++            world_ = &world;
++            fire_ = &fire;
++            pt_ = fire.getPos();
++            pos_ = pos;
++        }
++        /// After the object (its sprites are not replaced anymore): the flames of the fire on its heap
++        void endObject()
++        {
++            if(!fire_)
++                return;
++            const unsigned duration = fire_->getAnimationDuration();
++            const unsigned progress = GAMECLIENT.interpolate(duration, fire_->getDeadEvent());
++            const float frame =
++              static_cast<float>(GAMECLIENT.interpolate(duration * FIRE_FRAME_STEPS, fire_->getDeadEvent()))
++              / static_cast<float>(FIRE_FRAME_STEPS);
++            fire::draw(frameContext(), pos_, fire_->IsBig(), progress, duration, frame, fire::getSeed(pt_.x, pt_.y),
++                       fire::countNeighbours(*world_, pt_));
++            fire_ = nullptr;
++        }
++
++        bool replace(const glArchivItem_Bitmap& bmp, const Position& origin) override
++        {
++            const ITexture* texture = &bmp;
++            if(!fire_)
++            {
++                const auto it = std::find(smoke_.begin(), smoke_.end(), texture);
++                if(it == smoke_.end())
++                    return false;
++                const auto type = static_cast<unsigned>(it - smoke_.begin()) / smoke::SMOKE_FRAMES + 1u;
++                return smoke::draw(frameContext(), origin, type, smoke::getSeed(pt_.x, pt_.y, numPlumes_++));
++            }
++            // The dark smoke of the fire is left out (the rendered fire has its plume)
++            if(std::find(fireSmoke_.begin(), fireSmoke_.end(), texture) != fireSmoke_.end())
++                return true;
++            const auto it = std::find(flames_.begin(), flames_.end(), texture);
++            if(it == flames_.end() || fire::drawsSprites(frameContext()))
++                return false;
++            // The charred heap instead of the burning one
++            const bool big = static_cast<unsigned>(it - flames_.begin()) >= fire::MASK_FRAMES;
++            LOADER.getMapTexture(fire::RUBBLE_SPRITE + (big ? 1u : 0u))->drawFull(origin);
++            return true;
++        }
++
++    private:
++        void lookUpSprites()
++        {
++            if(haveSprites_)
++                return;
++            for(unsigned i = 0; i < smoke_.size(); i++)
++                smoke_[i] = LOADER.getMapTexture(smoke::SMOKE_SPRITE + smoke::SMOKE_FRAMES + i);
++            for(unsigned i = 0; i < flames_.size(); i++)
++            {
++                flames_[i] = LOADER.getMapTexture(fire::FIRE_SPRITE + i);
++                fireSmoke_[i] = LOADER.getMapTexture(fire::FIRE_SMOKE_SPRITE + i);
++            }
++            haveSprites_ = true;
++        }
++
++        bool haveSprites_ = false;
++        /// Smoke sprites of the types 1..NUM_SMOKE_TYPES, the burning heaps and their dark smoke (small, then big fire)
++        std::array<const ITexture*, smoke::NUM_SMOKE_TYPES * smoke::SMOKE_FRAMES> smoke_{};
++        std::array<const ITexture*, 2 * fire::MASK_FRAMES> flames_{}, fireSmoke_{};
++        MapPoint pt_;
++        unsigned numPlumes_ = 0;
++        const GameWorldBase* world_ = nullptr;
++        /// The fire drawn now, nullptr: smoke
++        const noFire* fire_ = nullptr;
++        DrawPoint pos_;
++    };
++
++    ObjectEffects& objectEffects()
++    {
++        static ObjectEffects effects;
++        return effects;
++    }
++
++    /// Trees counted by the image (noTree::queryDrawCounter, for the bird sounds) while the mask pass draws the objects
++    /// again: they do not count twice
++    std::optional<unsigned short> treesOfImage;
++
++    /// dynamic_cast<const T*>(&obj), but whether the dynamic type derives from T is kept per type (its type_info): the
++    /// cast compares type names across the libraries (strcmp) on every call, for each figure in every frame
++    template<typename T>
++    const T* castByType(const noBase& obj)
++    {
++        struct Slot
++        {
++            const std::type_info* type = nullptr;
++            bool derived = false;
++        };
++        static std::array<Slot, 256> slots;
++        const std::type_info* type = &typeid(obj);
++        // (a slot taken by another type is asked again, the answer is always that of the cast)
++        Slot& slot = slots[(reinterpret_cast<std::uintptr_t>(type) >> 4) % slots.size()];
++        if(slot.type != type)
++            slot = {type, dynamic_cast<const T*>(&obj) != nullptr};
++        return slot.derived ? static_cast<const T*>(&obj) : nullptr;
++    }
++
++    /// Step to the neighbour in the direction dir on the screen (world pixels)
++    PointF screenStep(const Direction dir)
++    {
++        switch(dir)
++        {
++            case Direction::West: return PointF(-TR_W, 0.f);
++            case Direction::NorthWest: return PointF(-TR_W / 2.f, -TR_H);
++            case Direction::NorthEast: return PointF(TR_W / 2.f, -TR_H);
++            case Direction::East: return PointF(TR_W, 0.f);
++            case Direction::SouthEast: return PointF(TR_W / 2.f, TR_H);
++            case Direction::SouthWest: return PointF(-TR_W / 2.f, TR_H);
++        }
++        return PointF(TR_W, 0.f);
++    }
++
++    /// View, camera and game frame of the objects drawn now (the object list is drawn only for the same)
++    objectList::Key keyOf(const GameWorldView& view)
++    {
++        objectList::Key key;
++        key.view = &view;
++        key.offset = view.getOffset();
++        key.firstPt = view.getFirstPt();
++        key.lastPt = view.getLastPt();
++        key.size = view.getSize();
++        key.zoom = view.getEffectiveZoomFactor();
++        key.gf = view.getWorld().getEvMgr().getCurrentGF();
++        return key;
++    }
++
++    /// A fire drawn by the rendered fire instead of its sprites
++    bool isRenderedFire(const noBase& obj) { return obj.getGOT() == GO_Type::Fire && fire::isActive(frameContext()); }
++
++    /// Node objects drawing other sprites in the image than in the mask (the features are off there): the rendered
++    /// fire. Smoke instead of a sprite shows in the count of plumes (NodeScope).
++    bool drawsOtherInMask(const noBase& obj) { return isRenderedFire(obj); }
++
++    /// Node objects that can draw smoke from a shader instead of their smoke sprites
++    bool canSmoke(const noBase& obj)
++    {
++        return (obj.getGOT() == GO_Type::NobUsual || obj.getGOT() == GO_Type::Charburnerpile)
++               && smoke::isShown(frameContext());
++    }
++
++    /// Mask layer of a figure: workers inside a building drawing its animations (mill sails, catapult, ...) belong to
++    /// the building
++    captureMask::Layer figureLayer(const noBase& figure)
++    {
++        if(const auto* worker = castByType<nofBuildingWorker>(figure))
++        {
++            using State = nofBuildingWorker::State;
++            const State state = worker->getState();
++            if((state == State::Work && castByType<nofWorkman>(figure)) || state == State::CatapultTargetBuilding
++               || state == State::CatapultBackoff)
++                return captureMask::Layer::Building;
++        }
++        return captureMask::layerOf(figure);
++    }
++
++    /// The object list is drawn in a batch of the mask pass (captureMask::beginBatch)
++    bool listBatched = false;
++
++    /// Draws the object list from entry i in the scopes it was recorded in, up to the end of the scope open at i
++    size_t drawList(const std::vector<objectList::Entry>& list, size_t i)
++    {
++        using objectList::Kind;
++        while(i < list.size())
++        {
++            const objectList::Entry& e = list[i++];
++            switch(e.kind)
++            {
++                case Kind::End: return i;
++                case Kind::Sprite: spriteHook::drawListed(e); break;
++                case Kind::Redraw:
++                {
++                    // As GameWorldView draws the object (drawObject, drawFigures, the fog of war), from client arrays,
++                    // after what the batch of the mask pass collected so far
++                    captureMask::flushBatch();
++                    objectList::unbindData();
++                    RTTR_Assert(e.scope == Kind::Fow ? e.fow != nullptr : e.world && e.object);
++                    if(e.scope == Kind::Fow)
++                    {
++                        const FowScope scope(*e.fow, e.pos);
++                        e.fow->draw(e.pos);
++                    } else if(e.scope == Kind::Node)
++                    {
++                        const NodeScope scope(*e.world, e.pt, e.pos, *e.object);
++                        e.object->draw(e.pos);
++                    } else
++                    {
++                        const FigureScope scope(*e.world, *e.object, e.pos, e.pt);
++                        e.object->draw(e.pos);
++                    }
++                    // (a batch takes the CPU copy of the arrays)
++                    if(!listBatched)
++                        objectList::bindData();
++                    break;
++                }
++                case Kind::Node:
++                {
++                    RTTR_Assert(e.world && e.object);
++                    const NodeScope scope(*e.world, e.pt, e.pos, *e.object);
++                    i = drawList(list, i);
++                    break;
++                }
++                case Kind::Figure:
++                {
++                    RTTR_Assert(e.world && e.object);
++                    const FigureScope scope(*e.world, *e.object, e.pos, e.pt);
++                    i = drawList(list, i);
++                    break;
++                }
++                case Kind::Fow:
++                {
++                    RTTR_Assert(e.fow != nullptr);
++                    const FowScope scope(*e.fow, e.pos);
++                    i = drawList(list, i);
++                    break;
++                }
++                case Kind::Stone:
++                {
++                    RTTR_Assert(e.world != nullptr);
++                    const StoneScope scope(*e.world, e.pt, e.pos, e.altitude);
++                    i = drawList(list, i);
++                    break;
++                }
++            }
++        }
++        return i;
++    }
++} // namespace
++
++void observeShips(const GameWorldViewer& viewer, const Position& firstPt, const Position& lastPt)
++{
++    observeShips(viewer, firstPt, lastPt, gameTime::getSeconds());
++}
++
++void observeShips(const GameWorldViewer& viewer, const Position& firstPt, const Position& lastPt, const double now)
++{
++    if(static_cast<unsigned>(reg::value(reg::Key::water_wake)) == 0)
++        return;
++    shipWake::setView(PointF(static_cast<float>(firstPt.x * TR_W), static_cast<float>(firstPt.y * TR_H)),
++                      PointF(static_cast<float>((lastPt.x - firstPt.x + 1) * TR_W),
++                             static_cast<float>((lastPt.y - firstPt.y + 1) * TR_H)));
++    const GameWorldBase& world = viewer.getWorld();
++    for(unsigned player = 0; player < world.getNumPlayers(); player++)
++    {
++        for(const noShip* ship : world.getPlayer(player).getShips())
++        {
++            const bool sailing = ship->isMoving();
++            const Direction dir = ship->getCurMoveDir();
++            // (the node the ship is drawn with: the one it sails to when it sails up, else its own, see
++            // GameWorldView::drawMovingFiguresFromBelow)
++            const MapPoint drawnWith = sailing && (dir == Direction::NorthEast || dir == Direction::NorthWest) ?
++                                         world.getNeighbour(ship->getPos(), dir) :
++                                         ship->getPos();
++            if(viewer.getVisibility(drawnWith) != Visibility::Visible)
++                continue;
++            PointF at(world.getNodePos(ship->getPos()));
++            if(sailing)
++                at += PointF(ship->calcWalkingRelative());
++            const PointF step = screenStep(dir);
++            shipWake::observeShip(ship->getObjId(), at, sailing, step / std::sqrt(step.x * step.x + step.y * step.y),
++                                  now);
++        }
++    }
++}
++
++bool beginObjects(const GameWorldView& view)
++{
++    {
++        // The objects cast their own shadows onto the ground drawn so far
++        const frameProfile::Scope profileShadow(frameProfile::Shadow);
++        castShadow::beginObjects(frameContext());
++    }
++    objectEffects().beginObjects();
++    const objectList::Key key = keyOf(view);
++    if(captureMask::isActive())
++        treesOfImage = noTree::queryDrawCounter();
++    else
++    {
++        objectList::beginImage(key);
++        effectBatch::begin();
++        // The sprites from one buffer object, with HD graphics or the look shown (the original draws them one by one)
++        if(hdAssets::isActive() || frameContext().isLookShown())
++            spriteBatch::begin();
++        return true;
++    }
++    if(!objectList::isUsable(key))
++        return true;
++    // In a batch the sprites are collected from the CPU copy of the list, else drawn from its buffer object
++    RTTR_Assert(!listBatched);
++    listBatched = captureMask::beginBatch();
++    if(!listBatched)
++        objectList::bindData();
++    drawList(objectList::entries(), 0);
++    if(listBatched)
++        captureMask::endBatch();
++    objectList::unbindData();
++    listBatched = false;
++    return false;
++}
++
++void endObjects()
++{
++    // (the sprites, the rendered fire and smoke before anything reads the image)
++    spriteBatch::end();
++    effectBatch::end();
++    objectList::endImage();
++    {
++        const frameProfile::Scope profileShadow(frameProfile::Shadow);
++        castShadow::endObjects();
++    }
++    // G-buffer: the bodies of the objects (in the mask pass with the G-buffer, else nothing)
++    gbuffer::flushBodies();
++    if(treesOfImage)
++    {
++        noTree::RestoreDrawCounter(*treesOfImage);
++        treesOfImage.reset();
++    }
++}
++
++void drawGBufferMargin(const GameWorldView& view)
++{
++    // (the trees of the strips are not counted for the bird sounds)
++    const unsigned short trees = noTree::queryDrawCounter();
++    // As GameWorldView::Draw: the same matrices, so the margin pass moves the projection only
++    const hdAssets::WorldScope hdWorldScope;
++    const float zoom = view.getEffectiveZoomFactor();
++    const Extent size = view.getSize();
++    PointF diff(0.f, 0.f);
++    if(zoom != 1.f) //-V550
++    {
++        glMatrixMode(GL_PROJECTION);
++        glPushMatrix();
++        glScalef(zoom, zoom, 1);
++        diff = PointF(size.x - size.x / zoom, size.y - size.y / zoom) / 2.f;
++        glTranslatef(-diff.x, -diff.y, 0.f);
++        glMatrixMode(GL_MODELVIEW);
++    }
++    glPushMatrix();
++    const Position origin = view.getPos();
++    glTranslatef(static_cast<GLfloat>(origin.x) / zoom, static_cast<GLfloat>(origin.y) / zoom, 0.0f);
++
++    using gbuffer::Strip;
++    using gbuffer::StripScope;
++    const GameWorldViewer& gwv = view.getViewer();
++    const GameWorldBase& world = view.getWorld();
++    const TerrainRenderer& terrainRenderer = gwv.getTerrainRenderer();
++    const Position firstPt = view.getFirstPt();
++    const Position lastPt = view.getLastPt();
++    const DrawPoint offset = view.getOffset();
++    const auto nodes = gbuffer::getMarginNodes();
++    const int columns = nodes[0], rows = nodes[1];
++    RTTR_Assert(columns >= 0 && rows >= 0);
++    // Nodes of the rows below the top can be raised into it by their altitude, sprites reach up and sideways
++    const int maxRaise = static_cast<int>(gwv.getMaxNodeAltitude()) * HEIGHT_FACTOR;
++    const int raisedRows = (gbuffer::SPRITE_UP + maxRaise) / TR_H + MARGIN_EXTRA_NODES;
++    const int sideColumns = gbuffer::SPRITE_SIDE / TR_W + MARGIN_EXTRA_NODES;
++    const int topLastRow = std::min(lastPt.y, firstPt.y + raisedRows);
++    const int leftLastColumn = std::min(lastPt.x, firstPt.x + sideColumns);
++
++    glPushMatrix();
++    glTranslatef(static_cast<GLfloat>(-offset.x), static_cast<GLfloat>(-offset.y), 0.0f);
++    {
++        const StripScope left(Strip::Left);
++        terrainRenderer.DrawGBufferHeights(firstPt, Position(leftLastColumn, lastPt.y));
++    }
++    {
++        const StripScope top(Strip::Top);
++        terrainRenderer.DrawGBufferHeights(firstPt, Position(lastPt.x, topLastRow));
++    }
++    glPopMatrix();
++
++    // Objects of the visible nodes whose sprites can reach into the strip, row by row as Draw (each as
++    // GameWorldView::drawObject: in a NodeScope)
++    const auto drawNodes = [&](int lastRow, int lastColumn, auto&& reaches) {
++        for(int y = firstPt.y - rows; y <= lastRow; ++y)
++        {
++            for(int x = firstPt.x - columns; x <= lastColumn; ++x)
++            {
++                Position curOffset;
++                const MapPoint curPt = terrainRenderer.convertCoords(Position(x, y), &curOffset);
++                const DrawPoint curPos = world.getNodePos(curPt) - offset + curOffset;
++                if(!reaches(curPos) || gwv.getVisibility(curPt) != Visibility::Visible)
++                    continue;
++                noBase* obj = world.getNode(curPt).obj;
++                if(!obj)
++                    continue;
++                const NodeScope objectScope(world, curPt, curPos, *obj);
++                obj->draw(curPos);
++            }
++        }
++    };
++    {
++        const StripScope top(Strip::Top);
++        drawNodes(topLastRow, lastPt.x,
++                  [&](const DrawPoint& pos) { return static_cast<float>(pos.y - gbuffer::SPRITE_UP) < diff.y; });
++    }
++    {
++        const StripScope left(Strip::Left);
++        drawNodes(lastPt.y, leftLastColumn,
++                  [&](const DrawPoint& pos) { return static_cast<float>(pos.x - gbuffer::SPRITE_SIDE) < diff.x; });
++    }
++
++    glPopMatrix();
++    if(zoom != 1.f) //-V550
++    {
++        glMatrixMode(GL_PROJECTION);
++        glPopMatrix();
++        glMatrixMode(GL_MODELVIEW);
++    }
++    noTree::RestoreDrawCounter(trees);
++}
++
++NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPoint& pos, noBase& obj)
++    : list_(objectList::Kind::Node, &world, &obj, nullptr, pt, pos, 0.f,
++            objectList::isRecording() && drawsOtherInMask(obj)),
++      maskLayer_(captureMask::layerOf(obj)), wallLight_(frameContext(), world, pt, static_cast<float>(pos.y)),
++      gbuffer_(world, pt, static_cast<float>(pos.y)),
++      plumes_(objectList::isRecording() && canSmoke(obj) ? std::optional<unsigned>(smoke::getDrawCount()) :
++                                                           std::nullopt)
++{
++    if(canSmoke(obj))
++    {
++        objectEffects().beginSmoke(checkedCast<const noCoordBase*>(&obj)->getPos());
++        effects_.emplace(objectEffects());
++    } else if(isRenderedFire(obj))
++    {
++        objectEffects().beginFire(world, *checkedCast<const noFire*>(&obj), pos);
++        effects_.emplace(objectEffects());
++    }
++    if(!castShadow::isActive())
++        return;
++    // Cast shadows of the objects whose whole drawing casts with the foot of the node (their shadow bitmaps are left
++    // out); fields lie on the ground and receive the shadows around
++    switch(obj.getGOT())
++    {
++        case GO_Type::Buildingsite:
++            // (sign, stone and wares too; the building stands on the lower edge of its body)
++            caster_.emplace(pos, castShadow::Foot::Body);
++            return;
++        case GO_Type::Staticobject:
++        case GO_Type::Envobject:
++        case GO_Type::Sign:
++        case GO_Type::Disappearingmapenvobject:
++        case GO_Type::Shipbuildingsite: caster_.emplace(pos); return;
++        case GO_Type::Grainfield:
++        case GO_Type::Grapefield: receiver_.emplace(); return;
++        default: break;
++    }
++    // Buildings: their image stands on the lower edge of its body (also without a shadow bitmap of the original, the
++    // Japanese bakery in winter); what else they draw keeps its own shadows
++    // (only buildings are of this type: getType instead of a dynamic_cast for each object)
++    if(obj.getType() == NodalObjectType::Building)
++    {
++        const auto* building = checkedCast<const noBuilding*>(&obj);
++        if(const auto* image = dynamic_cast<const glSmartBitmap*>(&building->getBuildingImage()))
++            body_.emplace(*image, pos);
++        // (the sails of a mill, the pigs of a pig farm)
++        ownShadow_.emplace();
++    }
++}
++
++NodeScope::~NodeScope()
++{
++    if(effects_)
++    {
++        effects_.reset();
++        objectEffects().endObject();
++    }
++    // Smoke from a shader instead of its sprite: the mask pass draws the object again (with the sprite)
++    if(plumes_ && smoke::getDrawCount() != *plumes_)
++        objectList::addOtherDraw();
++}
++
++FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawPoint& pos, const MapPoint pt)
++    : list_(objectList::Kind::Figure, &world, &figure, nullptr, pt, pos), maskLayer_(figureLayer(figure)),
++      gbuffer_(frameContext(), world, figure, pos, pt)
++{
++    if(castShadow::isActive())
++        ownShadow_.emplace(figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
++}
++
++FowScope::FowScope(const FOWObject& obj, const DrawPoint& pos)
++    : list_(objectList::Kind::Fow, nullptr, nullptr, &obj, MapPoint::invalid(), pos),
++      maskLayer_(captureMask::layerOf(obj.getType()))
++{
++    if(!castShadow::isActive())
++        return;
++    switch(obj.getType())
++    {
++        case FoW_Type::Building:
++        case FoW_Type::Buildingsite:
++            // (the building stands on the lower edge of its body; sign and stone of a site cast with it)
++            caster_.emplace(pos, castShadow::Foot::Body);
++            break;
++        case FoW_Type::Tree: caster_.emplace(pos); break;
++        default: break;
++    }
++}
++
++BorderScope::BorderScope() : maskLayer_(captureMask::Layer::Border) {}
++
++StoneScope::StoneScope(const GameWorldBase& world, const MapPoint pt, const DrawPoint& foot, const float altitude)
++    : list_(objectList::Kind::Stone, &world, nullptr, nullptr, pt, foot, altitude),
++      gbuffer_(frameContext(), world, pt, foot, altitude)
++{}
++
++CatapultScope::CatapultScope() : maskLayer_(captureMask::Layer::Other) {}
++
++} // namespace graphicsMod::objectHook
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+new file mode 100644
+index 000000000..553b2713d
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -0,0 +1,157 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "CaptureMask.h"
++#include "DrawPoint.h"
++#include "graphicsMod/CastShadow.h"
++#include "graphicsMod/GBuffer.h"
++#include "graphicsMod/ObjectList.h"
++#include "graphicsMod/SpriteHook.h"
++#include "graphicsMod/WallLight.h"
++#include "gameTypes/MapCoordinates.h"
++#include <optional>
++
++class FOWObject;
++class GameWorldBase;
++class GameWorldView;
++class GameWorldViewer;
++class noBase;
++
++/// Object hook of the graphics mod (adapter): the one place where GameWorldView hands the objects of the world it draws
++/// to the mod. GameWorldView opens a scope around every object it draws (node objects, figures, objects in the fog of
++/// war, boundary stones, the catapult stone) and marks the begin and the end of the objects. The scopes set what the
++/// parts of the mod need while the object is drawn:
++///
++/// - the layer of the mask of the capture mode (captureMask),
++/// - the node of the object for the wall light and the G-buffer (wallLight::NodeScope, gbuffer::NodeScope and
++///   gbuffer::FigureScope),
++/// - the ships for their wake (shipWake), before the terrain,
++/// - how the object casts its shadow (castShadow): objects whose whole drawing casts with their foot (signs, static
++///   objects, building sites, ship yards, trees in the fog of war) get their Caster here, fields their Receiver, and
++///   buildings a BodyScope for their image. Figures, ships and buildings (mill sails, pigs) get an OwnShadowScope:
++///   their sprites cast where they draw a shadow bitmap of the original on their own,
++/// - the sprites of the original that an effect of the mod replaces (spriteHook::ReplaceScope): the smoke of working
++///   buildings and charcoal piles (smoke::draw), the fire sprites of a noFire (the charred heap, then fire::draw),
++/// - the object list of the mask pass (objectList): the image records its objects, the mask pass of the same frame
++///   draws the list instead of going through the objects again (beginObjects).
++///
++/// Display only: the scopes read the objects, never change them, and do nothing while the parts are switched off. The
++/// objects themselves know nothing of the mod.
++namespace graphicsMod::objectHook {
++
++/// GameWorldView::Draw, before the terrain: the ships of all players the viewer sees (Visibility::Visible at the node a
++/// ship is drawn at), in the view or not, leave their trail for the wake on the water (shipWake::observeShip) at the
++/// position they are drawn at; the part of the world drawn now (nodes firstPt to lastPt) is its view. Nothing while
++/// the wake is off. now: game seconds (default graphicsMod::gameTime)
++void observeShips(const GameWorldViewer& viewer, const Position& firstPt, const Position& lastPt);
++void observeShips(const GameWorldViewer& viewer, const Position& firstPt, const Position& lastPt, double now);
++
++/// GameWorldView::Draw: after the terrain and the roads, before the objects (cast shadows take the ground snapshot).
++/// In an image of the world the object list records the objects if a mask pass asked for it. In a mask whose image
++/// recorded them the objects are drawn from the list: returns false, GameWorldView does not draw them itself.
++bool beginObjects(const GameWorldView& view);
++/// GameWorldView::Draw: after the objects, before the world look is applied (cast shadows, bodies of the G-buffer)
++void endObjects();
++
++/// Margin pass of the G-buffer (gbuffer::MaskScope::drawMargin, after GameWorldView::Draw in the mask pass): the
++/// terrain heights and the objects of the strips left of and above the view, with the matrices of GameWorldView::Draw
++/// (the margin pass moves the projection only)
++void drawGBufferMargin(const GameWorldView& view);
++
++/// GameWorldView::drawObject: the object at node pt, drawn at pos
++class NodeScope
++{
++public:
++    NodeScope(const GameWorldBase& world, MapPoint pt, const DrawPoint& pos, noBase& obj);
++    ~NodeScope();
++    NodeScope(const NodeScope&) = delete;
++    NodeScope& operator=(const NodeScope&) = delete;
++
++private:
++    objectList::Scope list_;
++    captureMask::ScopedLayer maskLayer_;
++    wallLight::NodeScope wallLight_;
++    gbuffer::NodeScope gbuffer_;
++    std::optional<castShadow::Caster> caster_;
++    std::optional<castShadow::Receiver> receiver_;
++    std::optional<castShadow::BodyScope> body_;
++    std::optional<castShadow::OwnShadowScope> ownShadow_;
++    /// Plumes of smoke drawn before the object (objects that can smoke, while the object list records)
++    std::optional<unsigned> plumes_;
++    /// Smoke or fire of the mod instead of sprites of the object
++    std::optional<spriteHook::ReplaceScope> effects_;
++};
++
++/// GameWorldView::drawFigures and the objects drawn between the rows: the figure (settler, animal, ship, fight) drawn
++/// at pos, standing on pt (MapPoint::Invalid(): its position, see gbuffer::FigureScope)
++class FigureScope
++{
++public:
++    FigureScope(const GameWorldBase& world, noBase& figure, const DrawPoint& pos, MapPoint pt = MapPoint::invalid());
++    FigureScope(const FigureScope&) = delete;
++    FigureScope& operator=(const FigureScope&) = delete;
++
++private:
++    objectList::Scope list_;
++    captureMask::ScopedLayer maskLayer_;
++    gbuffer::FigureScope gbuffer_;
++    std::optional<castShadow::OwnShadowScope> ownShadow_;
++};
++
++/// GameWorldView::Draw: the object in the fog of war drawn at pos
++class FowScope
++{
++public:
++    FowScope(const FOWObject& obj, const DrawPoint& pos);
++    FowScope(const FowScope&) = delete;
++    FowScope& operator=(const FowScope&) = delete;
++
++private:
++    objectList::Scope list_;
++    captureMask::ScopedLayer maskLayer_;
++    std::optional<castShadow::Caster> caster_;
++};
++
++/// GameWorldView::drawBoundaryStone: the boundary stones of a node (mask layer of the borders)
++class BorderScope
++{
++public:
++    BorderScope();
++    BorderScope(const BorderScope&) = delete;
++    BorderScope& operator=(const BorderScope&) = delete;
++
++private:
++    // (not in the object list: its sprites keep their layer, a node without stones draws nothing)
++    captureMask::ScopedLayer maskLayer_;
++};
++
++/// One boundary stone of node pt, its foot at foot on the ground altitude altitude (upright in the G-buffer like a
++/// flag)
++class StoneScope
++{
++public:
++    StoneScope(const GameWorldBase& world, MapPoint pt, const DrawPoint& foot, float altitude);
++    StoneScope(const StoneScope&) = delete;
++    StoneScope& operator=(const StoneScope&) = delete;
++
++private:
++    objectList::Scope list_;
++    gbuffer::FigureScope gbuffer_;
++};
++
++/// GameWorldView::Draw: the flying stone of a catapult (mask layer of the other objects)
++class CatapultScope
++{
++public:
++    CatapultScope();
++    CatapultScope(const CatapultScope&) = delete;
++    CatapultScope& operator=(const CatapultScope&) = delete;
++
++private:
++    captureMask::ScopedLayer maskLayer_;
++};
++
++} // namespace graphicsMod::objectHook
+diff --git a/libs/s25main/nodeObjs/noFire.cpp b/libs/s25main/nodeObjs/noFire.cpp
+index e25d2447d..4aaa37c77 100644
+--- a/libs/s25main/nodeObjs/noFire.cpp
++++ b/libs/s25main/nodeObjs/noFire.cpp
+@@ -52,13 +52,17 @@ noFire::noFire(SerializedGameData& sgd, const unsigned obj_id)
+       next_interval(0)
+ {}
+ 
++unsigned noFire::getAnimationDuration() const
++{
++    return FIREANIMATIONDURATION[world->getGGS().getSelection(AddonId::BURN_DURATION)];
++}
++
+ void noFire::draw(DrawPoint drawPt)
+ {
+-    unsigned id =
+-      GAMECLIENT.interpolate(FIREANIMATIONDURATION[world->getGGS().getSelection(AddonId::BURN_DURATION)], dead_event);
++    unsigned id = GAMECLIENT.interpolate(getAnimationDuration(), dead_event);
+ 
+     // Burn for the first 2/3 of the time, leave debris for the last 1/3
+-    if(id < FIREANIMATIONDURATION[world->getGGS().getSelection(AddonId::BURN_DURATION)] * 2 / 3)
++    if(id < getAnimationDuration() * 2 / 3)
+     {
+         // Fire animation
+         LOADER.getMapTexture(2500 + (isBig ? 8 : 0) + id % 8)->drawFull(drawPt);
+diff --git a/libs/s25main/nodeObjs/noFire.h b/libs/s25main/nodeObjs/noFire.h
+index f923b8ff5..5a12ab186 100644
+--- a/libs/s25main/nodeObjs/noFire.h
++++ b/libs/s25main/nodeObjs/noFire.h
+@@ -39,4 +39,10 @@ public:
+     void draw(DrawPoint drawPt) override;
+     /// Benachrichtigen, wenn neuer gf erreicht wurde
+     void handleEvent(unsigned id) override;
++
++    bool IsBig() const { return isBig; }
++    /// Number of GFs the animation of the fire is interpolated over (burning, then debris)
++    unsigned getAnimationDuration() const;
++    /// The event at which the fire is gone
++    const GameEvent* getDeadEvent() const { return dead_event; }
+ };
+diff --git a/libs/s25main/nodeObjs/noTree.h b/libs/s25main/nodeObjs/noTree.h
+index 10ea3e533..0ad0d1527 100644
+--- a/libs/s25main/nodeObjs/noTree.h
++++ b/libs/s25main/nodeObjs/noTree.h
+@@ -97,4 +97,6 @@ public:
+     static void resetDrawCounter() { DRAW_COUNTER = 0; }
+     /// Liest Draw-Counter aus
+     static unsigned short queryDrawCounter() { return DRAW_COUNTER; }
++    /// Sets the counter back to a value of queryDrawCounter: trees drawn a second time in the same frame do not count
++    static void RestoreDrawCounter(unsigned short count) { DRAW_COUNTER = count; }
+ };
+diff --git a/libs/s25main/world/GameWorldView.h b/libs/s25main/world/GameWorldView.h
+index 1839efc8d..1fb2b430f 100644
+--- a/libs/s25main/world/GameWorldView.h
++++ b/libs/s25main/world/GameWorldView.h
+@@ -97,6 +97,10 @@ public:
+     /// Returns actual zoom factor used, potentially clamped
+     float setZoomFactor(float zoomFactor, bool smoothTransition = true);
+     float getCurrentTargetZoomFactor() const;
++    /// Zoom factor currently drawn (differs from the target while zooming smoothly)
++    float getZoomFactor() const { return zoomFactor_; }
++    /// Zoom factor of the projection of the world (getZoomFactor corrected for the DPI and the GUI scale)
++    float getEffectiveZoomFactor() const { return effectiveZoomFactor_; }
+     void setNextZoomFactor();
+ 
+     // Converts a view coordinate to map position
+diff --git a/tests/s25Main/integration/testShipWakeWorld.cpp b/tests/s25Main/integration/testShipWakeWorld.cpp
+new file mode 100644
+index 000000000..8531dc504
+--- /dev/null
++++ b/tests/s25Main/integration/testShipWakeWorld.cpp
+@@ -0,0 +1,150 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GamePlayer.h"
++#include "RttrForeachPt.h"
++#include "buildings/nobHarborBuilding.h"
++#include "factories/BuildingFactory.h"
++#include "graphicsMod/ObjectHook.h"
++#include "graphicsMod/ShipWake.h"
++#include "pathfinding/FindPathForRoad.h"
++#include "worldFixtures/SeaWorldWithGCExecution.h"
++#include "worldFixtures/initGameRNG.hpp"
++#include "world/GameWorldViewer.h"
++#include "nodeObjs/noShip.h"
++#include "gameTypes/GameTypesOutput.h"
++#include "gameData/MapConsts.h"
++#include "rttr/test/testHelpers.hpp"
++#include <boost/test/unit_test.hpp>
++#include <array>
++
++// Wake of the ships (graphics mod, water_wake) in a world: the trails of all ships the player sees, also those out of
++// the view, and none of the ships under the fog of war
++BOOST_AUTO_TEST_SUITE(ShipWakeWorldSuite)
++
++namespace {
++using graphicsMod::shipWake::MAX_POINTS;
++
++/// A ship of player 0 near its harbor, which sails as soon as an exploration expedition is ready
++struct SailingShipFixture : public SeaWorldWithGCExecution<2, SeaWorldDefault::width, SeaWorldDefault::height>
++{
++    const noShip* ship = nullptr;
++
++    SailingShipFixture()
++    {
++        graphicsMod::shipWake::clear();
++        graphicsMod::shipWake::setLevel(1);
++        curPlayer = 0;
++        GamePlayer& player = world.getPlayer(curPlayer);
++        const MapPoint hqFlagPos = world.getNeighbour(player.getHQPos(), Direction::SouthEast);
++        const MapPoint hbPos = world.getHarborPoint(HarborId(1));
++        auto* harbor = dynamic_cast<nobHarborBuilding*>(
++          BuildingFactory::createBuilding(world, BuildingType::HarborBuilding, hbPos, curPlayer, Nation::Romans));
++        BOOST_TEST_REQUIRE(harbor);
++        world.recalcBQAroundPointBig(hbPos);
++        std::vector<Direction> road =
++          findPathForRoad(world, hqFlagPos, world.getNeighbour(hbPos, Direction::SouthEast), false);
++        BOOST_TEST_REQUIRE(!road.empty());
++        BuildRoad(hqFlagPos, false, road);
++        MapPoint curPt = hqFlagPos;
++        for(const Direction dir : road)
++        {
++            curPt = world.getNeighbour(curPt, dir);
++            SetFlag(curPt);
++        }
++        MapPoint shipPos(hbPos.x, hbPos.y - 3);
++        if(!world.isSeaPoint(shipPos))
++            shipPos.y += 6;
++        BOOST_TEST_REQUIRE(world.isSeaPoint(shipPos));
++        auto& newShip = world.addFigure(shipPos, std::make_unique<noShip>(shipPos, curPlayer));
++        player.registerShip(newShip);
++        ship = &newShip;
++        initGameRNG();
++        addStartResources();
++        StartStopExplorationExpedition(hbPos, true);
++        // (the scouts walk to the harbor, the ship comes and sets out with them)
++        RTTR_EXEC_TILL(1000, ship->isOnExplorationExpedition() && ship->isMoving());
++    }
++    ~SailingShipFixture()
++    {
++        graphicsMod::shipWake::setLevel(0);
++        graphicsMod::shipWake::clear();
++    }
++
++    /// A view of a few nodes around pt (as GameWorldView draws it: first and last node)
++    static std::array<Position, 2> viewAround(const MapPoint pt)
++    {
++        return {Position(pt.x - 4, pt.y - 4), Position(pt.x + 4, pt.y + 4)};
++    }
++
++    /// The game time of the wake: a second per game frame, so a few nodes of sailing make a whole trail
++    double now() const { return em.getCurrentGF() * 1.; }
++    /// The map in world pixels (the ground plane with groundY 1)
++    PointF period() const
++    {
++        return PointF(static_cast<float>(world.getWidth() * TR_W), static_cast<float>(world.getHeight() * TR_H));
++    }
++};
++} // namespace
++
++// The ship sails while the view is elsewhere (the same player sees it): when the view comes to it, the wake is there at
++// once with the points from the time it was out of the view, not a new one beginning at the ship
++BOOST_FIXTURE_TEST_CASE(WakeOfShipOutOfTheView, SailingShipFixture)
++{
++    const GameWorldViewer viewer(0, world);
++    // (the view on the far side of the map)
++    const MapPoint farAway((ship->getPos().x + world.getWidth() / 2) % world.getWidth(),
++                           (ship->getPos().y + world.getHeight() / 2) % world.getHeight());
++    const auto view = viewAround(farAway);
++    std::array<float, 4 * MAX_POINTS> pts{};
++    const double start = now();
++    unsigned sailedGFs = 0;
++    for(; sailedGFs < 60 && ship->isMoving(); sailedGFs++)
++    {
++        BOOST_TEST_REQUIRE(viewer.getVisibility(ship->getPos()) == Visibility::Visible);
++        graphicsMod::objectHook::observeShips(viewer, view[0], view[1], now());
++        BOOST_TEST(graphicsMod::shipWake::getPoints(pts, period(), 1.f, now()) == 0u);
++        em.executeNextEvent(em.getCurrentGF() + 1);
++    }
++    BOOST_TEST_REQUIRE(sailedGFs >= 8u);
++    // Scrolled to the ship
++    const auto shipView = viewAround(ship->getPos());
++    graphicsMod::objectHook::observeShips(viewer, shipView[0], shipView[1], now());
++    const unsigned n = graphicsMod::shipWake::getPoints(pts, period(), 1.f, now());
++    BOOST_TEST_REQUIRE(n >= 4u);
++    // The oldest point is from the time out of the view (the trail was not started anew)
++    BOOST_TEST(pts[4 * (n - 1) + 3] >= 2. * graphicsMod::shipWake::TRAIL_STEP_S);
++    BOOST_TEST(pts[4 * (n - 1) + 3] <= now() - start);
++}
++
++// A ship under the fog of war of the viewer leaves no wake, in the view or not: nothing tells where it sails
++BOOST_FIXTURE_TEST_CASE(NoWakeUnderFog, SailingShipFixture)
++{
++    // (player 1 has seen the sea of player 0 once, it lies under the fog of war now)
++    RTTR_FOREACH_PT(MapPoint, world.getSize())
++    {
++        world.setVisibility(pt, 1, Visibility::FogOfWar);
++    }
++    const GameWorldViewer viewer(1, world);
++    std::array<float, 4 * MAX_POINTS> pts{};
++    for(unsigned i = 0; i < 30 && ship->isMoving(); i++)
++    {
++        BOOST_TEST_REQUIRE(viewer.getVisibility(ship->getPos()) == Visibility::FogOfWar);
++        const auto view = viewAround(ship->getPos());
++        graphicsMod::objectHook::observeShips(viewer, view[0], view[1], now());
++        BOOST_TEST(graphicsMod::shipWake::getPoints(pts, period(), 1.f, now()) == 0u);
++        em.executeNextEvent(em.getCurrentGF() + 1);
++    }
++    // The owner sees it and its wake
++    const GameWorldViewer owner(0, world);
++    for(unsigned i = 0; i < 5 && ship->isMoving(); i++)
++    {
++        const auto view = viewAround(ship->getPos());
++        graphicsMod::objectHook::observeShips(owner, view[0], view[1], now());
++        em.executeNextEvent(em.getCurrentGF() + 1);
++    }
++    BOOST_TEST(graphicsMod::shipWake::getPoints(pts, period(), 1.f, now()) >= 2u);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

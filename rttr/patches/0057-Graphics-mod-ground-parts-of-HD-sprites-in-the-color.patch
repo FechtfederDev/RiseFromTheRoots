@@ -1,0 +1,672 @@
+From 95107ba1e412feeef0be72e3539af107a00b6ff7 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 057/677] Graphics mod: ground parts of HD sprites in the color
+ of the ground
+
+An entry of an HD package may bring a ground color map (field
+"bodenfarbe", gray with alpha at half the size of the image like the
+ground mask): its alpha is the share of a texel that takes the color of
+the ground under the sprite, its gray the shading of the sprite there.
+So the grass on the mound of a building turns to ash on a map of ash and
+to snow in the winter, and the sand of a yard blends into the ground at
+its edge.
+
+hdAssets makes two textures of such a sprite: the body without the
+ground parts and the shade. While the terrain is drawn with HD ground
+textures, the sprite batch first multiplies the ground under the body
+quad by twice the shade (blending of the alpha kept), then draws the body
+without the ground parts over it. The mask pass and the G-buffer keep the
+texture with them. Without the field, without HD ground or without
+separate blending nothing changes.
+---
+ libs/s25main/graphicsMod/SpriteBatch.cpp      |  36 +++++-
+ libs/s25main/graphicsMod/SpriteBatch.h        |  23 +++-
+ libs/s25main/graphicsMod/SpriteHook.cpp       |  19 ++-
+ .../s25main/graphicsMod/TerrainHookGround.cpp |  10 +-
+ libs/s25main/graphicsMod/frame/FrameContext.h |   2 +
+ libs/s25main/graphicsMod/frame/SpriteDraw.h   |   4 +
+ libs/s25main/hd/HdAssets.cpp                  | 112 +++++++++++++++++-
+ libs/s25main/hd/HdAssets.h                    |  21 ++++
+ tests/s25Main/UI/testHdAssets.cpp             |  57 +++++++++
+ tests/s25Main/simple/testSpriteBatch.cpp      |  27 +++++
+ 10 files changed, 295 insertions(+), 16 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/SpriteBatch.cpp b/libs/s25main/graphicsMod/SpriteBatch.cpp
+index b6182315d..39c0b257a 100644
+--- a/libs/s25main/graphicsMod/SpriteBatch.cpp
++++ b/libs/s25main/graphicsMod/SpriteBatch.cpp
+@@ -20,7 +20,7 @@ void Batch::clear()
+     hasColor_ = false;
+ }
+ 
+-void Batch::add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha)
++void Batch::add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha, Blend blend)
+ {
+     const auto first = static_cast<GLint>(vertices_.size());
+     for(GLsizei i = 0; i < numVertices; i++)
+@@ -33,19 +33,20 @@ void Batch::add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays
+         std::memcpy(v.color, arrays.colors ? arrays.colors + i * 4 : arrays.color.data(), 4);
+         vertices_.push_back(v);
+     }
+-    if(!arrays.colors)
++    if(!arrays.colors && blend == Blend::Normal)
+     {
+         std::copy(arrays.color.begin(), arrays.color.end(), color_);
+         hasColor_ = true;
+     }
+-    draws_.push_back(Draw{texture, minAlpha, first, numVertices});
++    draws_.push_back(Draw{texture, minAlpha, first, numVertices, blend});
+ }
+ 
+ size_t Batch::runEnd(size_t begin) const
+ {
+     size_t end = begin + 1;
+     while(end < draws_.size() && draws_[end].texture == draws_[begin].texture
+-          && draws_[end].minAlpha == draws_[begin].minAlpha) //-V550
++          && draws_[end].minAlpha == draws_[begin].minAlpha //-V550
++          && draws_[end].blend == draws_[begin].blend)
+         end++;
+     return end;
+ }
+@@ -95,6 +96,16 @@ namespace {
+     }
+ 
+     const GLvoid* offset(size_t bytes) { return reinterpret_cast<const GLvoid*>(bytes); }
++
++    void setBlend(Blend blend)
++    {
++        switch(blend)
++        {
++            case Blend::Normal: glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); break;
++            // dst * src + src * dst: twice the texture times what is drawn, the alpha of the frame buffer kept
++            case Blend::Shade: glBlendFuncSeparate(GL_DST_COLOR, GL_SRC_COLOR, GL_ZERO, GL_ONE); break;
++        }
++    }
+ } // namespace
+ 
+ void begin()
+@@ -118,11 +129,16 @@ bool isCollecting()
+     return state().collecting;
+ }
+ 
+-void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha)
++void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha, Blend blend)
+ {
+     State& s = state();
+     if(s.collecting && numVertices > 0)
+-        s.batch.add(texture, numVertices, arrays, minAlpha);
++        s.batch.add(texture, numVertices, arrays, minAlpha, blend);
++}
++
++bool canShade()
++{
++    return glBlendFuncSeparate != nullptr;
+ }
+ 
+ void flush()
+@@ -143,6 +159,7 @@ void flush()
+     glTexCoordPointer(2, GL_FLOAT, sizeof(Vertex), offset(offsetof(Vertex, u)));
+     glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vertex), offset(offsetof(Vertex, color)));
+     GLfloat minAlpha = 0.f;
++    Blend blend = Blend::Normal;
+     unsigned numDraws = 0;
+     for(size_t begin = 0; begin < draws.size();)
+     {
+@@ -154,6 +171,11 @@ void flush()
+             glAlphaFunc(GL_GREATER, d.minAlpha);
+             minAlpha = d.minAlpha;
+         }
++        if(d.blend != blend)
++        {
++            setBlend(d.blend);
++            blend = d.blend;
++        }
+         if(end - begin == 1)
+             glDrawArrays(GL_QUADS, d.first, d.count);
+         else
+@@ -172,6 +194,8 @@ void flush()
+     }
+     if(minAlpha != 0.f) //-V550
+         glAlphaFunc(GL_GREATER, 0.f);
++    if(blend != Blend::Normal)
++        setBlend(Blend::Normal);
+     glDisableClientState(GL_COLOR_ARRAY);
+     glBindBuffer(GL_ARRAY_BUFFER, 0);
+     if(s.batch.hasColor())
+diff --git a/libs/s25main/graphicsMod/SpriteBatch.h b/libs/s25main/graphicsMod/SpriteBatch.h
+index fc9bd54e7..c836b6fed 100644
+--- a/libs/s25main/graphicsMod/SpriteBatch.h
++++ b/libs/s25main/graphicsMod/SpriteBatch.h
+@@ -32,6 +32,14 @@ struct Vertex
+     GLubyte color[4];
+ };
+ 
++/// How a draw of the batch blends with what is drawn under it
++enum class Blend
++{
++    /// Over it with the alpha of the texture, as the sprites draw
++    Normal,
++    /// Multiplied by twice the color of the texture, its alpha kept (128 keeps it; alpha 0 left out by the alpha test)
++    Shade
++};
+ /// A sprite of the batch: its vertices in the buffer and its state
+ struct Draw
+ {
+@@ -40,6 +48,7 @@ struct Draw
+     GLfloat minAlpha = 0.f;
+     GLint first = 0;
+     GLsizei count = 0;
++    Blend blend = Blend::Normal;
+ };
+ 
+ /// The data of a batch, without GL
+@@ -48,11 +57,14 @@ class Batch
+ public:
+     void clear();
+     bool empty() const { return draws_.empty(); }
+-    /// Copies a sprite (numVertices vertices from arrays: 2 floats each, colors 4 bytes each or arrays.color)
+-    void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha);
++    /// Copies a sprite (numVertices vertices from arrays: 2 floats each, colors 4 bytes each or arrays.color). A draw
++    /// that shades leaves the current color after the batch as it is.
++    void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha,
++             Blend blend = Blend::Normal);
+     const std::vector<Vertex>& getVertices() const { return vertices_; }
+     const std::vector<Draw>& getDraws() const { return draws_; }
+-    /// Index of the draw a run of consecutive draws of the same texture and alpha test ends before, from begin
++    /// Index of the draw a run of consecutive draws of the same texture, alpha test and blending ends before, from
++    /// begin
+     size_t runEnd(size_t begin) const;
+     /// The current color after drawing the batch: the constant color of its last sprite with one (hasColor)
+     bool hasColor() const { return hasColor_; }
+@@ -72,7 +84,10 @@ void end();
+ /// True between begin and end if the batch works in this context
+ bool isCollecting();
+ /// Collects a sprite instead of drawing it (spriteHook::collect); only while collecting
+-void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha);
++void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha,
++         Blend blend = Blend::Normal);
++/// True if the batch can draw with Blend::Shade in this context (separate blending of the alpha)
++bool canShade();
+ /// Draws what is collected (before anything else draws in the objects)
+ void flush();
+ 
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index 57f119799..ec39bea40 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -12,6 +12,7 @@
+ #include "graphicsMod/ObjectList.h"
+ #include "graphicsMod/SpriteBatch.h"
+ #include "graphicsMod/WallLight.h"
++#include "graphicsMod/frame/FrameContext.h"
+ #include "hd/HdAssets.h"
+ #include "ogl/glArchivItem_BitmapBase.h"
+ #include "ogl/glBitmapItem.h"
+@@ -22,6 +23,8 @@
+ namespace graphicsMod::spriteHook {
+ 
+ namespace {
++    /// Vertices of the quad of the body of a sprite (the quad of its player color follows)
++    constexpr GLsizei QUAD_VERTICES = 4;
+     Replacement* currentReplacement = nullptr;
+     std::optional<Position> currentFoot;
+ } // namespace
+@@ -114,6 +117,8 @@ Texture getTexture(const glSmartBitmap& bmp, unsigned texture, const std::array<
+             result.height = hdTex->heightTexture;
+             result.ground = hdTex->groundTexture;
+             result.geometryScale = hdTex->geometryScale;
++            result.groundBody = hdTex->groundBodyTexture;
++            result.groundShade = hdTex->groundShadeTexture;
+             hdAssets::extendToMargin(*hdTex, size, dstArea, srcArea);
+         }
+     }
+@@ -169,8 +174,18 @@ bool collect(const Texture& texture, GLsizei numVertices, unsigned playerColor,
+     if(use == castShadow::SpriteUse::Skip)
+         return true;
+     // (outside of the mask pass the sprite draws its quads as they are, shadows as bodies)
+-    spriteBatch::add(texture.texture, numVertices, arrays,
+-                     use == castShadow::SpriteUse::DrawBody ? castShadow::BODY_MIN_ALPHA : 0.f);
++    const GLfloat minAlpha = use == castShadow::SpriteUse::DrawBody ? castShadow::BODY_MIN_ALPHA : 0.f;
++    if(!shadow && texture.groundShade && frame::current().world.hdGround && spriteBatch::canShade())
++    {
++        // Ground parts in the color of the HD ground drawn under them: shade that ground with the body quad, then
++        // draw the body without them (the mask pass and the G-buffer keep the texture with them)
++        Arrays shadeArrays = arrays;
++        shadeArrays.colors = nullptr;
++        shadeArrays.color = {255, 255, 255, 255};
++        spriteBatch::add(texture.groundShade, QUAD_VERTICES, shadeArrays, 0.f, spriteBatch::Blend::Shade);
++        spriteBatch::add(texture.groundBody, numVertices, arrays, minAlpha);
++    } else
++        spriteBatch::add(texture.texture, numVertices, arrays, minAlpha);
+     if(use == castShadow::SpriteUse::DrawBody)
+         captureMask::forgetState();
+     return true;
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index 21f7965b8..49f5e08ee 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -17,6 +17,7 @@
+ #include "hd/HdPackages.h"
+ #include "hd/HdPng.h"
+ #include "helpers/EnumRange.h"
++#include "helpers/containerUtils.h"
+ #include "world/GameWorldViewer.h"
+ #include "world/MapGeometry.h"
+ #include "s25util/Log.h"
+@@ -100,7 +101,11 @@ struct TerrainSurfaceData
+ 
+ TerrainHook::Ground::Ground(Map& map, const Water* water) : Layer(map), water_(water) {}
+ 
+-TerrainHook::Ground::~Ground() = default;
++TerrainHook::Ground::~Ground()
++{
++    // The ground of this map is no longer drawn
++    frame::detail::edit().world.hdGround = false;
++}
+ 
+ unsigned TerrainHook::Ground::getKey() const
+ {
+@@ -124,6 +129,9 @@ void TerrainHook::Ground::beginFrame(const frame::FrameContext& context)
+     // Soft transitions of the terrain surface shader instead of the edges between soft terrains
+     surface_ = terrainSurface::isShown(context) ? surfaceData_.get() : nullptr;
+     updateHdPaints();
++    // (the sprites draw their ground parts in the color of the HD ground under them, spriteHook)
++    frame::detail::edit().world.hdGround =
++      helpers::containsIf(hdPaints_, [](const hdGround::Paint& paint) { return paint.tile != nullptr; });
+     softTransitions_ = surface_ && terrainSurface::isBlendShown(context);
+     // (and the coast: soft beaches, edge of the water on the land)
+     coast_ = softTransitions_ && terrainSurface::isCoastShown(context) && surface_->coastWater && water_
+diff --git a/libs/s25main/graphicsMod/frame/FrameContext.h b/libs/s25main/graphicsMod/frame/FrameContext.h
+index 3f291b334..dcc0f33d0 100644
+--- a/libs/s25main/graphicsMod/frame/FrameContext.h
++++ b/libs/s25main/graphicsMod/frame/FrameContext.h
+@@ -68,6 +68,8 @@ struct World
+     unsigned reflectingWidth = 0;
+     /// Zoom factor of the view drawn now (GameWorldView::getZoomFactor), 1 outside a view
+     float zoom = 1.f;
++    /// The terrain drawn now has HD ground textures (hdGround) for some of its terrains
++    bool hdGround = false;
+ };
+ 
+ /// Far zoom simplification (setting far_zoom_lod): from FAR_ZOOM_FADE down to FAR_ZOOM_GONE the features of a level
+diff --git a/libs/s25main/graphicsMod/frame/SpriteDraw.h b/libs/s25main/graphicsMod/frame/SpriteDraw.h
+index 350f6518f..adc184e16 100644
+--- a/libs/s25main/graphicsMod/frame/SpriteDraw.h
++++ b/libs/s25main/graphicsMod/frame/SpriteDraw.h
+@@ -41,6 +41,10 @@ struct SpriteTexture
+     unsigned height = 0;
+     unsigned ground = 0;
+     PointF geometryScale = PointF(1.f, 1.f);
++    /// HD replacement with a ground color (hdAssets::getGroundColorTexel, 0: none): the texture without the ground
++    /// parts and the shade of the ground under them, in the same layout
++    unsigned groundBody = 0;
++    unsigned groundShade = 0;
+ };
+ 
+ /// The vertex arrays the sprite class set up for the draw (glVertexPointer, glTexCoordPointer, glColorPointer or
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 08bdb5b36..77f941c39 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -68,6 +68,8 @@ namespace {
+         /// Optional G-buffer maps (fields "hoehe", "normale", "bodenmaske"): half the size of the image like the light
+         /// map
+         std::string heightMap, normalMap, groundMap;
++        /// Optional ground color (field "bodenfarbe", getGroundColorTexel): half the size of the image
++        std::string groundColorMap;
+         bool isShadow = false;
+         /// Shadow only: index in State::specs of the building layer of the same entry (-1: none). The shadow is bound
+         /// only while that layer is bound, so several variants of the same graphic (an addon replaces the archive with
+@@ -143,6 +145,7 @@ namespace {
+         /// Number of entries with a height map, a normal map and a ground mask, bytes of their textures uploaded
+         /// (without mipmaps)
+         unsigned numHeightMaps = 0, numNormalMaps = 0, numGroundMasks = 0;
++        unsigned numGroundColors = 0;
+         size_t geometryBytes = 0;
+         /// Sprites of the last preload in its order, and those of them not reset or destroyed since
+         std::vector<const glSmartBitmap*> preloadOrder;
+@@ -163,6 +166,17 @@ namespace {
+         return hdState;
+     }
+ 
++    /// GL textures of an HD texture besides the texture itself (0: none)
++    std::vector<unsigned> getMaps(const Texture& texture)
++    {
++        return {texture.lightTexture,  texture.heightTexture,     texture.normalTexture,
++                texture.groundTexture, texture.groundBodyTexture, texture.groundShadeTexture};
++    }
++    std::vector<unsigned> getMaps(const DirectTexture& texture)
++    {
++        return {texture.lightTexture, texture.heightTexture, texture.normalTexture, texture.groundTexture};
++    }
++
+     /// Delete the GL textures of the HD textures in the maps and empty them
+     template<typename Map>
+     void deleteTextures(PerArea<Map>& perArea)
+@@ -174,8 +188,7 @@ namespace {
+                 if(!it.second)
+                     continue;
+                 VIDEODRIVER.deleteTexture(it.second->texture);
+-                for(const unsigned map : {it.second->lightTexture, it.second->heightTexture, it.second->normalTexture,
+-                                          it.second->groundTexture})
++                for(const unsigned map : getMaps(*it.second))
+                 {
+                     if(map)
+                         VIDEODRIVER.deleteTexture(map);
+@@ -304,6 +317,64 @@ namespace {
+     /// The light map of a texture
+     HalfMap makeLightMap(const Extent& textureSize) { return HalfMap(textureSize, 1, LIGHT_NEUTRAL); }
+ 
++    /// The ground color of a texture: gray and share, no share
++    HalfMap makeGroundColorMap(const Extent& textureSize)
++    {
++        HalfMap map(textureSize, 2, 0);
++        for(size_t i = 0; i < map.values.size(); i += 2)
++            map.values[i] = GROUND_SHADING_NEUTRAL;
++        return map;
++    }
++
++    /// Gray and share of the ground color map at the pixel (x, y) of its texture, bilinear between the texel centers
++    std::array<float, 2> sampleGroundColor(const HalfMap& map, unsigned x, unsigned y)
++    {
++        const float u = std::clamp(((static_cast<float>(x) + 0.5f) / 2.f) - 0.5f, 0.f, map.width - 1.f);
++        const float v = std::clamp(((static_cast<float>(y) + 0.5f) / 2.f) - 0.5f, 0.f, map.height - 1.f);
++        const auto x0 = static_cast<unsigned>(u), y0 = static_cast<unsigned>(v);
++        const unsigned x1 = std::min(x0 + 1u, map.width - 1u), y1 = std::min(y0 + 1u, map.height - 1u);
++        const float tx = u - x0, ty = v - y0;
++        std::array<float, 2> result{};
++        for(unsigned c = 0; c < 2; c++)
++        {
++            const auto at = [&map, c](unsigned px, unsigned py) {
++                return static_cast<float>(map.values[(((static_cast<size_t>(py) * map.width) + px) * 2) + c]);
++            };
++            const float top = at(x0, y0) + ((at(x1, y0) - at(x0, y0)) * tx);
++            const float bottom = at(x0, y1) + ((at(x1, y1) - at(x0, y1)) * tx);
++            result[c] = top + ((bottom - top) * ty);
++        }
++        return result;
++    }
++
++    /// The textures of the ground color of a sprite texture (see getGroundColorTexel): the body without the ground
++    /// parts, and the shade (gray, alpha 0 where nothing is shaded, so the alpha test leaves those texels out)
++    void uploadGroundColor(const PixelBufferBGRA& buffer, const HalfMap& map, Texture& result)
++    {
++        PixelBufferBGRA body = buffer;
++        PixelBufferBGRA shade(buffer.getWidth(), buffer.getHeight(),
++                              ColorBGRA(GROUND_SHADING_NEUTRAL, GROUND_SHADING_NEUTRAL, GROUND_SHADING_NEUTRAL, 0));
++        for(unsigned y = 0; y < buffer.getHeight(); y++)
++        {
++            for(unsigned x = 0; x < buffer.getWidth(); x++)
++            {
++                const ColorBGRA texel = buffer.get(x, y);
++                const auto [shading, share] = sampleGroundColor(map, x, y);
++                const auto shareValue = static_cast<uint8_t>(std::lround(share));
++                if(!texel.getAlpha() || !shareValue)
++                    continue;
++                const GroundColorTexel colored =
++                  getGroundColorTexel(texel.getAlpha(), shareValue, static_cast<uint8_t>(std::lround(shading)));
++                ColorBGRA bodyTexel = texel;
++                bodyTexel.setAlpha(colored.bodyAlpha);
++                body.set(x, y, bodyTexel);
++                shade.set(x, y, ColorBGRA(colored.shade, colored.shade, colored.shade, 255));
++            }
++        }
++        result.groundBodyTexture = uploadTexture(body);
++        result.groundShadeTexture = result.groundBodyTexture ? uploadTexture(shade) : 0;
++    }
++
+     /// Load a map at half the resolution of the HD image of a layer (light, height, normal): nullopt (with warning)
+     /// if it is missing, broken or not half the size of the image (rounded up). The layer goes without it then.
+     std::optional<PixelBufferBGRA> loadHalfMap(const LayerSpec& spec, const std::string& path, const char* what,
+@@ -447,6 +518,8 @@ namespace {
+         Position lightPos;
+         /// G-buffer maps of the whole HD image, at lightPos like the light map
+         std::optional<PixelBufferBGRA> height, normal, ground;
++        /// Ground color of the whole HD image, at lightPos like the light map
++        std::optional<PixelBufferBGRA> groundColor;
+     };
+ 
+     /// Load an HD image and check its size. Returns false (with warning) if it cannot be used.
+@@ -584,6 +657,7 @@ namespace {
+             layers.height = loadHalfMap(*spec, spec->heightMap, "height", imageSize);
+             layers.normal = loadHalfMap(*spec, spec->normalMap, "normal", imageSize);
+             layers.ground = loadHalfMap(*spec, spec->groundMap, "ground mask", imageSize);
++            layers.groundColor = loadHalfMap(*spec, spec->groundColorMap, "ground color", imageSize);
+             layers.lightPos = Position(-hdPos.x, -hdPos.y);
+         } else
+             spec = nullptr;
+@@ -724,6 +798,7 @@ namespace {
+         PixelBufferBGRA buffer(bufSize.x, bufSize.y);
+         HalfMap light = makeLightMap(bufSize);
+         GeometryMaps geometry(bufSize);
++        HalfMap groundColor = makeGroundColorMap(bufSize);
+ 
+         // Same composition as glSmartBitmap::drawTo, in HD
+         for(const glBitmapItem& item : bmp.getItems())
+@@ -743,7 +818,11 @@ namespace {
+             if(layers.light)
+                 light.put(*layers.light, offset + layers.lightPos);
+             if(item.type != glBitmapItemType::ShadowBitmap)
++            {
+                 geometry.put(layers.height, layers.normal, layers.ground, offset + layers.lightPos);
++                if(layers.groundColor)
++                    groundColor.put(*layers.groundColor, offset + layers.lightPos);
++            }
+             for(unsigned y = 0; y < layers.image.getHeight(); y++)
+             {
+                 for(unsigned x = 0; x < layers.image.getWidth(); x++)
+@@ -788,6 +867,8 @@ namespace {
+         if(light.used)
+             result.lightTexture = light.upload(bufSize, result.lightScale);
+         geometry.upload(bufSize, result);
++        if(groundColor.used)
++            uploadGroundColor(buffer, groundColor, result);
+ 
+         // Layout as in glSmartBitmap::generateTexture:
+         //  0--3  4--7
+@@ -1000,6 +1081,7 @@ bool load(const std::string& dir)
+     }
+     std::vector<LayerSpec> specs;
+     unsigned numEntries = 0, numLightMaps = 0, numHeightMaps = 0, numNormalMaps = 0, numGroundMasks = 0;
++    unsigned numGroundColors = 0;
+     float lightRange = DEFAULT_LIGHT_RANGE;
+     try
+     {
+@@ -1064,6 +1146,11 @@ bool load(const std::string& dir)
+                 spec.groundMap = (dirPath / *ground).string();
+                 numGroundMasks++;
+             }
++            if(const auto groundColor = entry.get_optional<std::string>("bodenfarbe"))
++            {
++                spec.groundColorMap = (dirPath / *groundColor).string();
++                numGroundColors++;
++            }
+             // The building layer first: the shadow is resolved after it (owner)
+             specs.push_back(spec);
+             if(const auto shadowNode = entry.get_child_optional("schatten"))
+@@ -1091,6 +1178,7 @@ bool load(const std::string& dir)
+     s.numHeightMaps = numHeightMaps;
+     s.numNormalMaps = numNormalMaps;
+     s.numGroundMasks = numGroundMasks;
++    s.numGroundColors = numGroundColors;
+     s.lightRange = lightRange;
+     s.loaded = true;
+     s.dir = dir;
+@@ -1127,7 +1215,7 @@ void unload()
+     s.specs.clear();
+     s.numEntries = 0;
+     s.numLightMaps = 0;
+-    s.numHeightMaps = s.numNormalMaps = s.numGroundMasks = 0;
++    s.numHeightMaps = s.numNormalMaps = s.numGroundMasks = s.numGroundColors = 0;
+     s.geometryBytes = 0;
+     s.lightRange = DEFAULT_LIGHT_RANGE;
+     s.loaded = s.shown = false;
+@@ -1219,6 +1307,24 @@ unsigned getNumGroundMasks()
+     return state().numGroundMasks;
+ }
+ 
++unsigned getNumGroundColors()
++{
++    return state().numGroundColors;
++}
++
++GroundColorTexel getGroundColorTexel(uint8_t alpha, uint8_t share, uint8_t shading)
++{
++    const float a = alpha / 255.f, w = share / 255.f, k = static_cast<float>(shading) / GROUND_SHADING_NEUTRAL;
++    // The body keeps its parts that are not ground: alpha a * (1 - w)
++    const float bodyAlpha = a * (1.f - w);
++    // Ground under it times f, then the body over it: ground * f * (1 - bodyAlpha) must be the ground the original
++    // let through (1 - a) plus the shaded ground color where it is ground (a * w * k)
++    const float rest = 1.f - bodyAlpha;
++    const float f = rest > 1.f / 255.f ? ((a * w * k) + 1.f - a) / rest : 1.f;
++    const auto shade = static_cast<uint8_t>(std::min(std::lround(f * GROUND_SHADING_NEUTRAL), 255L));
++    return GroundColorTexel{.bodyAlpha = static_cast<uint8_t>(std::lround(bodyAlpha * 255.f)), .shade = shade};
++}
++
+ size_t getGeometryBytes()
+ {
+     return state().geometryBytes;
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 9e66141cd..994414998 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -93,6 +93,10 @@ struct Texture
+     /// Ground mask in the same layout (0: none, see GBUFFER_GROUND_MIN): parts of the sprite that are ground
+     unsigned groundTexture = 0;
+     PointF geometryScale = PointF(1.f, 1.f);
++    /// Ground color (0: none, see getGroundColorTexel): the texture without the ground parts and the shade of the
++    /// ground drawn under them, both in the layout of the texture
++    unsigned groundBodyTexture = 0;
++    unsigned groundShadeTexture = 0;
+ };
+ 
+ /// G-buffer (fields "hoehe" and "normale" next to "licht"): height of every texel
+@@ -112,6 +116,23 @@ constexpr uint8_t GBUFFER_GROUND_MIN = 128;
+ unsigned getNumHeightMaps();
+ unsigned getNumNormalMaps();
+ unsigned getNumGroundMasks();
++
++/// Ground color (field "bodenfarbe" next to "bodenmaske", 8 bit gray with alpha, half the size of the image like the
++/// light map): parts of a sprite drawn in the color of the ground under them instead of their own (a mound of grass
++/// on a map of ash). Alpha is the share of the ground color, gray the shading of the sprite there (128 = the ground
++/// as it is). Only sprites of the sprite caches (glSmartBitmap) get it, the layers of the shadows do not.
++/// A texel of the sprite drawn with it: first the ground under it is multiplied by twice the shade (shade 128 keeps
++/// it), then the body is drawn with bodyAlpha over it. Together that is the body with its own alpha blended over the
++/// ground color shaded where share is 1, and the original where share is 0.
++constexpr uint8_t GROUND_SHADING_NEUTRAL = 128;
++struct GroundColorTexel
++{
++    uint8_t bodyAlpha;
++    uint8_t shade;
++};
++GroundColorTexel getGroundColorTexel(uint8_t alpha, uint8_t share, uint8_t shading);
++/// Number of entries of the loaded package with a ground color
++unsigned getNumGroundColors();
+ /// Bytes of the G-buffer maps uploaded by the last preload (without mipmaps)
+ size_t getGeometryBytes();
+ 
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index 88ec9688e..79ca99236 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -930,6 +930,63 @@ BOOST_AUTO_TEST_CASE(GroundMask)
+     BOOST_TEST(hdAssets::getNumGroundMasks() == 0u);
+ }
+ 
++BOOST_AUTO_TEST_CASE(GroundColorTexels)
++{
++    // Not ground: the body as it is, the ground under it kept where it shows through
++    BOOST_TEST(hdAssets::getGroundColorTexel(255, 0, 64).bodyAlpha == 255);
++    BOOST_TEST(hdAssets::getGroundColorTexel(0, 255, 64).shade == hdAssets::GROUND_SHADING_NEUTRAL);
++    // Ground: no body, the ground under it shaded as the sprite was
++    const hdAssets::GroundColorTexel ground = hdAssets::getGroundColorTexel(255, 255, 64);
++    BOOST_TEST(ground.bodyAlpha == 0);
++    BOOST_TEST(ground.shade == 64);
++    BOOST_TEST(hdAssets::getGroundColorTexel(255, 255, hdAssets::GROUND_SHADING_NEUTRAL).shade
++               == hdAssets::GROUND_SHADING_NEUTRAL);
++    // Half ground: half the body over the ground as it is
++    const hdAssets::GroundColorTexel half = hdAssets::getGroundColorTexel(255, 128, hdAssets::GROUND_SHADING_NEUTRAL);
++    BOOST_TEST(half.bodyAlpha == 127);
++    BOOST_TEST(half.shade == hdAssets::GROUND_SHADING_NEUTRAL);
++    // Brighter than the ground (at most twice)
++    BOOST_TEST(hdAssets::getGroundColorTexel(255, 255, 255).shade > hdAssets::GROUND_SHADING_NEUTRAL);
++}
++
++BOOST_AUTO_TEST_CASE(GroundColorOfSprites)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    // Half the size of the 8x6 image like the other maps: all ground
++    writePng(dir / "color.png", PixelBufferBGRA(4, 3, ColorBGRA(0xFF808080)));
++    const auto withColor = [](std::string entryJson) {
++        entryJson.pop_back();
++        return entryJson + ", \"bodenfarbe\": \"color.png\"}";
++    };
++    writePackage(dir, withColor(entry("colorarch", 1, "img.png", 2)) + ", " + entry("plainarch", 1, "img.png", 2));
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    BOOST_TEST(hdAssets::getNumGroundColors() == 1u);
++
++    std::vector<std::unique_ptr<libsiedler2::Archiv>> archives;
++    for(const char* name : {"colorarch", "plainarch"})
++    {
++        archives.push_back(makeArchive());
++        hdAssets::onArchiveLoaded(ResourceId(name), *archives.back());
++    }
++    for(unsigned i = 0; i < archives.size(); i++)
++    {
++        auto& bmp = dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archives[i])[1]);
++        glSmartBitmap sprite;
++        sprite.add(&bmp);
++        const hdAssets::WorldScope world;
++        const hdAssets::Texture* tex = hdAssets::getTexture(sprite);
++        BOOST_TEST_REQUIRE(tex);
++        // Only the sprite of the entry with the field gets the textures of the ground color
++        BOOST_TEST((tex->groundBodyTexture != 0u) == (i == 0u));
++        BOOST_TEST((tex->groundShadeTexture != 0u) == (i == 0u));
++        BOOST_TEST(tex->groundBodyTexture != tex->texture);
++        sprite.reset();
++    }
++    hdAssets::unload();
++    BOOST_TEST(hdAssets::getNumGroundColors() == 0u);
++}
++
+ BOOST_AUTO_TEST_CASE(WallLightRange)
+ {
+     BOOST_TEST(hdAssets::parseLightRange(std::nullopt) == hdAssets::DEFAULT_LIGHT_RANGE);
+diff --git a/tests/s25Main/simple/testSpriteBatch.cpp b/tests/s25Main/simple/testSpriteBatch.cpp
+index 7c536296a..d6eab7443 100644
+--- a/tests/s25Main/simple/testSpriteBatch.cpp
++++ b/tests/s25Main/simple/testSpriteBatch.cpp
+@@ -75,4 +75,31 @@ BOOST_AUTO_TEST_CASE(RunsKeepTheOrder)
+     BOOST_TEST(batch.getDraws()[2].first == 12);
+ }
+ 
++BOOST_AUTO_TEST_CASE(ShadingDrawsKeepTheColorAndRunApart)
++{
++    sb::Batch batch;
++    const std::array<float, 8> v = {};
++    graphicsMod::frame::SpriteArrays body;
++    body.vertices = v.data();
++    body.texCoords = v.data();
++    body.color = {10, 20, 30, 40};
++    graphicsMod::frame::SpriteArrays shade = body;
++    shade.color = {255, 255, 255, 255};
++    // The shade of the ground under a sprite, then its body; the same texture shading again
++    batch.add(1, 4, body, 0.f);
++    batch.add(2, 4, shade, 0.f, sb::Blend::Shade);
++    batch.add(2, 4, shade, 0.f, sb::Blend::Shade);
++    batch.add(2, 4, body, 0.f);
++    BOOST_TEST((batch.getDraws()[1].blend == sb::Blend::Shade));
++    BOOST_TEST((batch.getDraws()[3].blend == sb::Blend::Normal));
++    BOOST_TEST(batch.runEnd(1) == 3u);
++    BOOST_TEST(batch.runEnd(3) == 4u);
++    // The color after the batch is that of the last sprite, not of the shade
++    BOOST_TEST(batch.getVertices()[4].color[0] == 255);
++    BOOST_TEST(batch.getColor()[0] == 10);
++    batch.clear();
++    batch.add(2, 4, shade, 0.f, sb::Blend::Shade);
++    BOOST_TEST(!batch.hasColor());
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

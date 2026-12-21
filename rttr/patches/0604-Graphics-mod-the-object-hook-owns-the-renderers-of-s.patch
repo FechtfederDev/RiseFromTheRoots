@@ -1,0 +1,1419 @@
+From d2509094a32620847e944176f15bc0f569d24485 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 604/677] Graphics mod: the object hook owns the renderers of
+ smoke and fire
+
+The programs, the mask texture and the plumes and fires collected for the batch of
+the effects belong to a renderer object of smoke and of fire instead of a static
+state of their modules. A kind of the batch is an interface now, implemented by the
+renderers, so a run of effects reaches the items of its renderer. The effects of the
+object hook hold both renderers and release them when the GL context goes away; the
+status asks the hook for their statistics. Same effects, same pictures.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/CaptureControl.cpp          |   5 +-
+ libs/s25main/graphicsMod/EffectBatch.cpp |  10 +-
+ libs/s25main/graphicsMod/EffectBatch.h   |  28 +-
+ libs/s25main/graphicsMod/Fire.cpp        | 383 ++++++++++++-----------
+ libs/s25main/graphicsMod/Fire.h          |  63 +++-
+ libs/s25main/graphicsMod/ObjectHook.cpp  |  50 ++-
+ libs/s25main/graphicsMod/ObjectHook.h    |  15 +-
+ libs/s25main/graphicsMod/Smoke.cpp       | 155 ++++-----
+ libs/s25main/graphicsMod/Smoke.h         |  59 ++--
+ tests/s25Main/simple/testFire.cpp        |  27 +-
+ tests/s25Main/simple/testSmoke.cpp       |  19 ++
+ 11 files changed, 474 insertions(+), 340 deletions(-)
+
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index e7d53ca92..910a0bd0b 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -24,6 +24,7 @@
+ #include "graphicsMod/LandscapeChoice.h"
+ #include "graphicsMod/LavaSurface.h"
+ #include "graphicsMod/NewLook.h"
++#include "graphicsMod/ObjectHook.h"
+ #include "graphicsMod/ObjectList.h"
+ #include "graphicsMod/ObjectShadow.h"
+ #include "graphicsMod/RiverFlow.h"
+@@ -901,7 +902,7 @@ namespace {
+     /// Rendered smoke and fire: plumes and CPU time drawn since the last call, effects, runs and batches of their batch
+     json::value smokeInfo()
+     {
+-        const graphicsMod::smoke::Stats stats = graphicsMod::smoke::getStats();
++        const graphicsMod::smoke::Stats stats = graphicsMod::objectHook::takeSmokeStats();
+         const graphicsMod::effectBatch::Stats batch = graphicsMod::effectBatch::getStats();
+         return json::object{
+           {"level", graphicsMod::smoke::getLevel()},
+@@ -914,7 +915,7 @@ namespace {
+     json::value fireInfo()
+     {
+         namespace fi = graphicsMod::fire;
+-        const fi::Stats stats = fi::getStats();
++        const fi::Stats stats = graphicsMod::objectHook::takeFireStats();
+         json::object info{{"level", fi::getLevel()}, {"shown", fi::isShown(graphicsMod::frame::current())}};
+         info["fires"] = stats.fires;
+         info["plumes"] = stats.plumes;
+diff --git a/libs/s25main/graphicsMod/EffectBatch.cpp b/libs/s25main/graphicsMod/EffectBatch.cpp
+index c227166fc..aa213f189 100644
+--- a/libs/s25main/graphicsMod/EffectBatch.cpp
++++ b/libs/s25main/graphicsMod/EffectBatch.cpp
+@@ -21,7 +21,7 @@ namespace {
+ 
+     struct Item
+     {
+-        const Kind* kind;
++        Kind* kind;
+         unsigned index;
+         Box box;
+     };
+@@ -37,7 +37,7 @@ namespace {
+         // (reused by flush)
+         std::vector<unsigned> kinds;
+         std::vector<Box> boxes;
+-        std::vector<const Kind*> kindOf;
++        std::vector<Kind*> kindOf;
+     };
+ 
+     State& state()
+@@ -181,7 +181,7 @@ bool isCollecting()
+     return state().collecting;
+ }
+ 
+-void add(const Kind& kind, unsigned item, const Quad& quad)
++void add(Kind& kind, unsigned item, const Quad& quad)
+ {
+     State& s = state();
+     const Box box = boxOf(quad.vertices.data(), 4);
+@@ -228,7 +228,7 @@ void flush()
+     const auto drawRuns = [&](void (*blend)()) {
+         for(unsigned r = 0; r < numRuns; r++)
+         {
+-            const Kind* kind = nullptr;
++            Kind* kind = nullptr;
+             for(unsigned i = 0; i < s.items.size(); i++)
+             {
+                 if(runOf[i] != r)
+@@ -262,7 +262,7 @@ void flush()
+     s.stats.effects += static_cast<unsigned>(s.items.size());
+     s.stats.runs += numRuns;
+     s.stats.batches++;
+-    for(const Kind* kind : s.kindOf)
++    for(Kind* kind : s.kindOf)
+         kind->clear();
+     if(s.collecting)
+     {
+diff --git a/libs/s25main/graphicsMod/EffectBatch.h b/libs/s25main/graphicsMod/EffectBatch.h
+index 7f6a4e82e..cc73aff34 100644
+--- a/libs/s25main/graphicsMod/EffectBatch.h
++++ b/libs/s25main/graphicsMod/EffectBatch.h
+@@ -35,15 +35,25 @@ struct Quad
+ /// left bottom, right bottom, right top)
+ Quad makeQuad(int originX, int originY, float left, float right, float bottom, float top);
+ 
+-/// How a kind of effect is drawn (one program): begin sets the program and the state of a run, draw sets the uniforms
+-/// of the effect item (index of the kind) and draws its quad from first, end leaves the state as after a single
+-/// effect, clear forgets the items after the batch was drawn
+-struct Kind
++/// How a kind of effect is drawn (one program). The effect that adds items of a kind owns it and its items; it
++/// outlives the batch it adds to.
++class Kind
+ {
+-    void (*begin)();
+-    void (*draw)(unsigned item, GLint first);
+-    void (*end)();
+-    void (*clear)();
++public:
++    /// Sets the program and the state of a run
++    virtual void begin() = 0;
++    /// Sets the uniforms of the item (index of the kind) and draws its quad from first
++    virtual void draw(unsigned item, GLint first) = 0;
++    /// Leaves the state as after a single effect
++    virtual void end() = 0;
++    /// Forgets the items after the batch was drawn
++    virtual void clear() = 0;
++
++protected:
++    Kind() = default;
++    ~Kind() = default;
++    Kind(const Kind&) = default;
++    Kind& operator=(const Kind&) = default;
+ };
+ 
+ /// A second target the effects are drawn into after the frame: bind makes it the target, blend sets the blending after
+@@ -64,7 +74,7 @@ void end();
+ /// True between begin() and end()
+ bool isCollecting();
+ /// Adds an effect (item of kind) with its quad. Outside of begin()/end() it is drawn at once.
+-void add(const Kind& kind, unsigned item, const Quad& quad);
++void add(Kind& kind, unsigned item, const Quad& quad);
+ /// Draws the collected effects now (blending, alpha test and array buffer as after a single effect, program 0)
+ void flush();
+ /// A sprite is about to be drawn from these vertex arrays (graphicsMod::spriteHook::draw) with this texture: if its
+diff --git a/libs/s25main/graphicsMod/Fire.cpp b/libs/s25main/graphicsMod/Fire.cpp
+index 50fa5e313..d126d85a2 100644
+--- a/libs/s25main/graphicsMod/Fire.cpp
++++ b/libs/s25main/graphicsMod/Fire.cpp
+@@ -11,7 +11,6 @@
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/EffectBatch.h"
+ #include "graphicsMod/core/Fallback.h"
+-#include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
+ #include "graphicsMod/core/GlProgram.h"
+ #include "graphicsMod/core/Glsl.h"
+@@ -55,14 +54,6 @@ namespace {
+     // Premultiplied like the flame shader.
+     const graphicsMod::glsl::Source RUIN_SHADER("light/Fire.ruin.frag.glsl");
+ 
+-    struct Programs
+-    {
+-        gl::Program flame;
+-        GLint heap = -1, flameParams = -1, move = -1, seed = -1, clip = -1, glow = -1;
+-        gl::Program ruin;
+-        GLint rMask = -1, rRubble = -1, rFrames = -1, rRubbleMap = -1, rLook = -1, rMove = -1, rGlow = -1, rShape = -1;
+-    };
+-
+     /// Uniforms of the flames of a fire in the batch of the effects
+     struct Licks
+     {
+@@ -74,78 +65,127 @@ namespace {
+         GLuint rubble;
+     };
+ 
+-    struct State
++    gl::Program link(const char* fragment, const char* name)
+     {
+-        Programs prog;
+-        /// Mask texture of the burning sprites (style Ruin), invalid until built; maskFailed: the sprites are missing
+-        gl::Texture mask;
+-        bool maskFailed = false;
+-        Stats stats;
+-        /// Fires collected in the batch of the effects (graphicsMod::effectBatch)
+-        std::vector<Licks> licks;
+-        std::vector<Ruin> ruins;
+-    };
++        return graphicsMod::glProgram::build(VERTEX_SHADER, fragment, "fire shader (vertex)",
++                                             std::string("fire shader (") + name + ")",
++                                             std::string("fire shader (link ") + name + ")");
++    }
+ 
+-    void releaseGl(bool /*contextCurrent*/);
+-    State& state()
++    struct FlameProgram
+     {
+-        static State s;
+-        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
+-        (void)registered;
+-        return s;
+-    }
+-    /// The GL context goes away: delete the programs (if it is still current) and create them again on the next use
+-    void releaseGl(bool /*contextCurrent*/)
++        gl::Program program;
++        GLint heap = -1, flameParams = -1, move = -1, seed = -1, clip = -1, glow = -1;
++    };
++    FlameProgram linkFlame()
+     {
+-        State& s = state();
+-        s.prog = Programs{};
+-        s.mask.reset();
+-        s.maskFailed = false;
++        FlameProgram p;
++        p.program = link(FLAME_SHADER, "flame");
++        p.heap = glGetUniformLocation(p.program.get(), "uHeap");
++        p.flameParams = glGetUniformLocation(p.program.get(), "uFlame");
++        p.move = glGetUniformLocation(p.program.get(), "uMove");
++        p.seed = glGetUniformLocation(p.program.get(), "uSeed");
++        p.clip = glGetUniformLocation(p.program.get(), "uClip");
++        p.glow = glGetUniformLocation(p.program.get(), "uGlow");
++        return p;
+     }
+ 
+-    gl::Program link(const char* fragment, const char* name)
++    struct RuinProgram
+     {
+-        return graphicsMod::glProgram::build(VERTEX_SHADER, fragment, "fire shader (vertex)",
+-                                             std::string("fire shader (") + name + ")",
+-                                             std::string("fire shader (link ") + name + ")");
++        gl::Program program;
++        GLint mask = -1, rubble = -1, frames = -1, rubbleMap = -1, look = -1, move = -1, glow = -1, shape = -1;
++    };
++    RuinProgram linkRuin()
++    {
++        RuinProgram p;
++        p.program = link(RUIN_SHADER, "ruin");
++        p.mask = glGetUniformLocation(p.program.get(), "uMask");
++        p.rubble = glGetUniformLocation(p.program.get(), "uRubble");
++        p.frames = glGetUniformLocation(p.program.get(), "uFrames");
++        p.rubbleMap = glGetUniformLocation(p.program.get(), "uRubbleMap");
++        p.look = glGetUniformLocation(p.program.get(), "uLook");
++        p.move = glGetUniformLocation(p.program.get(), "uMove");
++        p.glow = glGetUniformLocation(p.program.get(), "uGlow");
++        p.shape = glGetUniformLocation(p.program.get(), "uShape");
++        return p;
+     }
+ 
+-    /// Programs for the current GL context, created on first use. nullptr if the driver lacks something.
+-    const Programs* getPrograms()
++    /// Runs of the flames (style Licks) in the batch of the effects: program and blending (premultiplied light over
++    /// what is drawn, the alpha of the target stays) once, per fire its uniforms
++    struct LicksKind final : effectBatch::Kind
+     {
+-        State& s = state();
+-        if(s.prog.flame.isValid() || reg::isFailed(reg::Key::fire_render))
+-            return s.prog.flame.isValid() ? &s.prog : nullptr;
+-        try
++        FlameProgram prog;
++        std::vector<Licks> items;
++
++        void begin() override
+         {
+-            graphicsMod::fallback::require(glCreateShader && glUseProgram && glBlendFuncSeparate && glActiveTexture,
+-                                           "OpenGL shaders (2.0) are not available");
+-            Programs p;
+-            p.flame = link(FLAME_SHADER, "flame");
+-            p.heap = glGetUniformLocation(p.flame.get(), "uHeap");
+-            p.flameParams = glGetUniformLocation(p.flame.get(), "uFlame");
+-            p.move = glGetUniformLocation(p.flame.get(), "uMove");
+-            p.seed = glGetUniformLocation(p.flame.get(), "uSeed");
+-            p.clip = glGetUniformLocation(p.flame.get(), "uClip");
+-            p.glow = glGetUniformLocation(p.flame.get(), "uGlow");
+-            p.ruin = link(RUIN_SHADER, "ruin");
+-            p.rMask = glGetUniformLocation(p.ruin.get(), "uMask");
+-            p.rRubble = glGetUniformLocation(p.ruin.get(), "uRubble");
+-            p.rFrames = glGetUniformLocation(p.ruin.get(), "uFrames");
+-            p.rRubbleMap = glGetUniformLocation(p.ruin.get(), "uRubbleMap");
+-            p.rLook = glGetUniformLocation(p.ruin.get(), "uLook");
+-            p.rMove = glGetUniformLocation(p.ruin.get(), "uMove");
+-            p.rGlow = glGetUniformLocation(p.ruin.get(), "uGlow");
+-            p.rShape = glGetUniformLocation(p.ruin.get(), "uShape");
+-            s.prog = std::move(p);
+-            return &s.prog;
+-        } catch(const std::exception& e)
++            glUseProgram(prog.program.get());
++            glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
++        }
++
++        void draw(unsigned item, GLint first) override
+         {
+-            reg::fail(reg::Key::fire_render, e.what());
+-            LOG.write("Fire shader is not available, drawing the sprites of the original: %1%\n") % e.what();
+-            return nullptr;
++            const Licks& l = items[item];
++            glUniform4f(prog.heap, l.heap[0], l.heap[1], l.heap[2], l.heap[3]);
++            glUniform4f(prog.flameParams, l.flame[0], l.flame[1], l.flame[2], l.flame[3]);
++            glUniform4f(prog.move, l.move[0], l.move[1], l.move[2], l.move[3]);
++            glUniform4f(prog.seed, l.seed[0], l.seed[1], l.seed[2], l.seed[3]);
++            glUniform4f(prog.clip, l.clip[0], l.clip[1], l.clip[2], l.clip[3]);
++            glUniform4f(prog.glow, l.glow[0], l.glow[1], l.glow[2], l.glow[3]);
++            glDrawArrays(GL_QUADS, first, 4);
++        }
++
++        void end() override {}
++
++        void clear() override { items.clear(); }
++    };
++
++    /// Runs of the flames in the ruin (styles Ruin and Sprites): program, blending as the licks and the mask once, per
++    /// fire its uniforms and the rubble texture
++    struct RuinKind final : effectBatch::Kind
++    {
++        RuinProgram prog;
++        /// Mask texture of the burning sprites, invalid until built; maskFailed: the sprites are missing
++        gl::Texture mask;
++        bool maskFailed = false;
++        std::vector<Ruin> items;
++
++        void begin() override
++        {
++            glUseProgram(prog.program.get());
++            glUniform1i(prog.mask, 0);
++            glUniform1i(prog.rubble, 1);
++            glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
++            glActiveTexture(GL_TEXTURE0);
++            glBindTexture(GL_TEXTURE_2D, mask.get());
++        }
++
++        void draw(unsigned item, GLint first) override
++        {
++            const Ruin& r = items[item];
++            glUniform4f(prog.frames, r.frames[0], r.frames[1], r.frames[2], r.frames[3]);
++            glUniform4f(prog.rubbleMap, r.rubbleMap[0], r.rubbleMap[1], r.rubbleMap[2], r.rubbleMap[3]);
++            glUniform4f(prog.look, r.look[0], r.look[1], r.look[2], r.look[3]);
++            glUniform4f(prog.move, r.move[0], r.move[1], r.move[2], r.move[3]);
++            glUniform4f(prog.glow, r.glow[0], r.glow[1], r.glow[2], r.glow[3]);
++            glUniform4f(prog.shape, r.shape[0], r.shape[1], r.shape[2], r.shape[3]);
++            glActiveTexture(GL_TEXTURE1);
++            glBindTexture(GL_TEXTURE_2D, r.rubble);
++            glActiveTexture(GL_TEXTURE0);
++            glDrawArrays(GL_QUADS, first, 4);
+         }
+-    }
++
++        void end() override
++        {
++            glActiveTexture(GL_TEXTURE1);
++            glBindTexture(GL_TEXTURE_2D, 0);
++            glActiveTexture(GL_TEXTURE0);
++            glBindTexture(GL_TEXTURE_2D, 0);
++            VIDEODRIVER.bindTexture(0);
++        }
++
++        void clear() override { items.clear(); }
++    };
+ 
+     /// Heap of the small and the big fire (centre x, centre h, half width, half height): the burning heap and the
+     /// rubble of the original are 69 x 33 and 94 x 38 pixels, the ground ellipse spans about x -33..33, y -12..12
+@@ -212,16 +252,6 @@ bool isShown(const frame::FrameContext& context)
+            && !captureMask::isActive();
+ }
+ 
+-bool isAvailable()
+-{
+-    return getPrograms() != nullptr;
+-}
+-
+-bool isActive(const frame::FrameContext& context)
+-{
+-    return isShown(context) && isAvailable();
+-}
+-
+ Style getStyle(unsigned level)
+ {
+     if(level <= 1)
+@@ -229,11 +259,6 @@ Style getStyle(unsigned level)
+     return level >= 4 ? Style::Sprites : Style::Ruin;
+ }
+ 
+-bool drawsSprites(const frame::FrameContext& context)
+-{
+-    return getStyle(static_cast<unsigned>(reg::value(reg::Key::fire_render))) == Style::Sprites && isActive(context);
+-}
+-
+ RuinLook getRuinLook(unsigned level)
+ {
+     const auto& l = RUIN_LOOK[std::clamp(level, 2u, MAX_LEVEL) - 2u];
+@@ -402,13 +427,39 @@ unsigned countNeighbours(const World& world, const MapPoint pt)
+     return n;
+ }
+ 
+-namespace {
++/// The kinds of the fire in the batch of the effects with their programs and the mask texture
++struct Renderer::Gl
++{
++    LicksKind licks;
++    RuinKind ruins;
++
++    /// The programs for the current GL context, created on first use. false if the driver lacks something.
++    bool ensurePrograms()
++    {
++        if(licks.prog.program.isValid() || reg::isFailed(reg::Key::fire_render))
++            return licks.prog.program.isValid();
++        try
++        {
++            graphicsMod::fallback::require(glCreateShader && glUseProgram && glBlendFuncSeparate && glActiveTexture,
++                                           "OpenGL shaders (2.0) are not available");
++            FlameProgram flame = linkFlame();
++            RuinProgram ruin = linkRuin();
++            licks.prog = std::move(flame);
++            ruins.prog = std::move(ruin);
++            return true;
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::fire_render, e.what());
++            LOG.write("Fire shader is not available, drawing the sprites of the original: %1%\n") % e.what();
++            return false;
++        }
++    }
++
+     /// Mask texture of the burning sprites of the original (style Ruin), built on first use; 0 if they are missing
+     GLuint getMask()
+     {
+-        State& s = state();
+-        if(s.mask.isValid() || s.maskFailed)
+-            return s.mask.get();
++        if(ruins.mask.isValid() || ruins.maskFailed)
++            return ruins.mask.get();
+         std::vector<uint8_t> texels(static_cast<size_t>(MASK_WIDTH) * MASK_HEIGHT * 4u, 0);
+         std::vector<std::pair<uint8_t, std::array<uint8_t, 3>>> flamePixels;
+         for(unsigned big = 0; big < 2; big++)
+@@ -418,7 +469,7 @@ namespace {
+                 const glArchivItem_Bitmap* bmp = LOADER.getMapImage(FIRE_SPRITE + MASK_FRAMES * big + k);
+                 if(!bmp)
+                 {
+-                    s.maskFailed = true;
++                    ruins.maskFailed = true;
+                     LOG.write("Fire: burning sprite %1% is missing, drawing the licks instead of the ruin\n")
+                       % (FIRE_SPRITE + MASK_FRAMES * big + k);
+                     return 0;
+@@ -458,8 +509,8 @@ namespace {
+                 out[3] = 255;
+             }
+         }
+-        s.mask.create();
+-        glBindTexture(GL_TEXTURE_2D, s.mask.get());
++        ruins.mask.create();
++        glBindTexture(GL_TEXTURE_2D, ruins.mask.get());
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+@@ -467,10 +518,13 @@ namespace {
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, MASK_WIDTH, MASK_HEIGHT, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
+         glBindTexture(GL_TEXTURE_2D, 0);
+         VIDEODRIVER.bindTexture(0);
+-        return s.mask.get();
++        return ruins.mask.get();
+     }
++};
+ 
+-    void drawPlume(const Position& origin, const Params& p, const Phase& ph, float flameHeight, unsigned seed)
++namespace {
++    void drawPlume(smoke::Renderer& smoke, const Position& origin, const Params& p, const Phase& ph, float flameHeight,
++                   unsigned seed)
+     {
+         smoke::Params sp;
+         sp.height = p.smokeHeight * (0.7f + 0.3f * ph.smoke);
+@@ -484,79 +538,12 @@ namespace {
+         sp.speed = sp.pitch / static_cast<float>(smoke::PERIOD_S);
+         const Position source(origin.x + static_cast<int>(std::lround(p.heapX + 2.f)),
+                               origin.y - static_cast<int>(std::lround(p.heapH + 0.35f * flameHeight)));
+-        smoke::drawPlume(source, sp, seed, SMOKE_DARK);
+-    }
+-
+-    // Runs of the flames in the batch of the effects: program, blending (premultiplied light over what is drawn, the
+-    // alpha of the target stays) and the mask once, per fire its uniforms (and the rubble texture)
+-    void beginLicks()
+-    {
+-        glUseProgram(state().prog.flame.get());
+-        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+-    }
+-
+-    void drawLicksItem(unsigned item, GLint first)
+-    {
+-        const State& s = state();
+-        const Programs& prog = s.prog;
+-        const Licks& l = s.licks[item];
+-        glUniform4f(prog.heap, l.heap[0], l.heap[1], l.heap[2], l.heap[3]);
+-        glUniform4f(prog.flameParams, l.flame[0], l.flame[1], l.flame[2], l.flame[3]);
+-        glUniform4f(prog.move, l.move[0], l.move[1], l.move[2], l.move[3]);
+-        glUniform4f(prog.seed, l.seed[0], l.seed[1], l.seed[2], l.seed[3]);
+-        glUniform4f(prog.clip, l.clip[0], l.clip[1], l.clip[2], l.clip[3]);
+-        glUniform4f(prog.glow, l.glow[0], l.glow[1], l.glow[2], l.glow[3]);
+-        glDrawArrays(GL_QUADS, first, 4);
+-    }
+-
+-    void endLicks() {}
+-
+-    void clearLicks() { state().licks.clear(); }
+-
+-    void beginRuins()
+-    {
+-        const State& s = state();
+-        glUseProgram(s.prog.ruin.get());
+-        glUniform1i(s.prog.rMask, 0);
+-        glUniform1i(s.prog.rRubble, 1);
+-        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+-        glActiveTexture(GL_TEXTURE0);
+-        glBindTexture(GL_TEXTURE_2D, s.mask.get());
++        smoke.drawPlume(source, sp, seed, SMOKE_DARK);
+     }
+ 
+-    void drawRuinItem(unsigned item, GLint first)
+-    {
+-        const State& s = state();
+-        const Programs& prog = s.prog;
+-        const Ruin& r = s.ruins[item];
+-        glUniform4f(prog.rFrames, r.frames[0], r.frames[1], r.frames[2], r.frames[3]);
+-        glUniform4f(prog.rRubbleMap, r.rubbleMap[0], r.rubbleMap[1], r.rubbleMap[2], r.rubbleMap[3]);
+-        glUniform4f(prog.rLook, r.look[0], r.look[1], r.look[2], r.look[3]);
+-        glUniform4f(prog.rMove, r.move[0], r.move[1], r.move[2], r.move[3]);
+-        glUniform4f(prog.rGlow, r.glow[0], r.glow[1], r.glow[2], r.glow[3]);
+-        glUniform4f(prog.rShape, r.shape[0], r.shape[1], r.shape[2], r.shape[3]);
+-        glActiveTexture(GL_TEXTURE1);
+-        glBindTexture(GL_TEXTURE_2D, r.rubble);
+-        glActiveTexture(GL_TEXTURE0);
+-        glDrawArrays(GL_QUADS, first, 4);
+-    }
+-
+-    void endRuins()
+-    {
+-        glActiveTexture(GL_TEXTURE1);
+-        glBindTexture(GL_TEXTURE_2D, 0);
+-        glActiveTexture(GL_TEXTURE0);
+-        glBindTexture(GL_TEXTURE_2D, 0);
+-        VIDEODRIVER.bindTexture(0);
+-    }
+-
+-    void clearRuins() { state().ruins.clear(); }
+-
+-    constexpr effectBatch::Kind LICKS_KIND = {beginLicks, drawLicksItem, endLicks, clearLicks};
+-    constexpr effectBatch::Kind RUIN_KIND = {beginRuins, drawRuinItem, endRuins, clearRuins};
+-
+     /// Style Licks: light on the ground, embers, flames and sparks in one quad
+-    void drawLicks(const Position& origin, const Params& p, const Phase& ph, const Motion& m, float flameHeight)
++    void drawLicks(LicksKind& kind, const Position& origin, const Params& p, const Phase& ph, const Motion& m,
++                   float flameHeight)
+     {
+         const float flameAlpha = p.flameAlpha * math::smoothstep(0.f, 0.15f, ph.flames);
+         const float glow = p.glow * (0.65f * ph.flames + 0.35f * ph.embers) * m.light;
+@@ -566,14 +553,14 @@ namespace {
+         const float top = p.heapH + std::max(p.heapRh, 1.6f * flameHeight) + 3.f;
+         const float r = GLOW_RADIUS * p.heapRx;
+         const float halfW = glow > 0.f ? std::max(clipX, r) : clipX;
+-        std::vector<Licks>& licks = state().licks;
++        std::vector<Licks>& licks = kind.items;
+         licks.push_back(Licks{{p.heapX, p.heapH, p.heapRx, p.heapRh},
+                               {flameHeight, flameAlpha, ph.flames > 0.f ? p.sparks : 0.f, p.embers * ph.embers},
+                               {m.rise, m.flicker, m.sparkRise, m.pulse},
+                               {m.seedX, m.seedY, m.twinkle, 0.f},
+                               {clipX, bottom, top, 0.f},
+                               {p.heapX, p.heapH, r, glow}});
+-        effectBatch::add(LICKS_KIND, static_cast<unsigned>(licks.size() - 1u),
++        effectBatch::add(kind, static_cast<unsigned>(licks.size() - 1u),
+                          effectBatch::makeQuad(origin.x, origin.y, p.heapX - halfW, p.heapX + halfW,
+                                                glow > 0.f ? std::min(bottom, p.heapH - 0.5f * r) : bottom,
+                                                glow > 0.f ? std::max(top, p.heapH + 0.5f * r) : top));
+@@ -581,8 +568,8 @@ namespace {
+ 
+     /// Styles Ruin and Sprites: the flames of the original frame in the rubble (Ruin), light on the heap, embers and
+     /// light on the ground in one quad over the cell of the mask
+-    void drawRuin(const Position& origin, bool big, const Params& p, const Phase& ph, const Motion& m, float frame,
+-                  const frame::SpriteTextureOf textureOf)
++    void drawRuin(RuinKind& kind, const Position& origin, bool big, const Params& p, const Phase& ph, const Motion& m,
++                  float frame, const frame::SpriteTextureOf textureOf)
+     {
+         const RuinLook look = getRuinLook(static_cast<unsigned>(reg::value(reg::Key::fire_render)));
+         const float glow = look.glow * (0.65f * ph.flames + 0.35f * ph.embers) * m.light;
+@@ -603,7 +590,7 @@ namespace {
+         const FrameBlend fb = getFrameBlend(frame);
+         const float cell = static_cast<float>(MASK_CELL);
+         const float r = GLOW_RADIUS * p.heapRx;
+-        std::vector<Ruin>& ruins = state().ruins;
++        std::vector<Ruin>& ruins = kind.items;
+         ruins.push_back(Ruin{{fb.a * cell, fb.b * cell, big ? cell : 0.f, fb.t},
+                              {static_cast<float>(rubble->getNx() + rubbleTex.margin),
+                               static_cast<float>(rubble->getNy() + rubbleTex.margin), 1.f / rubbleTex.texSize.x,
+@@ -618,22 +605,46 @@ namespace {
+         const float bottom = static_cast<float>(MASK_ORIGIN_Y) - cell, top = static_cast<float>(MASK_ORIGIN_Y);
+         const auto item = static_cast<unsigned>(ruins.size() - 1u);
+         if(glow > 0.f)
+-            effectBatch::add(RUIN_KIND, item,
++            effectBatch::add(kind, item,
+                              effectBatch::makeQuad(origin.x, origin.y, std::min(left, p.heapX - r),
+                                                    std::max(right, p.heapX + r), std::min(bottom, p.heapH - 0.5f * r),
+                                                    top));
+         else
+-            effectBatch::add(RUIN_KIND, item, effectBatch::makeQuad(origin.x, origin.y, left, right, bottom, top));
++            effectBatch::add(kind, item, effectBatch::makeQuad(origin.x, origin.y, left, right, bottom, top));
+     }
+ } // namespace
+ 
+-bool draw(const frame::FrameContext& context, const Position& origin, bool big, unsigned progress, unsigned duration,
+-          float frame, unsigned seed, unsigned neighbours)
++Renderer::Renderer() : gl_(std::make_unique<Gl>()) {}
++
++Renderer::~Renderer() = default;
++
++void Renderer::release() noexcept
+ {
+-    if(!isShown(context))
+-        return false;
+-    const Programs* prog = getPrograms();
+-    if(!prog)
++    gl_->licks.prog = FlameProgram{};
++    gl_->ruins.prog = RuinProgram{};
++    gl_->ruins.mask.reset();
++    gl_->ruins.maskFailed = false;
++}
++
++bool Renderer::isAvailable()
++{
++    return gl_->ensurePrograms();
++}
++
++bool Renderer::isActive(const frame::FrameContext& context)
++{
++    return isShown(context) && isAvailable();
++}
++
++bool Renderer::drawsSprites(const frame::FrameContext& context)
++{
++    return getStyle(static_cast<unsigned>(reg::value(reg::Key::fire_render))) == Style::Sprites && isActive(context);
++}
++
++bool Renderer::draw(const frame::FrameContext& context, smoke::Renderer& smoke, const Position& origin, bool big,
++                    unsigned progress, unsigned duration, float frame, unsigned seed, unsigned neighbours)
++{
++    if(!isActive(context))
+         return false;
+     const Phase ph = getPhase(progress, duration);
+     if(ph.flames <= 0.f && ph.embers <= 0.f && ph.smoke <= 0.f)
+@@ -643,7 +654,7 @@ bool draw(const frame::FrameContext& context, const Position& origin, bool big,
+     const Motion m = getMotion(gameTime::getSeconds(), seed);
+     const Style style = getStyle(static_cast<unsigned>(reg::value(reg::Key::fire_render)));
+     // (the ruin needs the mask of the original sprites; without them it falls back to the licks)
+-    const GLuint mask = style == Style::Licks ? 0 : getMask();
++    const GLuint mask = style == Style::Licks ? 0 : gl_->getMask();
+     // Flames shrink to a quarter of their height and fade out on the last bit
+     const float flameHeight = ph.flames > 0.f ? p.flameHeight * (0.25f + 0.75f * ph.flames) : 0.f;
+ 
+@@ -655,21 +666,20 @@ bool draw(const frame::FrameContext& context, const Position& origin, bool big,
+     // 1. Plume over the flames (drawn before them, the flames are in front of its root)
+     const bool plume = ph.smoke > 0.f && hasPlume(seed, neighbours);
+     if(plume)
+-        drawPlume(origin, p, ph, flameHeight, seed);
++        drawPlume(smoke, origin, p, ph, flameHeight, seed);
+ 
+     // 2. Flames, embers and light
+     if(mask)
+-        drawRuin(origin, big, p, ph, m, frame, context.spriteTexture);
++        drawRuin(gl_->ruins, origin, big, p, ph, m, frame, context.spriteTexture);
+     else if(style != Style::Sprites)
+-        drawLicks(origin, p, ph, m, flameHeight);
++        drawLicks(gl_->licks, origin, p, ph, m, flameHeight);
+ 
+     if(ownBatch)
+         effectBatch::end();
+-    State& s = state();
+-    s.stats.fires++;
++    stats_.fires++;
+     if(plume)
+-        s.stats.plumes++;
+-    s.stats.cpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++        stats_.plumes++;
++    stats_.cpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+     return true;
+ }
+ 
+@@ -688,11 +698,10 @@ const char* getRuinShader()
+     return RUIN_SHADER;
+ }
+ 
+-Stats getStats()
++Stats Renderer::takeStats()
+ {
+-    State& s = state();
+-    const Stats result = s.stats;
+-    s.stats = Stats{};
++    const Stats result = stats_;
++    stats_ = Stats{};
+     return result;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/Fire.h b/libs/s25main/graphicsMod/Fire.h
+index 48be37c4f..4ec9abea1 100644
+--- a/libs/s25main/graphicsMod/Fire.h
++++ b/libs/s25main/graphicsMod/Fire.h
+@@ -8,6 +8,7 @@
+ #include "gameTypes/MapCoordinates.h"
+ #include <array>
+ #include <cstdint>
++#include <memory>
+ #include <utility>
+ #include <vector>
+ 
+@@ -17,6 +18,10 @@ struct FrameContext;
+ 
+ class World;
+ 
++namespace graphicsMod::smoke {
++class Renderer;
++} // namespace graphicsMod::smoke
++
+ /// Rendered fire of burning buildings (graphics mod: scaling up the fire pixels is not the way, real fire shaders would
+ /// be). A building that burns down leaves a noFire: for the first two thirds of its time the sprites of the original
+ /// show a burning heap (FIRE_SPRITE + 8 * big + animation) with dark smoke over it (shadow bitmaps FIRE_SMOKE_SPRITE +
+@@ -24,7 +29,7 @@ class World;
+ /// start as the charred heap, and a fragment shader puts flames on it: licks rising from a few hot spots, torn by
+ /// turbulence, yellow near the embers and dark orange and red further up, a few sparks and flickering embers on the
+ /// heap, under them a faint warm light on the ground (levels 2 and 3), over them a dark plume of the rendered smoke
+-/// (graphicsMod::smoke::drawPlume).
++/// (graphicsMod::smoke::Renderer::drawPlume).
+ ///
+ /// The phases follow the timer of the original (the progress of the noFire to its end, GAMECLIENT.Interpolate): the
+ /// fire burns at full height, gets smaller in the second half of the burning time and goes out where the original
+@@ -71,14 +76,6 @@ Style getStyle(unsigned level);
+ 
+ /// True if the fire is rendered now: switched on, the world look applies, not in the mask pass
+ bool isShown(const frame::FrameContext& context);
+-/// True if the shaders can be used (GLSL 1.20 in the driver, built without error); builds them on first use and so
+-/// needs the GL context
+-bool isAvailable();
+-/// isShown() and isAvailable(): the object hook of the adapter draws the charred heap instead of the fire sprites (or
+-/// the burning sprite without its dark smoke if drawsSprites()) and then calls draw
+-bool isActive(const frame::FrameContext& context);
+-/// Style Sprites: the burning sprite of the original is drawn as before but not its dark smoke sprite
+-bool drawsSprites(const frame::FrameContext& context);
+ 
+ /// Sprites of the original (map_0_z): the burning heap (MASK_FRAMES frames of the small fire, then of the big one), its
+ /// dark smoke in the same order, the rubble of the small and of the big fire
+@@ -181,13 +178,6 @@ bool hasPlume(unsigned seed, unsigned neighbours);
+ /// Number of other fires within CROWD_RADIUS of pt (only read from the world)
+ unsigned countNeighbours(const World& world, MapPoint pt);
+ 
+-/// Draws light, plume and flames of a fire whose charred heap was just drawn at origin (the draw point of the noFire).
+-/// progress, duration: as for getPhase. frame: animation of the original sprites with fraction (progress with
+-/// fraction, the original shows frame frame % 8). neighbours: as for hasPlume. Returns false if nothing was drawn (not
+-/// active or the fire is out).
+-bool draw(const frame::FrameContext& context, const Position& origin, bool big, unsigned progress, unsigned duration,
+-          float frame, unsigned seed, unsigned neighbours = 0);
+-
+ /// Frames of the original between which the style Ruin blends (0..7) and the blend (0..1) for an animation position
+ struct FrameBlend
+ {
+@@ -208,6 +198,45 @@ struct Stats
+     unsigned plumes = 0; ///< fires that drew a plume (the others share the smoke of their neighbours)
+     double cpuMs = 0.;
+ };
+-Stats getStats();
++
++/// Draws the fires: owns the programs and the mask texture for the current GL context and the fires collected in the
++/// batch of the effects (graphicsMod::effectBatch, two kinds: licks and ruins). Its owner releases it with the GL
++/// context.
++class Renderer
++{
++public:
++    Renderer();
++    ~Renderer();
++    Renderer(const Renderer&) = delete;
++    Renderer& operator=(const Renderer&) = delete;
++
++    /// True if the shaders can be used (GLSL 1.20 in the driver, built without error); builds them on first use and so
++    /// needs the GL context
++    bool isAvailable();
++    /// isShown() and isAvailable(): the object hook of the adapter draws the charred heap instead of the fire sprites
++    /// (or the burning sprite without its dark smoke if drawsSprites()) and then calls draw
++    bool isActive(const frame::FrameContext& context);
++    /// Style Sprites: the burning sprite of the original is drawn as before but not its dark smoke sprite
++    bool drawsSprites(const frame::FrameContext& context);
++    /// Draws light, plume (with smoke) and flames of a fire whose charred heap was just drawn at origin (the draw point
++    /// of the noFire). progress, duration: as for getPhase. frame: animation of the original sprites with fraction
++    /// (progress with fraction, the original shows frame frame % 8). neighbours: as for hasPlume. Returns false if
++    /// nothing was drawn (not active or the fire is out).
++    bool draw(const frame::FrameContext& context, smoke::Renderer& smoke, const Position& origin, bool big,
++              unsigned progress, unsigned duration, float frame, unsigned seed, unsigned neighbours = 0);
++    /// Number of fires and plumes and CPU time drawn since the last call (for the status)
++    Stats takeStats();
++    /// Deletes the programs and the mask texture (only forgets them if their context is gone). The next draw creates
++    /// them again, missing sprites of the mask are looked up again.
++    void release() noexcept;
++
++    /// The programs, the mask texture and the collected fires (defined in the source)
++    struct Gl;
++
++private:
++    /// (lives as long as the renderer: the batch of the effects refers to its kinds)
++    std::unique_ptr<Gl> gl_;
++    Stats stats_;
++};
+ 
+ } // namespace graphicsMod::fire
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index dd6e98aaa..f9083d7e6 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -22,6 +22,7 @@
+ #include "graphicsMod/SpriteBatch.h"
+ #include "graphicsMod/SpriteHook.h"
+ #include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/farview/FarViewGame.h"
+ #include "graphicsMod/maplook/MapLook.h"
+ #include "hd/HdAssets.h"
+@@ -52,7 +53,7 @@ namespace graphicsMod::objectHook {
+ namespace {
+     const frame::FrameContext& frameContext() { return frame::current(); }
+ 
+-    /// Steps of the animation of a fire per step of the original, for the fraction of its frame (fire::draw)
++    /// Steps of the animation of a fire per step of the original, for the fraction of its frame (fire::Renderer::draw)
+     constexpr unsigned FIRE_FRAME_STEPS = 16;
+     /// Fractions of a step of the work animation of the miller for the turn of the sails (millSails)
+     constexpr unsigned MILL_STEP_FRACTIONS = 64;
+@@ -63,7 +64,8 @@ namespace {
+ 
+     /// The effects of the mod that replace sprites of the original in the object drawn now (one node object at a
+     /// time): the smoke sprites of working buildings and charcoal piles become rendered plumes, the fire sprites of a
+-    /// noFire the charred heap the rendered fire burns on (or the burning sprite without its dark smoke)
++    /// noFire the charred heap the rendered fire burns on (or the burning sprite without its dark smoke). Owns the
++    /// renderers of smoke and fire, released with the GL context.
+     class ObjectEffects final : public spriteHook::Replacement
+     {
+     public:
+@@ -78,7 +80,7 @@ namespace {
+             pt_ = pt;
+             numPlumes_ = 0;
+         }
+-        /// The fire burns (fire::isActive)
++        /// The fire burns (fire::Renderer::isActive)
+         void beginFire(const GameWorldBase& world, const noFire& fire, const DrawPoint& pos)
+         {
+             RTTR_Assert(!fire_); // fires do not nest
+@@ -103,8 +105,8 @@ namespace {
+             const float frame =
+               static_cast<float>(GAMECLIENT.interpolate(duration * FIRE_FRAME_STEPS, fire_->getDeadEvent()))
+               / static_cast<float>(FIRE_FRAME_STEPS);
+-            fire::draw(frameContext(), pos_, fire_->IsBig(), progress, duration, frame, fire::getSeed(pt_.x, pt_.y),
+-                       fire::countNeighbours(*world_, pt_));
++            fireRenderer_.draw(frameContext(), smokeRenderer_, pos_, fire_->IsBig(), progress, duration, frame,
++                               fire::getSeed(pt_.x, pt_.y), fire::countNeighbours(*world_, pt_));
+             fire_ = nullptr;
+         }
+ 
+@@ -117,13 +119,13 @@ namespace {
+                 if(it == smoke_.end())
+                     return false;
+                 const auto type = static_cast<unsigned>(it - smoke_.begin()) / smoke::SMOKE_FRAMES + 1u;
+-                return smoke::draw(frameContext(), origin, type, smoke::getSeed(pt_.x, pt_.y, numPlumes_++));
++                return smokeRenderer_.draw(frameContext(), origin, type, smoke::getSeed(pt_.x, pt_.y, numPlumes_++));
+             }
+             // The dark smoke of the fire is left out (the rendered fire has its plume)
+             if(std::find(fireSmoke_.begin(), fireSmoke_.end(), texture) != fireSmoke_.end())
+                 return true;
+             const auto it = std::find(flames_.begin(), flames_.end(), texture);
+-            if(it == flames_.end() || fire::drawsSprites(frameContext()))
++            if(it == flames_.end() || fireRenderer_.drawsSprites(frameContext()))
+                 return false;
+             // The charred heap instead of the burning one
+             const bool big = static_cast<unsigned>(it - flames_.begin()) >= fire::MASK_FRAMES;
+@@ -131,6 +133,19 @@ namespace {
+             return true;
+         }
+ 
++        /// The fire is drawn by the rendered fire instead of its sprites
++        bool isFireActive() { return fireRenderer_.isActive(frameContext()); }
++        /// Number of plumes drawn so far instead of smoke sprites (smoke::Renderer::getDrawCount)
++        unsigned getPlumeCount() const { return smokeRenderer_.getDrawCount(); }
++        smoke::Stats takeSmokeStats() { return smokeRenderer_.takeStats(); }
++        fire::Stats takeFireStats() { return fireRenderer_.takeStats(); }
++        /// The GL context goes away: the renderers delete their GL objects (if it is still current)
++        void releaseGl() noexcept
++        {
++            smokeRenderer_.release();
++            fireRenderer_.release();
++        }
++
+     private:
+         void lookUpSprites()
+         {
+@@ -156,11 +171,16 @@ namespace {
+         /// The fire drawn now, nullptr: smoke
+         const noFire* fire_ = nullptr;
+         DrawPoint pos_;
++        smoke::Renderer smokeRenderer_;
++        fire::Renderer fireRenderer_;
+     };
+ 
+     ObjectEffects& objectEffects()
+     {
+         static ObjectEffects effects;
++        static const bool registered =
++          (glContext::addReleaser([](bool /*contextCurrent*/) noexcept { effects.releaseGl(); }), true);
++        (void)registered;
+         return effects;
+     }
+ 
+@@ -255,7 +275,7 @@ namespace {
+     }
+ 
+     /// A fire drawn by the rendered fire instead of its sprites
+-    bool isRenderedFire(const noBase& obj) { return obj.getGOT() == GO_Type::Fire && fire::isActive(frameContext()); }
++    bool isRenderedFire(const noBase& obj) { return obj.getGOT() == GO_Type::Fire && objectEffects().isFireActive(); }
+ 
+     /// Node objects drawing other sprites in the image than in the mask (the features are off there): the rendered
+     /// fire. Smoke instead of a sprite shows in the count of plumes (NodeScope).
+@@ -601,6 +621,16 @@ void drawGBufferMargin(const GameWorldView& view)
+     noTree::RestoreDrawCounter(trees);
+ }
+ 
++smoke::Stats takeSmokeStats()
++{
++    return objectEffects().takeSmokeStats();
++}
++
++fire::Stats takeFireStats()
++{
++    return objectEffects().takeFireStats();
++}
++
+ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPoint& pos, noBase& obj)
+     : list_(objectList::Kind::Node, &world, &obj, nullptr, pt, pos, 0.f,
+             objectList::isRecording() && drawsOtherInMask(obj)),
+@@ -608,7 +638,7 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+       gbuffer_(world, pt, static_cast<float>(pos.y)),
+       highlight_(frameContext(), obj, pt, farViewHooks::getViewsState().chain, farViewHooks::getViewsState().workshops),
+       flagWares_(frameContext(), obj),
+-      plumes_(objectList::isRecording() && canSmoke(obj) ? std::optional<unsigned>(smoke::getDrawCount()) :
++      plumes_(objectList::isRecording() && canSmoke(obj) ? std::optional<unsigned>(objectEffects().getPlumeCount()) :
+                                                            std::nullopt),
+       isObjectDrawn_(!farView::hidesObject(frameContext(), captureMask::layerOf(obj), obj.getGOT())
+                      || highlight_.isHighlighted())
+@@ -708,7 +738,7 @@ NodeScope::~NodeScope()
+         objectEffects().endObject(!unwind_.isUnwinding());
+     }
+     // Smoke from a shader instead of its sprite: the mask pass draws the object again (with the sprite)
+-    if(plumes_ && smoke::getDrawCount() != *plumes_)
++    if(plumes_ && objectEffects().getPlumeCount() != *plumes_)
+         objectList::addOtherDraw();
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 0e64fc8a3..9a8428998 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -27,6 +27,13 @@ class GameWorldView;
+ class GameWorldViewer;
+ class noBase;
+ 
++namespace graphicsMod::fire {
++struct Stats;
++} // namespace graphicsMod::fire
++namespace graphicsMod::smoke {
++struct Stats;
++} // namespace graphicsMod::smoke
++
+ /// Object hook of the graphics mod (adapter): the one place where GameWorldView hands the objects of the world it draws
+ /// to the mod. GameWorldView opens a scope around every object it draws (node objects, figures, objects in the fog of
+ /// war, boundary stones, the catapult stone) and marks the begin and the end of the objects. The scopes set what the
+@@ -42,7 +49,8 @@ class noBase;
+ ///   OwnShadowScope:
+ ///   their sprites cast where they draw a shadow bitmap of the original on their own,
+ /// - the sprites of the original that an effect of the mod replaces (spriteHook::ReplaceScope): the smoke of working
+-///   buildings and charcoal piles (smoke::draw), the fire sprites of a noFire (the charred heap, then fire::draw),
++///   buildings and charcoal piles (smoke::Renderer::draw), the fire sprites of a noFire (the charred heap, then
++///   fire::Renderer::draw); the hook owns both renderers and releases them with the GL context,
+ /// - the HD variant of a tree and of the decoration of the map (environment and static objects, granite), chosen by
+ ///   their node (hdAssets::VariantScope and hdAssets::NodeVariantScope, switch hd_variants),
+ /// - the smooth sway of a tree with HD images (treePace::TreeScope, switch tree_smooth),
+@@ -73,6 +81,11 @@ void endObjects();
+ /// (the margin pass moves the projection only)
+ void drawGBufferMargin(const GameWorldView& view);
+ 
++/// Plumes of the rendered smoke and their CPU time since the last call (for the status)
++smoke::Stats takeSmokeStats();
++/// Fires and plumes of the rendered fire and their CPU time since the last call (for the status)
++fire::Stats takeFireStats();
++
+ /// GameWorldView::drawObject: the object at node pt, drawn at pos. Left by an exception, the effects of the mod that
+ /// follow the object (the flames of a fire) are not drawn.
+ class NodeScope
+diff --git a/libs/s25main/graphicsMod/Smoke.cpp b/libs/s25main/graphicsMod/Smoke.cpp
+index 1a6253e1b..959e2ee29 100644
+--- a/libs/s25main/graphicsMod/Smoke.cpp
++++ b/libs/s25main/graphicsMod/Smoke.cpp
+@@ -8,7 +8,6 @@
+ #include "Register.h"
+ #include "graphicsMod/EffectBatch.h"
+ #include "graphicsMod/core/Fallback.h"
+-#include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
+ #include "graphicsMod/core/GlProgram.h"
+ #include "graphicsMod/core/Glsl.h"
+@@ -45,50 +44,54 @@ namespace {
+         std::array<float, 4> shape, move, look, seed;
+         float dark;
+     };
++} // namespace
+ 
+-    struct State
+-    {
+-        Program prog;
+-        Stats stats;
+-        unsigned drawCount = 0;
+-        std::vector<Plume> plumes;
+-    };
++/// A run of plumes in the batch of the effects: the program and the blending once, per plume its uniforms
++struct Renderer::Plumes final : effectBatch::Kind
++{
++    Program prog;
++    std::vector<Plume> items;
+ 
+-    void releaseGl(bool /*contextCurrent*/);
+-    State& state()
++    void begin() override
+     {
+-        static State s;
+-        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
+-        (void)registered;
+-        return s;
++        glUseProgram(prog.program.get());
++        // Coverage in the alpha over what is drawn, the alpha of the target stays (like the soft roads)
++        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+     }
+-    /// The GL context goes away: delete the program (if it is still current) and create it again on the next use
+-    void releaseGl(bool /*contextCurrent*/)
++
++    void draw(unsigned item, GLint first) override
+     {
+-        State& s = state();
+-        s.prog = Program{};
++        const Plume& p = items[item];
++        glUniform4f(prog.shape, p.shape[0], p.shape[1], p.shape[2], p.shape[3]);
++        glUniform4f(prog.move, p.move[0], p.move[1], p.move[2], p.move[3]);
++        glUniform4f(prog.look, p.look[0], p.look[1], p.look[2], p.look[3]);
++        glUniform4f(prog.seed, p.seed[0], p.seed[1], p.seed[2], p.seed[3]);
++        glUniform1f(prog.dark, p.dark);
++        glDrawArrays(GL_QUADS, first, 4);
+     }
+ 
+-    /// Program for the current GL context, created on first use. nullptr if the driver lacks something.
++    void end() override {}
++
++    void clear() override { items.clear(); }
++
++    /// The program for the current GL context, created on first use. nullptr if the driver lacks something.
+     const Program* getProgram()
+     {
+-        State& s = state();
+-        if(s.prog.program.isValid() || reg::isFailed(reg::Key::smoke_render))
+-            return s.prog.program.isValid() ? &s.prog : nullptr;
++        if(prog.program.isValid() || reg::isFailed(reg::Key::smoke_render))
++            return prog.program.isValid() ? &prog : nullptr;
+         try
+         {
+             graphicsMod::fallback::require(glCreateShader && glUseProgram && glBlendFuncSeparate,
+                                            "OpenGL shaders (2.0) are not available");
+-            Program& p = s.prog;
+-            p.program = graphicsMod::glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "smoke shader (vertex)",
+-                                                      "smoke shader (fragment)", "smoke shader (link)");
+-            const GLuint program = p.program.get();
+-            p.shape = glGetUniformLocation(program, "uShape");
+-            p.move = glGetUniformLocation(program, "uMove");
+-            p.look = glGetUniformLocation(program, "uLook");
+-            p.seed = glGetUniformLocation(program, "uSeed");
+-            p.dark = glGetUniformLocation(program, "uDark");
+-            return &s.prog;
++            prog.program = graphicsMod::glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "smoke shader (vertex)",
++                                                         "smoke shader (fragment)", "smoke shader (link)");
++            const GLuint program = prog.program.get();
++            prog.shape = glGetUniformLocation(program, "uShape");
++            prog.move = glGetUniformLocation(program, "uMove");
++            prog.look = glGetUniformLocation(program, "uLook");
++            prog.seed = glGetUniformLocation(program, "uSeed");
++            prog.dark = glGetUniformLocation(program, "uDark");
++            return &prog;
+         } catch(const std::exception& e)
+         {
+             reg::fail(reg::Key::smoke_render, e.what());
+@@ -96,7 +99,9 @@ namespace {
+             return nullptr;
+         }
+     }
++};
+ 
++namespace {
+     /// Size of the plumes by smoke type (1 to 4): height and radius at the source in sprite pixels, about the size of
+     /// the sprites of the original (12 x 21 to 18 x 45)
+     constexpr std::array<std::array<float, 2>, 4> TYPE_SIZE = {
+@@ -109,34 +114,6 @@ namespace {
+     constexpr float LEAN = 0.28f;
+     /// Share of the radius at the top to the one at the source
+     constexpr float WIDEN = 2.3f;
+-
+-    // A run of plumes in the batch of the effects: the program and the blending once, per plume its uniforms
+-    void beginPlumes()
+-    {
+-        const Program& prog = state().prog;
+-        glUseProgram(prog.program.get());
+-        // Coverage in the alpha over what is drawn, the alpha of the target stays (like the soft roads)
+-        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+-    }
+-
+-    void drawPlumeItem(unsigned item, GLint first)
+-    {
+-        const State& s = state();
+-        const Program& prog = s.prog;
+-        const Plume& p = s.plumes[item];
+-        glUniform4f(prog.shape, p.shape[0], p.shape[1], p.shape[2], p.shape[3]);
+-        glUniform4f(prog.move, p.move[0], p.move[1], p.move[2], p.move[3]);
+-        glUniform4f(prog.look, p.look[0], p.look[1], p.look[2], p.look[3]);
+-        glUniform4f(prog.seed, p.seed[0], p.seed[1], p.seed[2], p.seed[3]);
+-        glUniform1f(prog.dark, p.dark);
+-        glDrawArrays(GL_QUADS, first, 4);
+-    }
+-
+-    void endPlumes() {}
+-
+-    void clearPlumes() { state().plumes.clear(); }
+-
+-    constexpr effectBatch::Kind PLUME_KIND = {beginPlumes, drawPlumeItem, endPlumes, clearPlumes};
+ } // namespace
+ 
+ static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::smoke_render).maxValue);
+@@ -156,11 +133,6 @@ bool isShown(const frame::FrameContext& context)
+            && !captureMask::isActive();
+ }
+ 
+-bool isAvailable()
+-{
+-    return getProgram() != nullptr;
+-}
+-
+ Params getParams(unsigned level, unsigned type)
+ {
+     const unsigned l = std::clamp(level, 1u, MAX_LEVEL) - 1u;
+@@ -207,23 +179,36 @@ Motion getMotion(double seconds, unsigned seed, const Params& params)
+     return m;
+ }
+ 
+-bool draw(const frame::FrameContext& context, const Position& origin, unsigned type, unsigned seed)
++Renderer::Renderer() : plumes_(std::make_unique<Plumes>()) {}
++
++Renderer::~Renderer() = default;
++
++void Renderer::release() noexcept
++{
++    plumes_->prog = Program{};
++}
++
++bool Renderer::isAvailable()
++{
++    return plumes_->getProgram() != nullptr;
++}
++
++bool Renderer::draw(const frame::FrameContext& context, const Position& origin, unsigned type, unsigned seed)
+ {
+     if(!isShown(context))
+         return false;
+     const auto start = std::chrono::steady_clock::now();
+     if(!drawPlume(origin, getParams(static_cast<unsigned>(reg::value(reg::Key::smoke_render)), type), seed, 0.f))
+         return false;
+-    State& s = state();
+-    s.stats.plumes++;
+-    s.drawCount++;
+-    s.stats.cpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++    stats_.plumes++;
++    drawCount_++;
++    stats_.cpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+     return true;
+ }
+ 
+-bool drawPlume(const Position& origin, const Params& p, unsigned seed, float dark)
++bool Renderer::drawPlume(const Position& origin, const Params& p, unsigned seed, float dark)
+ {
+-    if(!getProgram())
++    if(!isAvailable())
+         return false;
+     const Motion m = getMotion(gameTime::getSeconds(), seed, p);
+     // Box around the plume: the axis leans, sways and the warp moves the edge by up to 0.6 radii
+@@ -232,13 +217,13 @@ bool drawPlume(const Position& origin, const Params& p, unsigned seed, float dar
+     const float bottom = -3.f;
+     const float top = p.height;
+     // The uniforms of the plume, drawn with the batch of the effects (graphicsMod::effectBatch, at once outside of it)
+-    std::vector<Plume>& plumes = state().plumes;
+-    plumes.push_back(Plume{{p.height, p.radius0, p.radius1, p.lean},
+-                           {m.scroll, m.warpScroll, m.pulse, m.swayPhase},
+-                           {p.alpha, p.soot, p.pitch, p.sway},
+-                           {m.seedX, m.seedY, left, right},
+-                           dark});
+-    effectBatch::add(PLUME_KIND, static_cast<unsigned>(plumes.size() - 1u),
++    std::vector<Plume>& items = plumes_->items;
++    items.push_back(Plume{{p.height, p.radius0, p.radius1, p.lean},
++                          {m.scroll, m.warpScroll, m.pulse, m.swayPhase},
++                          {p.alpha, p.soot, p.pitch, p.sway},
++                          {m.seedX, m.seedY, left, right},
++                          dark});
++    effectBatch::add(*plumes_, static_cast<unsigned>(items.size() - 1u),
+                      effectBatch::makeQuad(origin.x, origin.y, left, right, bottom, top));
+     return true;
+ }
+@@ -253,16 +238,10 @@ const char* getFragmentShader()
+     return FRAGMENT_SHADER;
+ }
+ 
+-unsigned getDrawCount()
+-{
+-    return state().drawCount;
+-}
+-
+-Stats getStats()
++Stats Renderer::takeStats()
+ {
+-    State& s = state();
+-    const Stats result = s.stats;
+-    s.stats = Stats{};
++    const Stats result = stats_;
++    stats_ = Stats{};
+     return result;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/Smoke.h b/libs/s25main/graphicsMod/Smoke.h
+index a82af18ae..27859832f 100644
+--- a/libs/s25main/graphicsMod/Smoke.h
++++ b/libs/s25main/graphicsMod/Smoke.h
+@@ -6,6 +6,7 @@
+ 
+ #include "Point.h"
+ #include <array>
++#include <memory>
+ 
+ namespace graphicsMod::frame {
+ struct FrameContext;
+@@ -37,9 +38,6 @@ unsigned getLevel();
+ 
+ /// True if the plume is drawn now: switched on, the world look applies, not in the mask pass
+ bool isShown(const frame::FrameContext& context);
+-/// True if the shader can be used (GLSL 1.20 in the driver, built without error); builds it on first use and so needs
+-/// the GL context
+-bool isAvailable();
+ 
+ /// Shape of a plume in pixels of the original sprite (the unit of the game world, 1 pixel per sprite pixel at zoom 1)
+ struct Params
+@@ -85,17 +83,6 @@ constexpr unsigned NUM_SMOKE_TYPES = 4;
+ /// number of the game.
+ unsigned getSeed(unsigned x, unsigned y, unsigned number = 0);
+ 
+-/// Draws the plume of a source: origin is the point where the smoke sprite of the original has its origin (drawPt plus
+-/// the smoke offset), type its smoke type 1..NUM_SMOKE_TYPES, seed see getSeed. Returns false if nothing was drawn,
+-/// then the original sprite is drawn.
+-bool draw(const frame::FrameContext& context, const Position& origin, unsigned type, unsigned seed);
+-
+-/// Draws a plume of the given shape at origin, whatever the level of smoke_render (the rendered fire,
+-/// graphicsMod::fire, puts its own plume over the flames). dark 0 is the smoke of the working buildings, 1 the darkest
+-/// soot. Not counted in getStats. Returns false if the shader is not available. In the objects of the image the plume
+-/// is drawn with the batch of the effects (graphicsMod::effectBatch), else at once.
+-bool drawPlume(const Position& origin, const Params& params, unsigned seed, float dark);
+-
+ /// The fragment shader (GLSL 1.20) and the vertex shader, for benchmarks
+ const char* getVertexShader();
+ const char* getFragmentShader();
+@@ -106,9 +93,45 @@ struct Stats
+     unsigned plumes = 0;
+     double cpuMs = 0.;
+ };
+-Stats getStats();
+-/// Number of plumes draw() has drawn so far (not reset): an object whose drawing changes it drew a plume instead of its
+-/// smoke sprite (the object list of the mask pass draws it again there)
+-unsigned getDrawCount();
++
++/// Draws the plumes: owns the program for the current GL context and the plumes collected in the batch of the effects
++/// (graphicsMod::effectBatch, of which it is a kind). Its owner releases it with the GL context.
++class Renderer
++{
++public:
++    Renderer();
++    ~Renderer();
++    Renderer(const Renderer&) = delete;
++    Renderer& operator=(const Renderer&) = delete;
++
++    /// True if the shader can be used (GLSL 1.20 in the driver, built without error); builds it on first use and so
++    /// needs the GL context
++    bool isAvailable();
++    /// Draws the plume of a source: origin is the point where the smoke sprite of the original has its origin (drawPt
++    /// plus the smoke offset), type its smoke type 1..NUM_SMOKE_TYPES, seed see getSeed. Returns false if nothing was
++    /// drawn, then the original sprite is drawn.
++    bool draw(const frame::FrameContext& context, const Position& origin, unsigned type, unsigned seed);
++    /// Draws a plume of the given shape at origin, whatever the level of smoke_render (the rendered fire,
++    /// graphicsMod::fire, puts its own plume over the flames). dark 0 is the smoke of the working buildings, 1 the
++    /// darkest soot. Not counted in takeStats. Returns false if the shader is not available. In the objects of the
++    /// image the plume is drawn with the batch of the effects, else at once.
++    bool drawPlume(const Position& origin, const Params& params, unsigned seed, float dark);
++    /// Number of plumes and CPU time drawn since the last call (for the status)
++    Stats takeStats();
++    /// Number of plumes draw() has drawn so far (not reset): an object whose drawing changes it drew a plume instead of
++    /// its smoke sprite (the object list of the mask pass draws it again there)
++    unsigned getDrawCount() const { return drawCount_; }
++    /// Deletes the program (only forgets it if its context is gone). The next draw creates it again.
++    void release() noexcept;
++
++    /// The program and the collected plumes (defined in the source)
++    struct Plumes;
++
++private:
++    /// (lives as long as the renderer: the batch of the effects refers to it)
++    std::unique_ptr<Plumes> plumes_;
++    Stats stats_;
++    unsigned drawCount_ = 0;
++};
+ 
+ } // namespace graphicsMod::smoke
+diff --git a/tests/s25Main/simple/testFire.cpp b/tests/s25Main/simple/testFire.cpp
+index 2c8913053..a7ea70702 100644
+--- a/tests/s25Main/simple/testFire.cpp
++++ b/tests/s25Main/simple/testFire.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "GlslInterface.h"
+ #include "graphicsMod/Fire.h"
++#include "graphicsMod/Smoke.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include <boost/test/unit_test.hpp>
+ #include <array>
+@@ -22,7 +23,6 @@ BOOST_AUTO_TEST_CASE(LevelIsClampedAndNotShownWithoutLook)
+     fi::setLevel(9);
+     BOOST_TEST(fi::getLevel() == fi::MAX_LEVEL);
+     BOOST_TEST(!fi::isShown(graphicsMod::frame::current())); // no world look in the tests
+-    BOOST_TEST(!fi::isActive(graphicsMod::frame::current()));
+     fi::setLevel(0);
+     BOOST_TEST(fi::getLevel() == 0u);
+     BOOST_TEST(!fi::isShown(graphicsMod::frame::current()));
+@@ -30,6 +30,28 @@ BOOST_AUTO_TEST_CASE(LevelIsClampedAndNotShownWithoutLook)
+     BOOST_TEST(fi::DEFAULT_LEVEL == 0u); // Off by default
+ }
+ 
++BOOST_AUTO_TEST_CASE(RendererDrawsNothingWithoutLookAndAfterRelease)
++{
++    const unsigned before = fi::getLevel();
++    graphicsMod::smoke::Renderer smoke;
++    fi::Renderer renderer;
++    const graphicsMod::frame::FrameContext& context = graphicsMod::frame::current(); // no world look in the tests
++    for(const unsigned level : {fi::MAX_LEVEL, 1u})
++    {
++        fi::setLevel(level);
++        BOOST_TEST(!renderer.isActive(context));
++        BOOST_TEST(!renderer.drawsSprites(context));
++        BOOST_TEST(!renderer.draw(context, smoke, Position(40, 60), level > 1u, 0, 1000, 0.f, fi::getSeed(3, 4)));
++        // (without a GL context there is nothing to delete)
++        renderer.release();
++    }
++    const fi::Stats stats = renderer.takeStats();
++    BOOST_TEST(stats.fires == 0u);
++    BOOST_TEST(stats.plumes == 0u);
++    BOOST_TEST(smoke.takeStats().plumes == 0u);
++    fi::setLevel(before);
++}
++
+ BOOST_AUTO_TEST_CASE(PhasesFollowTheTimerOfTheOriginal)
+ {
+     for(const unsigned duration : {1000u, 750u, 500u, 250u, 100u, 1500u, 2000u})
+@@ -71,8 +93,7 @@ BOOST_AUTO_TEST_CASE(StylesAndSizesOfTheLevels)
+     BOOST_TEST((fi::getStyle(2) == fi::Style::Ruin));
+     BOOST_TEST((fi::getStyle(3) == fi::Style::Ruin));
+     BOOST_TEST((fi::getStyle(4) == fi::Style::Sprites));
+-    BOOST_TEST(fi::MAX_LEVEL == 4u);                              // the menu has room for 5 stages
+-    BOOST_TEST(!fi::drawsSprites(graphicsMod::frame::current())); // not active in the tests
++    BOOST_TEST(fi::MAX_LEVEL == 4u); // the menu has room for 5 stages
+     for(const bool big : {false, true})
+     {
+         const fi::Params p = fi::getParams(1, big);
+diff --git a/tests/s25Main/simple/testSmoke.cpp b/tests/s25Main/simple/testSmoke.cpp
+index 70251ffcc..759eeac54 100644
+--- a/tests/s25Main/simple/testSmoke.cpp
++++ b/tests/s25Main/simple/testSmoke.cpp
+@@ -27,6 +27,25 @@ BOOST_AUTO_TEST_CASE(LevelIsClampedAndNotShownWithoutLook)
+     BOOST_TEST(sm::DEFAULT_LEVEL == 0u); // Off by default
+ }
+ 
++BOOST_AUTO_TEST_CASE(RendererDrawsNothingWithoutLookAndAfterRelease)
++{
++    const unsigned before = sm::getLevel();
++    sm::setLevel(sm::MAX_LEVEL);
++    sm::Renderer renderer;
++    const graphicsMod::frame::FrameContext& context = graphicsMod::frame::current(); // no world look in the tests
++    for(unsigned type = 1; type <= sm::NUM_SMOKE_TYPES; type++)
++    {
++        BOOST_TEST(!renderer.draw(context, Position(40, 60), type, sm::getSeed(3, 4, type)));
++        // (without a GL context there is nothing to delete)
++        renderer.release();
++    }
++    BOOST_TEST(renderer.getDrawCount() == 0u);
++    const sm::Stats stats = renderer.takeStats();
++    BOOST_TEST(stats.plumes == 0u);
++    BOOST_TEST(stats.cpuMs == 0.);
++    sm::setLevel(before);
++}
++
+ BOOST_AUTO_TEST_CASE(LevelsGrowAndTypesAreOrdered)
+ {
+     for(unsigned type = 1; type <= 4; type++)

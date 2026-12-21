@@ -1,0 +1,1506 @@
+From 30ebce8b062946dd575920253dbfbe6e3c9c7f5a Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 497/677] Graphics mod: developer menu with an overview, the
+ prototypes to check and all settings (prototype)
+
+The developer menu shows three buttons: the overview with the few settings of taste, the graphics set and the
+ground textures; the prototypes to check, every prototype of its own newest first; and a button that shows the
+groups of all settings, the colour balance and the pages of the values in units below it. The register list names
+the place of each row in the menu (field f6). No switch, default or saved value changes.
+---
+ libs/s25main/graphicsMod/GraphicsModMenu.cpp  | 231 +++++++++-
+ libs/s25main/graphicsMod/GraphicsModMenu.h    |  28 +-
+ .../graphicsMod/languages/graphicsMod.pot     |  30 +-
+ libs/s25main/graphicsMod/languages/rttr-de.po |  32 +-
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  | 426 +++++++++---------
+ libs/s25main/ingameWindows/iwGraphicsMod.h    |  21 +-
+ tests/s25Main/UI/testGraphicsModMenu.cpp      | 193 ++++++--
+ tests/s25Main/UI/testLandscapeChoice.cpp      |  25 +-
+ 8 files changed, 730 insertions(+), 256 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/GraphicsModMenu.cpp b/libs/s25main/graphicsMod/GraphicsModMenu.cpp
+index 152eddfeb..d3cdc9f91 100644
+--- a/libs/s25main/graphicsMod/GraphicsModMenu.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModMenu.cpp
+@@ -101,12 +101,42 @@ namespace graphicsMod { namespace menu {
+                                        Key::smooth_zoom_near, Key::smooth_zoom_ease,    Key::hold_zoom,
+                                        Key::hold_zoom_speed};
+ 
++        /// Rows whose items stand on the overview, in the order shown
++        constexpr std::array OVERVIEW_KEYS{Key::new_look, Key::hd, Key::look_mood, Key::cast_shadow, Key::water_style};
++        /// Rows that act only without the views of the far map, which show the map by their own switch
++        constexpr std::array NO_MORE_ACTING_KEYS{Key::map_look_onset, Key::map_look_exponent};
++        /// Name of the first group of the register in the developer menu, below the overview
++        constexpr const char* GENERAL_GROUP = gettext_noop("General");
++        /// A prototype with more values than this is a value in units, no switch to check
++        constexpr int MAX_PROTOTYPE_STAGES = 10;
++        /// The rows of the colour balance (graphicsMod::colourBalance) begin with this, it has a page of its own
++        constexpr const char* COLOUR_BALANCE_PREFIX = "colour_balance_";
++
++        /// A prototype of its own: a switch or a few stages, saved, not a value of a page of values and not tuning the
++        /// row it depends on (that row has the same menu item)
++        bool isPrototypeFeature(const reg::Entry& e)
++        {
++            if(e.status != reg::Status::Prototype || !e.saved || e.art == Art::Internal
++               || e.maxValue - e.minValue >= MAX_PROTOTYPE_STAGES)
++                return false;
++            const Key key = reg::keyOf(e);
++            for(const ValuePage& page : getValuePages())
++            {
++                if(isIn(page.values, key))
++                    return false;
++            }
++            const reg::Entry* dependsOn = reg::find(e.dependsOn);
++            return !dependsOn || std::strcmp(dependsOn->menuItem, e.menuItem) != 0;
++        }
++
+         std::vector<unsigned> getStagesOf(const reg::Entry& e)
+         {
+             std::vector<unsigned> stages;
++            // A prototype without stages of the menu shows all of them
++            const bool isEveryStage = e.menuStages == 0 && e.status == reg::Status::Prototype;
+             for(int value = e.minValue; value <= e.maxValue; value++)
+             {
+-                if(e.isMenuStage(value))
++                if(isEveryStage || e.isMenuStage(value))
+                     stages.push_back(static_cast<unsigned>(value));
+             }
+             return stages;
+@@ -137,6 +167,61 @@ namespace graphicsMod { namespace menu {
+             return names[static_cast<unsigned>(tab)];
+         }
+ 
++        /// Place of a row in the developer menu for the list of the switches (the ids of the pages as in the list:
++        /// German like its other fields): page, its group or title (none on the overview and the prototypes to check),
++        /// the name there and the position on the page
++        struct Place
++        {
++            const char* page;
++            const char* group;
++            const char* name;
++            unsigned rank;
++        };
++
++        /// Position of the item with the key in the items, items.size() if none has it
++        unsigned findIn(const std::vector<Item>& items, const Key key)
++        {
++            const auto it =
++              std::find_if(items.begin(), items.end(), [key](const Item& item) { return isIn(item.keys, key); });
++            return static_cast<unsigned>(it - items.begin());
++        }
++
++        Place getPlace(const Key key)
++        {
++            if(const unsigned i = findIn(getOverview(), key); i < getOverview().size())
++                return {"uebersicht", "", getOverview()[i].name, i};
++            if(const unsigned i = findIn(getPrototypesToCheck(), key); i < getPrototypesToCheck().size())
++                return {"pruefen", "", getPrototypesToCheck()[i].name, i};
++            if(const Item* item = findItem(key); item && isShownInGroup(*item))
++            {
++                const unsigned group = getGroupIndex(item->group);
++                unsigned rank = 0;
++                for(const Item& other : getItems())
++                {
++                    if(&other == item)
++                        break;
++                    if(getGroupIndex(other.group) == group && isShownInGroup(other))
++                        rank++;
++                }
++                return {"alle", group == 0 ? GENERAL_GROUP : item->group, item->name, rank};
++            }
++            for(const ValuePage& page : getValuePages())
++            {
++                if(page.toggle == key)
++                    return {"feinwerte", page.title, page.title, 0};
++                const auto it = std::find(page.values.begin(), page.values.end(), key);
++                if(it != page.values.end())
++                {
++                    const auto v = static_cast<unsigned>(it - page.values.begin());
++                    return {"feinwerte", page.title, page.names[v], v + 1};
++                }
++            }
++            const reg::Entry& e = reg::entry(key);
++            if(std::strncmp(e.key, COLOUR_BALANCE_PREFIX, std::strlen(COLOUR_BALANCE_PREFIX)) == 0)
++                return {"feinwerte", "Colour balance", e.menuItem, 0};
++            return {"konsole", "", e.menuItem, 0};
++        }
++
+         const char* toString(Kind kind)
+         {
+             switch(kind)
+@@ -209,6 +294,7 @@ namespace graphicsMod { namespace menu {
+     {
+         static const std::vector<Item> settings = [] {
+             std::vector<Item> items;
++            items.reserve(ZOOM_KEYS.size());
+             for(const Key key : ZOOM_KEYS)
+                 items.push_back(makeRowItem(key));
+             return items;
+@@ -216,6 +302,136 @@ namespace graphicsMod { namespace menu {
+         return settings;
+     }
+ 
++    const std::vector<Item>& getOverview()
++    {
++        static const std::vector<Item> overview = [] {
++            std::vector<Item> items;
++            items.reserve(OVERVIEW_KEYS.size());
++            for(const Key key : OVERVIEW_KEYS)
++                items.push_back(*findItem(key));
++            return items;
++        }();
++        return overview;
++    }
++
++    const std::vector<Item>& getPrototypesToCheck()
++    {
++        static const std::vector<Item> prototypes = [] {
++            std::vector<const reg::Entry*> features;
++            for(const reg::Entry& e : reg::ENTRIES)
++            {
++                if(isPrototypeFeature(e))
++                    features.push_back(&e);
++            }
++            // The newest first (the dates are ISO dates), else in the order of the register
++            std::stable_sort(features.begin(), features.end(), [](const reg::Entry* a, const reg::Entry* b) {
++                return std::strcmp(a->date, b->date) > 0;
++            });
++            std::vector<Item> items;
++            items.reserve(features.size());
++            for(const reg::Entry* e : features)
++                items.push_back(makeRowItem(reg::keyOf(*e)));
++            return items;
++        }();
++        return prototypes;
++    }
++
++    bool isShownInGroup(const Item& item)
++    {
++        const auto isOf = [&item](const auto& keys) {
++            return std::any_of(keys.begin(), keys.end(), [&item](Key key) { return isIn(item.keys, key); });
++        };
++        return !isOf(OVERVIEW_KEYS) && !isOf(NO_MORE_ACTING_KEYS);
++    }
++
++    const std::vector<ValuePage>& getValuePages()
++    {
++        static const std::vector<ValuePage> pages = {
++          {gettext_noop("Mud bank"),
++           Key::water_mud_bank,
++           {{Key::water_mud_bank_width_px, Key::water_mud_bank_shade_percent, Key::water_mud_bank_rings,
++             Key::water_mud_bank_ring_spacing_px, Key::water_mud_bank_lip_percent, Key::water_mud_bank_soft_px,
++             Key::water_mud_bank_vary_percent}},
++           {{gettext_noop("Bank width"), gettext_noop("Shading"), gettext_noop("Former levels"),
++             gettext_noop("Level spacing"), gettext_noop("Lip"), gettext_noop("Softness"), gettext_noop("Variation")}}},
++          {gettext_noop("Lava glow"),
++           Key::lava_glow,
++           {{Key::lava_glow_reach_nodes, Key::lava_glow_strength_percent, Key::lava_glow_flicker_percent,
++             Key::lava_glow_period_s}},
++           {{gettext_noop("Reach"), gettext_noop("Strength"), gettext_noop("Flicker depth"),
++             gettext_noop("Flicker period")}}},
++          {gettext_noop("Wind in the forests"),
++           Key::wind_forest,
++           {{Key::wind_forest_tilt_deg, Key::wind_forest_speed_nodes_s, Key::wind_forest_width_nodes,
++             Key::wind_forest_recoil_percent, Key::wind_forest_brighten_percent, Key::wind_forest_gust_gap_s}},
++           {{gettext_noop("Lean"), gettext_noop("Speed of the gusts"), gettext_noop("Width of a gust"),
++             gettext_noop("Swing back"), gettext_noop("Lighter leaves"), gettext_noop("Gust gap")}}},
++          {gettext_noop("Far zoom shadows"),
++           Key::far_zoom_shadows,
++           {{Key::far_zoom_cast_shadow, Key::cast_shadow_receive_batch}},
++           {{gettext_noop("Darkness far out"), gettext_noop("Sorted at every zoom (0 off, 1 on)")}}},
++          {gettext_noop("Far view military plan"),
++           Key::far_view_military_plan,
++           {{Key::far_view_military_glow_percent, Key::far_view_military_band_percent,
++             Key::far_view_military_troops_percent, Key::far_view_military_band_rim}},
++           {{gettext_noop("Glow at full troops"), gettext_noop("Band of the catapults"),
++             gettext_noop("Size of the symbols"), gettext_noop("Catapults as a rim (0 band, 1 rim)")}}},
++          {gettext_noop("Far view map table"),
++           Key::far_view_military_table,
++           {{Key::far_view_military_rune_percent, Key::far_view_military_rune_slow_ms,
++             Key::far_view_military_rune_fast_ms, Key::far_view_military_grid_percent,
++             Key::far_view_military_grid_nodes, Key::far_view_military_grid_width_percent,
++             Key::far_view_military_borders, Key::far_view_military_enemy_percent, Key::far_view_military_enemy_mark,
++             Key::far_view_military_rune_nation, Key::far_view_military_rune_rise_px, Key::far_view_military_rune_motes,
++             Key::far_view_military_enemy_soldier_percent}},
++           {{gettext_noop("Circle"), gettext_noop("Loop of a single private"), gettext_noop("Loop at full troops"),
++             gettext_noop("Grid"), gettext_noop("Nodes across a cell"), gettext_noop("Width of the lines"),
++             gettext_noop("Own border strong, others dashed"), gettext_noop("Highlight of enemies seen"),
++             gettext_noop("Mark of enemies (0 off, 1 on)"), gettext_noop("Ornament of the nations (0 off, 1 on)"),
++             gettext_noop("Rise of the strong (px)"), gettext_noop("Motes of the strong"),
++             gettext_noop("Light of enemy soldiers seen")}}},
++          {gettext_noop("Far view blueprint"),
++           Key::far_view,
++           {{Key::far_view_blueprint_opacity_percent, Key::far_view_blueprint_outline_percent,
++             Key::far_view_blueprint_outline_px, Key::far_view_blueprint_glow_percent,
++             Key::far_view_blueprint_highlight_outline}},
++           {{gettext_noop("Opacity of objects"), gettext_noop("Outline strength"), gettext_noop("Outline width"),
++             gettext_noop("Gold"), gettext_noop("Outline of the highlighted (0 off, 1 on)")}}},
++          {gettext_noop("Far view goods and roads"),
++           Key::far_view_goods_plan,
++           {{Key::far_view_goods, Key::far_view_goods_category, Key::far_view_goods_threads_percent,
++             Key::far_view_goods_tint_percent}},
++           {{gettext_noop("Good (key W)"), gettext_noop("Category (window of the goods)"), gettext_noop("Threads"),
++             gettext_noop("Tint of the roles")}}},
++          {gettext_noop("Far view workshops"),
++           Key::far_view_economy_plan,
++           {{Key::far_view_spot_radius, Key::far_view_opacity, Key::far_view_workshop_pulse_percent,
++             Key::far_view_workshop_pulse_period_s, Key::far_view_workshop_area_percent, Key::far_view_workshop_look,
++             Key::far_view_workshop_plinth_ornament, Key::far_view_workshop_plinth_px,
++             Key::far_view_workshop_cause_below_percent, Key::far_view_workshop_cause_px,
++             Key::far_view_workshop_chain_percent, Key::far_view_workshop_chain_pulse_percent,
++             Key::far_view_workshop_chain_period_s, Key::far_view_workshop_chain_supply_links,
++             Key::far_view_workshop_chain_consumer_links}},
++           {{gettext_noop("Radius of the spots (nodes)"), gettext_noop("Opacity of the spots (tenths)"),
++             gettext_noop("Pulse (percent)"), gettext_noop("Period of the pulse (s)"),
++             gettext_noop("Work areas (percent)"), gettext_noop("Look of the productivity (0 to 3)"),
++             gettext_noop("Ornament of the plate (0 gears, 1 ears)"), gettext_noop("Width of the plate (px)"),
++             gettext_noop("Causes below (percent)"), gettext_noop("Size of the causes (px)"),
++             gettext_noop("Chain (percent)"), gettext_noop("Pulse of the chain (percent)"),
++             gettext_noop("Period of the chain (s)"), gettext_noop("Suppliers of the chain (links)"),
++             gettext_noop("Consumers of the chain (links)")}}},
++          {gettext_noop("Chronicle of the main menu"),
++           Key::ui_menu_chronicle_fx,
++           {{Key::ui_menu_chronicle_light_ms, Key::ui_menu_chronicle_light_percent}},
++           {{gettext_noop("Light of a finished building (ms)"), gettext_noop("Strength of the light (percent)")}}},
++          {gettext_noop("Overlay font"),
++           Key::overlay_font_shown,
++           {Key::overlay_font_min_zoom_percent},
++           {gettext_noop("Smallest zoom of the font (percent)")}},
++        };
++        return pages;
++    }
++
+     std::vector<unsigned> getStages(const Item& item)
+     {
+         switch(item.kind)
+@@ -351,7 +567,10 @@ namespace graphicsMod { namespace menu {
+ 
+     std::string getLabel(const Item& item) { return _(item.name); }
+ 
+-    std::string getGroupName(const std::string& group) { return _(group.c_str()); }
++    std::string getGroupName(const std::string& group)
++    {
++        return _(group == getGroups().front() ? GENERAL_GROUP : group.c_str());
++    }
+ 
+     void writeJson(std::ostream& out, const std::vector<std::pair<std::string, std::string>>& otherKeys)
+     {
+@@ -395,7 +614,13 @@ namespace graphicsMod { namespace menu {
+                     << (item->kind != Kind::OnOff && item->stageKey == key ? "true" : "false") << "}";
+             } else
+                 out << "null";
+-            out << ", \"reiter\": \"" << toString(e.tab) << "\"}";
++            const Place place = getPlace(key);
++            out << ", \"reiter\": \"" << toString(e.tab) << "\", \"f6\": {\"seite\": \"" << place.page
++                << "\", \"gruppe\": ";
++            writeString(out, place.group);
++            out << ", \"name\": ";
++            writeString(out, place.name);
++            out << ", \"rang\": " << place.rank << "}}";
+         }
+         out << "\n ],\n \"weitere\": [";
+         first = true;
+diff --git a/libs/s25main/graphicsMod/GraphicsModMenu.h b/libs/s25main/graphicsMod/GraphicsModMenu.h
+index 52651d64c..8406734cd 100644
+--- a/libs/s25main/graphicsMod/GraphicsModMenu.h
++++ b/libs/s25main/graphicsMod/GraphicsModMenu.h
+@@ -46,7 +46,8 @@ namespace graphicsMod { namespace menu {
+         reg::Key stageKey;
+     };
+ 
+-    /// Groups of the menu in the order shown, in English: the first one ("Top level") stands above the others
++    /// Groups of the menu in the order shown, in English as in the register: the first one ("Top level") holds the
++    /// general settings
+     const std::vector<std::string>& getGroups();
+     /// Index of a group in getGroups()
+     unsigned getGroupIndex(const std::string& group);
+@@ -63,6 +64,28 @@ namespace graphicsMod { namespace menu {
+     /// Items of the finer settings of the zoom, for development only. One item per row (makeRowItem).
+     const std::vector<Item>& getZoomSettings();
+ 
++    /// Items of the first page of the developer menu, in the order shown: the new look, the HD graphics and the few
++    /// settings of taste. The graphics set and the ground textures stand there too (no items of the register).
++    const std::vector<Item>& getOverview();
++    /// Prototypes to check, the newest first: one item per prototype feature (its switch or its stages), so a new
++    /// prototype shows up at the top of the menu by itself. A row of a page of values (getValuePages) and a row that
++    /// only tunes the row it depends on (same menu item) are no feature.
++    const std::vector<Item>& getPrototypesToCheck();
++    /// Whether the developer menu shows the item on the page of its group: not if it is on the overview, nor if it
++    /// acts no more (the start of the map look by the zoom, the views show the map by their switch instead)
++    bool isShownInGroup(const Item& item);
++
++    /// A page of the values in units of a prototype or a feature: its switch and a slider per value
++    struct ValuePage
++    {
++        const char* title;
++        reg::Key toggle;
++        std::vector<reg::Key> values;
++        std::vector<const char*> names;
++    };
++    /// The pages of values, shown in the developer menu below "All settings"
++    const std::vector<ValuePage>& getValuePages();
++
+     /// Stages of the item: 0 and 1 for an on/off item; the stages of its stage key (and 0 for "off" if it has leads)
+     std::vector<unsigned> getStages(const Item& item);
+     /// Value of the item from the values of its rows (get: the value of a row). An on/off item is on if any lead is on;
+@@ -86,7 +109,8 @@ namespace graphicsMod { namespace menu {
+     /// stage). The tools of the harness set only these in the settings file (rttr/register.json "menuestufen").
+     std::vector<int> getMenuValues(reg::Key key);
+ 
+-    /// Name of the item and of a group in the language of the game
++    /// Name of the item and of a group in the language of the game (the first group is "General" in the menu, its
++    /// most used items stand on the overview)
+     std::string getLabel(const Item& item);
+     std::string getGroupName(const std::string& group);
+ 
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 8811e1f8e..7a2c5b7d5 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2012,7 +2012,7 @@ msgid "Colour balance"
+ msgstr ""
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Prototypes"
++msgid "Fine values"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
+@@ -3232,3 +3232,31 @@ msgstr ""
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Smallest zoom of the font (percent)"
+ msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Overview"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Prototypes to check"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "The prototypes, the newest first"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "All settings"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Shows or hides the groups of all settings"
++msgstr ""
++
++#: libs/s25main/graphicsMod/GraphicsModMenu.cpp
++msgid "General"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Values in units of the prototypes and features"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 94c0b0792..57a77ae0b 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2012,8 +2012,8 @@ msgid "Colour balance"
+ msgstr "Farbbilanz"
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Prototypes"
+-msgstr "Prototypen"
++msgid "Fine values"
++msgstr "Feinwerte"
+ 
+ #: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
+ msgid "deg"
+@@ -3233,3 +3233,31 @@ msgstr "Overlay-Schrift: weiter herausgezoomt als dieser Zoom in Prozent behalte
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Smallest zoom of the font (percent)"
+ msgstr "Kleinster Zoom der Schrift (Prozent)"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Overview"
++msgstr "Übersicht"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Prototypes to check"
++msgstr "Prototypen zum Prüfen"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "The prototypes, the newest first"
++msgstr "Die Prototypen, die neuesten zuerst"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "All settings"
++msgstr "Alle Einstellungen"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Shows or hides the groups of all settings"
++msgstr "Zeigt oder verbirgt die Gruppen aller Einstellungen"
++
++#: libs/s25main/graphicsMod/GraphicsModMenu.cpp
++msgid "General"
++msgstr "Allgemein"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Values in units of the prototypes and features"
++msgstr "Werte in Einheiten der Prototypen und Features"
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index 5ca9ff261..9abacebc9 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -48,13 +48,14 @@ enum
+     ID_grpGroups = 1,
+     ID_btDefaults,
+     ID_txtHint,
+-    ID_txtPackage,
++    ID_btConsole,
++    ID_btAllSettings,
++    ID_txtPackage, // the choices of the packages on the overview
+     ID_cbPackage,
+     ID_txtGround,
+     ID_cbGround,
+     ID_txtGroundHeldBack,
+-    ID_btConsole,
+-    ID_grpCategory = 10, // + group: the page of a group, the top group is the first page
++    ID_grpCategory = 10, // + group: the page of a group
+     ID_txtRow = 100,     // + index of the item
+     ID_grpRow = 1000,    // + index of the item, its buttons have the value of their stage as id
+     ID_btGroup0 = 0,     // + group: the buttons of the groups
+@@ -68,6 +69,10 @@ enum
+     ID_btSliderToggle = 2400,      // + page: switch of a page of sliders
+     ID_cbSliderPage = 2490,        // on every page of sliders: the choice of the page shown
+     ID_balanceSlots = 2800,        // + colourBalance::SlotRows::NUM_IDS: the slots of the colour balance
++    ID_txtOverviewRow = 3000,      // + index in menu::getOverview()
++    ID_grpOverviewRow = 3100,      // + index in menu::getOverview()
++    ID_txtCheckRow = 3200,         // + index in menu::getPrototypesToCheck()
++    ID_grpCheckRow = 3500,         // + index in menu::getPrototypesToCheck()
+     ID_pgSlider = 10000,           // + sliderIdStride * page + value: slider of a value
+     ID_txtSliderName = 20000,      // + sliderIdStride * page + value
+     ID_txtSliderValue = 30000      // + sliderIdStride * page + value
+@@ -86,7 +91,7 @@ constexpr unsigned balanceNameIndent = 12;
+ constexpr unsigned ctrlHeight = menuRows::CTRL_HEIGHT;
+ constexpr int left = 15;
+ constexpr int top = 30;
+-constexpr Extent groupButtonSize(112, ctrlHeight);
++constexpr Extent groupButtonSize(140, ctrlHeight);
+ constexpr int contentX = left + groupButtonSize.x + 12;
+ /// Room right of the names of the rows, at least
+ constexpr unsigned minLabelWidth = 120;
+@@ -94,10 +99,16 @@ constexpr unsigned minLabelWidth = 120;
+ constexpr unsigned minStageButtons = 5;
+ constexpr int right = left;
+ constexpr int screenMargin = 12;
+-/// Group shown first: the main switches of the menu, the graphics set and the ground textures
++/// First group of the menu: the general settings
+ constexpr unsigned topGroup = 0;
+-/// Rows of the top group besides the items of the menu: the graphics set and the ground textures
+-constexpr unsigned numExtraTopRows = 2;
++/// The buttons of the groups of all settings below the first buttons are indented by this
++constexpr int allSettingsIndent = 10;
++constexpr Extent allSettingsButtonSize(groupButtonSize.x - allSettingsIndent, ctrlHeight);
++/// Rows of the overview besides its items: the graphics set and the ground textures
++constexpr unsigned numExtraOverviewRows = 2;
++/// Buttons of the list of the groups always shown: the overview, the prototypes to check and the one that shows the
++/// buttons of all settings
++constexpr unsigned numFirstButtons = 3;
+ /// Class of the colour balance without its sliders shown
+ constexpr unsigned noClass = colourBalance::NUM_CLASSES;
+ /// Height of the opened list of a package choice
+@@ -107,121 +118,12 @@ constexpr unsigned short sliderPageListHeight = 200;
+ /// In front of the name of an HD package in the list of graphics sets, the same in every language
+ constexpr const char* hdSetPrefix = "(HD) ";
+ 
+-/// Prototypes with values in units (not judged yet, so no items of the menu): a page per prototype after the colour
+-/// balance with its switch and a slider per value. One button of the groups shows them, a list on each page chooses
+-/// the prototype, so the list of the groups does not grow with them
+-struct SliderPage
+-{
+-    const char* title;
+-    graphicsMod::reg::Key toggle;
+-    std::vector<graphicsMod::reg::Key> values;
+-    std::vector<const char*> names;
+-};
+-const std::array<SliderPage, 12>& getSliderPages()
+-{
+-    // Built on the first call, so a failing allocation does not throw during the static initialization
+-    static const std::array<SliderPage, 12> pages = {{
+-      {gettext_noop("Mud bank"),
+-       graphicsMod::reg::Key::water_mud_bank,
+-       {{graphicsMod::reg::Key::water_mud_bank_width_px, graphicsMod::reg::Key::water_mud_bank_shade_percent,
+-         graphicsMod::reg::Key::water_mud_bank_rings, graphicsMod::reg::Key::water_mud_bank_ring_spacing_px,
+-         graphicsMod::reg::Key::water_mud_bank_lip_percent, graphicsMod::reg::Key::water_mud_bank_soft_px,
+-         graphicsMod::reg::Key::water_mud_bank_vary_percent}},
+-       {{gettext_noop("Bank width"), gettext_noop("Shading"), gettext_noop("Former levels"),
+-         gettext_noop("Level spacing"), gettext_noop("Lip"), gettext_noop("Softness"), gettext_noop("Variation")}}},
+-      {gettext_noop("Lava glow"),
+-       graphicsMod::reg::Key::lava_glow,
+-       {{graphicsMod::reg::Key::lava_glow_reach_nodes, graphicsMod::reg::Key::lava_glow_strength_percent,
+-         graphicsMod::reg::Key::lava_glow_flicker_percent, graphicsMod::reg::Key::lava_glow_period_s}},
+-       {{gettext_noop("Reach"), gettext_noop("Strength"), gettext_noop("Flicker depth"),
+-         gettext_noop("Flicker period")}}},
+-      {gettext_noop("Wind in the forests"),
+-       graphicsMod::reg::Key::wind_forest,
+-       {{graphicsMod::reg::Key::wind_forest_tilt_deg, graphicsMod::reg::Key::wind_forest_speed_nodes_s,
+-         graphicsMod::reg::Key::wind_forest_width_nodes, graphicsMod::reg::Key::wind_forest_recoil_percent,
+-         graphicsMod::reg::Key::wind_forest_brighten_percent, graphicsMod::reg::Key::wind_forest_gust_gap_s}},
+-       {{gettext_noop("Lean"), gettext_noop("Speed of the gusts"), gettext_noop("Width of a gust"),
+-         gettext_noop("Swing back"), gettext_noop("Lighter leaves"), gettext_noop("Gust gap")}}},
+-      {gettext_noop("Far zoom shadows"),
+-       graphicsMod::reg::Key::far_zoom_shadows,
+-       {{graphicsMod::reg::Key::far_zoom_shadows, graphicsMod::reg::Key::far_zoom_cast_shadow,
+-         graphicsMod::reg::Key::cast_shadow_receive_batch}},
+-       {{gettext_noop("Variant (0 all, 1 none, 2 cast shadows, 3 on the ground)"), gettext_noop("Darkness far out"),
+-         gettext_noop("Sorted at every zoom (0 off, 1 on)")}}},
+-      {gettext_noop("Far view military plan"),
+-       graphicsMod::reg::Key::far_view_military_plan,
+-       {{graphicsMod::reg::Key::far_view_military_glow_percent, graphicsMod::reg::Key::far_view_military_band_percent,
+-         graphicsMod::reg::Key::far_view_military_troops_percent, graphicsMod::reg::Key::far_view_military_band_rim}},
+-       {{gettext_noop("Glow at full troops"), gettext_noop("Band of the catapults"),
+-         gettext_noop("Size of the symbols"), gettext_noop("Catapults as a rim (0 band, 1 rim)")}}},
+-      {gettext_noop("Far view map table"),
+-       graphicsMod::reg::Key::far_view_military_table,
+-       {{graphicsMod::reg::Key::far_view_military_rune_percent, graphicsMod::reg::Key::far_view_military_rune_slow_ms,
+-         graphicsMod::reg::Key::far_view_military_rune_fast_ms, graphicsMod::reg::Key::far_view_military_grid_percent,
+-         graphicsMod::reg::Key::far_view_military_grid_nodes,
+-         graphicsMod::reg::Key::far_view_military_grid_width_percent, graphicsMod::reg::Key::far_view_military_borders,
+-         graphicsMod::reg::Key::far_view_military_enemy_percent, graphicsMod::reg::Key::far_view_military_enemy_mark,
+-         graphicsMod::reg::Key::far_view_military_rune_nation, graphicsMod::reg::Key::far_view_military_rune_rise_px,
+-         graphicsMod::reg::Key::far_view_military_rune_motes,
+-         graphicsMod::reg::Key::far_view_military_enemy_soldier_percent}},
+-       {{gettext_noop("Circle"), gettext_noop("Loop of a single private"), gettext_noop("Loop at full troops"),
+-         gettext_noop("Grid"), gettext_noop("Nodes across a cell"), gettext_noop("Width of the lines"),
+-         gettext_noop("Own border strong, others dashed"), gettext_noop("Highlight of enemies seen"),
+-         gettext_noop("Mark of enemies (0 off, 1 on)"), gettext_noop("Ornament of the nations (0 off, 1 on)"),
+-         gettext_noop("Rise of the strong (px)"), gettext_noop("Motes of the strong"),
+-         gettext_noop("Light of enemy soldiers seen")}}},
+-      {gettext_noop("Far view blueprint"),
+-       graphicsMod::reg::Key::far_view,
+-       {{graphicsMod::reg::Key::far_view_blueprint_opacity_percent,
+-         graphicsMod::reg::Key::far_view_blueprint_outline_percent,
+-         graphicsMod::reg::Key::far_view_blueprint_outline_px, graphicsMod::reg::Key::far_view_blueprint_glow_percent,
+-         graphicsMod::reg::Key::far_view_blueprint_highlight_outline}},
+-       {{gettext_noop("Opacity of objects"), gettext_noop("Outline strength"), gettext_noop("Outline width"),
+-         gettext_noop("Gold"), gettext_noop("Outline of the highlighted (0 off, 1 on)")}}},
+-      {gettext_noop("Far view goods and roads"),
+-       graphicsMod::reg::Key::far_view_goods_plan,
+-       {{graphicsMod::reg::Key::far_view_goods, graphicsMod::reg::Key::far_view_goods_category,
+-         graphicsMod::reg::Key::far_view_goods_threads_percent, graphicsMod::reg::Key::far_view_goods_tint_percent}},
+-       {{gettext_noop("Good (key W)"), gettext_noop("Category (window of the goods)"), gettext_noop("Threads"),
+-         gettext_noop("Tint of the roles")}}},
+-      {gettext_noop("Far view workshops"),
+-       graphicsMod::reg::Key::far_view_economy_plan,
+-       {{graphicsMod::reg::Key::far_view_spot_radius, graphicsMod::reg::Key::far_view_opacity,
+-         graphicsMod::reg::Key::far_view_workshop_pulse_percent,
+-         graphicsMod::reg::Key::far_view_workshop_pulse_period_s, graphicsMod::reg::Key::far_view_workshop_area_percent,
+-         graphicsMod::reg::Key::far_view_workshop_look, graphicsMod::reg::Key::far_view_workshop_plinth_ornament,
+-         graphicsMod::reg::Key::far_view_workshop_plinth_px,
+-         graphicsMod::reg::Key::far_view_workshop_cause_below_percent,
+-         graphicsMod::reg::Key::far_view_workshop_cause_px, graphicsMod::reg::Key::far_view_workshop_chain_percent,
+-         graphicsMod::reg::Key::far_view_workshop_chain_pulse_percent,
+-         graphicsMod::reg::Key::far_view_workshop_chain_period_s,
+-         graphicsMod::reg::Key::far_view_workshop_chain_supply_links,
+-         graphicsMod::reg::Key::far_view_workshop_chain_consumer_links}},
+-       {{gettext_noop("Radius of the spots (nodes)"), gettext_noop("Opacity of the spots (tenths)"),
+-         gettext_noop("Pulse (percent)"), gettext_noop("Period of the pulse (s)"), gettext_noop("Work areas (percent)"),
+-         gettext_noop("Look of the productivity (0 to 3)"), gettext_noop("Ornament of the plate (0 gears, 1 ears)"),
+-         gettext_noop("Width of the plate (px)"), gettext_noop("Causes below (percent)"),
+-         gettext_noop("Size of the causes (px)"), gettext_noop("Chain (percent)"),
+-         gettext_noop("Pulse of the chain (percent)"), gettext_noop("Period of the chain (s)"),
+-         gettext_noop("Suppliers of the chain (links)"), gettext_noop("Consumers of the chain (links)")}}},
+-      {gettext_noop("Splash screen"),
+-       graphicsMod::reg::Key::ui_splash_tributes,
+-       {graphicsMod::reg::Key::ui_splash_tributes},
+-       {gettext_noop("Tributes (0 none, 1 foot, 2 below the title, 3 corners)")}},
+-      {gettext_noop("Chronicle of the main menu"),
+-       graphicsMod::reg::Key::ui_menu_chronicle_fx,
+-       {{graphicsMod::reg::Key::ui_menu_chronicle_light_ms, graphicsMod::reg::Key::ui_menu_chronicle_light_percent}},
+-       {{gettext_noop("Light of a finished building (ms)"), gettext_noop("Strength of the light (percent)")}}},
+-      {gettext_noop("Overlay font"),
+-       graphicsMod::reg::Key::overlay_font_shown,
+-       {graphicsMod::reg::Key::overlay_font_min_zoom_percent},
+-       {gettext_noop("Smallest zoom of the font (percent)")}},
+-    }};
+-    return pages;
+-}
+-
+-/// The page and the class of the colour balance shown last, kept for the next time the window opens
+-unsigned lastGroup = topGroup;
++/// The page and the class of the colour balance shown last, kept for the next time the window opens (noGroup: the
++/// overview, its index is known only with the pages of values)
++constexpr unsigned noGroup = ~0u;
++unsigned lastGroup = noGroup;
++/// The buttons of all settings are shown, kept for the next time the window opens
++bool areAllSettingsShown = false;
+ unsigned lastClass = 0;
+ /// The page of sliders shown last, shown again by the button of the prototypes
+ unsigned lastSliderPage = 0;
+@@ -231,12 +133,15 @@ unsigned getGroupOf(const menu::Item& item)
+     return menu::getGroupIndex(item.group);
+ }
+ 
+-/// Rows per group
++/// Rows per group: the items shown on the page of their group
+ std::vector<unsigned> countRows()
+ {
+     std::vector<unsigned> rows(menu::getGroups().size(), 0u);
+     for(const menu::Item& item : menu::getItems())
+-        ++rows[getGroupOf(item)];
++    {
++        if(menu::isShownInGroup(item))
++            ++rows[getGroupOf(item)];
++    }
+     return rows;
+ }
+ 
+@@ -254,16 +159,44 @@ unsigned getSliderGroup(const unsigned page)
+ 
+ bool isSliderGroup(const unsigned group)
+ {
+-    return group > getBalanceGroup() && group <= getBalanceGroup() + getSliderPages().size();
++    return group > getBalanceGroup() && group <= getBalanceGroup() + menu::getValuePages().size();
++}
++
++/// Page of the overview and of the prototypes to check: the ones after the pages of values
++unsigned getOverviewGroup()
++{
++    return getSliderGroup(static_cast<unsigned>(menu::getValuePages().size()));
++}
++
++unsigned getCheckGroup()
++{
++    return getOverviewGroup() + 1;
+ }
+ 
+-/// Buttons in the list of the groups: the top group, the other groups with items, the colour balance and one for all
+-/// pages of sliders
++unsigned getLastGroup()
++{
++    return lastGroup == noGroup ? getOverviewGroup() : lastGroup;
++}
++
++/// Items on the page of the overview or of the prototypes to check, else nullptr
++const std::vector<menu::Item>* getPageItems(const unsigned group)
++{
++    if(group == getOverviewGroup())
++        return &menu::getOverview();
++    if(group == getCheckGroup())
++        return &menu::getPrototypesToCheck();
++    return nullptr;
++}
++
++/// Buttons in the list of the groups: the first ones and, with all settings shown, the groups with items, the colour
++/// balance and one for all pages of sliders
+ unsigned countGroupButtons()
+ {
++    if(!areAllSettingsShown)
++        return numFirstButtons;
+     const auto rows = countRows();
+-    unsigned buttons = 3;
+-    for(unsigned g = topGroup + 1; g < rows.size(); g++)
++    unsigned buttons = numFirstButtons + 2;
++    for(unsigned g = topGroup; g < rows.size(); g++)
+         buttons += rows[g] > 0 ? 1 : 0;
+     return buttons;
+ }
+@@ -282,25 +215,40 @@ unsigned getPageRows(const unsigned group, const unsigned openClass)
+         return 1 + colourBalance::NUM_CLASSES + (openClass < noClass ? colourBalance::NUM_PARAMS : 0)
+                + colourBalance::SlotRows::NUM_ROWS;
+     if(isSliderGroup(group))
+-        return static_cast<unsigned>(1 + getSliderPages()[group - getSliderGroup(0)].values.size());
+-    return countRows()[group] + (group == topGroup ? numExtraTopRows : 0);
++        return static_cast<unsigned>(1 + menu::getValuePages()[group - getSliderGroup(0)].values.size());
++    if(group == getOverviewGroup())
++        return static_cast<unsigned>(menu::getOverview().size()) + numExtraOverviewRows;
++    if(group == getCheckGroup())
++        return static_cast<unsigned>(menu::getPrototypesToCheck().size());
++    return countRows()[group];
+ }
+ 
+-/// Width of the names of the rows of a group
+-int getLabelWidth(const unsigned group)
++/// Items with a row on the page of a group
++std::vector<menu::Item> getItemsOf(const unsigned group)
+ {
+-    unsigned width = minLabelWidth;
++    if(const auto* items = getPageItems(group))
++        return *items;
++    std::vector<menu::Item> items;
+     for(const menu::Item& item : menu::getItems())
+     {
+-        if(getGroupOf(item) == group)
+-            width = std::max(width, NormalFont->getWidth(menu::getLabel(item)) + 12);
++        if(getGroupOf(item) == group && menu::isShownInGroup(item))
++            items.push_back(item);
+     }
++    return items;
++}
++
++/// Width of the names of the rows of a group
++int getLabelWidth(const unsigned group)
++{
++    unsigned width = minLabelWidth;
++    for(const menu::Item& item : getItemsOf(group))
++        width = std::max(width, NormalFont->getWidth(menu::getLabel(item)) + 12);
+     if(isSliderGroup(group))
+     {
+-        for(const char* name : getSliderPages()[group - getSliderGroup(0)].names)
++        for(const char* name : menu::getValuePages()[group - getSliderGroup(0)].names)
+             width = std::max(width, NormalFont->getWidth(_(name)) + 24);
+         // The list of the pages above the names: the widest title and the button of the list
+-        for(const SliderPage& page : getSliderPages())
++        for(const menu::ValuePage& page : menu::getValuePages())
+             width = std::max(width, NormalFont->getWidth(_(page.title)) + ctrlHeight + 20);
+     }
+     // The names of the values of the colour balance are indented below their class
+@@ -329,11 +277,8 @@ Extent getWindowSize(const unsigned group, const unsigned openClass)
+     unsigned stagesWidth = minStageButtons * (menuRows::LEVEL_BUTTON_WIDTH + menuRows::BUTTON_SPACING);
+     if(group == getBalanceGroup() || isSliderGroup(group))
+         stagesWidth = std::max(stagesWidth, balanceSliderSize.x + 10 + balanceValueWidth);
+-    for(const menu::Item& item : menu::getItems())
+-    {
+-        if(getGroupOf(item) == group)
+-            stagesWidth = std::max(stagesWidth, menuRows::getStagesWidth(item));
+-    }
++    for(const menu::Item& item : getItemsOf(group))
++        stagesWidth = std::max(stagesWidth, menuRows::getStagesWidth(item));
+     return Extent(getStagesX(group) + stagesWidth + right, bottom + ctrlHeight + 12);
+ }
+ 
+@@ -344,7 +289,7 @@ DrawPoint getStartPos()
+     if(it != SETTINGS.windows.persistentSettings.cend() && it->second.lastPos.isValid())
+         return IngameWindow::posLastOrCenter;
+     const Extent screen = VIDEODRIVER.getRenderSize();
+-    const Extent size = getWindowSize(lastGroup, lastClass);
++    const Extent size = getWindowSize(getLastGroup(), lastClass);
+     return DrawPoint(std::max(0, static_cast<int>(screen.x) - static_cast<int>(size.x) - screenMargin), screenMargin);
+ }
+ 
+@@ -416,66 +361,47 @@ ctrlText* getRowText(Window& wnd, unsigned index)
+ } // namespace
+ 
+ iwGraphicsMod::iwGraphicsMod()
+-    : IngameWindow(CGI_GRAPHICS_MOD, getStartPos(), getWindowSize(lastGroup, lastClass),
++    : IngameWindow(CGI_GRAPHICS_MOD, getStartPos(), getWindowSize(getLastGroup(), lastClass),
+                    _("Graphics mod (development)"), LOADER.getImageN("resource", 41)),
+-      shownGroup_(lastGroup), openClass_(lastClass), isSeeThrough_(false)
++      shownGroup_(getLastGroup()), openClass_(lastClass), isSeeThrough_(false)
+ {
+     landscapeChoice::findPacks();
+     sets_ = landscapeChoice::getEntries();
+     const auto& items = menu::getItems();
+     const auto& groupNames = menu::getGroups();
+     const auto rows = countRows();
+-    const int stagesX = getStagesX(topGroup);
+ 
+-    // Page of the top group: its items, the graphics set and the ground textures
+-    ctrlGroup* basics = addGroup(ID_grpCategory + topGroup);
+-    basics->setVisible(false);
+-    DrawPoint pos(contentX, top);
+-    for(unsigned i = 0; i < items.size(); i++)
+-    {
+-        if(getGroupOf(items[i]) != topGroup)
+-            continue;
+-        addRow(*basics, i, pos);
+-        pos.y += rowHeight;
+-    }
+-    const Extent packageChoiceSize(getWindowSize(topGroup, openClass_).x - right - stagesX, ctrlHeight);
+-    basics->addText(ID_txtPackage, pos + DrawPoint(0, 4), _("Graphics set"), COLOR_YELLOW, FontStyle{}, NormalFont);
+-    ctrlComboBox* packages = basics->addComboBox(ID_cbPackage, DrawPoint(stagesX, pos.y), packageChoiceSize,
+-                                                 TextureColor::Grey, NormalFont, packageListHeight);
+-    for(const landscapeChoice::Entry& entry : sets_)
+-        packages->addItem(getSetLabel(entry));
+-    pos.y += rowHeight;
+-    basics->addText(ID_txtGround, pos + DrawPoint(0, 4), _("Ground textures"), COLOR_YELLOW, FontStyle{}, NormalFont);
+-    ctrlComboBox* grounds = basics->addComboBox(ID_cbGround, DrawPoint(stagesX, pos.y), packageChoiceSize,
+-                                                TextureColor::Grey, NormalFont, packageListHeight);
+-    grounds->addItem(_("Original"));
+-    for(const hdAssets::PackageInfo* package : hdAssets::getGroundPackages())
+-        grounds->addItem(menuRows::getPackageLabel(*package));
+-    // Stands in for the list while the set of the landscape has no use for ground textures
+-    basics->addTextDeepening(ID_txtGroundHeldBack, DrawPoint(stagesX, pos.y), packageChoiceSize, TextureColor::Grey,
+-                             _("Original"), NormalFont, COLOR_GREY);
++    addOverview();
++    addCheckList();
+ 
+-    // Groups on the left, the page of the one shown on the right
++    // The overview and the prototypes to check on the left, below them the button that shows the groups of all
++    // settings; the page of the one shown on the right
+     ctrlOptionGroup* groups = addOptionGroup(ID_grpGroups, GroupSelectType::Check);
+-    std::vector<DrawPoint> rowPos(groupNames.size(), DrawPoint(contentX, top));
+     DrawPoint groupPos(left, top);
+-    groups->addTextButton(ID_btGroup0 + topGroup, groupPos, groupButtonSize, TextureColor::Green2, _("Basics"),
+-                          NormalFont);
++    groups->addTextButton(ID_btGroup0 + getOverviewGroup(), groupPos, groupButtonSize, TextureColor::Green2,
++                          _("Overview"), NormalFont);
+     groupPos.y += rowHeight;
+-    for(unsigned g = topGroup + 1; g < groupNames.size(); g++)
++    groups->addTextButton(ID_btGroup0 + getCheckGroup(), groupPos, groupButtonSize, TextureColor::Green2,
++                          _("Prototypes to check"), NormalFont, _("The prototypes, the newest first"));
++    groupPos.y += rowHeight;
++    addTextButton(ID_btAllSettings, groupPos, groupButtonSize, TextureColor::Grey, "", NormalFont,
++                  _("Shows or hides the groups of all settings"));
++    groupPos += DrawPoint(allSettingsIndent, rowHeight);
++    std::vector<DrawPoint> rowPos(groupNames.size(), DrawPoint(contentX, top));
++    for(unsigned g = topGroup; g < groupNames.size(); g++)
+     {
+         if(rows[g] == 0)
+             continue;
+-        groups->addTextButton(ID_btGroup0 + g, groupPos, groupButtonSize, TextureColor::Green2,
++        groups->addTextButton(ID_btGroup0 + g, groupPos, allSettingsButtonSize, TextureColor::Green2,
+                               menu::getGroupName(groupNames[g]), NormalFont);
+         addGroup(ID_grpCategory + g)->setVisible(false);
+         groupPos.y += rowHeight;
+     }
+     for(unsigned i = 0; i < items.size(); i++)
+     {
+-        const unsigned g = getGroupOf(items[i]);
+-        if(g == topGroup)
++        if(!menu::isShownInGroup(items[i]))
+             continue;
++        const unsigned g = getGroupOf(items[i]);
+         addRow(getPage(*this, g), i, rowPos[g]);
+         rowPos[g].y += rowHeight;
+     }
+@@ -493,7 +419,9 @@ iwGraphicsMod::iwGraphicsMod()
+             COLOR_GREY, FontStyle{}, NormalFont);
+ 
+     if(getCtrl<ctrlGroup>(ID_grpCategory + shownGroup_) == nullptr)
+-        shownGroup_ = topGroup;
++        shownGroup_ = getOverviewGroup();
++    // A page of all settings shown last shows their groups again
++    showAllSettings(areAllSettingsShown || getPageItems(shownGroup_) == nullptr);
+     groups->setSelection(ID_btGroup0 + getGroupButton(shownGroup_));
+     showGroup(shownGroup_);
+     updateRows();
+@@ -501,12 +429,72 @@ iwGraphicsMod::iwGraphicsMod()
+ 
+ iwGraphicsMod::~iwGraphicsMod() = default;
+ 
++void iwGraphicsMod::addOverview()
++{
++    const unsigned group = getOverviewGroup();
++    const int stagesX = getStagesX(group);
++    ctrlGroup* page = addGroup(ID_grpCategory + group);
++    page->setVisible(false);
++    DrawPoint pos(contentX, top);
++    const auto& items = menu::getOverview();
++    for(unsigned i = 0; i < items.size(); i++)
++    {
++        menuRows::addRow(*page, ID_txtOverviewRow + i, ID_grpOverviewRow + i, items[i], pos, stagesX);
++        pos.y += rowHeight;
++    }
++    const Extent packageChoiceSize(getWindowSize(group, openClass_).x - right - stagesX, ctrlHeight);
++    page->addText(ID_txtPackage, pos + DrawPoint(0, 4), _("Graphics set"), COLOR_YELLOW, FontStyle{}, NormalFont);
++    ctrlComboBox* packages = page->addComboBox(ID_cbPackage, DrawPoint(stagesX, pos.y), packageChoiceSize,
++                                               TextureColor::Grey, NormalFont, packageListHeight);
++    for(const landscapeChoice::Entry& entry : sets_)
++        packages->addItem(getSetLabel(entry));
++    pos.y += rowHeight;
++    page->addText(ID_txtGround, pos + DrawPoint(0, 4), _("Ground textures"), COLOR_YELLOW, FontStyle{}, NormalFont);
++    ctrlComboBox* grounds = page->addComboBox(ID_cbGround, DrawPoint(stagesX, pos.y), packageChoiceSize,
++                                              TextureColor::Grey, NormalFont, packageListHeight);
++    grounds->addItem(_("Original"));
++    for(const hdAssets::PackageInfo* package : hdAssets::getGroundPackages())
++        grounds->addItem(menuRows::getPackageLabel(*package));
++    // Stands in for the list while the set of the landscape has no use for ground textures
++    page->addTextDeepening(ID_txtGroundHeldBack, DrawPoint(stagesX, pos.y), packageChoiceSize, TextureColor::Grey,
++                           _("Original"), NormalFont, COLOR_GREY);
++}
++
++void iwGraphicsMod::addCheckList()
++{
++    const unsigned group = getCheckGroup();
++    const int stagesX = getStagesX(group);
++    ctrlGroup* page = addGroup(ID_grpCategory + group);
++    page->setVisible(false);
++    DrawPoint pos(contentX, top);
++    const auto& items = menu::getPrototypesToCheck();
++    RTTR_Assert(items.size() <= ID_grpCheckRow - ID_txtCheckRow);
++    for(unsigned i = 0; i < items.size(); i++)
++    {
++        menuRows::addRow(*page, ID_txtCheckRow + i, ID_grpCheckRow + i, items[i], pos, stagesX);
++        pos.y += rowHeight;
++    }
++}
++
++void iwGraphicsMod::showAllSettings(const bool shown)
++{
++    areAllSettingsShown = shown;
++    for(ctrlButton* button : getCtrl<ctrlOptionGroup>(ID_grpGroups)->getCtrls<ctrlButton>())
++    {
++        const unsigned group = button->getID() - ID_btGroup0;
++        button->setVisible(shown || getPageItems(group) != nullptr);
++    }
++    getCtrl<ctrlTextButton>(ID_btAllSettings)->setText((shown ? "- " : "+ ") + std::string(_("All settings")));
++    // Every saved switch to its default only where all of them are shown
++    getCtrl<Window>(ID_btDefaults)->setVisible(shown);
++}
++
+ void iwGraphicsMod::addColourBalance(ctrlOptionGroup* groups, const DrawPoint& buttonPos, DrawPoint pos)
+ {
+     const unsigned group = getBalanceGroup();
+     const int stagesX = getStagesX(group);
+-    groups->addTextButton(ID_btGroup0 + group, buttonPos, groupButtonSize, TextureColor::Green2, _("Colour balance"),
+-                          NormalFont);
++    groups->addTextButton(ID_btGroup0 + group, buttonPos, allSettingsButtonSize, TextureColor::Green2,
++                          _("Colour balance"), NormalFont);
+     ctrlGroup* page = addGroup(ID_grpCategory + group);
+     page->setVisible(false);
+     // The values shown and set are those of the landscape of the game
+@@ -544,11 +532,11 @@ void iwGraphicsMod::addColourBalance(ctrlOptionGroup* groups, const DrawPoint& b
+ 
+ void iwGraphicsMod::addSliderPages(ctrlOptionGroup* groups, const DrawPoint& buttonPos)
+ {
+-    groups->addTextButton(ID_btGroup0 + getSliderGroup(0), buttonPos, groupButtonSize, TextureColor::Green2,
+-                          _("Prototypes"), NormalFont);
+-    for(unsigned p = 0; p < getSliderPages().size(); p++)
++    groups->addTextButton(ID_btGroup0 + getSliderGroup(0), buttonPos, allSettingsButtonSize, TextureColor::Green2,
++                          _("Fine values"), NormalFont, _("Values in units of the prototypes and features"));
++    for(unsigned p = 0; p < menu::getValuePages().size(); p++)
+     {
+-        const SliderPage& sp = getSliderPages()[p];
++        const menu::ValuePage& sp = menu::getValuePages()[p];
+         RTTR_Assert(sp.values.size() <= sliderIdStride);
+         const unsigned group = getSliderGroup(p);
+         const int stagesX = getStagesX(group);
+@@ -557,7 +545,7 @@ void iwGraphicsMod::addSliderPages(ctrlOptionGroup* groups, const DrawPoint& but
+         DrawPoint pos(contentX, top);
+         ctrlComboBox* choice = page->addComboBox(ID_cbSliderPage, pos, Extent(getLabelWidth(group) - 8, ctrlHeight),
+                                                  TextureColor::Grey, NormalFont, sliderPageListHeight);
+-        for(const SliderPage& other : getSliderPages())
++        for(const menu::ValuePage& other : menu::getValuePages())
+             choice->addItem(_(other.title));
+         choice->setSelection(p);
+         page->addTextButton(ID_btSliderToggle + p, DrawPoint(stagesX, pos.y),
+@@ -581,9 +569,9 @@ void iwGraphicsMod::addSliderPages(ctrlOptionGroup* groups, const DrawPoint& but
+ 
+ void iwGraphicsMod::updateSliderPages()
+ {
+-    for(unsigned p = 0; p < getSliderPages().size(); p++)
++    for(unsigned p = 0; p < menu::getValuePages().size(); p++)
+     {
+-        const SliderPage& sp = getSliderPages()[p];
++        const menu::ValuePage& sp = menu::getValuePages()[p];
+         auto& page = getPage(*this, getSliderGroup(p));
+         const bool isOn = graphicsMod::reg::value(sp.toggle) != 0;
+         auto* toggle = page.getCtrl<ctrlTextButton>(ID_btSliderToggle + p);
+@@ -666,13 +654,13 @@ void iwGraphicsMod::updateColourBalance()
+ 
+ void iwGraphicsMod::msgGroupProgressChange(unsigned /*group_id*/, const unsigned ctrl_id, const unsigned short position)
+ {
+-    if(ctrl_id >= ID_pgSlider && ctrl_id < ID_pgSlider + sliderIdStride * getSliderPages().size())
++    if(ctrl_id >= ID_pgSlider && ctrl_id < ID_pgSlider + sliderIdStride * menu::getValuePages().size())
+     {
+         const unsigned p = (ctrl_id - ID_pgSlider) / sliderIdStride;
+         const unsigned v = (ctrl_id - ID_pgSlider) % sliderIdStride;
+-        if(v < getSliderPages()[p].values.size())
++        if(v < menu::getValuePages()[p].values.size())
+         {
+-            const graphicsMod::reg::Key key = getSliderPages()[p].values[v];
++            const graphicsMod::reg::Key key = menu::getValuePages()[p].values[v];
+             setSliderValue(key, getSliderMin(key) + position);
+         }
+         if(VIDEODRIVER.isLeftDown())
+@@ -696,9 +684,9 @@ void iwGraphicsMod::msgGroupProgressChange(unsigned /*group_id*/, const unsigned
+ 
+ void iwGraphicsMod::msgGroupButtonClick(unsigned /*group_id*/, const unsigned ctrl_id)
+ {
+-    if(ctrl_id >= ID_btSliderToggle && ctrl_id < ID_btSliderToggle + getSliderPages().size())
++    if(ctrl_id >= ID_btSliderToggle && ctrl_id < ID_btSliderToggle + menu::getValuePages().size())
+     {
+-        const graphicsMod::reg::Key toggle = getSliderPages()[ctrl_id - ID_btSliderToggle].toggle;
++        const graphicsMod::reg::Key toggle = menu::getValuePages()[ctrl_id - ID_btSliderToggle].toggle;
+         setSliderValue(toggle, graphicsMod::reg::value(toggle) != 0 ? 0 : graphicsMod::reg::entry(toggle).onValue);
+         return;
+     }
+@@ -749,8 +737,14 @@ void iwGraphicsMod::msgOptionGroupChange(const unsigned ctrl_id, const unsigned
+ 
+ void iwGraphicsMod::msgGroupOptionGroupChange(unsigned /*group_id*/, const unsigned ctrl_id, const unsigned selection)
+ {
++    const auto& overview = menu::getOverview();
++    const auto& prototypes = menu::getPrototypesToCheck();
+     if(ctrl_id >= ID_grpRow && ctrl_id < ID_grpRow + menu::getItems().size())
+         setItem(ctrl_id - ID_grpRow, selection);
++    else if(ctrl_id >= ID_grpOverviewRow && ctrl_id < ID_grpOverviewRow + overview.size())
++        choose(overview[ctrl_id - ID_grpOverviewRow], selection);
++    else if(ctrl_id >= ID_grpCheckRow && ctrl_id < ID_grpCheckRow + prototypes.size())
++        choose(prototypes[ctrl_id - ID_grpCheckRow], selection);
+ }
+ 
+ void iwGraphicsMod::msgGroupComboSelectItem(unsigned /*group_id*/, const unsigned ctrl_id, const unsigned selection)
+@@ -759,7 +753,7 @@ void iwGraphicsMod::msgGroupComboSelectItem(unsigned /*group_id*/, const unsigne
+         selectSet(selection);
+     else if(ctrl_id == ID_cbGround)
+         selectGround(selection);
+-    else if(ctrl_id == ID_cbSliderPage && selection < getSliderPages().size())
++    else if(ctrl_id == ID_cbSliderPage && selection < menu::getValuePages().size())
+         showGroup(getSliderGroup(selection));
+ }
+ 
+@@ -770,6 +764,18 @@ void iwGraphicsMod::msgButtonClick(const unsigned ctrl_id)
+         WINDOWMANAGER.toggleWindow(std::make_unique<iwGraphicsModConsole>());
+         return;
+     }
++    if(ctrl_id == ID_btAllSettings)
++    {
++        showAllSettings(!areAllSettingsShown);
++        // Hidden with a page of them shown: back to the overview
++        if(!areAllSettingsShown && getPageItems(shownGroup_) == nullptr)
++        {
++            getCtrl<ctrlOptionGroup>(ID_grpGroups)->setSelection(ID_btGroup0 + getOverviewGroup());
++            showGroup(getOverviewGroup());
++        } else
++            relayout();
++        return;
++    }
+     if(ctrl_id != ID_btDefaults)
+         return;
+     slotRows_->endComparison();
+@@ -806,7 +812,12 @@ void iwGraphicsMod::msgPaintBefore()
+ 
+ void iwGraphicsMod::setItem(const unsigned index, const unsigned value)
+ {
+-    menuRows::choose(menu::getItems()[index], value);
++    choose(menu::getItems()[index], value);
++}
++
++void iwGraphicsMod::choose(const menu::Item& item, const unsigned value)
++{
++    menuRows::choose(item, value);
+     updateRows();
+ }
+ 
+@@ -829,7 +840,7 @@ void iwGraphicsMod::showGroup(const unsigned group)
+     shownGroup_ = lastGroup = group;
+     if(isSliderGroup(group))
+         lastSliderPage = group - getSliderGroup(0);
+-    for(unsigned g = topGroup; g <= getSliderGroup(static_cast<unsigned>(getSliderPages().size()) - 1); g++)
++    for(unsigned g = topGroup; g <= getCheckGroup(); g++)
+     {
+         if(auto* grp = getCtrl<ctrlGroup>(ID_grpCategory + g))
+             grp->setVisible(g == group);
+@@ -857,10 +868,21 @@ void iwGraphicsMod::relayout()
+ 
+ void iwGraphicsMod::updateRows()
+ {
++    if(const auto* pageItems = getPageItems(shownGroup_))
++    {
++        const bool isOverview = shownGroup_ == getOverviewGroup();
++        auto& page = getPage(*this, shownGroup_);
++        for(unsigned i = 0; i < pageItems->size(); i++)
++        {
++            menuRows::updateRow(*page.getCtrl<ctrlText>((isOverview ? ID_txtOverviewRow : ID_txtCheckRow) + i),
++                                *page.getCtrl<ctrlOptionGroup>((isOverview ? ID_grpOverviewRow : ID_grpCheckRow) + i),
++                                (*pageItems)[i]);
++        }
++    }
+     const auto& items = menu::getItems();
+     for(unsigned i = 0; i < items.size(); i++)
+     {
+-        if(getGroupOf(items[i]) == shownGroup_)
++        if(getGroupOf(items[i]) == shownGroup_ && menu::isShownInGroup(items[i]))
+             menuRows::updateRow(*getRowText(*this, i), *getRowGroup(*this, i), items[i]);
+     }
+     updatePackageRows();
+@@ -871,7 +893,7 @@ void iwGraphicsMod::updateRows()
+ void iwGraphicsMod::updatePackageRows()
+ {
+     const GraphicsModSettings& settings = SETTINGS.getGraphicsMod();
+-    auto& basics = getPage(*this, topGroup);
++    auto& basics = getPage(*this, getOverviewGroup());
+     menuRows::showChoice(*basics.getCtrl<ctrlComboBox>(ID_cbPackage), landscapeChoice::getCurrent(sets_, settings));
+     // Something to choose from only with two sets or more
+     basics.getCtrl<ctrlText>(ID_txtPackage)->setTextColor(sets_.size() > 1 ? COLOR_YELLOW : COLOR_GREY);
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.h b/libs/s25main/ingameWindows/iwGraphicsMod.h
+index ae03478a5..9ba6a4a87 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.h
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.h
+@@ -12,13 +12,18 @@
+ namespace graphicsMod::reg {
+ enum class Key : unsigned;
+ } // namespace graphicsMod::reg
++namespace graphicsMod::menu {
++struct Item;
++} // namespace graphicsMod::menu
+ 
+ /// Developer menu of the graphics mod (setting dev_menu, opened by the HD key): the items of graphicsMod::menu (one
+-/// per building block or group of them) with their stages. One page per group is shown, the window is as high as that
+-/// page needs; the first page holds the top group (new look, colour world), and the HD packages for the graphics and
+-/// for the ground (hdAssets::getTexturePacks, getGroundPackages). A change acts at once in the running game (as the
+-/// control channel does) and is saved in the settings file. Display only: nothing here touches game state, savegames,
+-/// replays or network, and the game runs on while the window is open.
++/// per building block or group of them) with their stages. One page is shown, the window is as high as that page
++/// needs. The overview holds the few most used items (menu::getOverview), the graphics set and the ground textures
++/// (hdAssets::getTexturePacks, getGroundPackages); the prototypes to check list every prototype, the newest first
++/// (menu::getPrototypesToCheck). A button shows the groups of all settings: one page per group, the colour balance
++/// and the pages of the values in units. A change acts at once in the running game (as the control channel does) and
++/// is saved in the settings file. Display only: nothing here touches game state, savegames, replays or network, and
++/// the game runs on while the window is open.
+ class ctrlOptionGroup;
+ namespace graphicsMod::colourBalance {
+ class SlotRows;
+@@ -56,8 +61,14 @@ private:
+     void relayout();
+     /// Hides the window while a slider is held, so that the effect on the world can be seen; shows it again after
+     void setSeeThrough(bool seeThrough);
++    /// The page of the overview and the one of the prototypes to check
++    void addOverview();
++    void addCheckList();
++    /// Shows or hides the buttons of the groups of all settings and the button of the defaults
++    void showAllSettings(bool shown);
+     void addRow(Window& parent, unsigned index, const DrawPoint& pos);
+     void setItem(unsigned index, unsigned value);
++    void choose(const graphicsMod::menu::Item& item, unsigned value);
+     void showGroup(unsigned group);
+     /// Chooses the graphics set with this index of sets_ and saves the choice in the settings
+     void selectSet(unsigned index);
+diff --git a/tests/s25Main/UI/testGraphicsModMenu.cpp b/tests/s25Main/UI/testGraphicsModMenu.cpp
+index 9ba520406..49c781fe9 100644
+--- a/tests/s25Main/UI/testGraphicsModMenu.cpp
++++ b/tests/s25Main/UI/testGraphicsModMenu.cpp
+@@ -48,12 +48,57 @@ void collectRows(const Window& wnd, std::map<unsigned, const ctrlOptionGroup*>&
+         collectRows(*grp, rows, numShownCategories);
+     }
+ }
++
++/// Pages of the window after the groups of the menu: the colour balance, the pages of values, the overview and the
++/// prototypes to check
++unsigned getOverviewGroup()
++{
++    return static_cast<unsigned>(menu::getGroups().size() + 1 + menu::getValuePages().size());
++}
++unsigned getCheckGroup()
++{
++    return getOverviewGroup() + 1;
++}
++
++/// Position of the item of the key in the items
++unsigned indexIn(const std::vector<menu::Item>& items, const K key)
++{
++    const auto it = std::find_if(items.begin(), items.end(), [key](const menu::Item& item) {
++        return std::find(item.keys.begin(), item.keys.end(), key) != item.keys.end();
++    });
++    BOOST_TEST_REQUIRE((it != items.end()));
++    return static_cast<unsigned>(it - items.begin());
++}
++
++/// Ids of the rows of the overview and of the prototypes to check, and of the button of all settings
++constexpr unsigned idOverviewRow = 3100, idCheckRow = 3500, idAllSettings = 5;
++
++/// The row of the item has one button per stage, checked for the value of the item in the running game
++void checkRow(const ctrlOptionGroup& row, const menu::Item& item)
++{
++    const auto stages = menu::getStages(item);
++    BOOST_TEST(row.getCtrls<ctrlButton>().size() == stages.size(), item.name);
++    for(const unsigned value : stages)
++    {
++        const auto* button = row.getCtrl<ctrlTextButton>(value);
++        BOOST_TEST_REQUIRE(button, item.name << " has no button " << value);
++        // (a switch may name its stages, e.g. by the zoom they stand for)
++        const switches::Switch* sw = switches::find(graphicsMod::reg::entry(item.stageKey).key);
++        if(item.kind != menu::Kind::OnOff && value != 0)
++            BOOST_TEST(button->getText() == (sw && sw->stageName ? sw->stageName(value, false) : std::to_string(value)),
++                       item.name);
++    }
++    const unsigned current = menu::getCurrent(item);
++    if(std::find(stages.begin(), stages.end(), current) != stages.end())
++        BOOST_TEST(row.getSelection() == current, item.name);
++}
+ } // namespace
+ 
+ BOOST_FIXTURE_TEST_SUITE(GraphicsModMenu, uiHelper::Fixture)
+ 
+ // The menu is made from the items of graphicsMod::menu: every item has a row with one button per stage, set to the
+-// value of the item in the running game
++// value of the item in the running game, on the page of its group or on the overview. Only the start of the map look
++// by the zoom has none: the views of the far map show the map by their own switch.
+ BOOST_AUTO_TEST_CASE(EveryItemHasARow)
+ {
+     const iwGraphicsMod wnd;
+@@ -62,29 +107,108 @@ BOOST_AUTO_TEST_CASE(EveryItemHasARow)
+     collectRows(wnd, rows, numShownCategories);
+     BOOST_TEST(numShownCategories == 1u);
+     const auto& items = menu::getItems();
+-    BOOST_TEST(rows.size() == items.size() + 1u); // and the buttons of the groups
++    const auto& overview = menu::getOverview();
++    const auto& prototypes = menu::getPrototypesToCheck();
++    const auto numInGroups = static_cast<unsigned>(
++      std::count_if(items.begin(), items.end(), [](const auto& i) { return menu::isShownInGroup(i); }));
++    // and the buttons of the groups
++    BOOST_TEST(rows.size() == numInGroups + overview.size() + prototypes.size() + 1u);
+     for(unsigned i = 0; i < items.size(); i++)
+     {
+         const menu::Item& item = items[i];
+-        const auto it = rows.find(1000 + i);
+-        BOOST_TEST_REQUIRE((it != rows.end()), item.name << " has no row");
+-        const auto stages = menu::getStages(item);
+-        BOOST_TEST(it->second->getCtrls<ctrlButton>().size() == stages.size(), item.name);
+-        for(const unsigned value : stages)
++        if(!menu::isShownInGroup(item))
+         {
+-            const auto* button = it->second->getCtrl<ctrlTextButton>(value);
+-            BOOST_TEST_REQUIRE(button, item.name << " has no button " << value);
+-            // (a switch may name its stages, e.g. by the zoom they stand for)
+-            const switches::Switch* sw = switches::find(graphicsMod::reg::entry(item.stageKey).key);
+-            if(item.kind != menu::Kind::OnOff && value != 0)
+-                BOOST_TEST(button->getText()
+-                             == (sw && sw->stageName ? sw->stageName(value, false) : std::to_string(value)),
+-                           item.name);
++            const bool isOnOverview = std::any_of(overview.begin(), overview.end(),
++                                                  [&item](const menu::Item& o) { return o.keys == item.keys; });
++            BOOST_TEST(
++              (isOnOverview || item.keys.front() == K::map_look_onset || item.keys.front() == K::map_look_exponent),
++              item.name << " has no row");
++            continue;
+         }
+-        const unsigned current = menu::getCurrent(item);
+-        if(std::find(stages.begin(), stages.end(), current) != stages.end())
+-            BOOST_TEST(it->second->getSelection() == current, item.name);
++        const auto it = rows.find(1000 + i);
++        BOOST_TEST_REQUIRE((it != rows.end()), item.name << " has no row");
++        checkRow(*it->second, item);
++    }
++    for(unsigned i = 0; i < overview.size(); i++)
++        checkRow(*rows.at(idOverviewRow + i), overview[i]);
++    for(unsigned i = 0; i < prototypes.size(); i++)
++        checkRow(*rows.at(idCheckRow + i), prototypes[i]);
++}
++
++// The overview is short: the few settings of taste with the graphics set and the ground textures. The groups of all
++// settings are hidden until their button shows them, hiding them again goes back to the overview.
++BOOST_AUTO_TEST_CASE(OverviewIsShortAllSettingsHidden)
++{
++    constexpr unsigned maxOverviewRows = 8, idGroups = 1, idPage = 10;
++    iwGraphicsMod wnd;
++    Window& base = wnd;
++    const auto* overview = wnd.getCtrl<ctrlGroup>(idPage + getOverviewGroup());
++    BOOST_TEST_REQUIRE(overview);
++    const size_t numRows = overview->getCtrls<ctrlOptionGroup>().size() + overview->getCtrls<ctrlComboBox>().size();
++    BOOST_TEST(numRows == menu::getOverview().size() + 2u);
++    BOOST_TEST(numRows <= maxOverviewRows);
++
++    const auto countShownButtons = [&wnd] {
++        const auto buttons = wnd.getCtrl<ctrlOptionGroup>(idGroups)->getCtrls<ctrlButton>();
++        return std::count_if(buttons.begin(), buttons.end(), [](const ctrlButton* b) { return b->isVisible(); });
++    };
++    base.msgOptionGroupChange(idGroups, getOverviewGroup());
++    if(countShownButtons() > 2)
++        base.msgButtonClick(idAllSettings);
++    // The overview and the prototypes to check
++    BOOST_TEST(countShownButtons() == 2);
++    BOOST_TEST(!wnd.getCtrl<ctrlButton>(2)->isVisible()); // the defaults
++    base.msgButtonClick(idAllSettings);
++    BOOST_TEST(countShownButtons() > 4);
++    BOOST_TEST(wnd.getCtrl<ctrlButton>(2)->isVisible());
++    // A page of all settings shown, hiding them shows the overview
++    base.msgOptionGroupChange(idGroups, 0);
++    BOOST_TEST(wnd.getCtrl<ctrlGroup>(idPage)->isVisible());
++    base.msgButtonClick(idAllSettings);
++    BOOST_TEST(countShownButtons() == 2);
++    BOOST_TEST(!wnd.getCtrl<ctrlGroup>(idPage)->isVisible());
++    BOOST_TEST(overview->isVisible());
++    BOOST_TEST(wnd.getCtrl<ctrlOptionGroup>(idGroups)->getSelection() == getOverviewGroup());
++}
++
++// Every prototype of its own has a row among the prototypes to check, the newest first, so a new one shows up at the
++// top by itself; a choice there acts at once and is saved
++BOOST_AUTO_TEST_CASE(PrototypesToCheckNewestFirst)
++{
++    const auto& prototypes = menu::getPrototypesToCheck();
++    for(const K key : {K::tree_smooth, K::ui_splash_tributes})
++        indexIn(prototypes, key);
++    for(unsigned i = 1; i < prototypes.size(); i++)
++    {
++        BOOST_TEST(std::string(graphicsMod::reg::entry(prototypes[i - 1].stageKey).date)
++                   >= graphicsMod::reg::entry(prototypes[i].stageKey).date);
+     }
++    // No value of a page of values
++    for(const menu::ValuePage& page : menu::getValuePages())
++    {
++        for(const K key : page.values)
++            BOOST_TEST(std::none_of(prototypes.begin(), prototypes.end(),
++                                    [key](const menu::Item& item) { return item.stageKey == key; }),
++                       graphicsMod::reg::entry(key).key);
++    }
++
++    const GraphicsModSettings settingsBefore = SETTINGS.getGraphicsMod();
++    const switches::Switch& sw = *switches::find("tree_smooth");
++    const unsigned before = *switches::getByKey("tree_smooth");
++    iwGraphicsMod wnd;
++    Window& base = wnd;
++    constexpr unsigned idGroups = 1, idPage = 10;
++    base.msgOptionGroupChange(idGroups, getCheckGroup());
++    BOOST_TEST(wnd.getCtrl<ctrlGroup>(idPage + getCheckGroup())->isVisible());
++    const unsigned index = indexIn(prototypes, K::tree_smooth);
++    for(const unsigned value : {1u, 0u})
++    {
++        base.msgGroupOptionGroupChange(idPage + getCheckGroup(), idCheckRow + index, value);
++        BOOST_TEST(*switches::getByKey("tree_smooth") == value);
++        BOOST_TEST(SETTINGS.getGraphicsMod().get(K::tree_smooth) == static_cast<int>(value));
++    }
++    SETTINGS.getGraphicsMod() = settingsBefore;
++    switches::applyToGame(sw, before);
+ }
+ 
+ // The control channel may set a stage the menu does not show (the color of the water 1): the row has no button
+@@ -93,15 +217,14 @@ BOOST_AUTO_TEST_CASE(StageNotInTheMenu)
+ {
+     const switches::Switch& sw = *switches::find("water_style");
+     const unsigned before = switches::getCurrent(sw, GraphicsModSettings());
+-    const auto& items = menu::getItems();
+-    const unsigned index = static_cast<unsigned>(menu::findItem(K::water_style) - items.data());
++    const unsigned index = indexIn(menu::getOverview(), K::water_style);
+     switches::applyToGame(sw, 1);
+     {
+         const iwGraphicsMod wnd;
+         std::map<unsigned, const ctrlOptionGroup*> rows;
+         unsigned numShownCategories = 0;
+         collectRows(wnd, rows, numShownCategories);
+-        for(const ctrlButton* button : rows.at(1000 + index)->getCtrls<ctrlButton>())
++        for(const ctrlButton* button : rows.at(idOverviewRow + index)->getCtrls<ctrlButton>())
+             BOOST_TEST(!button->getCheck());
+     }
+     switches::applyToGame(sw, 2);
+@@ -110,9 +233,9 @@ BOOST_AUTO_TEST_CASE(StageNotInTheMenu)
+     std::map<unsigned, const ctrlOptionGroup*> rows;
+     unsigned numShownCategories = 0;
+     collectRows(wnd, rows, numShownCategories);
+-    const ctrlOptionGroup* row = rows.at(1000 + index);
++    const ctrlOptionGroup* row = rows.at(idOverviewRow + index);
+     BOOST_TEST(row->getCtrl<ctrlButton>(2)->getCheck());
+-    base.msgOptionGroupChange(1, menu::getGroupIndex(items[index].group));
++    base.msgOptionGroupChange(1, getOverviewGroup());
+     switches::applyToGame(sw, 1);
+     base.msgPaintBefore();
+     for(const ctrlButton* button : row->getCtrls<ctrlButton>())
+@@ -152,21 +275,22 @@ BOOST_AUTO_TEST_CASE(ItemActsAtOnce)
+         BOOST_TEST(rows.at(1000 + lava)->getSelection() == value);
+     }
+ 
+-    const unsigned shadows = static_cast<unsigned>(menu::findItem(K::cast_shadow) - items.data());
+-    const unsigned light = menu::getGroupIndex(items[shadows].group);
++    // The shadows stand on the overview
++    const unsigned shadows = idOverviewRow + indexIn(menu::getOverview(), K::cast_shadow);
++    const unsigned light = getOverviewGroup();
+     base.msgOptionGroupChange(1, light);
+-    base.msgGroupOptionGroupChange(10 + light, 1000 + shadows, 0);
++    base.msgGroupOptionGroupChange(10 + light, shadows, 0);
+     BOOST_TEST(SETTINGS.getGraphicsMod().get(K::cast_shadow) == 0);
+     BOOST_TEST(SETTINGS.getGraphicsMod().get(K::object_shadow) == 0);
+     BOOST_TEST(SETTINGS.getGraphicsMod().get(K::terrain_shadow) == 0);
+-    base.msgGroupOptionGroupChange(10 + light, 1000 + shadows, 4);
++    base.msgGroupOptionGroupChange(10 + light, shadows, 4);
+     BOOST_TEST(SETTINGS.getGraphicsMod().get(K::cast_shadow) == 3);
+     BOOST_TEST(SETTINGS.getGraphicsMod().get(K::object_shadow) == 3);
+     BOOST_TEST(SETTINGS.getGraphicsMod().get(K::terrain_shadow) == 2);
+     BOOST_TEST(SETTINGS.getGraphicsMod().get(K::cast_shadow_strength) == 4);
+     BOOST_TEST(*switches::getByKey("cast_shadow_strength") == 4u);
+     base.msgPaintBefore();
+-    BOOST_TEST(rows.at(1000 + shadows)->getSelection() == 4u);
++    BOOST_TEST(rows.at(shadows)->getSelection() == 4u);
+ 
+     SETTINGS.getGraphicsMod() = settingsBefore;
+     for(const auto& it : before)
+@@ -223,15 +347,16 @@ BOOST_AUTO_TEST_CASE(PrototypesShareOneButton)
+     const auto& groups = menu::getGroups();
+     const auto& items = menu::getItems();
+     const unsigned firstPrototype = static_cast<unsigned>(groups.size()) + 1;
+-    unsigned groupsWithItems = 1; // the top group
+-    for(unsigned g = 1; g < groups.size(); g++)
++    unsigned groupsWithItems = 0;
++    for(unsigned g = 0; g < groups.size(); g++)
+     {
+-        if(std::any_of(items.begin(), items.end(),
+-                       [g](const menu::Item& item) { return menu::getGroupIndex(item.group) == g; }))
++        if(std::any_of(items.begin(), items.end(), [g](const menu::Item& item) {
++               return menu::getGroupIndex(item.group) == g && menu::isShownInGroup(item);
++           }))
+             groupsWithItems++;
+     }
+-    // The groups with items, the colour balance and the prototypes
+-    BOOST_TEST(wnd.getCtrl<ctrlOptionGroup>(idGroups)->getCtrls<ctrlButton>().size() == groupsWithItems + 2u);
++    // The overview, the prototypes to check, the groups with items, the colour balance and the values
++    BOOST_TEST(wnd.getCtrl<ctrlOptionGroup>(idGroups)->getCtrls<ctrlButton>().size() == groupsWithItems + 4u);
+ 
+     base.msgOptionGroupChange(idGroups, 0);
+     const unsigned firstHeight = wnd.getSize().y;
+diff --git a/tests/s25Main/UI/testLandscapeChoice.cpp b/tests/s25Main/UI/testLandscapeChoice.cpp
+index 990ebe451..d9018908c 100644
+--- a/tests/s25Main/UI/testLandscapeChoice.cpp
++++ b/tests/s25Main/UI/testLandscapeChoice.cpp
+@@ -14,6 +14,7 @@
+ #include "desktops/dskModSettings.h"
+ #include "driver/KeyEvent.h"
+ #include "graphicsMod/ColourWorld.h"
++#include "graphicsMod/GraphicsModMenu.h"
+ #include "graphicsMod/GraphicsModSettings.h"
+ #include "graphicsMod/LandscapeChoice.h"
+ #include "graphicsMod/ModKeys.h"
+@@ -199,6 +200,16 @@ std::vector<std::string> getLockedTexts(const ctrlGroup& landscapes)
+     }
+     return texts;
+ }
++
++/// Id of the page of the overview of the developer menu, which holds the lists: after the groups of the menu, the
++/// colour balance and the pages of values
++unsigned getOverviewPage()
++{
++    constexpr unsigned idPage = 10;
++    return idPage
++           + static_cast<unsigned>(graphicsMod::menu::getGroups().size() + 1
++                                   + graphicsMod::menu::getValuePages().size());
++}
+ } // namespace
+ 
+ BOOST_FIXTURE_TEST_SUITE(LandscapeChoice, LandscapeFixture)
+@@ -625,8 +636,8 @@ BOOST_AUTO_TEST_CASE(MenuListsTheSetsAndSavesTheChoice)
+     saved = GraphicsModSettings();
+     {
+         iwGraphicsMod window;
+-        // (the lists lie on the page of the first group)
+-        const auto lists = window.getCtrl<ctrlGroup>(10)->getCtrls<ctrlComboBox>();
++        // (the lists lie on the page of the overview)
++        const auto lists = window.getCtrl<ctrlGroup>(getOverviewPage())->getCtrls<ctrlComboBox>();
+         BOOST_TEST_REQUIRE(lists.size() == 2u);
+         const ctrlComboBox& sets = *lists[0];
+         const ctrlComboBox& grounds = *lists[1];
+@@ -649,24 +660,24 @@ BOOST_AUTO_TEST_CASE(MenuListsTheSetsAndSavesTheChoice)
+             });
+         };
+         BOOST_TEST(!hasHint());
+-        window.msgGroupComboSelectItem(10, sets.getID(), 1);
++        window.msgGroupComboSelectItem(getOverviewPage(), sets.getID(), 1);
+         BOOST_TEST(hasHint());
+         BOOST_TEST(saved.texturePacks[GREENLAND].empty());
+         BOOST_TEST(sets.getSelection().value_or(99u) == 6u);
+ 
+-        window.msgGroupComboSelectItem(10, sets.getID(), 2);
++        window.msgGroupComboSelectItem(getOverviewPage(), sets.getID(), 2);
+         BOOST_TEST(!hasHint());
+         BOOST_TEST(saved.texturePacks[GREENLAND] == "good");
+         BOOST_TEST(sets.getSelection().value_or(99u) == 2u);
+         // The set has no use for ground textures: the list is greyed out
+         BOOST_TEST(!grounds.isVisible());
+ 
+-        window.msgGroupComboSelectItem(10, sets.getID(), 0);
++        window.msgGroupComboSelectItem(getOverviewPage(), sets.getID(), 0);
+         BOOST_TEST(saved.texturePacks[WINTER] == "original");
+         BOOST_TEST(sets.getSelection().value_or(99u) == 0u);
+         BOOST_TEST(!grounds.isVisible());
+ 
+-        window.msgGroupComboSelectItem(10, sets.getID(), 7);
++        window.msgGroupComboSelectItem(getOverviewPage(), sets.getID(), 7);
+         BOOST_TEST(saved.hdPackageId == "b");
+         BOOST_TEST(saved.texturePacks[GREENLAND].empty());
+         BOOST_TEST(sets.getSelection().value_or(99u) == 7u);
+@@ -679,7 +690,7 @@ BOOST_AUTO_TEST_CASE(MenuListHidesThePacksWithoutTheLandscapeOfTheGame)
+ {
+     startGameOn(WINTER);
+     iwGraphicsMod window;
+-    const ctrlComboBox& sets = *window.getCtrl<ctrlGroup>(10)->getCtrls<ctrlComboBox>()[0];
++    const ctrlComboBox& sets = *window.getCtrl<ctrlGroup>(getOverviewPage())->getCtrls<ctrlComboBox>()[0];
+     const std::vector<std::string> labels{"Original",   "greenAndWinter", "noFiles",
+                                           "winterOnly", "(HD) Set A",     "(HD) Set B (experimental)"};
+     BOOST_TEST_REQUIRE(sets.getNumItems() == labels.size());

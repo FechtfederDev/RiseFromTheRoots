@@ -1,0 +1,544 @@
+From c79375755d9d0791e4c8abf4c6a1916d2cfbd505 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 501/677] Graphics mod: the window of the statistics of the far
+ view drawn as large as it gets leaves a margin of 8 percent of the screen at
+ each edge and stands in its middle, covering the window of the view at its
+ left, which is then neither drawn nor hears the mouse; as it opens it unfolds
+ from its title bar in a fifth of a second of real time (prototype)
+
+---
+ .../graphicsMod/farview/FarViewStatistics.cpp | 113 +++++++++++++-----
+ .../graphicsMod/farview/FarViewStatistics.h   |  12 +-
+ .../graphicsMod/farview/FarViewSwitcher.cpp   |  15 ++-
+ .../graphicsMod/farview/FarViewSwitcher.h     |   3 +
+ .../farview/FarViewWindowPlace.cpp            |  28 +++--
+ .../graphicsMod/farview/FarViewWindowPlace.h  |  19 +--
+ .../graphicsMod/farview/FarViewWindows.cpp    |   6 +-
+ .../s25Main/simple/testFarViewStatistics.cpp  |  25 +++-
+ .../s25Main/simple/testFarViewWindowPlace.cpp |  26 ++--
+ 9 files changed, 180 insertions(+), 67 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewStatistics.cpp b/libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
+index cfef742f2..3fa866d33 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
+@@ -10,6 +10,7 @@
+ #include "Loader.h"
+ #include "RTTR_Assert.h"
+ #include "addons/const_addons.h"
++#include "graphicsMod/core/DevConfig.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewPanels.h"
+@@ -99,6 +100,8 @@ namespace {
+     constexpr float AREA_ALPHA = 0.3f;
+     /// The dot on the newest value
+     constexpr float DOT_RADIUS = 3.f;
++    /// The window unfolds from its title bar as it opens, quick enough not to keep the player waiting
++    constexpr std::chrono::milliseconds OPENING_DURATION(200);
+ 
+     /// The curves of the own player: bronze for the first, then verdigris, copper, ivory, pale gold and pewter, the
+     /// metals of the plan look, told apart on the dark sheet. The other players have their colours, as in the
+@@ -112,10 +115,22 @@ namespace {
+     StatisticTime time_ = StatisticTime::T15Minutes;
+     bool isOpen_ = false;
+     std::array<std::optional<StatisticType>, NUM_VIEWS> focus_{};
++    /// The time of the interface when the window opened
++    std::chrono::milliseconds openedAt_{};
+     WindowPlace place_(WindowPlace::Sizing::Resizable);
+     /// The button drawn in this frame, for its tooltip over the other windows: shown state of the interface
+     std::optional<Rect> buttonDrawn_;
+ 
++    /// The time of the interface: real time, with reproducible frames the time of the game frames drawn, so a capture
++    /// shows the window unfold step by step
++    std::chrono::milliseconds getInterfaceTime()
++    {
++        if(devConfig::isReproducible())
++            return GAMECLIENT.getGFNumber() * GAMECLIENT.getGFLength() + GAMECLIENT.getFrameTime();
++        return std::chrono::duration_cast<std::chrono::milliseconds>(
++          std::chrono::steady_clock::now().time_since_epoch());
++    }
++
+     /// The picture and the name of a category as on the buttons of the statistics window
+     ITexture* getCategoryPicture(const StatisticType category)
+     {
+@@ -924,6 +939,23 @@ void setFocus(const View view, const std::optional<StatisticType> focus)
+     focus_[static_cast<size_t>(view)] = focus;
+ }
+ 
++float getOpening(const std::chrono::milliseconds sinceOpened)
++{
++    const float passed = std::clamp(static_cast<float>(sinceOpened.count())
++                                      / static_cast<float>(OPENING_DURATION.count()),
++                                    0.f, 1.f);
++    const float rest = 1.f - passed;
++    return 1.f - rest * rest * rest;
++}
++
++Rect getUnfoldedFrame(const Rect& frame, const int titleBarBottom, const float opening)
++{
++    RTTR_Assert(titleBarBottom >= frame.top && titleBarBottom <= frame.bottom);
++    const int folded = frame.bottom - titleBarBottom;
++    const int shown = static_cast<int>(std::lround(std::clamp(opening, 0.f, 1.f) * static_cast<float>(folded)));
++    return Rect(frame.getOrigin(), Extent(frame.getSize().x, titleBarBottom - frame.top + shown));
++}
++
+ StatisticTime getTime()
+ {
+     return time_;
+@@ -941,6 +973,8 @@ bool isOpen()
+ 
+ void setOpen(const bool open)
+ {
++    if(open && !isOpen_)
++        openedAt_ = getInterfaceTime();
+     isOpen_ = open;
+     place_.stopDrag();
+     if(open)
+@@ -952,48 +986,63 @@ bool isShown()
+     return isOpen_ && switcher::isShown() && current() != View::Off;
+ }
+ 
++bool coversLeftWindows()
++{
++    return isShown() && place_.isMaximized();
++}
++
+ void draw(const GamePlayer& player)
+ {
+     if(!isShown())
+         return;
+     const Layout layout = getLayoutFor(getContent(player));
+-    panels::drawFrame(layout.frame);
+-    panels::drawHeadingLine(layout.heading, _("Statistics"), true);
+-    panels::drawCloseButton(layout.closeButton);
+-    drawMaximizeButton(layout.maximizeButton, place_.isMaximized());
+-    const Grip grip = place_.isDragging() ?
+-                        place_.getDragged() :
+-                        place_.getGrip(layout.frame, getTitleBarOf(layout), VIDEODRIVER.getMousePos());
+-    drawResizeGrip(layout.frame, grip != Grip::None && grip != Grip::Move);
+-    for(size_t i = 0; i < TIMES.size(); ++i)
+-        drawTextButton(layout.timeButtons[i], getTimeName(TIMES[i]), TIMES[i] == time_);
+-    const std::optional<StatisticType> focus = getFocusOf(current(), layout.categories);
++    // (a time before the opening, as in a capture of another game, shows it open)
++    const std::chrono::milliseconds sinceOpened = getInterfaceTime() - openedAt_;
++    const float opening = sinceOpened.count() < 0 ? 1.f : getOpening(sinceOpened);
++    const Rect frame = getUnfoldedFrame(layout.frame, getTitleBarOf(layout).bottom, opening);
++    panels::drawFrame(frame);
+     std::optional<std::string> tooltip;
+-    if(!layout.categories.empty())
+     {
+-        drawTextButton(layout.allButton, _("All"), !focus);
+-        if(isPointInRect(VIDEODRIVER.getMousePos(), layout.allButton))
+-            tooltip = _("All graphs of the own player");
+-    }
+-    for(size_t i = 0; i < layout.categories.size(); ++i)
+-    {
+-        const StatisticType category = layout.categories[i];
+-        const Rect& button = layout.categoryButtons[i];
+-        const bool isChosen = focus == category;
+-        const uiPainter::RectF r = toRect(button);
+-        const bool isHovered = isPointInRect(VIDEODRIVER.getMousePos(), button);
+-        uiPainter::fillRoundRect(r, tok::RADIUS,
+-                                 isChosen ? tok::ACCENT_SOFT : (isHovered ? tok::SURFACE_HOVER : tok::SURFACE_RAISED));
+-        uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, isChosen || isHovered ? tok::ORNAMENT : tok::LINE);
+-        if(ITexture* picture = getCategoryPicture(category))
++        // While the window unfolds, what lies below its frame is not drawn yet
++        std::optional<uiPainter::ScissorScope> unfolding;
++        if(frame != layout.frame)
++            unfolding.emplace(toRect(frame));
++        panels::drawHeadingLine(layout.heading, _("Statistics"), true);
++        panels::drawCloseButton(layout.closeButton);
++        drawMaximizeButton(layout.maximizeButton, place_.isMaximized());
++        const Grip grip = place_.isDragging() ?
++                            place_.getDragged() :
++                            place_.getGrip(layout.frame, getTitleBarOf(layout), VIDEODRIVER.getMousePos());
++        drawResizeGrip(layout.frame, grip != Grip::None && grip != Grip::Move);
++        for(size_t i = 0; i < TIMES.size(); ++i)
++            drawTextButton(layout.timeButtons[i], getTimeName(TIMES[i]), TIMES[i] == time_);
++        const std::optional<StatisticType> focus = getFocusOf(current(), layout.categories);
++        if(!layout.categories.empty())
++        {
++            drawTextButton(layout.allButton, _("All"), !focus);
++            if(isPointInRect(VIDEODRIVER.getMousePos(), layout.allButton))
++                tooltip = _("All graphs of the own player");
++        }
++        for(size_t i = 0; i < layout.categories.size(); ++i)
+         {
+-            const Rect inner(button.getOrigin() + Position(PICTURE_INSET), button.getSize() - PICTURE_INSET * 2u);
+-            panels::drawFittedPicture(*picture, inner);
++            const StatisticType category = layout.categories[i];
++            const Rect& button = layout.categoryButtons[i];
++            const bool isChosen = focus == category;
++            const uiPainter::RectF r = toRect(button);
++            const bool isHovered = isPointInRect(VIDEODRIVER.getMousePos(), button);
++            uiPainter::fillRoundRect(r, tok::RADIUS,
++                                     isChosen ? tok::ACCENT_SOFT : (isHovered ? tok::SURFACE_HOVER : tok::SURFACE_RAISED));
++            uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, isChosen || isHovered ? tok::ORNAMENT : tok::LINE);
++            if(ITexture* picture = getCategoryPicture(category))
++            {
++                const Rect inner(button.getOrigin() + Position(PICTURE_INSET), button.getSize() - PICTURE_INSET * 2u);
++                panels::drawFittedPicture(*picture, inner);
++            }
++            if(isHovered)
++                tooltip = getCategoryName(category) + ": " + _("all players");
+         }
+-        if(isHovered)
+-            tooltip = getCategoryName(category) + ": " + _("all players");
++        drawChart(layout, player);
+     }
+-    drawChart(layout, player);
+     if(tooltip)
+         panels::drawTooltip(*tooltip);
+ }
+diff --git a/libs/s25main/graphicsMod/farview/FarViewStatistics.h b/libs/s25main/graphicsMod/farview/FarViewStatistics.h
+index d7c1ebb53..5d4048905 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewStatistics.h
++++ b/libs/s25main/graphicsMod/farview/FarViewStatistics.h
+@@ -12,6 +12,7 @@
+ #include "gameTypes/GoodTypes.h"
+ #include "gameTypes/StatisticTypes.h"
+ #include <array>
++#include <chrono>
+ #include <cstdint>
+ #include <optional>
+ #include <string>
+@@ -192,17 +193,26 @@ Layout getLayout(const Extent& screenSize, const std::vector<StatisticType>& cat
+ std::optional<StatisticType> getFocus(View view);
+ void setFocus(View view, std::optional<StatisticType> focus);
+ 
++/// How far the window has unfolded from its title bar since it opened, from 0 to 1, slowing down to the end
++float getOpening(std::chrono::milliseconds sinceOpened);
++/// The frame of the window unfolding: from the top of frame down to the bottom of its title bar at the opening 0, the
++/// whole frame at 1
++Rect getUnfoldedFrame(const Rect& frame, int titleBarBottom, float opening);
++
+ /// The time the window shows: shown state of the interface for the session, nothing of the game; 15 minutes at first
+ StatisticTime getTime();
+ void setTime(StatisticTime time);
+ /// The window is open: shown state of the interface for the session; closed at first
+ bool isOpen();
+ /// Opens or closes the window; opening it closes the windows of the distribution and of the transport, which stand at
+-/// the same place
++/// the same place, and lets it unfold in real time
+ void setOpen(bool open);
+ /// True while the window is shown: while it is open, in each view with a window at the left (not with the building
+ /// sites alone)
+ bool isShown();
++/// True while the window is shown as large as it gets: it covers the windows at the left of the views, which are then
++/// not shown
++bool coversLeftWindows();
+ /// Draws the window with the figures of player, if it is shown
+ void draw(const GamePlayer& player);
+ /// Closes the window (its cross), maximizes it (its button) or switches back, begins to move it by its title bar or to
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+index ecce2f91a..144e0b7d5 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+@@ -72,11 +72,20 @@ namespace {
+ 
+     uiPainter::RectF toRect(const Rect& rect) { return uiPainter::toRectF(rect); }
+ 
+-    /// Gives the mouse to the windows the topmost first, until one uses it
++    /// A window is shown unless it is at the left and a window beside covers those
++    bool isUncovered(const Window& window)
++    {
++        return !window.getLeftFrame || std::none_of(WINDOWS.begin(), WINDOWS.end(), [](const Window& other) {
++            return other.coversLeftWindows && other.coversLeftWindows();
++        });
++    }
++
++    /// Gives the mouse to the windows shown the topmost first, until one uses it
+     template<typename T_Pass>
+     bool passToWindows(const T_Pass& pass)
+     {
+-        return std::any_of(WINDOWS.rbegin(), WINDOWS.rend(), pass);
++        return std::any_of(WINDOWS.rbegin(), WINDOWS.rend(),
++                           [&pass](const Window& window) { return isUncovered(window) && pass(window); });
+     }
+ 
+     /// A chevron pointing left (direction -1) or right (1) in the rectangle, free on the map: a dark stroke under the
+@@ -156,7 +165,7 @@ void draw(const GamePlayer& player)
+     drawArrow(layout.next, 1);
+     for(const Window& window : WINDOWS)
+     {
+-        if(window.draw)
++        if(window.draw && isUncovered(window))
+             window.draw(player);
+     }
+     for(const Window& window : WINDOWS)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.h b/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+index 5fc155c80..fe9725a41 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+@@ -96,6 +96,9 @@ struct Window
+     std::optional<SideWindow> side;
+     bool (*isOpen)() = nullptr;
+     void (*setOpen)(bool open) = nullptr;
++    /// A window beside that covers the windows at the left while it is drawn as large as it gets: they are neither
++    /// drawn nor hear the mouse then
++    bool (*coversLeftWindows)() = nullptr;
+ };
+ 
+ constexpr unsigned NUM_WINDOWS = 6;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWindowPlace.cpp b/libs/s25main/graphicsMod/farview/FarViewWindowPlace.cpp
+index c6a141ee6..2b894ccc3 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewWindowPlace.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewWindowPlace.cpp
+@@ -36,13 +36,11 @@ namespace {
+         return Position(std::clamp(origin.x, 0, maxX), std::clamp(origin.y, 0, maxY));
+     }
+ 
+-    /// The screen less the margin, but at least the smallest size
++    constexpr int PERCENT = 100;
++
+     Extent getMaxSize(const Extent& screenSize, const Extent& minSize)
+     {
+-        const int width = static_cast<int>(screenSize.x) - 2 * MAXIMIZED_MARGIN;
+-        const int height = static_cast<int>(screenSize.y) - 2 * MAXIMIZED_MARGIN;
+-        return elMax(minSize,
+-                     Extent(static_cast<unsigned>(std::max(0, width)), static_cast<unsigned>(std::max(0, height))));
++        return getMaximizedFrame(screenSize, minSize).getSize();
+     }
+ 
+     /// value within low and high; low wins where they cross
+@@ -63,10 +61,13 @@ namespace {
+ Rect WindowPlace::getFrame(const Extent& screenSize, const Rect& standard) const
+ {
+     const Extent minSize = standard.getSize();
+-    const Extent maxSize = getMaxSize(screenSize, minSize);
+     if(isMaximized_)
+-        return Rect(keepOnScreen(Position::all(MAXIMIZED_MARGIN), maxSize, screenSize), maxSize);
+-    const Extent size = isResizable_ && size_ ? elMin(elMax(*size_, minSize), maxSize) : minSize;
++    {
++        const Rect maximized = getMaximizedFrame(screenSize, minSize);
++        return Rect(keepOnScreen(maximized.getOrigin(), maximized.getSize(), screenSize), maximized.getSize());
++    }
++    const Extent size =
++      isResizable_ && size_ ? elMin(elMax(*size_, minSize), getMaxSize(screenSize, minSize)) : minSize;
+     return Rect(keepOnScreen(origin_.value_or(standard.getOrigin()), size, screenSize), size);
+ }
+ 
+@@ -170,6 +171,17 @@ void WindowPlace::reset()
+     *this = WindowPlace(isResizable_ ? Sizing::Resizable : Sizing::Fixed);
+ }
+ 
++Rect getMaximizedFrame(const Extent& screenSize, const Extent& minSize)
++{
++    const auto width = static_cast<int>(screenSize.x);
++    const auto height = static_cast<int>(screenSize.y);
++    const int marginX = width * MAXIMIZED_MARGIN_PERCENT / PERCENT;
++    const int marginY = height * MAXIMIZED_MARGIN_PERCENT / PERCENT;
++    const Extent size = elMax(minSize, Extent(static_cast<unsigned>(std::max(0, width - 2 * marginX)),
++                                              static_cast<unsigned>(std::max(0, height - 2 * marginY))));
++    return Rect(Position((width - static_cast<int>(size.x)) / 2, (height - static_cast<int>(size.y)) / 2), size);
++}
++
+ Rect getTitleBar(const Rect& frame, const Rect& heading)
+ {
+     RTTR_Assert(heading.bottom >= frame.top);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWindowPlace.h b/libs/s25main/graphicsMod/farview/FarViewWindowPlace.h
+index 69cd3d17e..0bee3c616 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewWindowPlace.h
++++ b/libs/s25main/graphicsMod/farview/FarViewWindowPlace.h
+@@ -10,8 +10,8 @@
+ 
+ /// The place of a window of the views that opens on demand (statistics, distribution, transport order): the player
+ /// moves it by its title bar as the windows of the game and, if it may, draws it larger at its edges and corners up to
+-/// almost the whole screen. It keeps where he left it for the session (shown state of the interface, nothing of the
+-/// game, not saved) and stays inside the screen, also when the screen gets smaller.
++/// the screen less a margin all round. It keeps where he left it for the session (shown state of the interface, nothing
++/// of the game, not saved) and stays inside the screen, also when the screen gets smaller.
+ namespace graphicsMod::farView {
+ 
+ /// What a press of the mouse on a window drags
+@@ -31,8 +31,12 @@ enum class Grip : uint8_t
+     BottomRight
+ };
+ 
+-/// Free space round a window drawn as large as it gets
+-constexpr int MAXIMIZED_MARGIN = 24;
++/// Free space round a window drawn as large as it gets, at each edge in percent of the width or the height of the
++/// screen: the frame of the game screen and some of the map stay in sight round it
++constexpr int MAXIMIZED_MARGIN_PERCENT = 8;
++/// The frame of a window drawn as large as it gets on a screen of this size: the screen less MAXIMIZED_MARGIN_PERCENT
++/// at each edge, in its middle; at least minSize
++Rect getMaximizedFrame(const Extent& screenSize, const Extent& minSize);
+ 
+ /// Where a window stands, if the player moved it, and how large it is, if he drew it larger
+ class WindowPlace
+@@ -48,8 +52,7 @@ public:
+ 
+     /// The frame of the window on a screen of this size. standard is the frame of the window where nothing was moved:
+     /// its place until the player moves the window, its size the smallest the window gets. A resizable window gets at
+-    /// most the screen less MAXIMIZED_MARGIN at each edge (or its standard size if that is larger); no window leaves
+-    /// the screen.
++    /// most the size of getMaximizedFrame (or its standard size if that is larger); no window leaves the screen.
+     Rect getFrame(const Extent& screenSize, const Rect& standard) const;
+     /// What a press at pos drags on the window at frame: an edge or a corner if the window is resizable, else the
+     /// window if pos is in its title bar
+@@ -66,8 +69,8 @@ public:
+ 
+     Grip getDragged() const { return grip_; }
+ 
+-    /// The window fills the screen but for MAXIMIZED_MARGIN at each edge; switching back gives the place and the size
+-    /// before. Only a resizable window does so.
++    /// The window stands at getMaximizedFrame; switching back gives the place and the size before. Only a resizable
++    /// window does so.
+     bool isMaximized() const { return isMaximized_; }
+     void setMaximized(bool isMaximized);
+     /// Back to the standard place and size
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWindows.cpp b/libs/s25main/graphicsMod/farview/FarViewWindows.cpp
+index fdeb85d8e..c47d3b094 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewWindows.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewWindows.cpp
+@@ -36,7 +36,8 @@ namespace {
+                                     bool (*onLeftDown)(const Position&, GameWorldViewer&),
+                                     bool (*onMouseMove)(const Position&, const GamePlayer&),
+                                     bool (*onLeftUp)(const MouseCoords&, const GamePlayer&), bool (*isOpen)(),
+-                                    void (*setOpen)(bool), void (*drawOver)() = nullptr)
++                                    void (*setOpen)(bool), void (*drawOver)() = nullptr,
++                                    bool (*coversLeftWindows)() = nullptr)
+     {
+         Window window;
+         window.draw = draw;
+@@ -47,6 +48,7 @@ namespace {
+         window.side = side;
+         window.isOpen = isOpen;
+         window.setOpen = setOpen;
++        window.coversLeftWindows = coversLeftWindows;
+         return window;
+     }
+ 
+@@ -100,7 +102,7 @@ constexpr std::array<Window, NUM_WINDOWS> WINDOWS = {
+     [](const Position& pos, GameWorldViewer& viewer) { return statistics::onLeftDown(pos, viewer.getPlayer()); },
+     [](const Position& pos, const GamePlayer&) { return statistics::onMouseMove(pos); },
+     [](const MouseCoords& mc, const GamePlayer& player) { return statistics::onLeftUp(mc.pos, mc.dbl_click, player); },
+-    statistics::isOpen, statistics::setOpen, statistics::drawButtonTooltip),
++    statistics::isOpen, statistics::setOpen, statistics::drawButtonTooltip, statistics::coversLeftWindows),
+ };
+ 
+ } // namespace graphicsMod::farView::switcher
+diff --git a/tests/s25Main/simple/testFarViewStatistics.cpp b/tests/s25Main/simple/testFarViewStatistics.cpp
+index d7086542e..869e427c3 100644
+--- a/tests/s25Main/simple/testFarViewStatistics.cpp
++++ b/tests/s25Main/simple/testFarViewStatistics.cpp
+@@ -18,6 +18,7 @@
+ #include "gameTypes/StatisticTypes.h"
+ #include <boost/test/unit_test.hpp>
+ #include <array>
++#include <chrono>
+ #include <optional>
+ #include <vector>
+ 
+@@ -321,7 +322,6 @@ BOOST_AUTO_TEST_CASE(TheWindowFitsBesideTheWindowOfEachViewOnEveryScreen)
+ 
+ BOOST_AUTO_TEST_CASE(TheWindowDrawnLargerGivesTheRoomToTheSheetAndMaximizesToTheScreenLessTheMargin)
+ {
+-    using farView::MAXIMIZED_MARGIN;
+     using farView::WindowPlace;
+     const std::vector<GoodType> metals = farView::goods::getGoodsOf(farView::goods::Category::Metal);
+     for(const Extent& screen : SCREENS)
+@@ -353,9 +353,9 @@ BOOST_AUTO_TEST_CASE(TheWindowDrawnLargerGivesTheRoomToTheSheetAndMaximizesToThe
+                         BOOST_TEST(row.top >= layout.sheet.bottom);
+                     }
+                 }
+-                BOOST_TEST(large.frame.getOrigin() == Position::all(MAXIMIZED_MARGIN));
+-                BOOST_TEST(large.frame.getSize()
+-                           == elMax(standard.frame.getSize(), screen - Extent::all(2 * MAXIMIZED_MARGIN)));
++                // Maximized: the screen less the margin all round, in its middle
++                BOOST_TEST((large.frame == farView::getMaximizedFrame(screen, standard.frame.getSize())));
++                BOOST_TEST(large.frame.left == static_cast<int>(screen.x) - large.frame.right);
+                 // All the room won goes to the sheet, the buttons keep their size and place in the window
+                 BOOST_TEST(large.sheet.getSize() - standard.sheet.getSize()
+                            == large.frame.getSize() - standard.frame.getSize());
+@@ -370,6 +370,23 @@ BOOST_AUTO_TEST_CASE(TheWindowDrawnLargerGivesTheRoomToTheSheetAndMaximizesToThe
+     }
+ }
+ 
++BOOST_AUTO_TEST_CASE(TheWindowUnfoldsFromItsTitleBarInAFifthOfASecond)
++{
++    using std::chrono::milliseconds;
++    // Real time, quick at first and slowing down to the end
++    BOOST_TEST(statistics::getOpening(milliseconds(0)) == 0.f);
++    const float half = statistics::getOpening(milliseconds(100));
++    BOOST_TEST(half > 0.75f);
++    BOOST_TEST(half < 1.f);
++    BOOST_TEST(statistics::getOpening(milliseconds(200)) == 1.f);
++    BOOST_TEST(statistics::getOpening(milliseconds(5000)) == 1.f);
++    // The frame grows from the bottom of the title bar down to its whole height, its top and width stay
++    const Rect frame(Position(300, 100), Extent(436, 270));
++    BOOST_TEST((statistics::getUnfoldedFrame(frame, 132, 0.f) == Rect(Position(300, 100), Extent(436, 32))));
++    BOOST_TEST((statistics::getUnfoldedFrame(frame, 132, 0.5f) == Rect(Position(300, 100), Extent(436, 151))));
++    BOOST_TEST((statistics::getUnfoldedFrame(frame, 132, 1.f) == frame));
++}
++
+ BOOST_AUTO_TEST_CASE(TheWindowsOfTheStatisticsTheDistributionAndTheTransportCloseEachOther)
+ {
+     BOOST_TEST(!statistics::isOpen());
+diff --git a/tests/s25Main/simple/testFarViewWindowPlace.cpp b/tests/s25Main/simple/testFarViewWindowPlace.cpp
+index 7d4026c69..0c87fd6be 100644
+--- a/tests/s25Main/simple/testFarViewWindowPlace.cpp
++++ b/tests/s25Main/simple/testFarViewWindowPlace.cpp
+@@ -88,7 +88,7 @@ BOOST_AUTO_TEST_CASE(AWindowStaysOnTheScreenWhenMovedAndWhenTheScreenGetsSmaller
+ 
+ BOOST_AUTO_TEST_CASE(AResizableWindowDrawsLargerAtItsEdgesAndCornersUpToTheScreenLessTheMargin)
+ {
+-    using graphicsMod::farView::MAXIMIZED_MARGIN;
++    using graphicsMod::farView::getMaximizedFrame;
+     WindowPlace place(WindowPlace::Sizing::Resizable);
+     const Rect titleBar = getTitleBar(STANDARD);
+     const Extent minSize = STANDARD.getSize();
+@@ -135,20 +135,30 @@ BOOST_AUTO_TEST_CASE(AResizableWindowDrawsLargerAtItsEdgesAndCornersUpToTheScree
+     BOOST_TEST(place.startDrag(atLeft, titleBar, Position(atLeft.right - 1, 300), minSize));
+     place.drag(Position(5000, 300), SCREEN);
+     place.stopDrag();
+-    const auto maxWidth = static_cast<unsigned>(SCREEN.x - 2 * MAXIMIZED_MARGIN);
++    const unsigned maxWidth = getMaximizedFrame(SCREEN, minSize).getSize().x;
+     BOOST_TEST(place.getFrame(SCREEN, STANDARD) == Rect(Position(0, 0), Extent(maxWidth, 650)));
+ 
+     // A smaller screen makes it smaller, but not below the standard size
+     const Extent small(800, 600);
+     const Rect onSmall = place.getFrame(small, STANDARD);
+-    BOOST_TEST(onSmall.getSize() == Extent(800 - 2 * MAXIMIZED_MARGIN, 600 - 2 * MAXIMIZED_MARGIN));
++    BOOST_TEST(onSmall.getSize() == getMaximizedFrame(small, minSize).getSize());
+     BOOST_TEST(onSmall.right <= 800);
+     BOOST_TEST(place.getFrame(Extent(200, 300), STANDARD).getSize() == minSize);
+ }
+ 
++BOOST_AUTO_TEST_CASE(AMaximizedWindowLeavesAMarginRoundItInTheMiddleOfTheScreen)
++{
++    using graphicsMod::farView::getMaximizedFrame;
++    // 8 % of the width and of the height of the screen free at each edge
++    BOOST_TEST(getMaximizedFrame(SCREEN, Extent(0, 0)) == Rect(Position(102, 64), Extent(1076, 672)));
++    BOOST_TEST(getMaximizedFrame(Extent(1920, 1080), Extent(0, 0)) == Rect(Position(153, 86), Extent(1614, 908)));
++    // At least the smallest size of the window, still in the middle
++    BOOST_TEST(getMaximizedFrame(Extent(800, 600), Extent(700, 300)) == Rect(Position(50, 48), Extent(700, 504)));
++}
++
+ BOOST_AUTO_TEST_CASE(AMaximizedWindowFillsTheScreenLessTheMarginAndSwitchesBackToItsSize)
+ {
+-    using graphicsMod::farView::MAXIMIZED_MARGIN;
++    using graphicsMod::farView::getMaximizedFrame;
+     WindowPlace place(WindowPlace::Sizing::Resizable);
+     const Rect titleBar = getTitleBar(STANDARD);
+     BOOST_TEST(place.startDrag(STANDARD, titleBar, Position(400, 215)));
+@@ -159,14 +169,12 @@ BOOST_AUTO_TEST_CASE(AMaximizedWindowFillsTheScreenLessTheMarginAndSwitchesBackT
+ 
+     place.setMaximized(true);
+     BOOST_TEST(place.isMaximized());
+-    const Rect maximized(Position::all(MAXIMIZED_MARGIN), SCREEN - Extent::all(2 * MAXIMIZED_MARGIN));
++    const Rect maximized = getMaximizedFrame(SCREEN, STANDARD.getSize());
+     BOOST_TEST(place.getFrame(SCREEN, STANDARD) == maximized);
+     // It follows the screen
+-    BOOST_TEST(
+-      place.getFrame(Extent(800, 600), STANDARD)
+-      == Rect(Position::all(MAXIMIZED_MARGIN), Extent(800 - 2 * MAXIMIZED_MARGIN, 600 - 2 * MAXIMIZED_MARGIN)));
++    BOOST_TEST(place.getFrame(Extent(800, 600), STANDARD) == getMaximizedFrame(Extent(800, 600), STANDARD.getSize()));
+     // A press on the title bar without a move keeps it maximized (the first click of a double click)
+-    BOOST_TEST(place.startDrag(maximized, getTitleBar(maximized), Position(400, 30)));
++    BOOST_TEST(place.startDrag(maximized, getTitleBar(maximized), Position(400, maximized.top + 5)));
+     place.stopDrag();
+     BOOST_TEST(place.isMaximized());
+     place.setMaximized(false);

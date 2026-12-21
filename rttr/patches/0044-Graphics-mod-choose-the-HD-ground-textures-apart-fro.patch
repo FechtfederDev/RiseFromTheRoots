@@ -1,0 +1,976 @@
+From 23592c79547344e6e294485c8effc1f24383398a Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 044/677] Graphics mod: choose the HD ground textures apart
+ from the texture pack
+
+The ground textures (block "boden" of a package) come from a package chosen on
+its own: any package with ground textures, or none for the original ground.
+A package with ground textures only is no texture pack. The F6 menu chooses
+both from drop-down lists, saved in [graphics_mod] hd_package_id and
+hd_ground_package_id. The prototype switch terrain_hd is gone: the original
+ground is the choice "Original" (the default, bit identical).
+---
+ libs/s25client/s25client.cpp                  |   8 +-
+ .../graphicsMod/GraphicsModSettings.cpp       |   2 +
+ .../s25main/graphicsMod/GraphicsModSettings.h |   2 +
+ .../graphicsMod/GraphicsModSwitches.cpp       |   4 +-
+ .../s25main/graphicsMod/TerrainHookGround.cpp |  11 +-
+ .../graphicsMod/languages/graphicsMod.pot     |  17 +--
+ libs/s25main/graphicsMod/languages/rttr-de.po |  17 +--
+ libs/s25main/graphicsMod/terrain/HdGround.cpp |   9 --
+ libs/s25main/graphicsMod/terrain/HdGround.h   |   9 +-
+ libs/s25main/graphicsMod/terrain/switches.inc |   3 -
+ libs/s25main/hd/HdPackages.cpp                | 115 ++++++++++++++----
+ libs/s25main/hd/HdPackages.h                  |  41 +++++--
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |  96 +++++++++++----
+ libs/s25main/ingameWindows/iwGraphicsMod.h    |  18 +--
+ tests/s25Main/UI/testHdAssets.cpp             |  86 ++++++++++++-
+ .../simple/testGraphicsModSettings.cpp        |   4 +
+ tests/s25Main/simple/testHdGround.cpp         |  15 ---
+ 17 files changed, 322 insertions(+), 135 deletions(-)
+
+diff --git a/libs/s25client/s25client.cpp b/libs/s25client/s25client.cpp
+index fc5d966be..bbd383156 100644
+--- a/libs/s25client/s25client.cpp
++++ b/libs/s25client/s25client.cpp
+@@ -465,13 +465,15 @@ int runProgram(po::variables_map& options)
+         if(options.count("control") && !capture::start(options["control"].as<std::string>()))
+             return 1;
+ 
+-        // HD graphics: --hd or the package folder from the settings of the graphics mod, with the package chosen in the
+-        // settings. The soft player color is part of the textures made from it.
++        // HD graphics: --hd or the package folder from the settings of the graphics mod, with the packages chosen in
++        // the settings for the graphics and the ground. The soft player color is part of the textures made from it.
+         const std::string hdPackage =
+           options.count("hd") ? options["hd"].as<std::string>() : SETTINGS.getGraphicsMod().hdPackage;
+         hdAssets::setPlayerSmooth(
+           static_cast<unsigned>(SETTINGS.getGraphicsMod().get(graphicsMod::reg::Key::hd_player_smooth)));
+-        if(!hdPackage.empty() && !hdAssets::loadPackages(hdPackage, SETTINGS.getGraphicsMod().hdPackageId))
++        if(!hdPackage.empty()
++           && !hdAssets::loadPackages(hdPackage, SETTINGS.getGraphicsMod().hdPackageId,
++                                      SETTINGS.getGraphicsMod().hdGroundPackageId))
+             return 1;
+ 
+         // Font of the texts over the buildings: --overlay-font or the folder from the settings; without a usable
+diff --git a/libs/s25main/graphicsMod/GraphicsModSettings.cpp b/libs/s25main/graphicsMod/GraphicsModSettings.cpp
+index 82245df84..629c71cea 100644
+--- a/libs/s25main/graphicsMod/GraphicsModSettings.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModSettings.cpp
+@@ -52,6 +52,7 @@ void GraphicsModSettings::load(const libsiedler2::ArchivItem_Ini* section)
+         return;
+     hdPackage = section->getValue("hd_package", hdPackage);
+     hdPackageId = section->getValue("hd_package_id", hdPackageId);
++    hdGroundPackageId = section->getValue("hd_ground_package_id", hdGroundPackageId);
+     lookPackage = section->getValue("look_package", lookPackage);
+     overlayFont = section->getValue("overlay_font", overlayFont);
+     // Every saved switch of the register: on/off switches are on for every value other than 0, stages are clamped
+@@ -77,6 +78,7 @@ void GraphicsModSettings::save(libsiedler2::ArchivItem_Ini& section) const
+ {
+     section.setValue("hd_package", hdPackage);
+     section.setValue("hd_package_id", hdPackageId);
++    section.setValue("hd_ground_package_id", hdGroundPackageId);
+     section.setValue("look_package", lookPackage);
+     section.setValue("overlay_font", overlayFont);
+     for(unsigned i = 0; i < graphicsMod::reg::NUM_KEYS; i++)
+diff --git a/libs/s25main/graphicsMod/GraphicsModSettings.h b/libs/s25main/graphicsMod/GraphicsModSettings.h
+index ca05859cd..929a5ff0b 100644
+--- a/libs/s25main/graphicsMod/GraphicsModSettings.h
++++ b/libs/s25main/graphicsMod/GraphicsModSettings.h
+@@ -27,6 +27,8 @@ struct GraphicsModSettings
+     std::string hdPackage;
+     /// Id of the HD package chosen in the menu (hdAssets::selectPackage), empty: the default package
+     std::string hdPackageId;
++    /// Id of the HD package the ground textures are from (hdAssets::selectGroundPackage), empty: the original ground
++    std::string hdGroundPackageId;
+     /// Look package folder (look.json) loaded at start, empty: none. The command line option --look takes precedence.
+     std::string lookPackage;
+     /// Font folder (overlay_font.txt and its atlases) for the texts over the buildings, empty: original font. The
+diff --git a/libs/s25main/graphicsMod/GraphicsModSwitches.cpp b/libs/s25main/graphicsMod/GraphicsModSwitches.cpp
+index 3829c406a..65877c235 100644
+--- a/libs/s25main/graphicsMod/GraphicsModSwitches.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModSwitches.cpp
+@@ -73,8 +73,8 @@ namespace graphicsMod { namespace switches {
+     const std::vector<std::string>& getOtherKeys()
+     {
+         static const std::vector<std::string> keys = {
+-          "hd_package", "hd_package_id", "look_package",       "overlay_font", "all_key",     "hd_key",
+-          "shader_key", "feature_key",   "feature_key_target", "dev_menu",     "wall_light_k"};
++          "hd_package", "hd_package_id", "hd_ground_package_id", "look_package",       "overlay_font", "all_key",
++          "hd_key",     "shader_key",    "feature_key",          "feature_key_target", "dev_menu",     "wall_light_k"};
+         return keys;
+     }
+ 
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index f8eb32029..daa87eccc 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -12,6 +12,7 @@
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/terrain/NodeCache.h"
+ #include "hd/HdAssets.h"
++#include "hd/HdPackages.h"
+ #include "hd/HdPng.h"
+ #include "helpers/EnumRange.h"
+ #include "world/GameWorldViewer.h"
+@@ -392,10 +393,16 @@ void TerrainHook::Ground::updateHdPaints()
+ {
+     const unsigned numTerrains = view_.getNumTerrains();
+     hdPaints_.assign(numTerrains, hdGround::Paint{});
+-    if(!surface_ || !hdGround::isOn() || !hdAssets::isShown() || !hdAssets::isAreaEnabled(hdAssets::Area::World))
++    if(!surface_)
++        return;
++    const hdAssets::PackageInfo* const package = hdAssets::getGroundPackage();
++    // (the original ground drops the textures of a package chosen before; hidden HD keeps them for showing it again)
++    if(package && (!hdAssets::isShown() || !hdAssets::isAreaEnabled(hdAssets::Area::World)))
+         return;
+-    for(const std::string& message : hdGround::sync(hdAssets::getDir(), decodePng))
++    for(const std::string& message : hdGround::sync(package ? package->dir : std::string(), decodePng))
+         LOG.write("HD ground: %1%\n") % message;
++    if(!package)
++        return;
+     if(originalMeans_.size() != numTerrains)
+     {
+         originalMeans_.assign(numTerrains, std::nullopt);
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index e039b96ba..5a5f62483 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -190,6 +190,10 @@ msgstr ""
+ msgid "Ground details"
+ msgstr ""
+ 
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Ground textures"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/terrain/switches.inc
+ msgid "Ground details overall"
+ msgstr ""
+@@ -219,14 +223,6 @@ msgstr ""
+ msgid "HD graphics (F6)"
+ msgstr ""
+ 
+-#: libs/s25main/graphicsMod/terrain/switches.inc
+-msgid "HD ground textures"
+-msgstr ""
+-
+-#: libs/s25main/graphicsMod/terrain/switches.inc
+-msgid "HD ground textures of the package"
+-msgstr ""
+-
+ #: libs/s25main/graphicsMod/sprites/switches.inc
+ msgid "HD in the world"
+ msgstr ""
+@@ -354,15 +350,12 @@ msgstr ""
+ msgid "New look (F5)"
+ msgstr ""
+ 
+-#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Next texture pack, saved in [graphics_mod] hd_package_id"
+-msgstr ""
+-
+ #: libs/s25main/graphicsMod/light/switches.inc
+ msgid "Objects shade each other (0 off, G-buffer)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/ColourWorld.cpp
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Original"
+ msgstr ""
+ 
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 42efec5ff..505b7517c 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -190,6 +190,10 @@ msgstr "Bodendetail: Stil"
+ msgid "Ground details"
+ msgstr "Streudetails"
+ 
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Ground textures"
++msgstr "Bodentexturen"
++
+ #: libs/s25main/graphicsMod/terrain/switches.inc
+ msgid "Ground details overall"
+ msgstr "Streudetails gesamt"
+@@ -219,14 +223,6 @@ msgstr "HD-Grafik"
+ msgid "HD graphics (F6)"
+ msgstr "HD-Grafik (F6)"
+ 
+-#: libs/s25main/graphicsMod/terrain/switches.inc
+-msgid "HD ground textures"
+-msgstr "HD-Bodentexturen"
+-
+-#: libs/s25main/graphicsMod/terrain/switches.inc
+-msgid "HD ground textures of the package"
+-msgstr "HD-Bodentexturen des Pakets"
+-
+ #: libs/s25main/graphicsMod/sprites/switches.inc
+ msgid "HD in the world"
+ msgstr "HD in der Welt"
+@@ -354,15 +350,12 @@ msgstr "Neue Optik"
+ msgid "New look (F5)"
+ msgstr "Neue Optik (F5)"
+ 
+-#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Next texture pack, saved in [graphics_mod] hd_package_id"
+-msgstr "Nächstes Texturpaket, gespeichert in [graphics_mod] hd_package_id"
+-
+ #: libs/s25main/graphicsMod/light/switches.inc
+ msgid "Objects shade each other (0 off, G-buffer)"
+ msgstr "Objekte beschatten einander (0 aus, G-Buffer)"
+ 
+ #: libs/s25main/graphicsMod/ColourWorld.cpp
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Original"
+ msgstr "Original"
+ 
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.cpp b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+index 44266f8e2..1b364b10b 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.cpp
++++ b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+@@ -3,7 +3,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "HdGround.h"
+-#include "graphicsMod/Register.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
+ #include "graphicsMod/core/Glsl.h"
+@@ -20,7 +19,6 @@
+ #include <unordered_map>
+ 
+ namespace graphicsMod::hdGround {
+-namespace reg = graphicsMod::reg;
+ 
+ namespace {
+     const graphicsMod::glsl::Source GLSL("terrain/HdGround.glsl");
+@@ -115,13 +113,6 @@ namespace {
+     }
+ } // namespace
+ 
+-bool isOn()
+-{
+-    // (the switch is looked up by its key: without it the ground keeps its original textures)
+-    static const reg::Entry* const entry = reg::find(SWITCH_KEY);
+-    return entry && reg::value(reg::keyOf(*entry)) > 0;
+-}
+-
+ std::vector<Spec> parseSpecs(const boost::property_tree::ptree& description)
+ {
+     std::vector<Spec> specs;
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.h b/libs/s25main/graphicsMod/terrain/HdGround.h
+index 43f4d8e1a..c656c0856 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.h
++++ b/libs/s25main/graphicsMod/terrain/HdGround.h
+@@ -26,15 +26,10 @@
+ /// without an element keeps its original texture.
+ ///
+ /// Display only: nothing in game state, savegames, replays or network changes. Game independent: the caller gives the
+-/// folder of the active package and a decoder for its images, the shader gets the texture of a terrain by its name.
+-/// Own switch "terrain_hd", level 0 is the ground as before (bit identical).
++/// folder of the package chosen for the ground (hdAssets::selectGroundPackage) and a decoder for its images, the shader
++/// gets the texture of a terrain by its name. Without a package the ground is as before (bit identical).
+ namespace graphicsMod::hdGround {
+ 
+-/// Key of the setting: 0 original textures, 1 the HD ground textures of the active package
+-constexpr const char* SWITCH_KEY = "terrain_hd";
+-/// True if the setting is there and on
+-bool isOn();
+-
+ /// Texture pixels per node distance without a value in the package
+ constexpr float DEFAULT_PX_PER_NODE = 64.f;
+ /// Allowed edge lengths of a texture (powers of two)
+diff --git a/libs/s25main/graphicsMod/terrain/switches.inc b/libs/s25main/graphicsMod/terrain/switches.inc
+index 2a4a4a33e..0cfb421dc 100644
+--- a/libs/s25main/graphicsMod/terrain/switches.inc
++++ b/libs/s25main/graphicsMod/terrain/switches.inc
+@@ -28,9 +28,6 @@ GM_SWITCH(terrain_detail_style, Terrain, false, false, 0, 3, 0, 1, 1, Fixed, Acc
+ GM_SWITCH(terrain_zoom_soft, Terrain, false, true, 0, 3, 0, 2, 2, Switch, Accepted, "2026-10-24",
+           gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Ground shader"), "terrain",
+           gettext_noop("Soft when zoomed in"))
+-GM_SWITCH(terrain_hd, Terrain, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-10-31",
+-          gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("HD ground textures"), "terrain",
+-          gettext_noop("HD ground textures of the package"))
+ GM_SWITCH(terrain_shadow, Terrain, false, true, 0, 3, 0, 2, 2, Switch, Accepted, "2026-10-24",
+           gettext_noop("Light & shadow"), gettext_noop("Shadows"), gettext_noop("Shadows"), "terrain",
+           gettext_noop("Shadow of the mountains on the ground (0 off)"))
+diff --git a/libs/s25main/hd/HdPackages.cpp b/libs/s25main/hd/HdPackages.cpp
+index bbee52de8..00552604e 100644
+--- a/libs/s25main/hd/HdPackages.cpp
++++ b/libs/s25main/hd/HdPackages.cpp
+@@ -20,6 +20,8 @@ namespace {
+ 
+     /// Packages found by loadPackages, in the order of their ids
+     std::vector<PackageInfo> packages;
++    /// Id of the package chosen for the ground, empty: the original ground
++    std::string groundPackageId;
+ 
+     /// Name of the folder, also when the path ends with a separator
+     std::string getFolderName(const bfs::path& dir)
+@@ -42,6 +44,8 @@ namespace {
+             info.dir = dir.string();
+             const auto entries = tree.get_child_optional("eintraege");
+             info.numEntries = entries ? static_cast<unsigned>(entries->size()) : 0u;
++            const auto ground = tree.get_child_optional("boden");
++            info.numGroundTextures = ground ? static_cast<unsigned>(ground->size()) : 0u;
+             return info;
+         } catch(const std::exception& e)
+         {
+@@ -52,11 +56,39 @@ namespace {
+ 
+     void logPackage(const PackageInfo& info)
+     {
+-        LOG.write("HD assets: package %1% \"%2%\"%3% with %4% entries in %5%\n") % info.id % info.title
+-          % (info.isExperimental ? " (experimental)" : "") % info.numEntries % info.dir;
++        LOG.write("HD assets: package %1% \"%2%\"%3% with %4% entries and %5% ground textures in %6%\n") % info.id
++          % info.title % (info.isExperimental ? " (experimental)" : "") % info.numEntries % info.numGroundTextures
++          % info.dir;
++    }
++
++    /// The texture packs among the packages, all of them if none is one
++    std::vector<const PackageInfo*> filterTexturePacks(std::vector<const PackageInfo*> candidates)
++    {
++        if(helpers::containsIf(candidates, [](const PackageInfo* info) { return isTexturePack(*info); }))
++            helpers::eraseIf(candidates, [](const PackageInfo* info) { return !isTexturePack(*info); });
++        return candidates;
++    }
++
++    std::vector<const PackageInfo*> getPointers(const std::vector<PackageInfo>& infos)
++    {
++        std::vector<const PackageInfo*> result;
++        result.reserve(infos.size());
++        for(const PackageInfo& info : infos)
++            result.push_back(&info);
++        return result;
+     }
+ } // namespace
+ 
++bool isTexturePack(const PackageInfo& package)
++{
++    return package.numEntries > 0 || !hasGround(package);
++}
++
++bool hasGround(const PackageInfo& package)
++{
++    return package.numGroundTextures > 0;
++}
++
+ std::vector<PackageInfo> findPackages(const std::string& dir)
+ {
+     const bfs::path dirPath(dir);
+@@ -96,13 +128,14 @@ std::vector<PackageInfo> findPackages(const std::string& dir)
+ 
+ std::optional<unsigned> choosePackage(const std::vector<PackageInfo>& packages, const std::string& wantedId)
+ {
+-    if(packages.empty())
++    const std::vector<const PackageInfo*> candidates = filterTexturePacks(getPointers(packages));
++    if(candidates.empty())
+         return std::nullopt;
+-    const auto findIndex = [&packages](auto predicate) -> std::optional<unsigned> {
+-        const std::ptrdiff_t index = helpers::indexOfIf(packages, predicate);
+-        if(index < 0)
++    const auto findIndex = [&packages, &candidates](auto predicate) -> std::optional<unsigned> {
++        const auto it = helpers::findIf(candidates, [&predicate](const PackageInfo* info) { return predicate(*info); });
++        if(it == candidates.end())
+             return std::nullopt;
+-        return static_cast<unsigned>(index);
++        return static_cast<unsigned>(*it - packages.data());
+     };
+     if(!wantedId.empty())
+     {
+@@ -113,12 +146,13 @@ std::optional<unsigned> choosePackage(const std::vector<PackageInfo>& packages,
+         return index;
+     if(const auto index = findIndex([](const PackageInfo& info) { return !info.isExperimental; }))
+         return index;
+-    return 0u;
++    return static_cast<unsigned>(candidates.front() - packages.data());
+ }
+ 
+-bool loadPackages(const std::string& dir, const std::string& wantedId)
++bool loadPackages(const std::string& dir, const std::string& wantedId, const std::string& wantedGroundId)
+ {
+     packages = findPackages(dir);
++    groundPackageId.clear();
+     const std::optional<unsigned> chosen = choosePackage(packages, wantedId);
+     if(!chosen)
+     {
+@@ -130,6 +164,8 @@ bool loadPackages(const std::string& dir, const std::string& wantedId)
+     const PackageInfo& info = packages[*chosen];
+     if(!wantedId.empty() && info.id != wantedId)
+         LOG.write("HD assets: no package %1%, using %2%\n") % wantedId % info.id;
++    if(!wantedGroundId.empty() && !selectGroundPackage(wantedGroundId))
++        LOG.write("HD assets: the ground stays original\n");
+     return load(info.dir);
+ }
+ 
+@@ -138,6 +174,18 @@ const std::vector<PackageInfo>& getPackages()
+     return packages;
+ }
+ 
++std::vector<const PackageInfo*> getTexturePacks()
++{
++    return filterTexturePacks(getPointers(packages));
++}
++
++std::vector<const PackageInfo*> getGroundPackages()
++{
++    std::vector<const PackageInfo*> result = getPointers(packages);
++    helpers::eraseIf(result, [](const PackageInfo* info) { return !hasGround(*info); });
++    return result;
++}
++
+ const PackageInfo* getActivePackage()
+ {
+     if(!isLoaded())
+@@ -148,33 +196,54 @@ const PackageInfo* getActivePackage()
+ 
+ bool selectPackage(const std::string& id)
+ {
+-    const auto it = helpers::findIf(packages, [&id](const PackageInfo& info) { return info.id == id; });
+-    if(it == packages.end())
++    const std::vector<const PackageInfo*> texturePacks = getTexturePacks();
++    const auto it = helpers::findIf(texturePacks, [&id](const PackageInfo* info) { return info->id == id; });
++    if(it == texturePacks.end())
+     {
+-        LOG.write("HD assets: no package %1%\n") % id;
++        LOG.write("HD assets: no texture pack %1%\n") % id;
+         return false;
+     }
+-    if(&*it == getActivePackage())
++    const PackageInfo& package = **it;
++    if(&package == getActivePackage())
+         return true;
+     const bool wasShown = isShown();
+     // Fails before it drops the active package if the description cannot be read
+-    if(!load(it->dir))
++    if(!load(package.dir))
+         return false;
+     setShown(wasShown);
+     repeatPreload();
+-    LOG.write("HD assets: switched to package %1% \"%2%\"\n") % it->id % it->title;
++    LOG.write("HD assets: switched to package %1% \"%2%\"\n") % package.id % package.title;
+     return true;
+ }
+ 
+-std::string getNextPackageId()
++bool selectGroundPackage(const std::string& id)
+ {
+-    if(packages.empty())
+-        return "";
+-    const PackageInfo* active = getActivePackage();
+-    if(!active)
+-        return packages.front().id;
+-    const auto next = static_cast<size_t>(active - packages.data()) + 1;
+-    return packages[next % packages.size()].id;
++    if(id.empty())
++    {
++        if(!groundPackageId.empty())
++            LOG.write("HD assets: original ground\n");
++        groundPackageId.clear();
++        return true;
++    }
++    const auto it =
++      helpers::findIf(packages, [&id](const PackageInfo& info) { return info.id == id && hasGround(info); });
++    if(it == packages.end())
++    {
++        LOG.write("HD assets: no package %1% with ground textures\n") % id;
++        return false;
++    }
++    if(groundPackageId != id)
++        LOG.write("HD assets: ground from package %1% \"%2%\"\n") % it->id % it->title;
++    groundPackageId = id;
++    return true;
++}
++
++const PackageInfo* getGroundPackage()
++{
++    if(groundPackageId.empty())
++        return nullptr;
++    const auto it = helpers::findIf(packages, [](const PackageInfo& info) { return info.id == groundPackageId; });
++    return it == packages.end() ? nullptr : &*it;
+ }
+ 
+ } // namespace hdAssets
+diff --git a/libs/s25main/hd/HdPackages.h b/libs/s25main/hd/HdPackages.h
+index 722ab3377..c38485852 100644
+--- a/libs/s25main/hd/HdPackages.h
++++ b/libs/s25main/hd/HdPackages.h
+@@ -11,7 +11,9 @@
+ /// Several HD packages in one folder (--hd <dir>): the folder is a single package if it has a description hd.json,
+ /// else every direct sub folder with one is a package. One package is loaded at a time (hdAssets::load), another one
+ /// can replace it in the running game. A graphic the active package has no HD version of is drawn as the original,
+-/// never from another package. Display only: nothing here touches game state, savegames, replays or network.
++/// never from another package. The ground textures of a package (block "boden", graphicsMod::hdGround) are chosen apart
++/// from it: any package with ground textures, or none for the original ground. A package with ground textures only is
++/// not one to choose the graphics from. Display only: nothing here touches game state, savegames, replays or network.
+ namespace hdAssets {
+ 
+ /// Id of the package chosen when no valid one is wanted
+@@ -27,27 +29,44 @@ struct PackageInfo
+     bool isExperimental = false;
+     std::string dir;
+     unsigned numEntries = 0;
++    /// Elements of the block "boden": ground textures
++    unsigned numGroundTextures = 0;
+ };
+ 
++/// True for a package to choose the graphics from: it has graphics or no ground textures
++bool isTexturePack(const PackageInfo& package);
++/// True for a package to choose the ground textures from
++bool hasGround(const PackageInfo& package);
++
+ /// Packages of the folder sorted by id, empty if it has none. A package whose description cannot be read and a second
+ /// package with the same id are left out (with a log line).
+ std::vector<PackageInfo> findPackages(const std::string& dir);
+-/// Index of the package with the wanted id, else of DEFAULT_PACKAGE_ID, else of the first package that is not
+-/// experimental, else of the first one; nullopt without packages
++/// Index of the texture pack with the wanted id, else of DEFAULT_PACKAGE_ID, else of the first one that is not
++/// experimental, else of the first one; nullopt without packages. Without texture packs the same among all packages,
++/// so the HD key still shows and hides the ground textures.
+ std::optional<unsigned> choosePackage(const std::vector<PackageInfo>& packages, const std::string& wantedId);
+ 
+-/// Find the packages of the folder and load the chosen one (choosePackage). Returns false if the folder has no package
+-/// or the chosen one cannot be loaded.
+-bool loadPackages(const std::string& dir, const std::string& wantedId);
++/// Find the packages of the folder, load the chosen one (choosePackage) and choose the ground package with the id
++/// wantedGroundId (empty or unknown: none). Returns false if the folder has no package or the chosen one cannot be
++/// loaded.
++bool loadPackages(const std::string& dir, const std::string& wantedId, const std::string& wantedGroundId = "");
+ /// Packages found by the last loadPackages
+ const std::vector<PackageInfo>& getPackages();
++/// Packages of getPackages to choose the graphics from (choosePackage)
++std::vector<const PackageInfo*> getTexturePacks();
++/// Packages of getPackages with ground textures
++std::vector<const PackageInfo*> getGroundPackages();
+ /// Package loaded now, nullptr without one
+ const PackageInfo* getActivePackage();
+-/// Load the package with this id instead of the active one and create its textures (repeatPreload). HD stays shown or
+-/// hidden as before. Returns false and keeps the active package for an unknown id or a package that cannot be loaded.
++/// Load the texture pack with this id instead of the active one and create its textures (repeatPreload). HD stays shown
++/// or hidden as before. Returns false and keeps the active package for an unknown id or a package that cannot be
++/// loaded.
+ bool selectPackage(const std::string& id);
+-/// Id of the package after the active one in the order of the ids (the first one after the last), empty without
+-/// packages
+-std::string getNextPackageId();
++/// Draw the ground with the textures of the package with this id, empty id: the original ground. Returns false and
++/// keeps the choice for an id that is no package with ground textures. The textures are loaded when the ground is
++/// drawn.
++bool selectGroundPackage(const std::string& id);
++/// Package chosen for the ground, nullptr: the original ground
++const PackageInfo* getGroundPackage();
+ 
+ } // namespace hdAssets
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index bc735a1bb..abcec6410 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -6,19 +6,21 @@
+ #include "Loader.h"
+ #include "Settings.h"
+ #include "controls/ctrlButton.h"
++#include "controls/ctrlComboBox.h"
+ #include "controls/ctrlGroup.h"
+ #include "controls/ctrlOptionGroup.h"
+ #include "controls/ctrlText.h"
+-#include "controls/ctrlTextButton.h"
+ #include "graphicsMod/GraphicsModMenu.h"
+ #include "graphicsMod/GraphicsModSettings.h"
+ #include "graphicsMod/GraphicsModSwitches.h"
+ #include "hd/HdPackages.h"
++#include "helpers/containerUtils.h"
+ #include "helpers/format.hpp"
+ #include "helpers/toString.h"
+ #include "gameData/const_gui_ids.h"
+ #include "s25util/colors.h"
+ #include <algorithm>
++#include <cstddef>
+ #include <mygettext/mygettext.h>
+ #include <vector>
+ 
+@@ -32,7 +34,9 @@ enum
+     ID_btDefaults,
+     ID_txtHint,
+     ID_txtPackage,
+-    ID_btPackage,
++    ID_cbPackage,
++    ID_txtGround,
++    ID_cbGround,
+     ID_grpCategory = 10, // + group
+     ID_txtRow = 100,     // + index of the item
+     ID_grpRow = 1000,    // + index of the item
+@@ -53,10 +57,10 @@ constexpr unsigned buttonSpacing = 2;
+ constexpr int right = left;
+ /// Group shown above the others (Neue Optik, Farbwelt)
+ constexpr unsigned topGroup = 0;
+-/// Rows of the top group besides the items of the menu: the HD package
+-constexpr unsigned numExtraTopRows = 1;
+-/// The package button is as wide as five stage buttons
+-constexpr unsigned packageButtonWidth = (5 * (levelButtonWidth + buttonSpacing)) - buttonSpacing;
++/// Rows of the top group besides the items of the menu: the HD packages for the graphics and for the ground
++constexpr unsigned numExtraTopRows = 2;
++/// Height of the opened list of a package choice
++constexpr unsigned short packageListHeight = 150;
+ 
+ unsigned getGroupOf(const menu::Item& item)
+ {
+@@ -144,6 +148,13 @@ ctrlText* getRowText(Window& wnd, unsigned index)
+     return wnd.getCtrl<ctrlGroup>(ID_grpCategory + getGroupOf(item))->getCtrl<ctrlText>(ID_txtRow + index);
+ }
+ 
++/// Selects the item of a choice, none for a negative index
++void showChoice(ctrlComboBox& choice, const std::ptrdiff_t index)
++{
++    if(index >= 0 && choice.getSelection() != static_cast<unsigned>(index))
++        choice.setSelection(static_cast<unsigned>(index));
++}
++
+ /// Checks the button of the stage
+ void showStage(ctrlOptionGroup& stages, const unsigned value)
+ {
+@@ -176,9 +187,21 @@ iwGraphicsMod::iwGraphicsMod()
+         addRow(*this, i, pos);
+         pos.y += rowHeight;
+     }
++    const Extent packageChoiceSize(getSize().x - right - contentX, ctrlHeight);
+     addText(ID_txtPackage, pos + DrawPoint(0, 4), _("Texture pack"), COLOR_YELLOW, FontStyle{}, NormalFont);
+-    addTextButton(ID_btPackage, DrawPoint(stagesX, pos.y), Extent(packageButtonWidth, ctrlHeight), TextureColor::Grey,
+-                  "", NormalFont, _("Next texture pack, saved in [graphics_mod] hd_package_id"));
++    ctrlComboBox* packages = addComboBox(ID_cbPackage, DrawPoint(contentX, pos.y), packageChoiceSize,
++                                         TextureColor::Grey, NormalFont, packageListHeight);
++    for(const hdAssets::PackageInfo* package : hdAssets::getTexturePacks())
++        packages->addItem(getPackageLabel(*package));
++    if(packages->getNumItems() == 0)
++        packages->addItem(_("No texture pack"));
++    pos.y += rowHeight;
++    addText(ID_txtGround, pos + DrawPoint(0, 4), _("Ground textures"), COLOR_YELLOW, FontStyle{}, NormalFont);
++    ctrlComboBox* grounds = addComboBox(ID_cbGround, DrawPoint(contentX, pos.y), packageChoiceSize, TextureColor::Grey,
++                                        NormalFont, packageListHeight);
++    grounds->addItem(_("Original"));
++    for(const hdAssets::PackageInfo* package : hdAssets::getGroundPackages())
++        grounds->addItem(getPackageLabel(*package));
+     pos.y += rowHeight;
+     const int contentTop = pos.y + 10;
+ 
+@@ -257,13 +280,16 @@ void iwGraphicsMod::msgGroupOptionGroupChange(unsigned /*group_id*/, const unsig
+         setItem(ctrl_id - ID_grpRow, selection - ID_btRowValue0);
+ }
+ 
++void iwGraphicsMod::msgComboSelectItem(const unsigned ctrl_id, const unsigned selection)
++{
++    if(ctrl_id == ID_cbPackage)
++        selectPackage(selection);
++    else if(ctrl_id == ID_cbGround)
++        selectGround(selection);
++}
++
+ void iwGraphicsMod::msgButtonClick(const unsigned ctrl_id)
+ {
+-    if(ctrl_id == ID_btPackage)
+-    {
+-        selectNextPackage();
+-        return;
+-    }
+     if(ctrl_id != ID_btDefaults)
+         return;
+     switches::restoreDefaults(SETTINGS.getGraphicsMod());
+@@ -287,14 +313,28 @@ void iwGraphicsMod::setItem(const unsigned index, const unsigned value)
+     updateRows();
+ }
+ 
+-void iwGraphicsMod::selectNextPackage()
++void iwGraphicsMod::selectPackage(const unsigned index)
+ {
+-    const std::string id = hdAssets::getNextPackageId();
+-    if(id.empty() || !hdAssets::selectPackage(id))
+-        return;
+-    SETTINGS.getGraphicsMod().hdPackageId = id;
+-    SETTINGS.save();
+-    updatePackageRow();
++    const auto texturePacks = hdAssets::getTexturePacks();
++    if(index < texturePacks.size() && hdAssets::selectPackage(texturePacks[index]->id))
++    {
++        SETTINGS.getGraphicsMod().hdPackageId = texturePacks[index]->id;
++        SETTINGS.save();
++    }
++    updatePackageRows();
++}
++
++void iwGraphicsMod::selectGround(const unsigned index)
++{
++    // The first item is the original ground
++    const auto groundPackages = hdAssets::getGroundPackages();
++    const std::string id = (index > 0 && index <= groundPackages.size()) ? groundPackages[index - 1]->id : "";
++    if(hdAssets::selectGroundPackage(id))
++    {
++        SETTINGS.getGraphicsMod().hdGroundPackageId = id;
++        SETTINGS.save();
++    }
++    updatePackageRows();
+ }
+ 
+ void iwGraphicsMod::showGroup(const unsigned group)
+@@ -318,13 +358,17 @@ void iwGraphicsMod::updateRows()
+         showStage(*getRowGroup(*this, i), menu::getCurrent(items[i]));
+         getRowText(*this, i)->setTextColor(menu::isAvailable(items[i]) ? COLOR_YELLOW : COLOR_GREY);
+     }
+-    updatePackageRow();
++    updatePackageRows();
+ }
+ 
+-void iwGraphicsMod::updatePackageRow()
++void iwGraphicsMod::updatePackageRows()
+ {
+-    const hdAssets::PackageInfo* active = hdAssets::getActivePackage();
+-    getCtrl<ctrlTextButton>(ID_btPackage)->setText(active ? getPackageLabel(*active) : _("No texture pack"));
+-    // Something to choose from only with two packages or more
+-    getCtrl<ctrlText>(ID_txtPackage)->setTextColor(hdAssets::getPackages().size() > 1 ? COLOR_YELLOW : COLOR_GREY);
++    const auto texturePacks = hdAssets::getTexturePacks();
++    showChoice(*getCtrl<ctrlComboBox>(ID_cbPackage), helpers::indexOf(texturePacks, hdAssets::getActivePackage()));
++    // Something to choose from only with two texture packs or more
++    getCtrl<ctrlText>(ID_txtPackage)->setTextColor(texturePacks.size() > 1 ? COLOR_YELLOW : COLOR_GREY);
++    const auto groundPackages = hdAssets::getGroundPackages();
++    const hdAssets::PackageInfo* ground = hdAssets::getGroundPackage();
++    showChoice(*getCtrl<ctrlComboBox>(ID_cbGround), ground ? helpers::indexOf(groundPackages, ground) + 1 : 0);
++    getCtrl<ctrlText>(ID_txtGround)->setTextColor(groundPackages.empty() ? COLOR_GREY : COLOR_YELLOW);
+ }
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.h b/libs/s25main/ingameWindows/iwGraphicsMod.h
+index e436e2821..34a229c13 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.h
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.h
+@@ -8,28 +8,32 @@
+ 
+ /// Developer menu of the graphics mod (setting dev_menu, opened by the HD key): the items of graphicsMod::menu (one
+ /// per building block or group of them) with their stages, by group, the top group (new look, colour world)
+-/// above, and the HD package (hdAssets::getPackages). A change acts at once in the running game (as the control channel
+-/// does) and is saved in the settings file. Display only: nothing here touches game state, savegames, replays or
+-/// network, and the game runs on while the window is open.
++/// above, and the HD packages for the graphics and for the ground (hdAssets::getTexturePacks, getGroundPackages). A
++/// change acts at once in the running game (as the control channel does) and is saved in the settings file. Display
++/// only: nothing here touches game state, savegames, replays or network, and the game runs on while the window is open.
+ class iwGraphicsMod : public IngameWindow
+ {
+ public:
+     iwGraphicsMod();
+ 
+-private:
+     void msgOptionGroupChange(unsigned ctrl_id, unsigned selection) override;
+     void msgGroupOptionGroupChange(unsigned group_id, unsigned ctrl_id, unsigned selection) override;
++    void msgComboSelectItem(unsigned ctrl_id, unsigned selection) override;
+     void msgButtonClick(unsigned ctrl_id) override;
+     void msgPaintBefore() override;
+ 
++private:
+     void addRow(Window& parent, unsigned index, const DrawPoint& pos);
+     void setItem(unsigned index, unsigned value);
+     void showGroup(unsigned group);
+-    /// Loads the next HD package and saves the choice in the settings
+-    void selectNextPackage();
++    /// Loads the texture pack with this index in hdAssets::getTexturePacks and saves the choice in the settings
++    void selectPackage(unsigned index);
++    /// Draws the ground with the package with this index in hdAssets::getGroundPackages (after the original ground at
++    /// 0) and saves the choice in the settings
++    void selectGround(unsigned index);
+     /// Selection of every row from the value in the running game (keys and control channel change it too)
+     void updateRows();
+-    void updatePackageRow();
++    void updatePackageRows();
+ 
+     unsigned shownGroup_;
+ };
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index 3088ed87d..626c9dfce 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -716,6 +716,19 @@ struct HdPackagesFixture : HdFixture
+         return "\"id\": \"" + id + "\", \"titel\": \"" + title
+                + "\", \"experimentell\": " + (isExperimental ? "true" : "false") + ", ";
+     }
++    /// Part of the head: a block "boden" with one ground texture
++    static std::string groundBlock()
++    {
++        return "\"boden\": [{\"terrain\": \"gl_meadow1\", \"datei\": \"ground.png\"}], ";
++    }
++    /// Package in the sub folder with ground textures only
++    bfs::path addGroundPackage(const std::string& folder, const std::string& head)
++    {
++        const bfs::path packageDir = dir / folder;
++        bfs::create_directories(packageDir);
++        writePackage(packageDir, "", 1, head + groundBlock());
++        return packageDir;
++    }
+     static std::vector<std::string> getIds(const std::vector<hdAssets::PackageInfo>& packages)
+     {
+         std::vector<std::string> ids;
+@@ -723,6 +736,13 @@ struct HdPackagesFixture : HdFixture
+             ids.push_back(package.id);
+         return ids;
+     }
++    static std::vector<std::string> getIds(const std::vector<const hdAssets::PackageInfo*>& packages)
++    {
++        std::vector<std::string> ids;
++        for(const hdAssets::PackageInfo* package : packages)
++            ids.push_back(package->id);
++        return ids;
++    }
+ };
+ 
+ BOOST_FIXTURE_TEST_SUITE(HdPackages, HdPackagesFixture)
+@@ -786,6 +806,11 @@ BOOST_AUTO_TEST_CASE(DefaultChoice)
+     // Without it the first one that is not experimental, else the first one
+     BOOST_TEST(hdAssets::choosePackage({package("a-exp", true), package("b", false)}, "") == 1u);
+     BOOST_TEST(hdAssets::choosePackage({package("a-exp", true), package("c-exp", true)}, "unknown") == 0u);
++    // A package with ground textures only is chosen only without texture packs
++    PackageInfo ground = package("a-ground", false);
++    ground.numGroundTextures = 1;
++    BOOST_TEST(hdAssets::choosePackage({ground, package("b-exp", true)}, "a-ground") == 1u);
++    BOOST_TEST(hdAssets::choosePackage({ground}, "") == 0u);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(SwitchLoadsTheOtherPackage)
+@@ -798,7 +823,6 @@ BOOST_AUTO_TEST_CASE(SwitchLoadsTheOtherPackage)
+     BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), "unknown"));
+     BOOST_TEST_REQUIRE(hdAssets::getActivePackage());
+     BOOST_TEST(hdAssets::getActivePackage()->id == "oshd");
+-    BOOST_TEST(hdAssets::getNextPackageId() == "uhd-exp");
+     RTTR_REQUIRE_LOG_CONTAINS_SOME("package uhd-exp \"Experimental UHD\" (experimental) with 1 entries", false);
+ 
+     const auto archive = makeArchive(), other = makeArchive();
+@@ -832,7 +856,6 @@ BOOST_AUTO_TEST_CASE(SwitchLoadsTheOtherPackage)
+         BOOST_TEST(!hdAssets::getDirectTexture(bmp));
+         BOOST_TEST(hdAssets::getDirectTexture(getBitmap(*other)));
+     }
+-    BOOST_TEST(hdAssets::getNextPackageId() == "oshd");
+ 
+     // Unknown id: the active package stays
+     BOOST_TEST(!hdAssets::selectPackage("unknown"));
+@@ -874,7 +897,64 @@ BOOST_AUTO_TEST_CASE(NoPackageInTheFolder)
+     BOOST_TEST(!hdAssets::loadPackages(dir.get().string(), ""));
+     BOOST_TEST(!hdAssets::isLoaded());
+     BOOST_TEST(!hdAssets::getActivePackage());
+-    BOOST_TEST(hdAssets::getNextPackageId().empty());
++    BOOST_TEST(hdAssets::getTexturePacks().empty());
++    BOOST_TEST(!hdAssets::getGroundPackage());
++}
++
++BOOST_AUTO_TEST_CASE(GroundIsChosenApartFromTheTexturePack)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    addPackage("welt61", "testarch", head("oshd", "Open Source HD", false));
++    addGroundPackage("boden-a", head("boden-a", "Ground A", false));
++    addPackage("both", "testarch", head("both", "Both", false) + groundBlock());
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), "boden-a"));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("package boden-a \"Ground A\" with 0 entries and 1 ground textures", false);
++    // A package with ground textures only is no texture pack, one with both is both
++    BOOST_TEST(getIds(hdAssets::getTexturePacks()) == (std::vector<std::string>{"both", "oshd"}),
++               boost::test_tools::per_element());
++    BOOST_TEST(getIds(hdAssets::getGroundPackages()) == (std::vector<std::string>{"boden-a", "both"}),
++               boost::test_tools::per_element());
++    BOOST_TEST(hdAssets::getActivePackage()->id == "oshd");
++    BOOST_TEST(!hdAssets::selectPackage("boden-a"));
++    BOOST_TEST(hdAssets::getActivePackage()->id == "oshd");
++    // The original ground by default
++    BOOST_TEST(!hdAssets::getGroundPackage());
++
++    BOOST_TEST(hdAssets::selectGroundPackage("boden-a"));
++    BOOST_TEST_REQUIRE(hdAssets::getGroundPackage());
++    BOOST_TEST(hdAssets::getGroundPackage()->dir == (dir / "boden-a").string());
++    // The texture pack does not change the ground and the other way round
++    BOOST_TEST(hdAssets::selectPackage("both"));
++    BOOST_TEST(hdAssets::getGroundPackage()->id == "boden-a");
++    BOOST_TEST(hdAssets::getActivePackage()->id == "both");
++    // A package without ground textures keeps the choice
++    BOOST_TEST(!hdAssets::selectGroundPackage("oshd"));
++    BOOST_TEST(!hdAssets::selectGroundPackage("unknown"));
++    BOOST_TEST(hdAssets::getGroundPackage()->id == "boden-a");
++    BOOST_TEST(hdAssets::selectGroundPackage(""));
++    BOOST_TEST(!hdAssets::getGroundPackage());
++
++    // The ground of the settings when loading, an unknown one leaves the ground original
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), "", "both"));
++    BOOST_TEST(hdAssets::getGroundPackage()->id == "both");
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), "", "unknown"));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("the ground stays original", false);
++    BOOST_TEST(!hdAssets::getGroundPackage());
++}
++
++BOOST_AUTO_TEST_CASE(FolderWithGroundPackagesOnly)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    addGroundPackage("boden-b", head("boden-b", "Ground B", false));
++    addGroundPackage("boden-a", head("boden-a", "Ground A", true));
++    // One of them is loaded, so the HD key shows and hides the ground
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), "", "boden-a"));
++    BOOST_TEST(hdAssets::getActivePackage()->id == "boden-b");
++    BOOST_TEST(getIds(hdAssets::getTexturePacks()) == (std::vector<std::string>{"boden-a", "boden-b"}),
++               boost::test_tools::per_element());
++    BOOST_TEST(hdAssets::getGroundPackage()->id == "boden-a");
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testGraphicsModSettings.cpp b/tests/s25Main/simple/testGraphicsModSettings.cpp
+index 095088efc..34866c3d1 100644
+--- a/tests/s25Main/simple/testGraphicsModSettings.cpp
++++ b/tests/s25Main/simple/testGraphicsModSettings.cpp
+@@ -104,6 +104,8 @@ BOOST_AUTO_TEST_CASE(SaveAndLoadPackagesAndKeys)
+ {
+     GraphicsModSettings settings;
+     settings.hdPackage = "/data/hd/test";
++    settings.hdPackageId = "oshd";
++    settings.hdGroundPackageId = "boden-a";
+     settings.lookPackage = "/data/look/farbe";
+     settings.overlayFont = "/data/font.ttf";
+     settings.wallLightK = -35;
+@@ -121,6 +123,8 @@ BOOST_AUTO_TEST_CASE(SaveAndLoadPackagesAndKeys)
+ 
+     const GraphicsModSettings loaded = loadSection(section);
+     BOOST_TEST(loaded.hdPackage == "/data/hd/test");
++    BOOST_TEST(loaded.hdPackageId == "oshd");
++    BOOST_TEST(loaded.hdGroundPackageId == "boden-a");
+     BOOST_TEST(loaded.lookPackage == "/data/look/farbe");
+     BOOST_TEST(loaded.overlayFont == "/data/font.ttf");
+     BOOST_TEST(loaded.wallLightK == -35);
+diff --git a/tests/s25Main/simple/testHdGround.cpp b/tests/s25Main/simple/testHdGround.cpp
+index 995cc33e8..3a77d0543 100644
+--- a/tests/s25Main/simple/testHdGround.cpp
++++ b/tests/s25Main/simple/testHdGround.cpp
+@@ -3,7 +3,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "GlslInterface.h"
+-#include "graphicsMod/Register.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/terrain/HdGround.h"
+ #include "rttr/test/TmpFolder.hpp"
+@@ -23,7 +22,6 @@
+ namespace bfs = boost::filesystem;
+ namespace bnw = boost::nowide;
+ namespace hdg = graphicsMod::hdGround;
+-namespace reg = graphicsMod::reg;
+ 
+ namespace {
+ boost::property_tree::ptree parseJson(const std::string& text)
+@@ -45,19 +43,6 @@ bool isWhole(float value)
+ 
+ BOOST_AUTO_TEST_SUITE(HdGroundSuite)
+ 
+-BOOST_AUTO_TEST_CASE(SwitchIsOffByDefault)
+-{
+-    const reg::Entry* entry = reg::find(hdg::SWITCH_KEY);
+-    BOOST_TEST_REQUIRE(entry);
+-    const reg::Key key = reg::keyOf(*entry);
+-    BOOST_TEST(entry->defaultValue == 0);
+-    reg::set(key, entry->defaultValue);
+-    BOOST_TEST(!hdg::isOn());
+-    reg::set(key, 1);
+-    BOOST_TEST(hdg::isOn());
+-    reg::set(key, entry->defaultValue);
+-}
+-
+ BOOST_AUTO_TEST_CASE(SpecsOfTheGroundBlock)
+ {
+     BOOST_TEST(hdg::parseSpecs(parseJson(R"({"version": 1, "eintraege": []})")).empty());

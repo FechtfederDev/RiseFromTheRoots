@@ -1,0 +1,470 @@
+From 2fd04be624a64595cbbb1a52b3d2f91716abd04c Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 132/677] Graphics mod: drawing scopes left by an exception
+ draw nothing
+
+While the crash handler of the game throws out of a fault in drawing, the scopes of the mod that draw when they end
+(the world look with its mask pass and passes, the surface batch of the mask pass, the strips of the G-buffer margin,
+the flames of a fire) only restore their state: drawing over the broken state again leads to a second fault.
+---
+ libs/s25main/CaptureMask.h                    | 11 ++-
+ libs/s25main/graphicsMod/GBuffer.cpp          |  3 +-
+ libs/s25main/graphicsMod/GBuffer.h            |  5 +-
+ libs/s25main/graphicsMod/ObjectHook.cpp       | 11 ++-
+ libs/s25main/graphicsMod/ObjectHook.h         |  5 +-
+ libs/s25main/graphicsMod/WorldLook.cpp        | 15 ++-
+ libs/s25main/graphicsMod/WorldLook.h          |  7 +-
+ libs/s25main/graphicsMod/core/UnwindCheck.h   | 27 ++++++
+ .../s25Main/integration/testGameWorldView.cpp | 62 +++++++++++--
+ tests/s25Main/simple/testUnwindCheck.cpp      | 92 +++++++++++++++++++
+ 10 files changed, 218 insertions(+), 20 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/core/UnwindCheck.h
+ create mode 100644 tests/s25Main/simple/testUnwindCheck.cpp
+
+diff --git a/libs/s25main/CaptureMask.h b/libs/s25main/CaptureMask.h
+index 1f4c08181..e8c12138f 100644
+--- a/libs/s25main/CaptureMask.h
++++ b/libs/s25main/CaptureMask.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include "graphicsMod/core/UnwindCheck.h"
+ #include <glad/glad.h>
+ #include <cstdint>
+ #include <vector>
+@@ -119,12 +120,17 @@ void multiDrawArrays(GLenum mode, const GLint* firsts, const GLsizei* counts, GL
+ /// Consecutive surface draws with the same state (the runs of one terrain texture at one offset): replaces
+ /// glDrawArrays as drawSurface. Outside of the mask pass each run is drawn at once. In the mask pass the runs are
+ /// collected and drawn with one call (glMultiDrawArrays) and the state is set once: at small zoom the terrain has
+-/// thousands of runs per frame, each with the state of a draw of the mask pass.
++/// thousands of runs per frame, each with the state of a draw of the mask pass. Left by an exception, the collected
++/// runs are not drawn.
+ class SurfaceBatch
+ {
+ public:
+     explicit SurfaceBatch(GLenum mode) : mode_(mode) {}
+-    ~SurfaceBatch() { flush(); }
++    ~SurfaceBatch()
++    {
++        if(!unwind_.isUnwinding())
++            flush();
++    }
+     SurfaceBatch(const SurfaceBatch&) = delete;
+     SurfaceBatch& operator=(const SurfaceBatch&) = delete;
+ 
+@@ -136,6 +142,7 @@ private:
+     GLenum mode_;
+     std::vector<GLint> firsts_;
+     std::vector<GLsizei> counts_;
++    graphicsMod::UnwindCheck unwind_;
+ };
+ /// Sprite of numQuads quads from the current vertex arrays. The first quad is the body, whose semi-transparent
+ /// pixels are its shadow; a second quad is the player color layer (numQuads == 8). Replaces glDrawArrays.
+diff --git a/libs/s25main/graphicsMod/GBuffer.cpp b/libs/s25main/graphicsMod/GBuffer.cpp
+index 76b9071f3..4681c7bce 100644
+--- a/libs/s25main/graphicsMod/GBuffer.cpp
++++ b/libs/s25main/graphicsMod/GBuffer.cpp
+@@ -975,7 +975,8 @@ StripScope::~StripScope()
+ {
+     if(!set_)
+         return;
+-    flushBodies();
++    if(!unwind_.isUnwinding())
++        flushBodies();
+     const State& s = state();
+     glScissor(s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
+ }
+diff --git a/libs/s25main/graphicsMod/GBuffer.h b/libs/s25main/graphicsMod/GBuffer.h
+index b91a48027..1e80040cf 100644
+--- a/libs/s25main/graphicsMod/GBuffer.h
++++ b/libs/s25main/graphicsMod/GBuffer.h
+@@ -6,6 +6,7 @@
+ 
+ #include "DrawPoint.h"
+ #include "Point.h"
++#include "graphicsMod/core/UnwindCheck.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include <array>
+ #include <cstdint>
+@@ -221,7 +222,8 @@ enum class Strip
+     Left,
+     Top
+ };
+-/// In the margin pass: what is drawn is cut to the strip. Outside of it nothing happens.
++/// In the margin pass: what is drawn is cut to the strip. Outside of it nothing happens. Left by an exception, the
++/// bodies recorded in the strip are not drawn.
+ class StripScope
+ {
+ public:
+@@ -232,6 +234,7 @@ public:
+ 
+ private:
+     bool set_;
++    UnwindCheck unwind_;
+ };
+ 
+ /// The G-buffer of the last mask pass as a texture, for the passes of the same frame that read it (objectShadow).
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 82edd98d9..05d382540 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -85,11 +85,16 @@ namespace {
+             pt_ = fire.getPos();
+             pos_ = pos;
+         }
+-        /// After the object (its sprites are not replaced anymore): the flames of the fire on its heap
+-        void endObject()
++        /// After the object (its sprites are not replaced anymore): the flames of the fire on its heap, if isDrawn
++        void endObject(const bool isDrawn)
+         {
+             if(!fire_)
+                 return;
++            if(!isDrawn)
++            {
++                fire_ = nullptr;
++                return;
++            }
+             const unsigned duration = fire_->getAnimationDuration();
+             const unsigned progress = GAMECLIENT.interpolate(duration, fire_->getDeadEvent());
+             const float frame =
+@@ -590,7 +595,7 @@ NodeScope::~NodeScope()
+     if(effects_)
+     {
+         effects_.reset();
+-        objectEffects().endObject();
++        objectEffects().endObject(!unwind_.isUnwinding());
+     }
+     // Smoke from a shader instead of its sprite: the mask pass draws the object again (with the sprite)
+     if(plumes_ && smoke::getDrawCount() != *plumes_)
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 9887683b8..a54f913b4 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -11,6 +11,7 @@
+ #include "graphicsMod/ObjectList.h"
+ #include "graphicsMod/SpriteHook.h"
+ #include "graphicsMod/WallLight.h"
++#include "graphicsMod/core/UnwindCheck.h"
+ #include "graphicsMod/millsails/MillSails.h"
+ #include "hd/HdAssets.h"
+ #include "gameTypes/MapCoordinates.h"
+@@ -65,7 +66,8 @@ void endObjects();
+ /// (the margin pass moves the projection only)
+ void drawGBufferMargin(const GameWorldView& view);
+ 
+-/// GameWorldView::drawObject: the object at node pt, drawn at pos
++/// GameWorldView::drawObject: the object at node pt, drawn at pos. Left by an exception, the effects of the mod that
++/// follow the object (the flames of a fire) are not drawn.
+ class NodeScope
+ {
+ public:
+@@ -91,6 +93,7 @@ private:
+     std::optional<hdAssets::VariantScope> variant_;
+     /// HD variant of the decoration of the map, each of its graphics among its own variants
+     std::optional<hdAssets::NodeVariantScope> decoVariant_;
++    UnwindCheck unwind_;
+ };
+ 
+ /// GameWorldView::drawFigures and the objects drawn between the rows: the figure (settler, animal, ship, fight) drawn
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index 9e132a62c..f16384798 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -633,7 +633,11 @@ void DrawScope::drawMask(const Mask& mask)
+ 
+ DrawScope::~DrawScope()
+ {
+-    finish();
++    // Left by an exception: neither the mask pass (it draws the world again) nor the passes over what was drawn
++    if(unwind_.isUnwinding())
++        abandon();
++    else
++        finish();
+     // (the mask pass draws the world again in a scope of its own: the view of this scope stays for what follows it)
+     graphicsMod::frame::World& world = context().world;
+     world.viewer = prevViewer_;
+@@ -642,6 +646,15 @@ DrawScope::~DrawScope()
+     world.screenPerView = prevScreenPerView_;
+ }
+ 
++void DrawScope::abandon()
++{
++    if(!active_)
++        return;
++    active_ = false;
++    mask_.reset();
++    context().lookDrawing = false;
++}
++
+ void DrawScope::finish()
+ {
+     if(!active_)
+diff --git a/libs/s25main/graphicsMod/WorldLook.h b/libs/s25main/graphicsMod/WorldLook.h
+index 40d9f4ebe..05406bf41 100644
+--- a/libs/s25main/graphicsMod/WorldLook.h
++++ b/libs/s25main/graphicsMod/WorldLook.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include "graphicsMod/core/UnwindCheck.h"
+ #include <array>
+ #include <cstdint>
+ #include <optional>
+@@ -105,7 +106,8 @@ bool readMask(std::vector<uint8_t>& rgba, unsigned& width, unsigned& height);
+ /// Brackets the drawing of the game world in GameWorldView::Draw: while the look is shown, finish() applies the
+ /// shaders to what was drawn since construction (the mask, if the look needs it, is drawn in the constructor).
+ /// Inactive in the mask pass of the capture mode, while suppressed and when drawn recursively. While it exists, the
+-/// viewer of the view is the viewer of the frame context (graphicsMod::frame::World::viewer).
++/// viewer of the view is the viewer of the frame context (graphicsMod::frame::World::viewer). Left by an exception, it
++/// applies nothing (UnwindCheck).
+ class DrawScope
+ {
+ public:
+@@ -132,6 +134,8 @@ private:
+         std::array<float, 16> projection, modelview;
+     };
+     void drawMask(const Mask& mask);
++    /// Ends the scope without applying the look
++    void abandon();
+ 
+     GameWorldView& view_;
+     bool active_;
+@@ -139,6 +143,7 @@ private:
+     /// View of the frame context before this scope (graphicsMod::frame::World): restored by the destructor
+     float prevZoom_, prevScreenArea_, prevScreenPerView_;
+     std::optional<Mask> mask_;
++    UnwindCheck unwind_;
+ };
+ 
+ /// True if what is drawn of the world now gets the new look: the look is shown, not suppressed and this is not a
+diff --git a/libs/s25main/graphicsMod/core/UnwindCheck.h b/libs/s25main/graphicsMod/core/UnwindCheck.h
+new file mode 100644
+index 000000000..126557835
+--- /dev/null
++++ b/libs/s25main/graphicsMod/core/UnwindCheck.h
+@@ -0,0 +1,27 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <exception>
++
++namespace graphicsMod {
++
++/// Member of a scope that draws when it ends: notes the exceptions in flight when the scope opens. While an exception
++/// thrown inside the scope leaves it (e.g. the crash handler of the game after a fault in drawing), its destructor must
++/// not draw over what may be broken, it only restores its state. A scope opened during the unwinding of an earlier
++/// exception ends normally.
++class UnwindCheck
++{
++public:
++    UnwindCheck() noexcept : numExceptions_(std::uncaught_exceptions()) {}
++
++    /// True in the destructor of the scope if an exception thrown since its construction leaves it
++    bool isUnwinding() const noexcept { return std::uncaught_exceptions() > numExceptions_; }
++
++private:
++    int numExceptions_;
++};
++
++} // namespace graphicsMod
+diff --git a/tests/s25Main/integration/testGameWorldView.cpp b/tests/s25Main/integration/testGameWorldView.cpp
+index 8f5d14c95..c307bd19b 100644
+--- a/tests/s25Main/integration/testGameWorldView.cpp
++++ b/tests/s25Main/integration/testGameWorldView.cpp
+@@ -15,19 +15,58 @@
+ #include "rttr/test/random.hpp"
+ #include <glad/glad.h>
+ #include <boost/test/unit_test.hpp>
++#include <stdexcept>
+ 
+ BOOST_AUTO_TEST_SUITE(GameWorldViewTests)
+ 
+ namespace {
+ using EmptyWorldFixture1P = WorldFixture<CreateEmptyWorld, 1>;
+ 
+-// GL state calls of captureMask::end, not provided by the dummy renderer of the tests
++// GL state calls of captureMask::end and of the draws of the mask pass, not provided by the dummy renderer of the tests
+ void APIENTRY noTexEnvi(GLenum, GLenum, GLint) {}
+ void APIENTRY noTexEnvf(GLenum, GLenum, GLfloat) {}
+ void APIENTRY noTexEnvfv(GLenum, GLenum, const GLfloat*) {}
+ void APIENTRY noColorMask(GLboolean, GLboolean, GLboolean, GLboolean) {}
+ void APIENTRY noAlphaFunc(GLenum, GLfloat) {}
+ void APIENTRY noEnable(GLenum) {}
++void APIENTRY noDisable(GLenum) {}
++
++void stubMaskGl()
++{
++    if(glTexEnvi)
++        return;
++    glTexEnvi = noTexEnvi;
++    glTexEnvf = noTexEnvf;
++    glTexEnvfv = noTexEnvfv;
++    glColorMask = noColorMask;
++    glAlphaFunc = noAlphaFunc;
++    glEnable = noEnable;
++    glDisable = noDisable;
++}
++
++unsigned numDrawArrays = 0;
++void APIENTRY countDrawArrays(GLenum, GLint, GLsizei)
++{
++    numDrawArrays++;
++}
++
++/// Number of draws of a surface batch of the mask pass with one run, left by an exception if isThrown
++unsigned drawSurfaceBatch(const bool isThrown)
++{
++    const auto prevDrawArrays = glDrawArrays;
++    glDrawArrays = countDrawArrays;
++    numDrawArrays = 0;
++    try
++    {
++        captureMask::SurfaceBatch batch(GL_TRIANGLES);
++        batch.add(0, 3);
++        if(isThrown)
++            throw std::runtime_error("fault in drawing");
++    } catch(const std::runtime_error&)
++    {}
++    glDrawArrays = prevDrawArrays;
++    return numDrawArrays;
++}
+ } // namespace
+ 
+ BOOST_FIXTURE_TEST_CASE(HasCorrectDrawCoords, EmptyWorldFixture1P)
+@@ -135,15 +174,7 @@ BOOST_FIXTURE_TEST_CASE(TreesCountOnceWithMaskPass, EmptyWorldFixture1P)
+     tree.draw(DrawPoint(10, 10));
+     BOOST_TEST(noTree::queryDrawCounter() == 1u);
+ 
+-    if(!glTexEnvi)
+-    {
+-        glTexEnvi = noTexEnvi;
+-        glTexEnvf = noTexEnvf;
+-        glTexEnvfv = noTexEnvfv;
+-        glColorMask = noColorMask;
+-        glAlphaFunc = noAlphaFunc;
+-        glEnable = noEnable;
+-    }
++    stubMaskGl();
+     captureMask::begin({});
+     graphicsMod::objectHook::beginObjects(view);
+     tree.draw(DrawPoint(10, 10));
+@@ -155,4 +186,15 @@ BOOST_FIXTURE_TEST_CASE(TreesCountOnceWithMaskPass, EmptyWorldFixture1P)
+     BOOST_TEST(noTree::queryDrawCounter() == 2u);
+ }
+ 
++BOOST_AUTO_TEST_CASE(SurfaceBatchLeftByExceptionDrawsNothing)
++{
++    // The runs of the mask pass are drawn at the end of the batch, but not while an exception leaves it (the crash
++    // handler of the game after a fault in drawing)
++    stubMaskGl();
++    captureMask::begin({});
++    BOOST_TEST(drawSurfaceBatch(false) == 1u);
++    BOOST_TEST(drawSurfaceBatch(true) == 0u);
++    captureMask::end();
++}
++
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testUnwindCheck.cpp b/tests/s25Main/simple/testUnwindCheck.cpp
+new file mode 100644
+index 000000000..40f5f4cd0
+--- /dev/null
++++ b/tests/s25Main/simple/testUnwindCheck.cpp
+@@ -0,0 +1,92 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/core/UnwindCheck.h"
++#include <boost/test/unit_test.hpp>
++#include <stdexcept>
++
++namespace {
++/// A scope that draws when it ends, as the scopes of the graphics mod: counts how often it finished
++class FinishingScope
++{
++public:
++    explicit FinishingScope(unsigned& numFinished) : numFinished_(numFinished) {}
++    ~FinishingScope()
++    {
++        if(!unwind_.isUnwinding())
++            numFinished_++;
++    }
++    FinishingScope(const FinishingScope&) = delete;
++    FinishingScope& operator=(const FinishingScope&) = delete;
++
++private:
++    unsigned& numFinished_;
++    graphicsMod::UnwindCheck unwind_;
++};
++
++/// Opens a FinishingScope in its destructor
++class ScopeInDestructor
++{
++public:
++    explicit ScopeInDestructor(unsigned& numFinished) : numFinished_(numFinished) {}
++    ~ScopeInDestructor() { const FinishingScope scope(numFinished_); }
++    ScopeInDestructor(const ScopeInDestructor&) = delete;
++    ScopeInDestructor& operator=(const ScopeInDestructor&) = delete;
++
++private:
++    unsigned& numFinished_;
++};
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(UnwindCheckTests)
++
++BOOST_AUTO_TEST_CASE(ScopeFinishesWhenLeftNormally)
++{
++    unsigned numFinished = 0;
++    {
++        const FinishingScope scope(numFinished);
++    }
++    BOOST_TEST(numFinished == 1u);
++}
++
++BOOST_AUTO_TEST_CASE(ScopeLeftByExceptionDoesNotFinish)
++{
++    unsigned numFinished = 0;
++    BOOST_CHECK_THROW(
++      {
++          const FinishingScope outer(numFinished);
++          const FinishingScope inner(numFinished);
++          throw std::runtime_error("fault in drawing");
++      },
++      std::runtime_error);
++    BOOST_TEST(numFinished == 0u);
++}
++
++BOOST_AUTO_TEST_CASE(ScopeOpenedWhileUnwindingFinishes)
++{
++    // A destructor that runs during the unwinding draws with a scope of its own: that scope ends normally
++    unsigned numFinished = 0;
++    BOOST_CHECK_THROW(
++      {
++          const ScopeInDestructor object(numFinished);
++          throw std::runtime_error("fault in drawing");
++      },
++      std::runtime_error);
++    BOOST_TEST(numFinished == 1u);
++}
++
++BOOST_AUTO_TEST_CASE(ScopeOpenedInCatchBlockFinishes)
++{
++    unsigned numFinished = 0;
++    try
++    {
++        throw std::runtime_error("fault in drawing");
++    } catch(const std::runtime_error&)
++    {
++        const FinishingScope scope(numFinished);
++    }
++    BOOST_TEST(numFinished == 1u);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

@@ -1,0 +1,265 @@
+From cb60d521b93a2690678c984b1e4244b7a458bf84 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 003/677] Capture mode: world command renders the game world
+ into an FBO
+
+The world is drawn a second time into a framebuffer object of the requested
+size (default: window size), without UI, mouse cursor and road building;
+the camera offset is the top left corner. Framebuffer functions are loaded
+through the video driver since glad is generated for OpenGL 2.0 without
+them (VideoDriverWrapper::loadExtension is public for that).
+---
+ libs/s25main/CaptureControl.cpp           | 169 +++++++++++++++++++++-
+ libs/s25main/drivers/VideoDriverWrapper.h |   6 +-
+ 2 files changed, 166 insertions(+), 9 deletions(-)
+
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index d0e70fd08..6c15981e8 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -11,6 +11,7 @@
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldView.h"
+ #include "gameData/GuiConsts.h"
++#include "gameTypes/RoadBuildState.h"
+ #include "helpers/format.hpp"
+ #include "s25util/Log.h"
+ #include <boost/json.hpp>
+@@ -46,13 +47,16 @@ namespace {
+         enum class Kind
+         {
+             Step,
+-            Frame
++            Frame,
++            World
+         } kind;
+         json::object response;
+         unsigned targetGF = 0;
+         /// Step: draw only the frame of the target GF, not the ones in between (fast forward)
+         bool drawSteps = true;
+         std::string path;
++        /// World: size of the image
++        Extent size;
+     };
+ 
+     struct Server
+@@ -198,6 +202,141 @@ namespace {
+         }
+     }
+ 
++    /// Framebuffer objects (GL 3.0 / ARB_framebuffer_object, EXT as fallback). glad is generated for OpenGL 2.0
++    /// without them, so they are loaded here on first use.
++    namespace fbo {
++        constexpr GLenum FRAMEBUFFER = 0x8D40;
++        constexpr GLenum RENDERBUFFER = 0x8D41;
++        constexpr GLenum COLOR_ATTACHMENT0 = 0x8CE0;
++        constexpr GLenum FRAMEBUFFER_COMPLETE = 0x8CD5;
++        constexpr GLenum FRAMEBUFFER_BINDING = 0x8CA6;
++
++        void(APIENTRYP genFramebuffers)(GLsizei, GLuint*) = nullptr;
++        void(APIENTRYP deleteFramebuffers)(GLsizei, const GLuint*) = nullptr;
++        void(APIENTRYP bindFramebuffer)(GLenum, GLuint) = nullptr;
++        GLenum(APIENTRYP checkFramebufferStatus)(GLenum) = nullptr;
++        void(APIENTRYP framebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint) = nullptr;
++        void(APIENTRYP genRenderbuffers)(GLsizei, GLuint*) = nullptr;
++        void(APIENTRYP deleteRenderbuffers)(GLsizei, const GLuint*) = nullptr;
++        void(APIENTRYP bindRenderbuffer)(GLenum, GLuint) = nullptr;
++        void(APIENTRYP renderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei) = nullptr;
++
++        template<typename T>
++        bool load(T& fn, const std::string& name)
++        {
++            void* ptr = VIDEODRIVER.loadExtension(name);
++            if(!ptr)
++                ptr = VIDEODRIVER.loadExtension(name + "EXT");
++            fn = reinterpret_cast<T>(ptr);
++            return ptr != nullptr;
++        }
++
++        bool loadAll()
++        {
++            static const bool loaded =
++              load(genFramebuffers, "glGenFramebuffers") && load(deleteFramebuffers, "glDeleteFramebuffers")
++              && load(bindFramebuffer, "glBindFramebuffer") && load(checkFramebufferStatus, "glCheckFramebufferStatus")
++              && load(framebufferRenderbuffer, "glFramebufferRenderbuffer")
++              && load(genRenderbuffers, "glGenRenderbuffers") && load(deleteRenderbuffers, "glDeleteRenderbuffers")
++              && load(bindRenderbuffer, "glBindRenderbuffer") && load(renderbufferStorage, "glRenderbufferStorage");
++            return loaded;
++        }
++
++        /// Offscreen target for the world, kept between requests and recreated when the size changes
++        struct Target
++        {
++            GLuint framebuffer = 0;
++            GLuint colorBuffer = 0;
++            Extent size;
++        };
++        Target target;
++
++        void bindTarget(const Extent& size)
++        {
++            if(!loadAll())
++                throw CommandError("OpenGL framebuffer objects are not available");
++            if(target.framebuffer && target.size != size)
++            {
++                deleteFramebuffers(1, &target.framebuffer);
++                deleteRenderbuffers(1, &target.colorBuffer);
++                target = Target{};
++            }
++            if(!target.framebuffer)
++            {
++                genFramebuffers(1, &target.framebuffer);
++                genRenderbuffers(1, &target.colorBuffer);
++                bindRenderbuffer(RENDERBUFFER, target.colorBuffer);
++                renderbufferStorage(RENDERBUFFER, GL_RGBA8, size.x, size.y);
++                bindFramebuffer(FRAMEBUFFER, target.framebuffer);
++                framebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0, RENDERBUFFER, target.colorBuffer);
++                target.size = size;
++            } else
++                bindFramebuffer(FRAMEBUFFER, target.framebuffer);
++            if(checkFramebufferStatus(FRAMEBUFFER) != FRAMEBUFFER_COMPLETE)
++            {
++                bindFramebuffer(FRAMEBUFFER, 0);
++                throw CommandError("framebuffer object is incomplete");
++            }
++        }
++    } // namespace fbo
++
++    /// Draws only the game world (no UI, no mouse cursor, no road building) into an offscreen buffer of the given
++    /// size, independent of the window size. The current camera offset is the top left corner of the image.
++    /// Returns the pixels bottom-up as RGBA.
++    std::vector<uint8_t> renderWorld(GameWorldView& view, const Extent& size)
++    {
++        GLint prevFramebuffer = 0;
++        glGetIntegerv(fbo::FRAMEBUFFER_BINDING, &prevFramebuffer);
++        fbo::bindTarget(size);
++
++        glViewport(0, 0, size.x, size.y);
++        glMatrixMode(GL_PROJECTION);
++        glPushMatrix();
++        glLoadIdentity();
++        glOrtho(0, size.x, size.y, 0, -100, 100);
++        glMatrixMode(GL_MODELVIEW);
++        // GameWorldView::Draw sets a scissor rectangle relative to the window, which does not fit the buffer
++        glDisable(GL_SCISSOR_TEST);
++        glClearColor(0.f, 0.f, 0.f, 1.f);
++        glClear(GL_COLOR_BUFFER_BIT);
++
++        const Position oldPos = view.getPos();
++        const Extent oldSize = view.getSize();
++        view.setPos(Position(0, 0));
++        view.resize(size);
++        RoadBuildState road;
++        road.mode = RoadBuildMode::Disabled;
++        view.draw(road, MapPoint::invalid(), false);
++        view.setPos(oldPos);
++        view.resize(oldSize);
++
++        std::vector<uint8_t> rgba(static_cast<size_t>(size.x) * size.y * 4);
++        glPixelStorei(GL_PACK_ALIGNMENT, 1);
++        glReadPixels(0, 0, size.x, size.y, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
++
++        // Restore the state of the window frame
++        fbo::bindFramebuffer(fbo::FRAMEBUFFER, static_cast<GLuint>(prevFramebuffer));
++        const auto windowSize = VIDEODRIVER.getWindowSize();
++        glViewport(0, 0, windowSize.width, windowSize.height);
++        glScissor(0, 0, windowSize.width, windowSize.height);
++        glEnable(GL_SCISSOR_TEST);
++        glMatrixMode(GL_PROJECTION);
++        glPopMatrix();
++        glMatrixMode(GL_MODELVIEW);
++        return rgba;
++    }
++
++    void captureWorld(json::object& res, const std::string& path, const Extent& size)
++    {
++        GameWorldView* view = getView();
++        if(!view)
++            throw CommandError("game ended");
++        writePng(path, size.x, size.y, renderWorld(*view, size));
++        res["path"] = path;
++        res["size"] = toArray(size.x, size.y);
++        addGameInfo(res, *view);
++    }
++
+     void captureFrame(json::object& res, const std::string& path)
+     {
+         const auto size = VIDEODRIVER.getWindowSize();
+@@ -246,8 +385,8 @@ namespace {
+     void send(json::object&) {}
+ #endif
+ 
+-    const std::vector<const char*> COMMANDS = {"hello", "status", "pause",  "resume", "step",
+-                                               "camera", "zoom",  "frame", "quit"};
++    const std::vector<const char*> COMMANDS = {"hello", "status", "pause", "resume", "step",
++                                               "camera", "zoom",  "frame", "world", "quit"};
+ 
+     /// Executes a request. Returns true if the response is complete, false if it is pending (step, frame).
+     bool execute(const json::object& req, json::object& res)
+@@ -315,7 +454,7 @@ namespace {
+                 throw CommandError("'draw' must be a bool");
+             const unsigned target = GAMECLIENT.getGFNumber() + static_cast<unsigned>(n);
+             GAMECLIENT.setCaptureHold(target);
+-            server->pending = Pending{Pending::Kind::Step, res, target, !draw || draw->as_bool(), {}};
++            server->pending = Pending{Pending::Kind::Step, res, target, !draw || draw->as_bool(), {}, {}};
+             return false;
+         } else if(cmd == "camera")
+         {
+@@ -346,7 +485,23 @@ namespace {
+             const json::value* path = req.if_contains("path");
+             if(!path || !path->is_string() || path->as_string().empty())
+                 throw CommandError("missing 'path'");
+-            server->pending = Pending{Pending::Kind::Frame, res, 0, true, std::string(path->as_string())};
++            server->pending = Pending{Pending::Kind::Frame, res, 0, true, std::string(path->as_string()), {}};
++            return false;
++        } else if(cmd == "world")
++        {
++            requireView();
++            const json::value* path = req.if_contains("path");
++            if(!path || !path->is_string() || path->as_string().empty())
++                throw CommandError("missing 'path'");
++            const auto windowSize = VIDEODRIVER.getWindowSize();
++            Extent size(windowSize.width, windowSize.height);
++            if(const auto reqSize = getPair(req, "size"))
++            {
++                if(reqSize->first < 1 || reqSize->second < 1 || reqSize->first > 8192 || reqSize->second > 8192)
++                    throw CommandError("'size' must be in [1, 8192]");
++                size = Extent(reqSize->first, reqSize->second);
++            }
++            server->pending = Pending{Pending::Kind::World, res, 0, true, std::string(path->as_string()), size};
+             return false;
+         } else if(cmd == "quit")
+             GLOBALVARS.notdone = false;
+@@ -509,7 +664,9 @@ void afterDraw()
+                                                    GAMECLIENT.getGFNumber(), pending.targetGF));
+             }
+             addGameInfo(res, *view);
+-        } else
++        } else if(pending.kind == Pending::Kind::World)
++            captureWorld(res, pending.path, pending.size);
++        else
+             captureFrame(res, pending.path);
+     } catch(const std::exception& e)
+     {
+diff --git a/libs/s25main/drivers/VideoDriverWrapper.h b/libs/s25main/drivers/VideoDriverWrapper.h
+index cd1773992..4e3c37976 100644
+--- a/libs/s25main/drivers/VideoDriverWrapper.h
++++ b/libs/s25main/drivers/VideoDriverWrapper.h
+@@ -122,13 +122,13 @@ public:
+ 
+     static constexpr VideoMode MinWindowSize{800, 600};
+ 
++    // loads a function from the extensions (public for the capture mode, see CaptureControl)
++    void* loadExtension(const std::string& extension);
++
+ private:
+     bool initialize();
+     bool setHwVSync(bool enabled);
+ 
+-    // lädt eine Funktion aus den Extensions
+-    void* loadExtension(const std::string& extension);
+-
+     // Alle (im Programm benutzen) Extensions laden
+     bool loadAllExtensions();
+ 

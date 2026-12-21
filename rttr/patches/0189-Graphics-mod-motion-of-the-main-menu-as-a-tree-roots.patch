@@ -1,0 +1,1164 @@
+From 38f7fbd6de2d2aa5f9808f147cfe827151daf070 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 189/677] Graphics mod: motion of the main menu as a tree,
+ roots growing and winding, pulses of sap and sinking mist as in the design
+ (prototype)
+
+---
+ libs/s25main/graphicsMod/ui/UiMenuTree.cpp    | 472 +++++++++++++++---
+ .../graphicsMod/ui/UiMenuTreeMotion.cpp       | 168 +++++++
+ .../s25main/graphicsMod/ui/UiMenuTreeMotion.h |  75 +++
+ libs/s25main/graphicsMod/ui/UiPainter.cpp     |  20 +
+ libs/s25main/graphicsMod/ui/UiPainter.h       |   9 +
+ tests/s25Main/UI/testUiMenuTree.cpp           | 135 ++++-
+ 6 files changed, 816 insertions(+), 63 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/ui/UiMenuTreeMotion.cpp
+ create mode 100644 libs/s25main/graphicsMod/ui/UiMenuTreeMotion.h
+
+diff --git a/libs/s25main/graphicsMod/ui/UiMenuTree.cpp b/libs/s25main/graphicsMod/ui/UiMenuTree.cpp
+index 7ce27b680..b50253617 100644
+--- a/libs/s25main/graphicsMod/ui/UiMenuTree.cpp
++++ b/libs/s25main/graphicsMod/ui/UiMenuTree.cpp
+@@ -5,18 +5,24 @@
+ #include "UiMenuTree.h"
+ #include "RttrConfig.h"
+ #include "UiFont.h"
++#include "UiMenuTreeMotion.h"
+ #include "UiTheme.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "files.h"
+ #include "graphicsMod/Register.h"
++#include "graphicsMod/core/DevConfig.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/MathHelpers.h"
+ #include "hd/HdPng.h"
+ #include "ogl/FontStyle.h"
+ #include "s25util/Log.h"
+ #include "s25util/colors.h"
+ #include <glad/glad.h>
+ #include <boost/nowide/fstream.hpp>
++#include <array>
++#include <chrono>
++#include <cmath>
+ #include <map>
+ #include <mygettext/mygettext.h>
+ #include <optional>
+@@ -28,9 +34,10 @@ namespace graphicsMod::uiMenuTree {
+ namespace {
+     namespace tok = uiTokens;
+     using uiPainter::RectF;
++    using Clock = std::chrono::steady_clock;
+ 
+     constexpr const char* DESCRIPTION_FILE = "menutree.txt";
+-    constexpr const char* FORMAT = "rttr-menu-tree 1";
++    constexpr const char* FORMAT = "rttr-menu-tree 2";
+     /// The buttons of the main menu of RttR are 30 units apart, the first one at 180
+     constexpr float ORIGINAL_ROW = 30.f;
+     constexpr float ORIGINAL_FIRST_TOP = 180.f;
+@@ -40,13 +47,59 @@ namespace {
+     constexpr tok::Rgba SUBTITLE_COLOR(0xec, 0xe8, 0xe1, 0xeb);
+     /// Number of symbols side by side in their picture
+     constexpr unsigned SYMBOL_COUNT = 8;
++    /// The switch of the still counts frames of a video at this rate
++    constexpr float STILL_FRAMES_PER_SECOND = 30.f;
++    /// A growing root fades out over this length at its end (pixels of the canvas), as the round end of its mask
++    constexpr float GROW_FADE = 20.f;
++    /// Sap: colour and opacity of the pulse and the deviation of its glow (pixels of the canvas) as in the design
++    constexpr tok::Rgba SAP_COLOR(0xf1, 0xc5, 0x84, 0xff);
++    constexpr float SAP_ALPHA = 0.7f;
++    constexpr float SAP_GLOW_BLUR = 6.f;
++    /// Colour of the mist as in the design
++    constexpr tok::Rgba MIST_COLOR(0xef, 0xc8, 0x8f, 0xff);
++    /// Soft shapes (sap, mist) use a Gaussian reaching this many deviations from its centre to the edge of its texture
++    constexpr float SOFT_EXTENT = 3.f;
++    constexpr unsigned SOFT_TEXTURE_SIZE = 64;
++    /// Full width at half the height of a Gaussian in deviations: the core of a line of sap is as wide as the line
++    constexpr float GAUSSIAN_FWHM = 2.3548f;
+ 
+-    /// A layer of the tree for one screen height: its place in pixels of that height and its texture
++    /// A layer of the tree for one screen height: its place in pixels of that height and its part of its file (a
++    /// file may hold several pictures side by side)
+     struct Picture
+     {
+         std::string file;
+-        int left = 0, top = 0, width = 0, height = 0;
++        float left = 0.f, top = 0.f, width = 0.f, height = 0.f;
++        float fileLeft = 0.f, fileTop = 0.f;
++    };
++    struct LoadedTexture
++    {
+         gl::Texture texture;
++        float width = 0.f, height = 0.f;
++    };
++    /// A root drawn as a band along its centre line, which winds with the wave and grows from its head
++    struct Root
++    {
++        std::string picture;
++        float start = 0.f, duration = 0.f, length = 0.f;
++        /// First point of the path of the sap, its begin (none if negative) and its width
++        unsigned sapFrom = 0;
++        float sapBegin = -1.f, sapWidth = 0.f;
++        std::vector<motion::RootPoint> points;
++        /// Lengths along the centre line at phase 0
++        std::vector<float> arcLengths;
++    };
++    /// A pulse of sap along a fixed path in the tree
++    struct SapPath
++    {
++        float begin = 0.f, width = 0.f;
++        std::vector<PointF> points;
++        std::vector<float> arcLengths;
++    };
++    struct MistParticle
++    {
++        float begin = 0.f, duration = 0.f, radius = 0.f, brightness = 0.f, blur = 0.f;
++        std::vector<PointF> points;
++        std::vector<float> arcLengths;
+     };
+     /// A root drawn once more inside a rectangle of the canvas (where it lies above another one)
+     struct Weave
+@@ -64,9 +117,12 @@ namespace {
+         RectF chronicle{0.f, 0.f, 0.f, 0.f};
+         /// Pictures per screen height, by name
+         std::map<unsigned, std::map<std::string, Picture>> pictures;
+-        /// Picture of each root
+-        std::vector<std::string> rootPictures;
++        float wavePeriod = 0.f;
++        motion::Pulse sap{0.f, 0.f, 0.f, 0.f};
++        std::vector<Root> roots;
+         std::vector<Weave> weaves;
++        std::vector<SapPath> branchSaps;
++        std::vector<MistParticle> mist;
+     };
+ 
+     struct State
+@@ -74,8 +130,13 @@ namespace {
+         bool isLoaded = false;
+         std::optional<Description> description;
+         std::string folder;
+-        /// Screen height whose pictures are loaded, 0 for none
++        /// Screen height whose pictures are loaded, 0 for none, and their textures by file
+         unsigned loadedHeight = 0;
++        std::map<std::string, LoadedTexture> textures;
++        /// Soft disc for the sap and the mist
++        gl::Texture softTexture;
++        /// The tree was first shown then: its roots grow from there
++        std::optional<Clock::time_point> firstShown;
+     };
+     void releaseGl(bool /*contextCurrent*/);
+     State& state()
+@@ -88,14 +149,8 @@ namespace {
+     void releaseGl(bool /*contextCurrent*/)
+     {
+         State& s = state();
+-        if(s.description)
+-        {
+-            for(auto& entry : s.description->pictures)
+-            {
+-                for(auto& picture : entry.second)
+-                    picture.second.texture.reset();
+-            }
+-        }
++        s.textures.clear();
++        s.softTexture.reset();
+         s.loadedHeight = 0;
+     }
+ 
+@@ -105,6 +160,38 @@ namespace {
+         return entry && reg::value(reg::keyOf(*entry)) != 0;
+     }
+ 
++    /// Reads count points (x y) of a path and the lengths along it
++    bool readPath(std::istream& in, std::vector<PointF>& points, std::vector<float>& arcLengths)
++    {
++        unsigned count = 0;
++        in >> count;
++        for(unsigned i = 0; i < count && in; ++i)
++        {
++            PointF pt;
++            in >> pt.x >> pt.y;
++            points.push_back(pt);
++        }
++        arcLengths = motion::getArcLengths(points);
++        return in && points.size() >= 2;
++    }
++
++    bool readRoot(std::istream& in, Root& root)
++    {
++        unsigned count = 0;
++        in >> root.picture >> root.start >> root.duration >> root.length >> root.sapFrom >> root.sapBegin
++          >> root.sapWidth >> count;
++        std::vector<PointF> centre;
++        for(unsigned i = 0; i < count && in; ++i)
++        {
++            motion::RootPoint pt{};
++            in >> pt.pos.x >> pt.pos.y >> pt.waveCos.x >> pt.waveCos.y >> pt.waveSin.x >> pt.waveSin.y >> pt.halfWidth;
++            root.points.push_back(pt);
++            centre.push_back(pt.pos);
++        }
++        root.arcLengths = motion::getArcLengths(centre);
++        return in && root.points.size() >= 2 && root.sapFrom < root.points.size();
++    }
++
+     std::optional<Description> readDescription(const std::string& folder)
+     {
+         boost::nowide::ifstream file(folder + "/" + DESCRIPTION_FILE);
+@@ -128,6 +215,10 @@ namespace {
+                 in >> d.subtitleLeft >> d.subtitleBaseline >> d.subtitleSize;
+             else if(kind == "chronicle")
+                 in >> d.chronicle.left >> d.chronicle.top >> d.chronicle.right >> d.chronicle.bottom;
++            else if(kind == "wave")
++                in >> d.wavePeriod;
++            else if(kind == "sap")
++                in >> d.sap.period >> d.sap.speed >> d.sap.length;
+             else if(kind == "height")
+                 in >> height;
+             else if(kind == "image")
+@@ -135,13 +226,33 @@ namespace {
+                 std::string name;
+                 Picture p;
+                 in >> name >> p.file >> p.left >> p.top >> p.width >> p.height;
++                // A part of a file shared by several pictures names its place in the file
++                if(!(in >> p.fileLeft >> p.fileTop))
++                {
++                    in.clear();
++                    p.fileLeft = p.fileTop = 0.f;
++                }
+                 if(height > 0)
+                     d.pictures[height][name] = std::move(p);
+             } else if(kind == "root")
+             {
+-                std::string picture;
+-                in >> picture;
+-                d.rootPictures.push_back(picture);
++                d.roots.emplace_back();
++                if(!readRoot(in, d.roots.back()))
++                    in.setstate(std::ios::failbit);
++            } else if(kind == "branchsap")
++            {
++                SapPath path;
++                in >> path.begin >> path.width;
++                if(!readPath(in, path.points, path.arcLengths))
++                    in.setstate(std::ios::failbit);
++                d.branchSaps.push_back(std::move(path));
++            } else if(kind == "mist")
++            {
++                MistParticle m;
++                in >> m.begin >> m.duration >> m.radius >> m.brightness >> m.blur;
++                if(!readPath(in, m.points, m.arcLengths) || m.duration <= 0.f || m.blur <= 0.f)
++                    in.setstate(std::ios::failbit);
++                d.mist.push_back(std::move(m));
+             } else if(kind == "weave")
+             {
+                 Weave w{0, RectF(0.f, 0.f, 0.f, 0.f)};
+@@ -157,8 +268,14 @@ namespace {
+                 return std::nullopt;
+             }
+         }
+-        if(d.canvasHeight <= 0.f || d.pictures.empty())
++        if(d.canvasHeight <= 0.f || d.pictures.empty() || d.wavePeriod <= 0.f || d.sap.period <= 0.f
++           || d.sap.speed <= 0.f)
+             return std::nullopt;
++        for(const Weave& w : d.weaves)
++        {
++            if(w.root >= d.roots.size())
++                return std::nullopt;
++        }
+         return d;
+     }
+ 
+@@ -176,13 +293,13 @@ namespace {
+         return s.description ? &*s.description : nullptr;
+     }
+ 
+-    bool loadTexture(const std::string& folder, Picture& p)
++    bool loadTexture(const std::string& path, LoadedTexture& t)
+     {
+         try
+         {
+-            const libsiedler2::PixelBufferBGRA pixels = hdAssets::loadPng(folder + "/" + p.file);
+-            p.texture.create();
+-            VIDEODRIVER.bindTexture(p.texture.get());
++            const libsiedler2::PixelBufferBGRA pixels = hdAssets::loadPng(path);
++            t.texture.create();
++            VIDEODRIVER.bindTexture(t.texture.get());
+             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+@@ -190,15 +307,46 @@ namespace {
+             glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
+             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pixels.getWidth(), pixels.getHeight(), 0, GL_BGRA,
+                          GL_UNSIGNED_BYTE, pixels.getPixelPtr());
++            t.width = static_cast<float>(pixels.getWidth());
++            t.height = static_cast<float>(pixels.getHeight());
+             return true;
+         } catch(const std::exception& e)
+         {
+             LOG.write("Menu tree: %1%\n") % e.what();
+-            p.texture.reset();
++            t.texture.reset();
+             return false;
+         }
+     }
+ 
++    /// White Gaussian disc reaching SOFT_EXTENT deviations to the edge: the glow of the sap and the particles of mist
++    unsigned getSoftTexture()
++    {
++        State& s = state();
++        if(s.softTexture.get())
++            return s.softTexture.get();
++        constexpr float deviation = SOFT_TEXTURE_SIZE / (2.f * SOFT_EXTENT);
++        std::vector<unsigned char> pixels(SOFT_TEXTURE_SIZE * SOFT_TEXTURE_SIZE * 4, 0xff);
++        for(unsigned y = 0; y < SOFT_TEXTURE_SIZE; ++y)
++        {
++            for(unsigned x = 0; x < SOFT_TEXTURE_SIZE; ++x)
++            {
++                const float dx = (static_cast<float>(x) + 0.5f) - (SOFT_TEXTURE_SIZE / 2.f);
++                const float dy = (static_cast<float>(y) + 0.5f) - (SOFT_TEXTURE_SIZE / 2.f);
++                const float a = std::exp(-((dx * dx) + (dy * dy)) / (2.f * deviation * deviation));
++                pixels[((y * SOFT_TEXTURE_SIZE + x) * 4) + 3] = static_cast<unsigned char>(std::lround(a * 255.f));
++            }
++        }
++        s.softTexture.create();
++        VIDEODRIVER.bindTexture(s.softTexture.get());
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, SOFT_TEXTURE_SIZE, SOFT_TEXTURE_SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE,
++                     pixels.data());
++        return s.softTexture.get();
++    }
++
+     /// Screen height of the pictures for the screen: the smallest one at least as high, else the highest
+     unsigned chooseHeight(const Description& d, float screenHeight)
+     {
+@@ -210,7 +358,7 @@ namespace {
+         return d.pictures.rbegin()->first;
+     }
+ 
+-    /// The pictures for the visible desktop, loaded on first use; nullptr if they cannot be loaded
++    /// The pictures for the visible desktop, their textures loaded on first use; nullptr if they cannot be loaded
+     std::map<std::string, Picture>* getPictures(Description& d, const RectF& visible)
+     {
+         State& s = state();
+@@ -218,15 +366,12 @@ namespace {
+         auto& pictures = d.pictures[height];
+         if(s.loadedHeight != height)
+         {
+-            if(s.loadedHeight != 0)
+-            {
+-                for(auto& entry : d.pictures[s.loadedHeight])
+-                    entry.second.texture.reset();
+-            }
++            s.textures.clear();
+             s.loadedHeight = height;
+-            for(auto& entry : pictures)
++            for(const auto& entry : pictures)
+             {
+-                if(!loadTexture(s.folder, entry.second))
++                LoadedTexture& t = s.textures[entry.second.file];
++                if(!t.texture.get() && !loadTexture(s.folder + "/" + entry.second.file, t))
+                 {
+                     s.description.reset();
+                     return nullptr;
+@@ -236,6 +381,8 @@ namespace {
+         return &pictures;
+     }
+ 
++    const LoadedTexture& getTexture(const Picture& p) { return state().textures.at(p.file); }
++
+     /// Units of the desktop per pixel of the canvas
+     float getCanvasScale(const Description& d, const RectF& visible) { return visible.getHeight() / d.canvasHeight; }
+ 
+@@ -250,32 +397,209 @@ namespace {
+     RectF getPlace(const RectF& visible, unsigned height, const Picture& p)
+     {
+         const float scale = visible.getHeight() / static_cast<float>(height);
+-        return RectF(visible.left + static_cast<float>(p.left) * scale, visible.top + static_cast<float>(p.top) * scale,
+-                     visible.left + static_cast<float>(p.left + p.width) * scale,
+-                     visible.top + static_cast<float>(p.top + p.height) * scale);
++        return RectF(visible.left + p.left * scale, visible.top + p.top * scale,
++                     visible.left + (p.left + p.width) * scale, visible.top + (p.top + p.height) * scale);
++    }
++
++    /// Texture coordinates of the part of the picture inside the rectangle of it (in pixels of its height)
++    RectF getTexCoords(const Picture& p, const RectF& part)
++    {
++        const LoadedTexture& t = getTexture(p);
++        return RectF((p.fileLeft + part.left - p.left) / t.width, (p.fileTop + part.top - p.top) / t.height,
++                     (p.fileLeft + part.right - p.left) / t.width, (p.fileTop + part.bottom - p.top) / t.height);
+     }
+ 
+     void drawPicture(const RectF& visible, unsigned height, const Picture& p, float alpha)
+     {
+-        uiPainter::texturedRect(getPlace(visible, height, p), RectF(0.f, 0.f, 1.f, 1.f), p.texture.get(),
+-                                tok::withAlpha(tok::Rgba(0xff, 0xff, 0xff, 0xff), alpha));
++        uiPainter::texturedRect(getPlace(visible, height, p),
++                                getTexCoords(p, RectF(p.left, p.top, p.left + p.width, p.top + p.height)),
++                                getTexture(p).texture.get(), tok::withAlpha(tok::Rgba(0xff, 0xff, 0xff, 0xff), alpha));
++    }
++
++    /// Seconds since the tree was first shown; nothing for the still of reproducible frames (grown, the wave at
++    /// phase 0, no sap and no mist)
++    std::optional<float> getSeconds()
++    {
++        static const reg::Entry* const still = reg::find("ui_menu_tree_at");
++        const int frame = still ? reg::value(reg::keyOf(*still)) : 0;
++        if(frame > 0)
++            return static_cast<float>(frame) / STILL_FRAMES_PER_SECOND;
++        if(devConfig::isReproducible())
++            return std::nullopt;
++        State& s = state();
++        const Clock::time_point now = Clock::now();
++        if(!s.firstShown)
++            s.firstShown = now;
++        return std::chrono::duration<float>(now - *s.firstShown).count();
++    }
++
++    /// What all layers of one frame share: the place of the canvas on the desktop, the screen height of the pictures,
++    /// the time and the phase of the wave
++    struct Frame
++    {
++        RectF visible;
++        /// Units of the desktop per pixel of the canvas, pixels of the pictures per pixel of the canvas
++        float scale, pictureScale;
++        std::optional<float> seconds;
++        float phaseCos, phaseSin;
++        float alpha;
++
++        PointF toDesktop(const PointF& canvas) const
++        {
++            return PointF(visible.left + canvas.x * scale, visible.top + canvas.y * scale);
++        }
++    };
++
++    /// Point of a root between two of its points
++    motion::RootPoint interpolate(const motion::RootPoint& a, const motion::RootPoint& b, float f)
++    {
++        return motion::RootPoint{a.pos + (b.pos - a.pos) * f, a.waveCos + (b.waveCos - a.waveCos) * f,
++                                 a.waveSin + (b.waveSin - a.waveSin) * f,
++                                 a.halfWidth + ((b.halfWidth - a.halfWidth) * f)};
++    }
++
++    /// The root as a band along its centre line at the phase of the wave, cut where it has grown to: each part of the
++    /// band shows the part of the picture around the centre line at phase 0
++    void drawRoot(const Frame& f, const Root& root, const Picture& picture)
++    {
++        const float grown =
++          f.seconds ? motion::getGrownLength(root.start, root.duration, root.length, *f.seconds) : root.length;
++        if(grown <= 0.f)
++            return;
++        std::vector<motion::RootPoint> points;
++        std::vector<float> lengths;
++        for(size_t i = 0; i < root.points.size(); ++i)
++        {
++            if(root.arcLengths[i] >= grown)
++            {
++                const float segment = root.arcLengths[i] - root.arcLengths[i - 1];
++                points.push_back(interpolate(root.points[i - 1], root.points[i],
++                                             segment > 0.f ? (grown - root.arcLengths[i - 1]) / segment : 0.f));
++                lengths.push_back(grown);
++                break;
++            }
++            points.push_back(root.points[i]);
++            lengths.push_back(root.arcLengths[i]);
++        }
++        if(points.size() < 2)
++            return;
++        std::vector<PointF> still(points.size(), PointF(0.f, 0.f)), moved(points.size(), PointF(0.f, 0.f));
++        for(size_t i = 0; i < points.size(); ++i)
++        {
++            still[i] = points[i].pos;
++            moved[i] = motion::getPlace(points[i], f.phaseCos, f.phaseSin);
++        }
++        const std::vector<PointF> stillNormals = motion::getNormals(still);
++        const std::vector<PointF> movedNormals = motion::getNormals(moved);
++        const bool isGrowing = grown < root.arcLengths.back();
++        const LoadedTexture& texture = getTexture(picture);
++        const auto toTexture = [&](const PointF& canvas) {
++            return PointF((picture.fileLeft + canvas.x * f.pictureScale - picture.left) / texture.width,
++                          (picture.fileTop + canvas.y * f.pictureScale - picture.top) / texture.height);
++        };
++        std::vector<uiPainter::StripVertex> strip;
++        strip.reserve(points.size() * 2);
++        for(size_t i = 0; i < points.size(); ++i)
++        {
++            const float fade = isGrowing ? std::clamp((grown - lengths[i]) / GROW_FADE, 0.f, 1.f) : 1.f;
++            const tok::Rgba color = tok::withAlpha(tok::Rgba(0xff, 0xff, 0xff, 0xff), f.alpha * fade);
++            for(const float side : {1.f, -1.f})
++            {
++                const float offset = side * points[i].halfWidth;
++                strip.push_back(uiPainter::StripVertex{f.toDesktop(moved[i] + movedNormals[i] * offset),
++                                                       toTexture(still[i] + stillNormals[i] * offset), color});
++            }
++        }
++        uiPainter::texturedStrip(strip, texture.texture.get());
++    }
++
++    /// A soft line along the path: a Gaussian across it of the deviation and the opacity at its centre, fading over the
++    /// fade length at both ends
++    void drawSoftLine(const Frame& f, const std::vector<PointF>& path, float deviation, float alpha, float fade)
++    {
++        const std::vector<float> lengths = motion::getArcLengths(path);
++        const std::vector<PointF> normals = motion::getNormals(path);
++        const float halfWidth = SOFT_EXTENT * deviation;
++        std::vector<uiPainter::StripVertex> strip;
++        strip.reserve(path.size() * 2);
++        for(size_t i = 0; i < path.size(); ++i)
++        {
++            const float ends =
++              math::smoothstep(0.f, fade, lengths[i]) * math::smoothstep(0.f, fade, lengths.back() - lengths[i]);
++            const tok::Rgba color = tok::withAlpha(SAP_COLOR, alpha * ends * f.alpha);
++            strip.push_back(
++              uiPainter::StripVertex{f.toDesktop(path[i] + normals[i] * halfWidth), PointF(0.5f, 0.f), color});
++            strip.push_back(
++              uiPainter::StripVertex{f.toDesktop(path[i] - normals[i] * halfWidth), PointF(0.5f, 1.f), color});
++        }
++        uiPainter::texturedStrip(strip, getSoftTexture());
+     }
+ 
+-    /// The part of the picture inside the rectangle of the desktop
+-    void drawPart(const RectF& visible, unsigned height, const Picture& p, const RectF& part, float alpha)
++    /// The pulse of sap on the path (pixels of the canvas) at the time: a line of the width with its glow
++    void drawSap(const Frame& f, const motion::Pulse& pulse, const std::vector<PointF>& path,
++                 const std::vector<float>& arcLengths, float width)
+     {
+-        const RectF place = getPlace(visible, height, p);
+-        const RectF clipped(std::max(part.left, place.left), std::max(part.top, place.top),
+-                            std::min(part.right, place.right), std::min(part.bottom, place.bottom));
+-        if(clipped.right <= clipped.left || clipped.bottom <= clipped.top)
++        const std::optional<motion::Span> span = motion::getPulse(pulse, arcLengths.back(), *f.seconds);
++        if(!span)
+             return;
+-        const RectF texCoords(
+-          (clipped.left - place.left) / place.getWidth(), (clipped.top - place.top) / place.getHeight(),
+-          (clipped.right - place.left) / place.getWidth(), (clipped.bottom - place.top) / place.getHeight());
+-        uiPainter::texturedRect(clipped, texCoords, p.texture.get(),
+-                                tok::withAlpha(tok::Rgba(0xff, 0xff, 0xff, 0xff), alpha));
++        const std::vector<PointF> part = motion::cutPolyline(path, arcLengths, *span);
++        // The glow is the line blurred: a Gaussian of the same light, the line itself one as wide at half its height
++        const float glowDeviation = std::sqrt((SAP_GLOW_BLUR * SAP_GLOW_BLUR) + (width * width / 12.f));
++        const float glowPeak = width / (glowDeviation * std::sqrt(2.f * math::PI));
++        drawSoftLine(f, part, glowDeviation, SAP_ALPHA * glowPeak, SAP_GLOW_BLUR);
++        drawSoftLine(f, part, width / GAUSSIAN_FWHM, SAP_ALPHA, width);
+     }
+ 
++    /// The pulse of sap of the root: from its tip to the trunk, winding with the root
++    void drawRootSap(const Frame& f, const motion::Pulse& pulse, const Root& root)
++    {
++        // A path of one point has no length to run along
++        if(root.sapBegin < 0.f || root.sapFrom + 1 >= root.points.size())
++            return;
++        std::vector<PointF> path;
++        path.reserve(root.points.size() - root.sapFrom);
++        for(size_t i = root.points.size(); i-- > root.sapFrom;)
++            path.push_back(motion::getPlace(root.points[i], f.phaseCos, f.phaseSin));
++        drawSap(f, motion::Pulse{root.sapBegin, pulse.period, pulse.speed, pulse.length}, path,
++                motion::getArcLengths(path), root.sapWidth);
++    }
++
++    void drawMist(const Frame& f, const MistParticle& m)
++    {
++        const std::optional<motion::MistState> state = motion::getMist(m.begin, m.duration, m.brightness, *f.seconds);
++        if(!state || state->alpha <= 0.f)
++            return;
++        const PointF centre =
++          f.toDesktop(motion::getPointAt(m.points, m.arcLengths, state->progress * m.arcLengths.back()));
++        const motion::SoftDisc disc = motion::getSoftDisc(m.radius, m.blur);
++        const float half = SOFT_EXTENT * disc.deviation * f.scale;
++        uiPainter::texturedRect(RectF(centre.x - half, centre.y - half, centre.x + half, centre.y + half),
++                                RectF(0.f, 0.f, 1.f, 1.f), getSoftTexture(),
++                                tok::withAlpha(MIST_COLOR, state->alpha * disc.peak * f.alpha));
++    }
++
++    /// Draws only inside the rectangle of the desktop while it lives
++    class ScissorScope
++    {
++    public:
++        explicit ScissorScope(const RectF& rect)
++        {
++            glGetIntegerv(GL_SCISSOR_BOX, old_.data());
++            const float scale = uiPainter::getScale();
++            const auto windowHeight = static_cast<float>(VIDEODRIVER.getWindowSize().height);
++            const auto left = static_cast<GLint>(std::floor(rect.left * scale));
++            const auto bottom = static_cast<GLint>(std::floor(windowHeight - rect.bottom * scale));
++            glScissor(left, bottom, static_cast<GLsizei>(std::ceil(rect.right * scale)) - left,
++                      static_cast<GLsizei>(std::ceil(windowHeight - rect.top * scale)) - bottom);
++        }
++        ~ScissorScope() { glScissor(old_[0], old_[1], old_[2], old_[3]); }
++        ScissorScope(const ScissorScope&) = delete;
++        ScissorScope& operator=(const ScissorScope&) = delete;
++
++    private:
++        std::array<GLint, 4> old_{};
++    };
++
+     const Picture* findPicture(const std::map<std::string, Picture>& pictures, const std::string& name)
+     {
+         const auto it = pictures.find(name);
+@@ -314,26 +638,50 @@ bool draw(const RectF& visible, const float alpha)
+     if(!pictures)
+         return false;
+     const unsigned height = state().loadedHeight;
+-    // The roots in the order of the design: the side roots, the main roots, then the parts where one lies above another
+-    if(const Picture* p = findPicture(*pictures, "children"))
+-        drawPicture(visible, height, *p, alpha);
+-    for(unsigned i = 0;; ++i)
++    const std::optional<float> seconds = getSeconds();
++    const float phase =
++      seconds ?
++        static_cast<float>(std::fmod(static_cast<double>(*seconds), d.wavePeriod) / d.wavePeriod * math::TWO_PI) :
++        0.f;
++    const Frame frame{visible,
++                      getCanvasScale(d, visible),
++                      static_cast<float>(height) / d.canvasHeight,
++                      seconds,
++                      std::cos(phase),
++                      std::sin(phase),
++                      alpha};
++    // The roots in the order of the design (the side roots first), each with its sap, then the parts where one lies
++    // above another
++    for(const Root& root : d.roots)
+     {
+-        const Picture* p = findPicture(*pictures, "root" + std::to_string(i));
+-        if(!p)
+-            break;
+-        drawPicture(visible, height, *p, alpha);
++        if(const Picture* p = findPicture(*pictures, root.picture))
++        {
++            drawRoot(frame, root, *p);
++            if(seconds)
++                drawRootSap(frame, d.sap, root);
++        }
+     }
+     for(const Weave& w : d.weaves)
+     {
+-        if(w.root >= d.rootPictures.size())
+-            continue;
+-        if(const Picture* p = findPicture(*pictures, d.rootPictures[w.root]))
+-            drawPart(visible, height, *p, toDesktop(d, visible, w.rect), alpha);
++        const Root& root = d.roots[w.root];
++        if(const Picture* p = findPicture(*pictures, root.picture))
++        {
++            const ScissorScope scissor(toDesktop(d, visible, w.rect));
++            drawRoot(frame, root, *p);
++        }
+     }
+     if(const Picture* p = findPicture(*pictures, "tree"))
+         drawPicture(visible, height, *p, alpha);
+ 
++    if(seconds)
++    {
++        for(const SapPath& path : d.branchSaps)
++            drawSap(frame, motion::Pulse{path.begin, d.sap.period, d.sap.speed, d.sap.length}, path.points,
++                    path.arcLengths, path.width);
++        for(const MistParticle& m : d.mist)
++            drawMist(frame, m);
++    }
++
+     const float scale = getCanvasScale(d, visible);
+     const float size = d.subtitleSize * scale;
+     // The design puts the baseline; the label is aligned at the top of a line of its size
+@@ -369,12 +717,12 @@ void drawSymbol(const Symbol symbol, const RectF& visible, const float x, const
+     const Picture* p = pictures ? findPicture(*pictures, "icons") : nullptr;
+     if(!p)
+         return;
+-    const float cell = static_cast<float>(p->width) / SYMBOL_COUNT;
++    const float cell = p->width / SYMBOL_COUNT;
+     const float half = cell * visible.getHeight() / static_cast<float>(state().loadedHeight) / 2.f;
+     const auto index = static_cast<float>(static_cast<unsigned>(symbol));
+     uiPainter::texturedRect(RectF(x - half, y - half, x + half, y + half),
+-                            RectF(index / SYMBOL_COUNT, 0.f, (index + 1.f) / SYMBOL_COUNT, 1.f), p->texture.get(),
+-                            color);
++                            RectF(index / SYMBOL_COUNT, 0.f, (index + 1.f) / SYMBOL_COUNT, 1.f),
++                            getTexture(*p).texture.get(), color);
+ }
+ 
+ void reload()
+diff --git a/libs/s25main/graphicsMod/ui/UiMenuTreeMotion.cpp b/libs/s25main/graphicsMod/ui/UiMenuTreeMotion.cpp
+new file mode 100644
+index 000000000..770028823
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ui/UiMenuTreeMotion.cpp
+@@ -0,0 +1,168 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "UiMenuTreeMotion.h"
++#include "RTTR_Assert.h"
++#include <algorithm>
++#include <cmath>
++
++namespace graphicsMod::uiMenuTree::motion {
++
++namespace {
++    /// Steps of the bisection for the parameter of the Bezier curve: 2^-20 is far below a pixel of any motion
++    constexpr unsigned BEZIER_STEPS = 20;
++    /// The design keeps the pulse of sap off the path for the last part of the period at least
++    constexpr float MAX_PULSE_PART = 0.97f;
++    /// Opacity of a particle of the mist over its run (keyTimes 0;0.2;0.8;1 of the design, values 0;1;0.8;0)
++    constexpr float MIST_FADE_IN = 0.2f;
++    constexpr float MIST_FADE_OUT = 0.8f;
++    constexpr float MIST_HOLD = 0.8f;
++    /// Ease of the run of a particle of the mist (keySplines of the design)
++    constexpr float MIST_EASE[4] = {0.35f, 0.f, 0.6f, 1.f};
++
++    /// One coordinate of the Bezier curve from 0 over a and b to 1 at the parameter u
++    float bezier(float a, float b, float u)
++    {
++        const float v = 1.f - u;
++        return (3.f * v * v * u * a) + (3.f * v * u * u * b) + (u * u * u);
++    }
++} // namespace
++
++float cubicBezier(const float x1, const float y1, const float x2, const float y2, const float t)
++{
++    if(t <= 0.f)
++        return 0.f;
++    if(t >= 1.f)
++        return 1.f;
++    // x grows with u for control points between 0 and 1 (all eases of the design): bisection finds u with x(u) = t
++    float low = 0.f, high = 1.f;
++    for(unsigned i = 0; i < BEZIER_STEPS; ++i)
++    {
++        const float mid = (low + high) / 2.f;
++        if(bezier(x1, x2, mid) < t)
++            low = mid;
++        else
++            high = mid;
++    }
++    return bezier(y1, y2, (low + high) / 2.f);
++}
++
++PointF getPlace(const RootPoint& point, const float phaseCos, const float phaseSin)
++{
++    return point.pos + (point.waveCos * (phaseCos - 1.f)) + (point.waveSin * phaseSin);
++}
++
++float getGrownLength(const float start, const float duration, const float length, const float seconds)
++{
++    // Ease of the growth of the roots (keySplines of the design)
++    constexpr float GROW_EASE[4] = {0.3f, 0.f, 0.45f, 1.f};
++    if(duration <= 0.f)
++        return seconds >= start ? length : 0.f;
++    const float part = std::clamp((seconds - start) / duration, 0.f, 1.f);
++    return length * cubicBezier(GROW_EASE[0], GROW_EASE[1], GROW_EASE[2], GROW_EASE[3], part);
++}
++
++std::optional<Span> getPulse(const Pulse& pulse, const float pathLength, const float seconds)
++{
++    RTTR_Assert(pulse.period > 0.f && pulse.speed > 0.f);
++    if(seconds < pulse.begin)
++        return std::nullopt;
++    const float inPeriod = std::fmod(seconds - pulse.begin, pulse.period);
++    // The head runs from the start of the path to one pulse length beyond its end
++    const float run = pathLength + pulse.length;
++    const float runTime = std::min(run / pulse.speed, MAX_PULSE_PART * pulse.period);
++    const float head = run * std::min(1.f, inPeriod / runTime);
++    const Span span{std::max(0.f, head - pulse.length), std::min(pathLength, head)};
++    if(span.to <= span.from)
++        return std::nullopt;
++    return span;
++}
++
++std::optional<MistState> getMist(const float begin, const float duration, const float brightness, const float seconds)
++{
++    RTTR_Assert(duration > 0.f);
++    if(seconds < begin)
++        return std::nullopt;
++    const float part = std::fmod(seconds - begin, duration) / duration;
++    float alpha;
++    if(part < MIST_FADE_IN)
++        alpha = part / MIST_FADE_IN;
++    else if(part < MIST_FADE_OUT)
++        alpha = 1.f - ((1.f - MIST_HOLD) * (part - MIST_FADE_IN) / (MIST_FADE_OUT - MIST_FADE_IN));
++    else
++        alpha = MIST_HOLD * (1.f - part) / (1.f - MIST_FADE_OUT);
++    return MistState{cubicBezier(MIST_EASE[0], MIST_EASE[1], MIST_EASE[2], MIST_EASE[3], part), alpha * brightness};
++}
++
++SoftDisc getSoftDisc(const float radius, const float blur)
++{
++    RTTR_Assert(blur > 0.f);
++    // A disc of opacity 1 blurred by a Gaussian keeps 1 - exp(-r^2 / 2 blur^2) at its centre; a Gaussian with that peak
++    // and the same light (pi r^2) has the deviation sqrt(r^2 / 2 peak)
++    const float peak = 1.f - std::exp(-(radius * radius) / (2.f * blur * blur));
++    if(peak <= 0.f)
++        return SoftDisc{blur, 0.f};
++    return SoftDisc{std::max(blur, std::sqrt((radius * radius) / (2.f * peak))), peak};
++}
++
++std::vector<float> getArcLengths(const std::vector<PointF>& points)
++{
++    std::vector<float> lengths(points.size(), 0.f);
++    for(size_t i = 1; i < points.size(); ++i)
++    {
++        const PointF d = points[i] - points[i - 1];
++        lengths[i] = lengths[i - 1] + std::sqrt((d.x * d.x) + (d.y * d.y));
++    }
++    return lengths;
++}
++
++PointF getPointAt(const std::vector<PointF>& points, const std::vector<float>& arcLengths, const float length)
++{
++    RTTR_Assert(!points.empty() && points.size() == arcLengths.size());
++    if(length <= arcLengths.front())
++        return points.front();
++    if(length >= arcLengths.back())
++        return points.back();
++    const auto it = std::upper_bound(arcLengths.begin(), arcLengths.end(), length);
++    const auto i = static_cast<size_t>(it - arcLengths.begin());
++    const float segment = arcLengths[i] - arcLengths[i - 1];
++    const float f = segment > 0.f ? (length - arcLengths[i - 1]) / segment : 0.f;
++    return points[i - 1] + ((points[i] - points[i - 1]) * f);
++}
++
++std::vector<PointF> cutPolyline(const std::vector<PointF>& points, const std::vector<float>& arcLengths,
++                                const Span span)
++{
++    RTTR_Assert(points.size() == arcLengths.size());
++    std::vector<PointF> part;
++    if(points.empty() || span.to <= span.from)
++        return part;
++    part.push_back(getPointAt(points, arcLengths, span.from));
++    for(size_t i = 0; i < points.size(); ++i)
++    {
++        if(arcLengths[i] > span.from && arcLengths[i] < span.to)
++            part.push_back(points[i]);
++    }
++    part.push_back(getPointAt(points, arcLengths, span.to));
++    return part;
++}
++
++std::vector<PointF> getNormals(const std::vector<PointF>& points)
++{
++    std::vector<PointF> normals(points.size(), PointF(0.f, 0.f));
++    if(points.size() < 2)
++        return normals;
++    for(size_t i = 0; i < points.size(); ++i)
++    {
++        const PointF d = points[std::min(i + 1, points.size() - 1)] - points[i > 0 ? i - 1 : 0];
++        const float length = std::sqrt((d.x * d.x) + (d.y * d.y));
++        if(length > 0.f)
++            normals[i] = PointF(-d.y / length, d.x / length);
++        else if(i > 0)
++            normals[i] = normals[i - 1];
++    }
++    return normals;
++}
++
++} // namespace graphicsMod::uiMenuTree::motion
+diff --git a/libs/s25main/graphicsMod/ui/UiMenuTreeMotion.h b/libs/s25main/graphicsMod/ui/UiMenuTreeMotion.h
+new file mode 100644
+index 000000000..2091d63d3
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ui/UiMenuTreeMotion.h
+@@ -0,0 +1,75 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include <optional>
++#include <vector>
++
++/// Motion of the main menu as a tree (uiMenuTree): the roots grow when the menu is first shown and then wind slowly,
++/// sap rises from the tips of the roots through the trunk into the branches and a fine mist sinks onto the roots. All
++/// as functions of the seconds since the tree was first shown, so a still at any time is the same as the running menu.
++/// Lengths are in pixels of the canvas of the design.
++namespace graphicsMod::uiMenuTree::motion {
++
++/// Ease of the design as a cubic Bezier curve from (0, 0) over (x1, y1) and (x2, y2) to (1, 1), as in CSS and SMIL:
++/// the part of the way at the part t of the time (0..1)
++float cubicBezier(float x1, float y1, float x2, float y2, float t);
++
++/// A point of the centre line of a root: its place at phase 0, the parts of the wave and the half width of its band
++struct RootPoint
++{
++    PointF pos;
++    PointF waveCos;
++    PointF waveSin;
++    float halfWidth;
++};
++/// Place of the point at the phase of the wave given by its cosine and sine: pos + waveCos (cos - 1) + waveSin sin
++PointF getPlace(const RootPoint& point, float phaseCos, float phaseSin);
++
++/// Length of the root grown at the time: it grows from its head in the trunk over the duration from the start
++float getGrownLength(float start, float duration, float length, float seconds);
++
++/// A part of a path between two lengths along it
++struct Span
++{
++    float from, to;
++};
++/// A pulse of sap of the length running along the path at the speed, once in each period from the begin: the part of
++/// the path it covers at the time, nothing before the begin and once it has left the path. A path too long to be run
++/// in the period is run faster (as in the design, which keeps the last 3 % of the period without a pulse).
++struct Pulse
++{
++    float begin, period, speed, length;
++};
++std::optional<Span> getPulse(const Pulse& pulse, float pathLength, float seconds);
++
++/// A particle of the mist: progress along its path (0..1, eased) and its opacity at the time, nothing before its begin.
++/// It runs along the path over the duration again and again, fading in over the first and out over the last fifth.
++struct MistState
++{
++    float progress, alpha;
++};
++std::optional<MistState> getMist(float begin, float duration, float brightness, float seconds);
++
++/// A soft disc of the radius blurred by the deviation, as a Gaussian of the same amount of light: its deviation and the
++/// opacity at its centre (part of the opacity of the disc)
++struct SoftDisc
++{
++    float deviation, peak;
++};
++SoftDisc getSoftDisc(float radius, float blur);
++
++/// Lengths along the polyline from its first point to each point
++std::vector<float> getArcLengths(const std::vector<PointF>& points);
++/// Point at the length along the polyline with the lengths of its points (clamped to its ends)
++PointF getPointAt(const std::vector<PointF>& points, const std::vector<float>& arcLengths, float length);
++/// The part of the polyline between the lengths, its ends interpolated
++std::vector<PointF> cutPolyline(const std::vector<PointF>& points, const std::vector<float>& arcLengths, Span span);
++/// Unit normal of the polyline at each point: the direction from the point before to the point after turned by a
++/// quarter, (-dy, dx)
++std::vector<PointF> getNormals(const std::vector<PointF>& points);
++
++} // namespace graphicsMod::uiMenuTree::motion
+diff --git a/libs/s25main/graphicsMod/ui/UiPainter.cpp b/libs/s25main/graphicsMod/ui/UiPainter.cpp
+index 5360e577c..e9de9d28d 100644
+--- a/libs/s25main/graphicsMod/ui/UiPainter.cpp
++++ b/libs/s25main/graphicsMod/ui/UiPainter.cpp
+@@ -275,6 +275,26 @@ void texturedQuad(const std::array<PointF, 4>& corners, const std::array<PointF,
+         glEnable(GL_CULL_FACE);
+ }
+ 
++void texturedStrip(const std::vector<StripVertex>& vertices, unsigned texture)
++{
++    if(!texture || vertices.size() < 3)
++        return;
++    VIDEODRIVER.bindTexture(texture);
++    const bool isCulling = glIsEnabled(GL_CULL_FACE) == GL_TRUE;
++    if(isCulling)
++        glDisable(GL_CULL_FACE);
++    glBegin(GL_TRIANGLE_STRIP);
++    for(const StripVertex& v : vertices)
++    {
++        setColor(v.color);
++        glTexCoord2f(v.texCoord.x, v.texCoord.y);
++        glVertex2f(v.pos.x, v.pos.y);
++    }
++    glEnd();
++    if(isCulling)
++        glEnable(GL_CULL_FACE);
++}
++
+ std::vector<PointF> getPolylineOffsets(const std::vector<DrawPoint>& points, float halfWidth)
+ {
+     std::vector<PointF> offsets(points.size(), PointF(0.f, 0.f));
+diff --git a/libs/s25main/graphicsMod/ui/UiPainter.h b/libs/s25main/graphicsMod/ui/UiPainter.h
+index 7c2f4a568..ad471a5ac 100644
+--- a/libs/s25main/graphicsMod/ui/UiPainter.h
++++ b/libs/s25main/graphicsMod/ui/UiPainter.h
+@@ -62,6 +62,15 @@ void texturedRect(const RectF& rect, const RectF& texCoords, unsigned texture, u
+ /// Any quadrilateral of the texture: the points of texCoords (0..1) drawn to the corners in the same order
+ void texturedQuad(const std::array<PointF, 4>& corners, const std::array<PointF, 4>& texCoords, unsigned texture,
+                   uiTokens::Rgba color);
++/// A corner of a textured strip: its place on the desktop, its texture coordinate and its colour
++struct StripVertex
++{
++    PointF pos;
++    PointF texCoord;
++    uiTokens::Rgba color;
++};
++/// Triangle strip with the texture, each corner in its colour (drawn in both windings)
++void texturedStrip(const std::vector<StripVertex>& vertices, unsigned texture);
+ 
+ /// For each point of a polyline the offset from the line to its left edge (seen along the line): half the width long
+ /// across a straight part, mitred at a bend, at most a few times half the width at sharp bends. A point at the place
+diff --git a/tests/s25Main/UI/testUiMenuTree.cpp b/tests/s25Main/UI/testUiMenuTree.cpp
+index b735187ae..44297fb23 100644
+--- a/tests/s25Main/UI/testUiMenuTree.cpp
++++ b/tests/s25Main/UI/testUiMenuTree.cpp
+@@ -5,6 +5,7 @@
+ #include "RttrConfig.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/ui/UiMenuTree.h"
++#include "graphicsMod/ui/UiMenuTreeMotion.h"
+ #include "graphicsMod/ui/UiTheme.h"
+ #include "uiHelper/uiHelpers.hpp"
+ #include "rttr/test/LogAccessor.hpp"
+@@ -12,21 +13,26 @@
+ #include <boost/filesystem/operations.hpp>
+ #include <boost/nowide/fstream.hpp>
+ #include <boost/test/unit_test.hpp>
++#include <cmath>
+ #include <string>
++#include <vector>
+ 
+ namespace bfs = boost::filesystem;
+ namespace reg = graphicsMod::reg;
+ namespace tree = graphicsMod::uiMenuTree;
++namespace motion = graphicsMod::uiMenuTree::motion;
+ using graphicsMod::uiPainter::RectF;
+ 
+ namespace {
+ /// Description of a tree on a canvas of 3840 x 2160: the column of buttons, the room of the chronicle and one picture
+-constexpr const char* DESCRIPTION = "rttr-menu-tree 1\n"
++constexpr const char* DESCRIPTION = "rttr-menu-tree 2\n"
+                                     "canvas 3840 2160\n"
+                                     "buttons 690 1744 720 77 108\n"
+                                     "icon 40 22\n"
+                                     "subtitle 436 568 42\n"
+                                     "chronicle 2050 640 3610 1740\n"
++                                    "wave 13\n"
++                                    "sap 16 650 190\n"
+                                     "height 1080\n"
+                                     "image tree tree-1080.png 0 0 900 1080\n";
+ constexpr float TOLERANCE = 0.01f;
+@@ -98,6 +104,26 @@ BOOST_AUTO_TEST_CASE(DescriptionWithAnUnreadableLineKeepsTheTitlePage)
+     RTTR_REQUIRE_LOG_CONTAINS("unreadable line", false);
+ }
+ 
++BOOST_AUTO_TEST_CASE(RootsSapAndMistAreRead)
++{
++    // A root of two points, a weave of it, a pulse in the branches and a particle of mist
++    writeDescription(std::string(DESCRIPTION)
++                     + "root root0 0.5 2 160 0 9 3 2 0 0 0 0 0 0 10 100 0 1 0 0 2 10\n"
++                       "weave 0 0 0 50 50\n"
++                       "branchsap 13 5 2 0 0 0 100\n"
++                       "mist 6 8 3 0.7 2.2 2 0 0 50 50\n");
++    BOOST_TEST(tree::isShown());
++    // A weave of a root that is not there, a root whose sap begins after its last point: both unusable
++    writeDescription(std::string(DESCRIPTION) + "weave 1 0 0 50 50\n");
++    tree::reload();
++    BOOST_TEST(!tree::isShown());
++    RTTR_REQUIRE_LOG_CONTAINS("no usable pictures", false);
++    writeDescription(std::string(DESCRIPTION) + "root root0 0.5 2 160 2 9 3 2 0 0 0 0 0 0 10 100 0 1 0 0 2 10\n");
++    tree::reload();
++    BOOST_TEST(!tree::isShown());
++    RTTR_REQUIRE_LOG_CONTAINS("unreadable line", false);
++}
++
+ BOOST_AUTO_TEST_CASE(ButtonsKeepTheGapsOfRttRScaledToTheHeightOfTheScreen)
+ {
+     writeDescription(DESCRIPTION);
+@@ -121,3 +147,110 @@ BOOST_AUTO_TEST_CASE(ChronicleKeepsTheRightMarginOfTheCanvasOnANarrowerScreen)
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()
++
++BOOST_AUTO_TEST_SUITE(UiMenuTreeMotionSuite)
++
++BOOST_AUTO_TEST_CASE(EaseRunsFromStartToEndAndKeepsTheLinearCurve)
++{
++    BOOST_TEST(motion::cubicBezier(0.3f, 0.f, 0.45f, 1.f, -1.f) == 0.f);
++    BOOST_TEST(motion::cubicBezier(0.3f, 0.f, 0.45f, 1.f, 2.f) == 1.f);
++    // Control points on the diagonal give the time itself, the ease of the growth starts slowly and ends gently
++    BOOST_TEST(motion::cubicBezier(0.25f, 0.25f, 0.75f, 0.75f, 0.3f) == 0.3f, boost::test_tools::tolerance(1e-4f));
++    BOOST_TEST(motion::cubicBezier(0.3f, 0.f, 0.45f, 1.f, 0.1f) < 0.1f);
++    BOOST_TEST(motion::cubicBezier(0.3f, 0.f, 0.45f, 1.f, 0.9f) > 0.9f);
++    float last = 0.f;
++    for(int i = 1; i <= 20; ++i)
++    {
++        const float y = motion::cubicBezier(0.3f, 0.f, 0.45f, 1.f, static_cast<float>(i) / 20.f);
++        BOOST_TEST(y >= last);
++        last = y;
++    }
++}
++
++BOOST_AUTO_TEST_CASE(RootPointWindsAroundItsPlaceAtPhaseZero)
++{
++    const motion::RootPoint pt{PointF(100.f, 50.f), PointF(2.f, 0.f), PointF(0.f, 3.f), 10.f};
++    const PointF atZero = motion::getPlace(pt, 1.f, 0.f);
++    BOOST_TEST(atZero.x == 100.f);
++    BOOST_TEST(atZero.y == 50.f);
++    // A quarter of the wave: back by P, aside by Q; half of it: back by twice P
++    const PointF quarter = motion::getPlace(pt, 0.f, 1.f);
++    BOOST_TEST(quarter.x == 98.f);
++    BOOST_TEST(quarter.y == 53.f);
++    const PointF half = motion::getPlace(pt, -1.f, 0.f);
++    BOOST_TEST(half.x == 96.f);
++    BOOST_TEST(half.y == 50.f);
++}
++
++BOOST_AUTO_TEST_CASE(RootGrowsFromItsStartOverItsDuration)
++{
++    BOOST_TEST(motion::getGrownLength(1.f, 2.f, 300.f, 0.5f) == 0.f);
++    BOOST_TEST(motion::getGrownLength(1.f, 2.f, 300.f, 2.f) > 0.f);
++    BOOST_TEST(motion::getGrownLength(1.f, 2.f, 300.f, 2.f) < 300.f);
++    BOOST_TEST(motion::getGrownLength(1.f, 2.f, 300.f, 3.f) == 300.f);
++    BOOST_TEST(motion::getGrownLength(1.f, 2.f, 300.f, 100.f) == 300.f);
++}
++
++BOOST_AUTO_TEST_CASE(PulseRunsAlongThePathOncePerPeriod)
++{
++    const motion::Pulse pulse{8.f, 16.f, 650.f, 190.f};
++    BOOST_TEST(!motion::getPulse(pulse, 1000.f, 7.f));
++    // Half a second after its begin the head is 325 pixels along, the tail one pulse length behind it
++    const auto span = motion::getPulse(pulse, 1000.f, 8.5f);
++    BOOST_TEST_REQUIRE(span.has_value());
++    BOOST_TEST(span->from == 135.f, boost::test_tools::tolerance(1e-3f));
++    BOOST_TEST(span->to == 325.f, boost::test_tools::tolerance(1e-3f));
++    // Off the path after (1000 + 190) / 650 s until the next period, then the same again
++    BOOST_TEST(!motion::getPulse(pulse, 1000.f, 8.f + 1.9f));
++    const auto again = motion::getPulse(pulse, 1000.f, 8.5f + 16.f);
++    BOOST_TEST_REQUIRE(again.has_value());
++    BOOST_TEST(again->to == 325.f, boost::test_tools::tolerance(1e-2f));
++    // A path too long for the period is run in 97 % of it
++    const auto longPath = motion::getPulse(pulse, 20000.f, 8.f + 0.97f * 16.f - 0.01f);
++    BOOST_TEST_REQUIRE(longPath.has_value());
++    BOOST_TEST(longPath->to == 20000.f);
++}
++
++BOOST_AUTO_TEST_CASE(MistFadesInAndOutAlongItsRun)
++{
++    BOOST_TEST(!motion::getMist(6.f, 10.f, 0.8f, 5.f));
++    const auto start = motion::getMist(6.f, 10.f, 0.8f, 6.f);
++    BOOST_TEST_REQUIRE(start.has_value());
++    BOOST_TEST(start->alpha == 0.f);
++    BOOST_TEST(start->progress == 0.f);
++    // Full brightness after a fifth of the run, 80 % of it after four fifths, then the next run from the start
++    BOOST_TEST(motion::getMist(6.f, 10.f, 0.8f, 8.f)->alpha == 0.8f, boost::test_tools::tolerance(1e-4f));
++    BOOST_TEST(motion::getMist(6.f, 10.f, 0.8f, 14.f)->alpha == 0.64f, boost::test_tools::tolerance(1e-4f));
++    BOOST_TEST(motion::getMist(6.f, 10.f, 0.8f, 15.f)->progress > 0.9f);
++    BOOST_TEST(motion::getMist(6.f, 10.f, 0.8f, 16.5f)->progress < 0.1f);
++}
++
++BOOST_AUTO_TEST_CASE(SoftDiscKeepsTheLightOfTheBlurredDisc)
++{
++    const motion::SoftDisc small = motion::getSoftDisc(3.f, 2.2f);
++    BOOST_TEST(small.peak == 1.f - std::exp(-9.f / (2.f * 2.2f * 2.2f)), boost::test_tools::tolerance(1e-4f));
++    // Light of the Gaussian (2 pi s^2 peak) equals the area of the disc
++    BOOST_TEST(2.f * small.deviation * small.deviation * small.peak == 9.f, boost::test_tools::tolerance(1e-3f));
++    BOOST_TEST(motion::getSoftDisc(0.f, 2.2f).peak == 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(PolylineIsCutAtLengthsAlongIt)
++{
++    const std::vector<PointF> line = {PointF(0.f, 0.f), PointF(10.f, 0.f), PointF(10.f, 10.f)};
++    const std::vector<float> lengths = motion::getArcLengths(line);
++    BOOST_TEST(lengths.back() == 20.f);
++    const PointF mid = motion::getPointAt(line, lengths, 15.f);
++    BOOST_TEST(mid.x == 10.f);
++    BOOST_TEST(mid.y == 5.f);
++    const std::vector<PointF> part = motion::cutPolyline(line, lengths, motion::Span{5.f, 15.f});
++    BOOST_TEST_REQUIRE(part.size() == 3u);
++    BOOST_TEST(part.front().x == 5.f);
++    BOOST_TEST(part[1].x == 10.f);
++    BOOST_TEST(part.back().y == 5.f);
++    // Normals are the direction turned by a quarter, (-dy, dx)
++    const std::vector<PointF> normals = motion::getNormals(line);
++    BOOST_TEST(normals.front().x == 0.f);
++    BOOST_TEST(normals.front().y == 1.f);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

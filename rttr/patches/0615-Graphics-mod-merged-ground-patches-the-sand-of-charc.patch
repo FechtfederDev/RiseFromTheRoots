@@ -1,0 +1,1225 @@
+From be56d0911cb07f56c2d1f3306ade3423bac2911f Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 615/677] Graphics mod: merged ground patches, the sand of
+ charcoal piles close to each other becomes one area in the sand of the ground
+ (prototype)
+
+HD entries with the fields "bodenfleck" (the part lying flat on the
+ground) and "koerper" (the image without it) get the patch, its core,
+its cover and the body as textures. Before the objects cast their
+shadows, the object hook collects the patches of the visible charcoal
+piles and lying decoration and draws them at once: in the HD sand of
+the landscape in world coordinates with a noisy soft edge, else in
+their pixels (all patches whole, then all cores). The objects then draw
+their bodies only; the mask and the object list keep the whole image.
+Without the fields, with HD off or the switch off nothing changes.
+---
+ libs/s25main/graphicsMod/ObjectHook.cpp       |  95 ++++++++++-
+ libs/s25main/graphicsMod/ObjectHook.h         |   2 +
+ libs/s25main/graphicsMod/SpriteHook.cpp       |  73 +++++++-
+ libs/s25main/graphicsMod/SpriteHook.h         |  30 ++++
+ libs/s25main/graphicsMod/TerrainHook.layers.h |   2 +
+ .../s25main/graphicsMod/TerrainHookGround.cpp |   4 +
+ .../graphicsMod/TerrainHookGroundHd.cpp       |  21 +++
+ libs/s25main/graphicsMod/frame/FrameContext.h |   7 +
+ libs/s25main/graphicsMod/frame/SpriteDraw.h   |   6 +
+ .../graphicsMod/terrain/GroundPatches.cpp     | 159 ++++++++++++++++++
+ .../terrain/GroundPatches.frag.glsl           |  30 ++++
+ .../graphicsMod/terrain/GroundPatches.h       |  85 ++++++++++
+ .../terrain/GroundPatches.vert.glsl           |  19 +++
+ .../s25main/graphicsMod/terrain/HdGround.glsl |   4 +-
+ libs/s25main/hd/HdAssets.cpp                  |  92 +++++++++-
+ libs/s25main/hd/HdAssets.h                    |  31 ++++
+ tests/s25Main/UI/testHdAssets.cpp             |  81 +++++++++
+ tests/s25Main/simple/testGroundPatches.cpp    |  61 +++++++
+ 18 files changed, 785 insertions(+), 17 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/terrain/GroundPatches.cpp
+ create mode 100644 libs/s25main/graphicsMod/terrain/GroundPatches.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/terrain/GroundPatches.h
+ create mode 100644 libs/s25main/graphicsMod/terrain/GroundPatches.vert.glsl
+ create mode 100644 tests/s25Main/simple/testGroundPatches.cpp
+
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 47f50cf7c..c30987d3a 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -21,11 +21,14 @@
+ #include "graphicsMod/Smoke.h"
+ #include "graphicsMod/SpriteBatch.h"
+ #include "graphicsMod/SpriteHook.h"
++#include "graphicsMod/ViewVisibility.h"
+ #include "graphicsMod/core/FrameProfile.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/farview/FarViewGame.h"
+ #include "graphicsMod/maplook/MapLook.h"
++#include "graphicsMod/terrain/GroundPatches.h"
+ #include "hd/HdAssets.h"
++#include "helpers/Range.h"
+ #include "network/GameClient.h"
+ #include "ogl/glArchivItem_Bitmap.h"
+ #include "ogl/glSmartBitmap.h"
+@@ -175,12 +178,13 @@ namespace {
+         fire::Renderer fireRenderer_;
+     };
+ 
+-    /// What the hook keeps from image to image: the effects that replace sprites and the cast shadows of the objects,
+-    /// released with the GL context
++    /// What the hook keeps from image to image: the effects that replace sprites, the cast shadows of the objects and
++    /// their ground patches, released with the GL context
+     struct HookState
+     {
+         ObjectEffects effects;
+         castShadow::Renderer castShadows;
++        groundPatches::Patches groundPatches;
+         /// Hands the sprites drawn to the cast shadows from beginObjects to endObjects
+         std::optional<spriteHook::ShadowScope> spriteShadows;
+     };
+@@ -191,6 +195,7 @@ namespace {
+         static const bool registered = (glContext::addReleaser([](bool /*contextCurrent*/) noexcept {
+                                             s.effects.releaseGl();
+                                             s.castShadows.release();
++                                            s.groundPatches.releaseGl();
+                                         }),
+                                         true);
+         (void)registered;
+@@ -219,6 +224,77 @@ namespace {
+         return result;
+     }
+ 
++    /// The ground patches of the objects of the image drawn now are on the ground, the objects draw their bodies (set
++    /// by beginObjects)
++    bool patchesMerged = false;
++
++    /// Node objects that may draw sprites with a ground patch (hdAssets::DirectTexture::patch): those lying on the
++    /// ground (charcoal piles, their ashes, the decoration of the map). The ground pass asks only them, not every tree
++    /// and building.
++    bool mayHaveGroundPatch(const noBase& obj)
++    {
++        switch(obj.getGOT())
++        {
++            case GO_Type::Charburnerpile:
++            case GO_Type::Staticobject:
++            case GO_Type::Envobject: return true;
++            default: return false;
++        }
++    }
++
++    /// The decoration of the map and granite show the variant of their node among their own variants
++    bool takesNodeVariant(const noBase& obj)
++    {
++        return decoVariants
++               && (obj.getGOT() == GO_Type::Envobject || obj.getGOT() == GO_Type::Staticobject
++                   || obj.getGOT() == GO_Type::Granite);
++    }
++
++    /// The node object gets its ground patch drawn before the objects: switch on, it may have one and the far view
++    /// does not leave it out
++    bool drawsGroundPatch(const noBase& obj)
++    {
++        return mayHaveGroundPatch(obj)
++               && !farView::hidesObject(frameContext(), captureMask::layerOf(obj), obj.getGOT());
++    }
++
++    /// Draws the ground patches of the visible objects of the view onto the ground drawn so far, as GameWorldView
++    /// draws the objects. False if they are not drawn (switch off, no HD graphics with patches, no sprite batch):
++    /// then the objects draw whole.
++    bool drawGroundPatches(const GameWorldView& view)
++    {
++        if(reg::value(reg::Key::ground_patch_merge) == 0 || !hdAssets::isActive()
++           || hdAssets::getNumGroundPatches() == 0)
++            return false;
++        groundPatches::Patches& patches = hookState().groundPatches;
++        patches.clear();
++        {
++            const spriteHook::PatchScope collect(patches);
++            const GameWorldViewer& viewer = view.getViewer();
++            const GameWorldBase& world = view.getWorld();
++            const TerrainRenderer& terrainRenderer = viewer.getTerrainRenderer();
++            const Position firstPt = view.getFirstPt();
++            const Position lastPt = view.getLastPt();
++            for(const int y : helpers::range(firstPt.y, lastPt.y + 1))
++            {
++                for(const int x : helpers::range(firstPt.x, lastPt.x + 1))
++                {
++                    Position curOffset;
++                    const MapPoint pt = terrainRenderer.convertCoords(Position(x, y), &curOffset);
++                    noBase* obj = world.getNode(pt).obj;
++                    if(!obj || !drawsGroundPatch(*obj) || viewVisibility::get(viewer, pt) != Visibility::Visible)
++                        continue;
++                    std::optional<hdAssets::NodeVariantScope> variant;
++                    if(takesNodeVariant(*obj))
++                        variant.emplace(pt);
++                    patches.setShade(wallLight::groundShade(world.getNode(pt).shadow));
++                    obj->draw(world.getNodePos(pt) - view.getOffset() + curOffset);
++                }
++            }
++        }
++        return patches.draw(frameContext(), PointF(view.getOffset()));
++    }
++
+     /// Trees counted by the image (noTree::queryDrawCounter, for the bird sounds) while the mask pass draws the objects
+     /// again: they do not count twice
+     std::optional<unsigned short> treesOfImage;
+@@ -479,6 +555,11 @@ void observeShips(const GameWorldViewer& viewer, const Position& firstPt, const
+ 
+ bool beginObjects(const GameWorldView& view)
+ {
++    hdAssets::setVariantsShown(reg::value(reg::Key::hd_variants) != 0);
++    numTreeVariants = countTreeVariants();
++    decoVariants = hdAssets::isActive() && hdAssets::areVariantsShown();
++    // The ground patches onto the ground, before the objects cast their shadows onto it
++    patchesMerged = !captureMask::isActive() && drawGroundPatches(view);
+     {
+         // The objects cast their own shadows onto the ground drawn so far
+         const frameProfile::Scope profileShadow(frameProfile::Shadow);
+@@ -488,9 +569,6 @@ bool beginObjects(const GameWorldView& view)
+     hookState().spriteShadows.emplace(castShadows());
+     objectEffects().beginObjects();
+     mapLook::beginObjects(frameContext(), view.getOffset());
+-    hdAssets::setVariantsShown(reg::value(reg::Key::hd_variants) != 0);
+-    numTreeVariants = countTreeVariants();
+-    decoVariants = hdAssets::isActive() && hdAssets::areVariantsShown();
+     const GameWorldBase& world = view.getWorld();
+     forestWind::beginImage(hdAssets::isActive(), world.getWidth(), world.getHeight());
+     const objectList::Key key = keyOf(view);
+@@ -527,6 +605,7 @@ bool beginObjects(const GameWorldView& view)
+ 
+ void endObjects()
+ {
++    patchesMerged = false;
+     // (the sprites, the rendered fire and smoke before anything reads the image)
+     spriteBatch::end();
+     effectBatch::end();
+@@ -673,10 +752,10 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+         variant_.emplace(hdAssets::chooseVariant(pt, numTreeVariants));
+     // The graphics of the decoration do not change with a state: each takes the variant of the node among its own.
+     // Granite draws one graphic per stage: with as many variants in each, the node keeps its variant while it is hewn.
+-    else if(decoVariants
+-            && (obj.getGOT() == GO_Type::Envobject || obj.getGOT() == GO_Type::Staticobject
+-                || obj.getGOT() == GO_Type::Granite))
++    else if(takesNodeVariant(obj))
+         decoVariant_.emplace(pt);
++    if(patchesMerged && isObjectDrawn_ && drawsGroundPatch(obj))
++        patchBody_.emplace();
+     if(obj.getGOT() == GO_Type::Tree)
+         wind_.emplace(pt.x, pt.y);
+     if(obj.getGOT() == GO_Type::Tree && treePace::isOn())
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 82eff047e..f00f0b7a9 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -142,6 +142,8 @@ private:
+     std::optional<forestWind::TreeScope> wind_;
+     /// A tree swaying smoothly
+     std::optional<treePace::TreeScope> pace_;
++    /// An object whose ground patch was drawn before the objects draws its body only
++    std::optional<spriteHook::BodyScope> patchBody_;
+     /// The idle catapult on the roof of a catapult house sits on its HD body
+     std::optional<spriteHook::AttachmentScope> attachment_;
+     bool isObjectDrawn_;
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index 614345279..9714c1694 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -16,6 +16,7 @@
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/lavafoot/LavaFoot.h"
+ #include "graphicsMod/maplook/MapLook.h"
++#include "graphicsMod/terrain/GroundPatches.h"
+ #include "graphicsMod/wind/ForestWind.h"
+ #include "graphicsMod/wind/TreePace.h"
+ #include "hd/HdAssets.h"
+@@ -38,6 +39,30 @@ namespace {
+     castShadow::Renderer* currentShadows = nullptr;
+     std::optional<Position> currentFoot;
+     const glSmartBitmap* currentAttachmentBody = nullptr;
++    groundPatches::Patches* currentPatches = nullptr;
++    bool drawsBodies = false;
++
++    /// In the ground pass (PatchScope): adds the patch of the sprite, true if the sprite is not to be drawn
++    bool collectPatch(const Texture& texture, const bool shadow, const Arrays* arrays)
++    {
++        if(!currentPatches)
++            return false;
++        if(texture.patch && !shadow && arrays)
++            currentPatches->add(texture, *arrays);
++        return true;
++    }
++
++    /// The texture a sprite is drawn with: without its ground patch inside a BodyScope (texture 0: nothing to draw)
++    Texture getDrawnTexture(const Texture& texture)
++    {
++        if(!drawsBodies || !texture.patch)
++            return texture;
++        Texture result = texture;
++        result.texture = texture.patchBody;
++        // (the ground color belongs to the whole texture)
++        result.groundBody = result.groundShade = 0;
++        return result;
++    }
+ 
+     /// Alpha test of a sprite in the colours of the map look: without the shadow of the original drawn into it
+     float getColourMinAlpha(const Texture& texture, const castShadow::SpriteUse use)
+@@ -161,6 +186,26 @@ PointF getAttachmentShift(const libsiedler2::ArchivItem_BitmapBase& bmp)
+     return hdAssets::getAttachmentOffset(bmp, *currentAttachmentBody);
+ }
+ 
++PatchScope::PatchScope(groundPatches::Patches& patches) : prev_(currentPatches)
++{
++    currentPatches = &patches;
++}
++
++PatchScope::~PatchScope()
++{
++    currentPatches = prev_;
++}
++
++BodyScope::BodyScope() : prev_(drawsBodies)
++{
++    drawsBodies = true;
++}
++
++BodyScope::~BodyScope()
++{
++    drawsBodies = prev_;
++}
++
+ ReplaceScope::ReplaceScope(Replacement& replacement) : prev_(currentReplacement)
+ {
+     currentReplacement = &replacement;
+@@ -215,6 +260,10 @@ Texture getTexture(glArchivItem_BitmapBase& bmp)
+             result.height = hdTex->heightTexture;
+             result.ground = hdTex->groundTexture;
+             result.geometryScale = hdTex->geometryScale;
++            result.patch = hdTex->patch.texture;
++            result.patchCore = hdTex->patch.core;
++            result.patchCover = hdTex->patch.cover;
++            result.patchBody = hdTex->patch.body;
+         }
+     }
+     return result;
+@@ -268,17 +317,24 @@ Texture getTexture(const glSmartBitmap& bmp, unsigned texture, const std::array<
+     return result;
+ }
+ 
+-void draw(const Texture& texture, GLsizei numVertices, unsigned playerColor, bool shadow, const Arrays* arrays)
++void draw(const Texture& wholeTexture, GLsizei numVertices, unsigned playerColor, bool shadow, const Arrays* arrays)
+ {
+     RTTR_Assert(numVertices > 0 && numVertices % 4 == 0); // quads
++    if(collectPatch(wholeTexture, shadow, arrays))
++        return;
+     if(currentObserver)
+         currentObserver->onSprite(playerColor, arrays, numVertices);
+     // Rendered fire and smoke collected under this sprite are drawn before it
+-    effectBatch::beforeSprite(arrays, numVertices, texture.texture);
++    effectBatch::beforeSprite(arrays, numVertices, wholeTexture.texture);
+     // Object list of the mask pass: the sprite as the mask pass draws it, before the cast shadows leave out the shadows
+     // of the original (the mask keeps them)
+     if(objectList::isRecording())
+-        objectList::addSprite(texture, numVertices, playerColor, shadow, arrays);
++        objectList::addSprite(wholeTexture, numVertices, playerColor, shadow, arrays);
++    const Texture texture = getDrawnTexture(wholeTexture);
++    if(!texture.texture)
++        return;
++    if(texture.texture != wholeTexture.texture)
++        VIDEODRIVER.bindTexture(texture.texture);
+     // Cast shadows: the shadows of the original are left out, the objects cast their own (a frame of a blended sway
+     // in its share)
+     const SpriteShadows castShadows(texture, numVertices, shadow, arrays);
+@@ -305,10 +361,12 @@ void draw(const Texture& texture, GLsizei numVertices, unsigned playerColor, boo
+     }
+ }
+ 
+-bool collect(const Texture& texture, GLsizei numVertices, unsigned playerColor, bool shadow, const Arrays& arrays)
++bool collect(const Texture& wholeTexture, GLsizei numVertices, unsigned playerColor, bool shadow, const Arrays& arrays)
+ {
+     RTTR_Assert(numVertices > 0 && numVertices % 4 == 0); // quads
+     RTTR_Assert(arrays.vertices && arrays.texCoords);
++    if(collectPatch(wholeTexture, shadow, &arrays))
++        return true;
+     if(!spriteBatch::isCollecting())
+         return false;
+     if(currentObserver)
+@@ -317,9 +375,12 @@ bool collect(const Texture& texture, GLsizei numVertices, unsigned playerColor,
+     // is not set up, nothing to switch), the object list, the cast shadows
+     Arrays noColorArray = arrays;
+     noColorArray.colors = nullptr;
+-    effectBatch::beforeSprite(&noColorArray, numVertices, texture.texture);
++    effectBatch::beforeSprite(&noColorArray, numVertices, wholeTexture.texture);
+     if(objectList::isRecording())
+-        objectList::addSprite(texture, numVertices, playerColor, shadow, &arrays);
++        objectList::addSprite(wholeTexture, numVertices, playerColor, shadow, &arrays);
++    const Texture texture = getDrawnTexture(wholeTexture);
++    if(!texture.texture)
++        return true;
+     const bool groundShaded =
+       !shadow && texture.groundShade && frame::current().world.hdGround && spriteBatch::canShade();
+     // (a frame of a blended sway casts and covers in its share)
+diff --git a/libs/s25main/graphicsMod/SpriteHook.h b/libs/s25main/graphicsMod/SpriteHook.h
+index 7faf9763a..c979090ae 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.h
++++ b/libs/s25main/graphicsMod/SpriteHook.h
+@@ -22,6 +22,9 @@ class ArchivItem_BitmapBase;
+ namespace graphicsMod::objectList {
+ struct Entry;
+ }
++namespace graphicsMod::groundPatches {
++class Patches;
++}
+ 
+ /// The graphics mod where sprites are drawn (glArchivItem_Bitmap, glArchivItem_Bitmap_Player, glSmartBitmap): the HD
+ /// replacement of the texture (hdAssets) and the mask pass (captureMask). The sprite classes ask for the texture, set
+@@ -91,6 +94,33 @@ public:
+ private:
+     Replacement* prev_;
+ };
++/// While an instance exists, the sprites with a ground patch (Texture::patch) add it to patches instead of being drawn,
++/// the other sprites are left out: the ground pass of the objects (groundPatches)
++class PatchScope
++{
++public:
++    explicit PatchScope(groundPatches::Patches& patches);
++    ~PatchScope();
++    PatchScope(const PatchScope&) = delete;
++    PatchScope& operator=(const PatchScope&) = delete;
++
++private:
++    groundPatches::Patches* prev_;
++};
++/// While an instance exists, the sprites with a ground patch draw their texture without it (Texture::patchBody, nothing
++/// if that is 0): their patch is on the ground already. The object list of the mask pass keeps the whole texture.
++class BodyScope
++{
++public:
++    BodyScope();
++    ~BodyScope();
++    BodyScope(const BodyScope&) = delete;
++    BodyScope& operator=(const BodyScope&) = delete;
++
++private:
++    bool prev_;
++};
++
+ /// glArchivItem_Bitmap::Draw, before anything else: true if an effect was drawn instead of bmp (see Replacement)
+ bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned color);
+ /// Extends the areas of a single bitmap (size) drawn with this texture by its margin at the edges of the bitmap and
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index 37aaa06dd..069f6afe8 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -238,6 +238,8 @@ private:
+     const hdGround::Paint* getHdPaint(MapIdx<MapTerrain> t) const;
+     /// The ice of the floes drawn by the water shader: the HD ground of the first ice terrain that has a texture
+     waterSurface::FloeIce getFloeIce() const;
++    /// HD ground of the sand of the landscape of the map (SAND_TERRAINS), nullptr if it has none
++    const hdGround::Paint* getSandPaint() const;
+ 
+     const Water* const water_;
+     const SnowLayer* snow_ = nullptr;
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index d5ac32d07..b17a34000 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -62,6 +62,7 @@ TerrainHook::Ground::~Ground()
+ {
+     // The ground of this map is no longer drawn
+     frame::detail::edit().world.hdGround = false;
++    frame::detail::edit().world.sandPaint = nullptr;
+ }
+ 
+ unsigned TerrainHook::Ground::getKey() const
+@@ -101,6 +102,9 @@ void TerrainHook::Ground::beginFrame(const frame::FrameContext& context)
+     // (the sprites draw their ground parts in the color of the HD ground under them, spriteHook)
+     frame::detail::edit().world.hdGround =
+       helpers::containsIf(hdPaints_, [](const hdGround::Paint& paint) { return paint.tile != nullptr; });
++    // (the ground patches of the objects in the sand of the landscape)
++    frame::detail::edit().world.sandPaint = getSandPaint();
++    frame::detail::edit().world.groundPeriodPx = {{period_[0], period_[1] * frame::GROUND_Y_SCALE}};
+     softTransitions_ = surface_ && terrainSurface::isBlendShown(context);
+     // (and the coast: soft beaches, edge of the water on the land)
+     coast_ = softTransitions_ && terrainSurface::isCoastShown(context) && surface_->coastWater && water_
+diff --git a/libs/s25main/graphicsMod/TerrainHookGroundHd.cpp b/libs/s25main/graphicsMod/TerrainHookGroundHd.cpp
+index 76da6745c..3b07d2466 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGroundHd.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGroundHd.cpp
+@@ -12,6 +12,8 @@
+ #include "hd/HdPng.h"
+ #include "s25util/Log.h"
+ #include <algorithm>
++#include <array>
++#include <string_view>
+ 
+ // The HD ground of the ground layer of the terrain hook: the HD texture per terrain from the active HD package with its
+ // tint and tone, the HD stones at the lava and the ice of the floes drawn by the water shader.
+@@ -130,6 +132,25 @@ const hdGround::Paint* TerrainHook::Ground::getHdPaint(MapIdx<MapTerrain> t) con
+     return t.value < hdPaints_.size() && hdPaints_[t.value].tile ? &hdPaints_[t.value] : nullptr;
+ }
+ 
++const hdGround::Paint* TerrainHook::Ground::getSandPaint() const
++{
++    // The sand of each landscape that has one, in the order taken: the desert of the greenland, the light steppe of the
++    // wasteland (the terrains of the other landscapes are not loaded, numFrames 0)
++    constexpr std::array<std::string_view, 2> SAND_TERRAINS = {"gl_desert1", "wl_lSteppe"};
++    for(const std::string_view name : SAND_TERRAINS)
++    {
++        for(const auto t : view_.terrainIndices())
++        {
++            if(view_.get(t).name == name && view_.get(t).numFrames > 0)
++            {
++                if(const hdGround::Paint* paint = getHdPaint(t))
++                    return paint;
++            }
++        }
++    }
++    return nullptr;
++}
++
+ waterSurface::FloeIce TerrainHook::Ground::getFloeIce() const
+ {
+     waterSurface::FloeIce ice;
+diff --git a/libs/s25main/graphicsMod/frame/FrameContext.h b/libs/s25main/graphicsMod/frame/FrameContext.h
+index 9625a892d..c95390a16 100644
+--- a/libs/s25main/graphicsMod/frame/FrameContext.h
++++ b/libs/s25main/graphicsMod/frame/FrameContext.h
+@@ -17,6 +17,9 @@ struct Field;
+ namespace graphicsMod::riverFlow {
+ struct Field;
+ }
++namespace graphicsMod::hdGround {
++struct Paint;
++}
+ 
+ /// Frame context of the graphics mod: what the parts of the mod need to know about the frame drawn now, in one place.
+ /// Only the adapter fills it (the world look with its draw and mask scopes, the terrain hook), the features only read
+@@ -133,6 +136,10 @@ struct World
+     float screenPerView = 1.f;
+     /// The terrain drawn now has HD ground textures (hdGround) for some of its terrains
+     bool hdGround = false;
++    /// HD ground of the sand of the landscape drawn now, the ground patches of the objects are filled with it
++    /// (groundPatches), nullptr: none; and the period of the map in ground pixels (x, y times GROUND_Y_SCALE)
++    const hdGround::Paint* sandPaint = nullptr;
++    std::array<float, 2> groundPeriodPx = {};
+ };
+ 
+ /// Far zoom simplification (setting far_zoom_lod): from FAR_ZOOM_FADE down to FAR_ZOOM_GONE the features of a level
+diff --git a/libs/s25main/graphicsMod/frame/SpriteDraw.h b/libs/s25main/graphicsMod/frame/SpriteDraw.h
+index 7511ac89f..4d129458e 100644
+--- a/libs/s25main/graphicsMod/frame/SpriteDraw.h
++++ b/libs/s25main/graphicsMod/frame/SpriteDraw.h
+@@ -47,6 +47,12 @@ struct SpriteTexture
+     /// parts and the shade of the ground under them, in the same layout
+     unsigned groundBody = 0;
+     unsigned groundShade = 0;
++    /// HD replacement with a ground patch (hdAssets::GroundPatch, 0: none): the patch, its core and the texture without
++    /// the patch (0: nothing but the patch), in the layout of the texture
++    unsigned patch = 0;
++    unsigned patchCore = 0;
++    unsigned patchCover = 0;
++    unsigned patchBody = 0;
+ };
+ 
+ /// The vertex arrays the sprite class set up for the draw (glVertexPointer, glTexCoordPointer, glColorPointer or
+diff --git a/libs/s25main/graphicsMod/terrain/GroundPatches.cpp b/libs/s25main/graphicsMod/terrain/GroundPatches.cpp
+new file mode 100644
+index 000000000..aee63fd04
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/GroundPatches.cpp
+@@ -0,0 +1,159 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/terrain/GroundPatches.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/SpriteBatch.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/terrain/HdGround.h"
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++
++namespace graphicsMod::groundPatches {
++
++namespace {
++    /// Byte of a color channel at full strength
++    constexpr float COLOR_MAX = 255.f;
++
++    const glsl::Source VERTEX_SHADER("terrain/GroundPatches.vert.glsl");
++    const glsl::Source FRAGMENT_SHADER("terrain/GroundPatches.frag.glsl");
++
++    bool isInSand(const frame::FrameContext& context)
++    {
++        return context.world.sandPaint && reg::value(reg::Key::ground_patch_terrain) != 0
++               && !reg::isFailed(reg::Key::ground_patch_terrain);
++    }
++} // namespace
++
++void Patches::add(const frame::SpriteTexture& texture, const frame::SpriteArrays& arrays)
++{
++    Quad quad;
++    quad.texture = texture.patch;
++    quad.core = texture.patchCore;
++    quad.cover = texture.patchCover;
++    quad.shade = shade_;
++    std::copy_n(arrays.vertices, quad.vertices.size(), quad.vertices.begin());
++    std::copy_n(arrays.texCoords, quad.texCoords.size(), quad.texCoords.begin());
++    for(size_t i = 0; i < QUAD_VERTICES; i++)
++    {
++        for(size_t c = 0; c < arrays.color.size(); c++)
++            quad.colors[(i * arrays.color.size()) + c] =
++              arrays.colors ? arrays.colors[(i * arrays.color.size()) + c] : arrays.color[c];
++    }
++    quads_.push_back(quad);
++}
++
++template<typename AddDraw>
++void Patches::addDraws(const AddDraw& addDraw) const
++{
++    const auto addQuad = [&addDraw](const Quad& quad, const unsigned texture) {
++        frame::SpriteArrays arrays;
++        arrays.vertices = quad.vertices.data();
++        arrays.texCoords = quad.texCoords.data();
++        arrays.colors = quad.colors.data();
++        addDraw(texture, static_cast<GLsizei>(QUAD_VERTICES), arrays);
++    };
++    for(const Quad& quad : quads_)
++        addQuad(quad, quad.texture);
++    for(const Quad& quad : quads_)
++        addQuad(quad, quad.core);
++}
++
++void Patches::appendTo(spriteBatch::Batch& batch) const
++{
++    addDraws([&batch](const unsigned texture, const GLsizei numVertices, const frame::SpriteArrays& arrays) {
++        batch.add(texture, numVertices, arrays, 0.f);
++    });
++}
++
++void Patches::releaseGl() noexcept
++{
++    sand_ = Sand();
++}
++
++bool Patches::ensureProgram()
++{
++    if(sand_.tried)
++        return sand_.program.isValid();
++    sand_.tried = true;
++    try
++    {
++        fallback::require(glCreateShader && glUseProgram && glUniform2f, "OpenGL 2.0 functions are missing");
++        sand_.program = glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "ground patch shader", "ground patch shader",
++                                         "ground patch program");
++    } catch(const std::exception& e)
++    {
++        // (drawn in their own pixels from now on, the fallback reports it)
++        reg::fail(reg::Key::ground_patch_terrain, e.what());
++        return false;
++    }
++    const GLuint program = sand_.program.get();
++    glUseProgram(program);
++    glUniform1i(glGetUniformLocation(program, "uCover"), 0);
++    sand_.offset = glGetUniformLocation(program, "uOffset");
++    sand_.groundY = glGetUniformLocation(program, "uGroundY");
++    glUseProgram(0);
++    return true;
++}
++
++bool Patches::drawInSand(const frame::FrameContext& context, const PointF& offset)
++{
++    if(!ensureProgram())
++        return false;
++    const GLuint program = sand_.program.get();
++    glUseProgram(program);
++    hdGround::apply(program, context.world.sandPaint, context.world.groundPeriodPx, 0.f);
++    glUniform2f(sand_.offset, offset.x, offset.y);
++    glUniform1f(sand_.groundY, frame::GROUND_Y_SCALE);
++    glActiveTexture(GL_TEXTURE0);
++    // (the texture bound before stays bound after, as the video driver remembers it)
++    GLint prev = 0;
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
++    // (client arrays as the sprites draw without the batch; vertex and texture coordinate arrays are on in the world)
++    for(const Quad& quad : quads_)
++    {
++        std::array<GLubyte, 4 * QUAD_VERTICES> colors = quad.colors;
++        for(size_t i = 0; i < QUAD_VERTICES; i++)
++        {
++            for(size_t c = 0; c < 3; c++)
++                colors[(i * 4) + c] =
++                  static_cast<GLubyte>(std::lround(std::min(quad.shade * colors[(i * 4) + c], COLOR_MAX)));
++        }
++        glBindTexture(GL_TEXTURE_2D, quad.cover);
++        glEnableClientState(GL_COLOR_ARRAY);
++        glVertexPointer(2, GL_FLOAT, 0, quad.vertices.data());
++        glTexCoordPointer(2, GL_FLOAT, 0, quad.texCoords.data());
++        glColorPointer(4, GL_UNSIGNED_BYTE, 0, colors.data());
++        glDrawArrays(GL_QUADS, 0, static_cast<GLsizei>(QUAD_VERTICES));
++        glDisableClientState(GL_COLOR_ARRAY);
++    }
++    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev));
++    glUseProgram(0);
++    // (the color the sprites draw in after a color array, see spriteBatch)
++    glColor4ub(255, 255, 255, 255);
++    return true;
++}
++
++bool Patches::draw(const frame::FrameContext& context, const PointF& offset)
++{
++    if(empty())
++        return true;
++    if(isInSand(context) && drawInSand(context, offset))
++        return true;
++    spriteBatch::begin();
++    if(!spriteBatch::isCollecting())
++        return false;
++    addDraws([](const unsigned texture, const GLsizei numVertices, const frame::SpriteArrays& arrays) {
++        spriteBatch::add(texture, numVertices, arrays, 0.f);
++    });
++    spriteBatch::end();
++    return true;
++}
++
++} // namespace graphicsMod::groundPatches
+diff --git a/libs/s25main/graphicsMod/terrain/GroundPatches.frag.glsl b/libs/s25main/graphicsMod/terrain/GroundPatches.frag.glsl
+new file mode 100644
+index 000000000..201c976e8
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/GroundPatches.frag.glsl
+@@ -0,0 +1,30 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++// Cover of the patch (alpha: share of its neighbourhood covered, hdAssets::makeGroundPatchCover)
++uniform sampler2D uCover;
++varying vec4 vUvGround;
++varying vec4 vColor;
++
++#include "terrain/HdGround.glsl"
++
++// The edge of the patch lies where the cover is EDGE_COVER, the sand fades in over EDGE_WIDTH of the cover around it.
++// Noise fixed to the world moves it by up to EDGE_NOISE, in cells of EDGE_CELL ground pixels and a finer half of that,
++// so the sand runs into the ground in tongues and flecks instead of along the outline of the sprite.
++const float EDGE_COVER = 0.45;
++const float EDGE_WIDTH = 0.5;
++const float EDGE_NOISE = 0.25;
++const float EDGE_CELL = 7.0;
++
++void main()
++{
++    vec2 ground = vUvGround.zw;
++    float cover = texture2D(uCover, vUvGround.xy).a;
++    float n = 0.65 * valueNoise(ground / EDGE_CELL) + 0.35 * valueNoise(ground / (0.5 * EDGE_CELL) + vec2(17.0, 5.0));
++    float edge = EDGE_COVER + EDGE_NOISE * (n - 0.5) * 2.0;
++    float alpha = smoothstep(edge - 0.5 * EDGE_WIDTH, edge + 0.5 * EDGE_WIDTH, cover);
++    // (nothing without the HD ground, uHdOn 0)
++    gl_FragColor = vec4(min(terrainHdGround(ground) * vColor.rgb, 1.0), alpha * vColor.a * uHdOn);
++}
+diff --git a/libs/s25main/graphicsMod/terrain/GroundPatches.h b/libs/s25main/graphicsMod/terrain/GroundPatches.h
+new file mode 100644
+index 000000000..a26c8c76b
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/GroundPatches.h
+@@ -0,0 +1,85 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/frame/SpriteDraw.h"
++#include <glad/glad.h>
++#include <array>
++#include <vector>
++
++namespace graphicsMod::frame {
++struct FrameContext;
++}
++namespace graphicsMod::spriteBatch {
++class Batch;
++}
++
++/// Ground patches of the objects in the world (hdAssets::GroundPatch, the sand of a charcoal pile): the patches of the
++/// objects of an image are collected before the objects are drawn and drawn onto the ground at once, so the patches of
++/// objects close to each other become one area with one rim. The objects draw their bodies after that. Display only,
++/// nothing of the game changes.
++///
++/// - In the sand of the landscape (switch ground_patch_terrain, the HD ground of the sand terrain, FrameContext
++///   world.sandPaint): each patch filled with that ground in world coordinates, shaded as the ground at its node, its
++///   edge a noisy soft fade into the ground under it. Patches over each other show the same sand, there is no rim.
++/// - Else in the pixels of the patches: each whole first, then the cores of all of them, so the frayed rim of a patch
++///   shows only where no other patch lies.
++namespace graphicsMod::groundPatches {
++
++/// The patches of the objects of an image, and the program that draws them in the sand. Kept from image to image by its
++/// owner (the object hook), which releases its GL objects with the context.
++class Patches
++{
++public:
++    /// Removes the patches (the program stays)
++    void clear() { quads_.clear(); }
++    bool empty() const { return quads_.empty(); }
++    size_t size() const { return quads_.size(); }
++    /// Shade of the ground of the patches added from now on (1: flat ground, as the terrain shades its nodes)
++    void setShade(float shade) { shade_ = shade; }
++    /// The patch of a sprite (texture.patch, not 0) drawn from arrays: its first quad, the one of the body (the player
++    /// color has none)
++    void add(const frame::SpriteTexture& texture, const frame::SpriteArrays& arrays);
++    /// Adds the draws of the patches in their pixels to batch in the order they are drawn: each whole in the order of
++    /// adding, then their cores in the same order
++    void appendTo(spriteBatch::Batch& batch) const;
++    /// Draws the patches onto what is drawn so far, the objects drawn offset world pixels left and up of the world.
++    /// False if they cannot be drawn in this context (no sprite batch): then nothing is drawn.
++    bool draw(const frame::FrameContext& context, const PointF& offset);
++    /// Releases the GL objects (the context is gone or about to go)
++    void releaseGl() noexcept;
++
++private:
++    /// Vertices of the quad of a patch
++    static constexpr size_t QUAD_VERTICES = 4;
++    struct Quad
++    {
++        unsigned texture = 0;
++        unsigned core = 0;
++        unsigned cover = 0;
++        float shade = 1.f;
++        std::array<GLfloat, 2 * QUAD_VERTICES> vertices{};
++        std::array<GLfloat, 2 * QUAD_VERTICES> texCoords{};
++        std::array<GLubyte, 4 * QUAD_VERTICES> colors{};
++    };
++    template<typename AddDraw>
++    void addDraws(const AddDraw& addDraw) const;
++    /// The program of the patches in the sand, built when first drawn
++    struct Sand
++    {
++        bool tried = false;
++        gl::Program program;
++        GLint offset = -1, groundY = -1;
++    };
++    bool ensureProgram();
++    /// In the sand of the landscape: false if its program is not there
++    bool drawInSand(const frame::FrameContext& context, const PointF& offset);
++    std::vector<Quad> quads_;
++    float shade_ = 1.f;
++    Sand sand_;
++};
++
++} // namespace graphicsMod::groundPatches
+diff --git a/libs/s25main/graphicsMod/terrain/GroundPatches.vert.glsl b/libs/s25main/graphicsMod/terrain/GroundPatches.vert.glsl
+new file mode 100644
+index 000000000..e3fca6555
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/GroundPatches.vert.glsl
+@@ -0,0 +1,19 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++// The objects are drawn this many world pixels left and up of the world (GameWorldView offset)
++uniform vec2 uOffset;
++uniform float uGroundY;
++// texture coordinate of the cover of the patch, ground position
++varying vec4 vUvGround;
++// shade of the ground in RGB, the alpha of the sprite
++varying vec4 vColor;
++void main()
++{
++    gl_Position = ftransform();
++    vec2 world = gl_Vertex.xy + uOffset;
++    vUvGround = vec4(gl_MultiTexCoord0.xy, world.x, world.y * uGroundY);
++    vColor = gl_Color;
++}
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.glsl b/libs/s25main/graphicsMod/terrain/HdGround.glsl
+index ecd933ec9..215ba6202 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.glsl
++++ b/libs/s25main/graphicsMod/terrain/HdGround.glsl
+@@ -2,7 +2,8 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+-
++#ifndef GRAPHICS_MOD_HD_GROUND_GLSL
++#define GRAPHICS_MOD_HD_GROUND_GLSL
+ // HD ground of a terrain (hdGround): a texture or a blend of materials in world coordinates, three lookups per texture
+ // and pixel with a random offset per corner of the triangle of cells around it, blended so that the contrast stays (no
+ // repetition, no blur).
+@@ -133,3 +134,4 @@ vec3 terrainHdGround(vec2 ground)
+     vec3 tint = uHdTintOnGrass > 0.5 ? mix(vec3(1.0), uHdTint, hdGrassShare(color)) : uHdTint;
+     return clamp(color * tint, 0.0, 1.0);
+ }
++#endif
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index bd02c114d..958a3f8e8 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -93,6 +93,9 @@ namespace {
+         std::string heightMap, normalMap, groundMap;
+         /// Optional ground color (field "bodenfarbe", getGroundColorTexel): half the size of the image
+         std::string groundColorMap;
++        /// Optional ground patch and the image without it (fields "bodenfleck" and "koerper", GroundPatch): the size
++        /// of the image
++        std::string patch, patchBody;
+         /// Field "aufsatz_versatz" (Texture::attachmentOffset)
+         std::optional<PointF> attachmentOffset;
+         /// Field "aufsatz_versatz_je_koerper" (DirectTexture::bodyOffsets)
+@@ -203,6 +206,7 @@ namespace {
+         /// (without mipmaps)
+         unsigned numHeightMaps = 0, numNormalMaps = 0, numGroundMasks = 0;
+         unsigned numGroundColors = 0;
++        unsigned numGroundPatches = 0;
+         size_t geometryBytes = 0;
+         /// Sprites of the last preload in its order, and those of them not reset or destroyed since
+         std::vector<const glSmartBitmap*> preloadOrder;
+@@ -236,7 +240,8 @@ namespace {
+     }
+     std::vector<unsigned> getMaps(const DirectTexture& texture)
+     {
+-        return {texture.lightTexture, texture.heightTexture, texture.normalTexture, texture.groundTexture};
++        return {texture.lightTexture,  texture.heightTexture, texture.normalTexture, texture.groundTexture,
++                texture.patch.texture, texture.patch.core,    texture.patch.cover,   texture.patch.body};
+     }
+ 
+     template<typename T>
+@@ -1088,6 +1093,39 @@ namespace {
+         return result;
+     }
+ 
++    /// The ground patch of a direct texture whose buffer holds the image (size: its size in HD pixels) in the layout
++    /// of that buffer. Without one if an image of it cannot be used.
++    GroundPatch createDirectPatch(const LayerSpec& spec, const PixelBufferBGRA& buffer, const Extent& size)
++    {
++        GroundPatch result;
++        if(spec.patch.empty())
++            return result;
++        const unsigned factor = spec.factor;
++        PixelBufferBGRA hdPatch, hdBody;
++        if(!loadChecked(spec, spec.patch, factor, hdPatch)
++           || (!spec.patchBody.empty() && !loadChecked(spec, spec.patchBody, factor, hdBody)))
++            return result;
++        const auto border = static_cast<int>(spec.border * factor);
++        // The image in place of the one of the buffer (the part of the player color stays)
++        const auto inLayout = [border, &size](const PixelBufferBGRA& hdImage, PixelBufferBGRA out) {
++            const PixelBufferBGRA image = crop(hdImage, Position(border, border), size);
++            for(unsigned y = 0; y < size.y; y++)
++            {
++                for(unsigned x = 0; x < size.x; x++)
++                    out.set(x, y, image.get(x, y));
++            }
++            bleedColors(out);
++            return out;
++        };
++        const PixelBufferBGRA patch = inLayout(hdPatch, PixelBufferBGRA(buffer.getWidth(), buffer.getHeight()));
++        result.texture = uploadTexture(patch);
++        result.core = uploadTexture(makeGroundPatchCore(patch, factor));
++        result.cover = uploadTexture(makeGroundPatchCover(patch, factor));
++        if(!spec.patchBody.empty())
++            result.body = uploadTexture(inLayout(hdBody, buffer));
++        return result;
++    }
++
+     std::optional<DirectTexture> createDirectTexture(const libsiedler2::ArchivItem_BitmapBase& bmp,
+                                                      const LayerSpec& spec)
+     {
+@@ -1147,6 +1185,7 @@ namespace {
+                      loadHalfMap(spec, spec.normalMap, "normal", imageSize),
+                      loadHalfMap(spec, spec.groundMap, "ground mask", imageSize), Position(-border, -border));
+         geometry.upload(bufSize, result);
++        result.patch = createDirectPatch(spec, buffer, size);
+         result.texSize = PointF(buffer.getWidth(), buffer.getHeight()) / static_cast<float>(factor);
+         result.flatShadow = spec.flatShadow;
+         result.bodyOffsets = spec.bodyOffsets;
+@@ -1330,6 +1369,8 @@ namespace {
+             readPath("normale", spec.normalMap);
+             readPath("bodenmaske", spec.groundMap);
+             readPath("bodenfarbe", spec.groundColorMap);
++            readPath("bodenfleck", spec.patch);
++            readPath("koerper", spec.patchBody);
+             spec.flatShadow = entry.get<bool>("schatten_flach", false);
+             if(const auto offset = entry.get_child_optional("aufsatz_versatz"))
+                 spec.attachmentOffset = readAttachmentOffset(*offset, "aufsatz_versatz");
+@@ -1459,6 +1500,7 @@ bool load(const std::vector<std::string>& dirs)
+     s.numNormalMaps = countWith(s.specs, &LayerSpec::normalMap);
+     s.numGroundMasks = countWith(s.specs, &LayerSpec::groundMap);
+     s.numGroundColors = countWith(s.specs, &LayerSpec::groundColorMap);
++    s.numGroundPatches = countWith(s.specs, &LayerSpec::patch);
+     s.lightRange = lightRange;
+     s.loaded = true;
+     s.dirs = dirs;
+@@ -1513,7 +1555,7 @@ void unload()
+     s.specs.clear();
+     s.numEntries = 0;
+     s.numLightMaps = 0;
+-    s.numHeightMaps = s.numNormalMaps = s.numGroundMasks = s.numGroundColors = 0;
++    s.numHeightMaps = s.numNormalMaps = s.numGroundMasks = s.numGroundColors = s.numGroundPatches = 0;
+     s.geometryBytes = 0;
+     s.lightRange = DEFAULT_LIGHT_RANGE;
+     s.loaded = s.shown = false;
+@@ -1634,6 +1676,52 @@ GroundColorTexel getGroundColorTexel(uint8_t alpha, uint8_t share, uint8_t shadi
+     return GroundColorTexel{static_cast<uint8_t>(std::lround(bodyAlpha * 255.f)), shade};
+ }
+ 
++namespace {
++    /// Share of the neighbourhood of each texel of a patch covered by it (GROUND_PATCH_RIM)
++    std::vector<float> getGroundPatchCover(const PixelBufferBGRA& patch, const unsigned factor)
++    {
++        const unsigned w = patch.getWidth(), h = patch.getHeight();
++        std::vector<float> cover(static_cast<size_t>(w) * h);
++        for(uint32_t i = 0; i < cover.size(); i++)
++            cover[i] = patch.get(i).getAlpha() / 255.f;
++        // (a Gaussian of half the rim reaches about the rim)
++        blurChannel(cover, w, h, GROUND_PATCH_RIM * static_cast<float>(factor) / 2.f);
++        return cover;
++    }
++} // namespace
++
++PixelBufferBGRA makeGroundPatchCover(const PixelBufferBGRA& patch, const unsigned factor)
++{
++    const std::vector<float> cover = getGroundPatchCover(patch, factor);
++    PixelBufferBGRA result(patch.getWidth(), patch.getHeight());
++    for(uint32_t i = 0; i < cover.size(); i++)
++        result.set(i,
++                   ColorBGRA(255, 255, 255, static_cast<uint8_t>(std::lround(std::clamp(cover[i], 0.f, 1.f) * 255.f))));
++    return result;
++}
++
++PixelBufferBGRA makeGroundPatchCore(const PixelBufferBGRA& patch, const unsigned factor)
++{
++    // Share of the neighbourhood covered from which on a texel is core, and from which on it is wholly core
++    constexpr float CORE_FROM = 0.7f;
++    constexpr float CORE_FULL = 0.95f;
++    const std::vector<float> cover = getGroundPatchCover(patch, factor);
++    PixelBufferBGRA result = patch;
++    for(uint32_t i = 0; i < cover.size(); i++)
++    {
++        ColorBGRA texel = patch.get(i);
++        const float share = graphicsMod::math::smoothstep(CORE_FROM, CORE_FULL, cover[i]);
++        texel.setAlpha(static_cast<uint8_t>(std::lround(texel.getAlpha() * share)));
++        result.set(i, texel);
++    }
++    return result;
++}
++
++unsigned getNumGroundPatches()
++{
++    return state().numGroundPatches;
++}
++
+ uint8_t getShadowAlpha(const uint8_t alpha)
+ {
+     return std::min(alpha, ORIGINAL_SHADOW_ALPHA);
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 2d86e0a78..0bc4d64fb 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -122,6 +122,35 @@ private:
+ bool areVariantsShown();
+ void setVariantsShown(bool shown);
+ 
++/// Ground patch of a sprite (fields "bodenfleck" and "koerper" next to "ebenen", images of the size of the image): the
++/// part of the sprite that lies flat on the ground (the sand of a charcoal pile) and the image
++/// without it. The patches of objects close to each other merge into one area (graphicsMod::groundPatches), drawn
++/// before all objects; the object draws its body then. Without "koerper" the sprite is all patch. A missing or broken
++/// image leaves the sprite without a patch, drawn whole as without the fields.
++struct GroundPatch
++{
++    /// The patch as it is, its core (the patch without its rim, see makeGroundPatchCore) and its cover (white, the
++    /// alpha the share of the neighbourhood covered, see makeGroundPatchCover); 0 for all: no patch
++    unsigned texture = 0;
++    unsigned core = 0;
++    unsigned cover = 0;
++    /// The image without the patch, 0: nothing but the patch
++    unsigned body = 0;
++};
++/// Rim of a ground patch: texels whose neighbourhood of this many pixels of the original is not mostly covered
++constexpr float GROUND_PATCH_RIM = 4.f;
++/// The core of a ground patch (patch: image of the patch, factor: its HD factor): the patch with the alpha of each
++/// texel scaled down by how little its neighbourhood (GROUND_PATCH_RIM) is covered, from all where it is covered
++/// almost fully to nothing where only about two thirds are. A frayed rim of grains or tufts drops out, the inside
++/// stays as it is.
++libsiedler2::PixelBufferBGRA makeGroundPatchCore(const libsiedler2::PixelBufferBGRA& patch, unsigned factor);
++/// The cover of a ground patch: white, its alpha the share of the neighbourhood (GROUND_PATCH_RIM) of each texel
++/// covered by the patch. About half at the edge of a solid patch, lower in a frayed rim, so an edge can be drawn
++/// anywhere across the rim.
++libsiedler2::PixelBufferBGRA makeGroundPatchCover(const libsiedler2::PixelBufferBGRA& patch, unsigned factor);
++/// Number of entries of the loaded package with a ground patch
++unsigned getNumGroundPatches();
++
+ struct Texture
+ {
+     unsigned texture = 0;
+@@ -278,6 +307,8 @@ struct DirectTexture
+     unsigned normalTexture = 0;
+     unsigned groundTexture = 0;
+     PointF geometryScale = PointF(1.f, 1.f);
++    /// Ground patch (see GroundPatch), in the layout of the texture
++    GroundPatch patch;
+     /// The entry lies on the ground (field "schatten_flach"): under cast shadows it casts no silhouette, its shadow
+     /// bitmap goes flat into the shadow buffer (castShadow::Renderer::onSprite)
+     bool flatShadow = false;
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index 7b97cbcea..d0f457582 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -570,6 +570,87 @@ BOOST_AUTO_TEST_CASE(FlatShadowOfALyingObject)
+     BOOST_TEST(!standing->flatShadow);
+ }
+ 
++BOOST_AUTO_TEST_CASE(GroundPatchOfAnEntry)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    writePng(dir / "patch.png", PixelBufferBGRA(8, 6, ColorBGRA(0xFFC0A080)));
++    writePng(dir / "body.png", PixelBufferBGRA(8, 6, ColorBGRA(0x80404040)));
++    // Patch and body, the patch alone, the patch broken (missing image) and no patch
++    const std::string withBody = withField(withField(entry("testarch", 1, "img.png", 2), "bodenfleck", "\"patch.png\""),
++                                           "koerper", "\"body.png\"");
++    const std::string patchOnly = withField(entry("testarch", 2, "img.png", 2), "bodenfleck", "\"patch.png\"");
++    const std::string broken = withField(entry("testarch", 3, "img.png", 2), "bodenfleck", "\"missing.png\"");
++    writePackage(dir, withBody + ", " + patchOnly + ", " + broken + ", " + entry("testarch", 4, "img.png", 2));
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    BOOST_TEST(hdAssets::getNumGroundPatches() == 3u);
++
++    const auto archive = makeArchiveWith({1, 2, 3, 4});
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++    const hdAssets::WorldScope world;
++    const auto getTexture = [&archive](unsigned index) {
++        return hdAssets::getDirectTexture(dynamic_cast<const libsiedler2::ArchivItem_BitmapBase&>(*(*archive)[index]));
++    };
++    const auto* patchAndBody = getTexture(1);
++    BOOST_TEST_REQUIRE(patchAndBody);
++    BOOST_TEST(patchAndBody->patch.texture != 0u);
++    BOOST_TEST(patchAndBody->patch.core != 0u);
++    BOOST_TEST(patchAndBody->patch.cover != 0u);
++    BOOST_TEST(patchAndBody->patch.body != 0u);
++    const auto* allPatch = getTexture(2);
++    BOOST_TEST_REQUIRE(allPatch);
++    BOOST_TEST(allPatch->patch.texture != 0u);
++    BOOST_TEST(allPatch->patch.body == 0u);
++    // A broken patch leaves the sprite whole as without the field
++    const auto* brokenPatch = getTexture(3);
++    BOOST_TEST_REQUIRE(brokenPatch);
++    BOOST_TEST(brokenPatch->texture != 0u);
++    BOOST_TEST(brokenPatch->patch.texture == 0u);
++    const auto* noPatch = getTexture(4);
++    BOOST_TEST_REQUIRE(noPatch);
++    BOOST_TEST(noPatch->patch.texture == 0u);
++    BOOST_TEST(noPatch->patch.cover == 0u);
++
++    hdAssets::unload();
++    BOOST_TEST(hdAssets::getNumGroundPatches() == 0u);
++}
++
++BOOST_AUTO_TEST_CASE(CoreAndCoverOfAGroundPatch)
++{
++    // A solid disc of the patch in a frame of nothing, with single grains in the frame, factor 2
++    constexpr unsigned size = 64, factor = 2;
++    PixelBufferBGRA patch(size, size);
++    for(unsigned y = 0; y < size; y++)
++    {
++        for(unsigned x = 0; x < size; x++)
++        {
++            const int dx = static_cast<int>(x) - 32, dy = static_cast<int>(y) - 32;
++            if(dx * dx + dy * dy <= 20 * 20)
++                patch.set(x, y, ColorBGRA(0xFFC0A080));
++        }
++    }
++    patch.set(4, 32, ColorBGRA(0xFFC0A080));
++    patch.set(59, 32, ColorBGRA(0xFFC0A080));
++    const PixelBufferBGRA core = hdAssets::makeGroundPatchCore(patch, factor);
++    const PixelBufferBGRA cover = hdAssets::makeGroundPatchCover(patch, factor);
++    BOOST_TEST_REQUIRE(core.getWidth() == size);
++    BOOST_TEST_REQUIRE(cover.getHeight() == size);
++    // Inside: the patch as it is, all covered
++    BOOST_TEST(core.get(32, 32).getAlpha() == 255);
++    BOOST_TEST(core.get(32, 32).getRed() == 0xC0);
++    BOOST_TEST(cover.get(32, 32).getAlpha() == 255);
++    BOOST_TEST(cover.get(32, 32).getRed() == 255);
++    // A single grain drops out of the core, its cover is low
++    BOOST_TEST(core.get(4, 32).getAlpha() == 0);
++    BOOST_TEST(cover.get(4, 32).getAlpha() < 64);
++    // The edge of the disc: about half covered, the core gone there
++    BOOST_TEST(cover.get(52, 32).getAlpha() > 64);
++    BOOST_TEST(cover.get(52, 32).getAlpha() < 192);
++    BOOST_TEST(core.get(52, 32).getAlpha() < 64);
++    // Nothing far away
++    BOOST_TEST(cover.get(0, 0).getAlpha() == 0);
++}
++
+ BOOST_AUTO_TEST_CASE(EntriesForALandscape)
+ {
+     if(!hdAssets::isPngSupported())
+diff --git a/tests/s25Main/simple/testGroundPatches.cpp b/tests/s25Main/simple/testGroundPatches.cpp
+new file mode 100644
+index 000000000..7e8b6fdb2
+--- /dev/null
++++ b/tests/s25Main/simple/testGroundPatches.cpp
+@@ -0,0 +1,61 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/SpriteBatch.h"
++#include "graphicsMod/terrain/GroundPatches.h"
++#include <boost/test/unit_test.hpp>
++#include <array>
++#include <vector>
++
++namespace gp = graphicsMod::groundPatches;
++namespace sb = graphicsMod::spriteBatch;
++
++BOOST_AUTO_TEST_SUITE(GroundPatches)
++
++BOOST_AUTO_TEST_CASE(RimsOfAllPatchesBeforeTheirCores)
++{
++    // Two patches of overlapping objects: textures 1/2/3 and 4/5/6 (patch, core, cover)
++    const std::array<float, 8> vertices = {0.f, 0.f, 0.f, 8.f, 8.f, 8.f, 8.f, 0.f};
++    const std::array<float, 8> texCoords = {0.f, 0.f, 0.f, 1.f, 1.f, 1.f, 1.f, 0.f};
++    graphicsMod::frame::SpriteArrays arrays;
++    arrays.vertices = vertices.data();
++    arrays.texCoords = texCoords.data();
++    arrays.color = {255, 255, 255, 128};
++    graphicsMod::frame::SpriteTexture first;
++    first.patch = 1;
++    first.patchCore = 2;
++    first.patchCover = 3;
++    graphicsMod::frame::SpriteTexture second;
++    second.patch = 4;
++    second.patchCore = 5;
++    second.patchCover = 6;
++
++    gp::Patches patches;
++    BOOST_TEST(patches.empty());
++    patches.add(first, arrays);
++    patches.setShade(0.5f);
++    patches.add(second, arrays);
++    BOOST_TEST(patches.size() == 2u);
++
++    // Each whole in the order of adding, then the cores: the rim of the first shows only where the second leaves it
++    sb::Batch batch;
++    patches.appendTo(batch);
++    const std::vector<sb::Draw>& draws = batch.getDraws();
++    BOOST_TEST_REQUIRE(draws.size() == 4u);
++    BOOST_TEST(draws[0].texture == 1u);
++    BOOST_TEST(draws[1].texture == 4u);
++    BOOST_TEST(draws[2].texture == 2u);
++    BOOST_TEST(draws[3].texture == 5u);
++    // Drawn in the colors of the sprite (its constant color per vertex), as the sprite would have been
++    const std::vector<sb::Vertex>& drawn = batch.getVertices();
++    BOOST_TEST_REQUIRE(drawn.size() == 16u);
++    BOOST_TEST(drawn[2].x == 8.f);
++    BOOST_TEST(drawn[2].v == 1.f);
++    BOOST_TEST(drawn[5].color[3] == 128);
++
++    patches.clear();
++    BOOST_TEST(patches.empty());
++}
++
++BOOST_AUTO_TEST_SUITE_END()

@@ -1,0 +1,1559 @@
+From 3b25a118a2cb1934029b20c053b4bb8a8678eb45 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 599/677] Graphics mod: the ground of the terrain surface built
+ in steps in the terrain family
+
+terrain/GroundSurface builds what the ground layer draws per map, step by step: the look of each terrain, the
+distances to the water and the beaches, the families of terrains alike and their order, the soft transitions, the
+layers of the coast with its shares of ice and sand, the border of the beach, the triangles of the water layer and
+the edges the transitions replace; also the closeness to the lava for its glow and its cobble ground. It reads the
+map from MapView and the textures from MapGame, so the terrain family holds it without the game. The ground layer
+of the terrain hook keeps what it builds per frame from it (overlays, the water layer of the coast, the calm zone,
+the kept vertices) in TerrainSurfaceData, which extends GroundSurface. The HD ground of the layer (HD textures per
+terrain, their tint and tone, the HD stones at the lava, the ice of the floes) moves to TerrainHookGroundHd.cpp.
+Same computations in the same order of their results: the pictures stay the same.
+---
+ libs/s25main/graphicsMod/TerrainHook.layers.h |  10 +-
+ .../s25main/graphicsMod/TerrainHookGround.cpp | 635 +-----------------
+ .../graphicsMod/TerrainHookGroundHd.cpp       | 153 +++++
+ .../graphicsMod/terrain/GroundSurface.cpp     | 542 +++++++++++++++
+ .../graphicsMod/terrain/GroundSurface.h       |  83 +++
+ 5 files changed, 809 insertions(+), 614 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/TerrainHookGroundHd.cpp
+ create mode 100644 libs/s25main/graphicsMod/terrain/GroundSurface.cpp
+ create mode 100644 libs/s25main/graphicsMod/terrain/GroundSurface.h
+
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index 55c19df76..af7ef2d56 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -159,9 +159,10 @@ private:
+     bool fish_ = false;
+ };
+ 
+-/// Ground (TerrainHookGround.cpp): the terrain surface shader for land, mountains and snow (variation, materials, fine
+-/// detail and its calm zone), the soft transitions between the terrains and the coast (soft beaches, the water layer on
+-/// the land and its swash over the roads)
++/// Ground (TerrainHookGround.cpp, its HD ground TerrainHookGroundHd.cpp, built per map by terrain/GroundSurface): the
++/// terrain surface shader for land, mountains and snow (variation, materials, fine detail and its calm zone), the soft
++/// transitions between the terrains and the coast (soft beaches, the water layer on the land and its swash over the
++/// roads)
+ class TerrainHook::Ground final : public Layer, public GroundState
+ {
+ public:
+@@ -208,7 +209,6 @@ public:
+ 
+ private:
+     const waterSurface::ShoreDistance* shore() const { return water_ ? water_->shore() : nullptr; }
+-    void buildSurface(const MapView& desc, unsigned numTriangles);
+     /// Calm of a node for the calm zone of the fine detail in this frame (terrainDetail::getNodeCalm)
+     float getNodeCalm(unsigned x, unsigned y);
+     /// The overlays of the soft transitions of a triangle per terrain into overlays and the water layer of the coast
+@@ -220,6 +220,8 @@ private:
+     void prepareCaches();
+     /// This frame: the water layer of the coast has vertices
+     bool hasShoreVertices();
++    /// This frame: the terrain is drawn with the terrain surface shader (it has a material)
++    bool hasMaterial(MapIdx<MapTerrain> t) const;
+     /// Look of a terrain in this frame (the mean color of the snow; below 0 while the snow look is off)
+     terrainMountain::Look getMountainLook(MapIdx<MapTerrain> t) const;
+     void drawTransitions();
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index 583850885..d5ac32d07 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -5,25 +5,16 @@
+ #include "CaptureMask.h"
+ #include "RttrForeachPt.h"
+ #include "drivers/VideoDriverWrapper.h"
+-#include "graphicsMod/Register.h"
+ #include "graphicsMod/TerrainHook.layers.h"
+-#include "graphicsMod/TerrainLavaGround.h"
+ #include "graphicsMod/TerrainSnow.h"
+-#include "graphicsMod/WorldLook.h"
+-#include "graphicsMod/core/ColorMatrix.h"
+-#include "graphicsMod/core/TriangleBorder.h"
+ #include "graphicsMod/frame/FrameContext.h"
+-#include "graphicsMod/lavaglow/LavaGlow.h"
++#include "graphicsMod/terrain/GroundSurface.h"
+ #include "graphicsMod/terrain/MountainLook.h"
+ #include "graphicsMod/terrain/NodeCache.h"
+-#include "hd/HdAssets.h"
+-#include "hd/HdPackages.h"
+-#include "hd/HdPng.h"
+ #include "helpers/EnumRange.h"
+ #include "helpers/containerUtils.h"
+ #include "world/GameWorldViewer.h"
+ #include "world/MapGeometry.h"
+-#include "s25util/Log.h"
+ #include <algorithm>
+ 
+ // The ground layer of the terrain hook: the terrain surface shader for land, mountains and snow
+@@ -33,60 +24,17 @@
+ namespace graphicsMod {
+ 
+ using terrainKinds::getWaterLandscape;
+-using terrainKinds::isFloeTerrain;
+ using terrainKinds::isIceTerrain;
+-using terrainKinds::isRockTerrain;
+-using terrainKinds::isSwampTerrain;
+-using terrainKinds::isWalkOnly;
+ 
+-using terrainSurface::SoftLayer;
+-
+-namespace {
+-    constexpr uint8_t orderOf(SoftLayer layer) { return static_cast<uint8_t>(layer); }
+-} // namespace
+-
+-/// Data of the terrain surface shader (graphicsMod/TerrainSurface)
+-struct TerrainSurfaceData
++/// Data of the terrain surface shader (graphicsMod/TerrainSurface): the ground built per map and what the frames build
++/// from it
++struct TerrainSurfaceData : GroundSurface
+ {
+-    /// Material per terrain, nullopt: drawn without the shader (water, lava, animated terrain)
+-    std::vector<std::optional<terrainSurface::Material>> materials;
+-    /// Kind of fine detail of the ground per terrain (terrainDetail)
+-    std::vector<terrainDetail::Kind> details;
+-    /// Per terrain: the cobble ground at the lava (terrainLavaGround)
+-    std::vector<bool> lavaGround;
+-    /// Per terrain: the palette of the mountain meadow of the greenland (terrainMountainMeadow), nullopt: not it
+-    std::vector<std::optional<terrainMountainMeadow::Palette>> meadow;
+-    /// Largest texture coordinates of each terrain (its region in its texture) for the smooth magnification
+-    std::vector<std::array<float, 2>> textureExtents;
+-    /// Soft transitions without (terrain_blend 1) and with the beaches (terrain_blend 2, coast), the latter also with
+-    /// the swamp as water (waterSurface::getSwamp)
+-    std::array<terrainSurface::Transitions, 3> transitions;
+-    /// Per edge triangle (index - firstEdge): edge between two soft terrains, replaced by the soft transition (without
+-    /// and with the beaches, with the swamp as water)
+-    std::array<std::vector<bool>, 3> softEdges;
+-    unsigned firstEdge = 0;
++    explicit TerrainSurfaceData(GroundSurface surface) : GroundSurface(std::move(surface)) {}
++
+     /// Overlay triangles of the visible soft transitions per terrain on top, rebuilt every frame
+     std::vector<std::vector<terrainSurface::OverlayVertex>> overlays;
+-    /// Terrain ids in the order their overlays are drawn (by family, then by id, as Transitions orders the layers)
+-    std::vector<uint16_t> drawOrder;
+-    /// Per terrain: ground only walked on that blends softly by terrainSurface::getDesertEdge (its narrower border)
+-    std::vector<bool> walkOnly;
+-    /// Coast (transitions[1], needs the water surface): all water but ice floes is one layer with this id, drawn with
+-    /// the water surface on top of the others; share of ice among the land around each node; the vertices of the
+-    /// visible water layers rebuilt every frame
+-    /// (these per set of the coast: without and with the swamp as water)
+-    std::optional<uint16_t> coastWater;
+-    std::array<std::vector<bool>, 2> coastWaterTriangle;
+-    /// Coast: per node the edges between water and other triangles (triangleBorder::getRays, the edge of ice)
+-    std::array<std::vector<uint8_t>, 2> shoreRays;
+-    std::array<std::vector<float>, 2> iceShare;
+-    /// Share of sand of the land around each node (the kind of shore of the coast)
+-    std::array<std::vector<float>, 2> sandShare;
+-    /// Coast: per node 1 where beach and land meet close to water (the border gets wider with tufts, appendOverlay)
+-    std::vector<float> beachBorder;
+-    /// Per node 1 where rock and other land meet and next to it (mountainLook::getBorder): the border of the rock with
+-    /// patches and flecks
+-    std::vector<float> rockBorder;
++    /// Coast: the vertices of the visible water layers rebuilt every frame
+     std::vector<waterSurface::ShoreEdgeVertex> shoreVertices;
+     /// Calm zone of the fine detail (terrainDetail::getCalmZone): per vertex of the arrays of the renderer (3 per
+     /// triangle, the edges stay 0) the calm attribute and per node its state (calmNodes) in the frame calmStamp
+@@ -100,10 +48,6 @@ struct TerrainSurfaceData
+     };
+     std::vector<CalmNode> calmNodes;
+     unsigned calmStamp = 0;
+-    /// Per terrain the mean color of the snow texture and whether it is rock; the map has snow terrain built with the
+-    /// snow look (soft, the top layer: the snow layer builds the field of the heights for it, TerrainHook::Snow)
+-    std::vector<terrainMountain::Look> mountainLooks;
+-    bool hasSnow = false;
+     /// Vertices of the overlays (groups: the terrains) and of the water layer of the coast (one group) kept over the
+     /// frames (nodeCache), the calm per vertex of the triangles they were built with and the inputs that are the same
+     /// for all nodes (set of transitions, calm zone, snow look and its version)
+@@ -133,7 +77,19 @@ bool TerrainHook::Ground::isRebuildDue() const
+ 
+ void TerrainHook::Ground::build()
+ {
+-    buildSurface(view_, view_.numTriangles);
++    const MapView& r = view_;
++    auto data = std::make_unique<TerrainSurfaceData>(
++      groundSurface::build(r, game_, {water_ && water_->getWaterShore(), water_ && water_->getSwampShore()}));
++    groundSurface::setLavaFields(r, data->lavaGround);
++    data->overlays.resize(r.getNumTerrains());
++    data->calm.assign(r.numTriangles * 3u, 0.f);
++    data->calmNodes.assign(r.size.x * r.size.y, TerrainSurfaceData::CalmNode());
++    data->builtCalm.assign(r.size.x * r.size.y * 6u, 0.f);
++    data->overlayCache = std::make_unique<nodeCache::NodeCache>(
++      r.size.x, r.size.y, sizeof(terrainSurface::OverlayVertex), r.getNumTerrains());
++    data->shoreCache =
++      std::make_unique<nodeCache::NodeCache>(r.size.x, r.size.y, sizeof(waterSurface::ShoreEdgeVertex), 1);
++    surfaceData_ = std::move(data);
+     generation_++;
+ }
+ 
+@@ -414,136 +370,6 @@ void TerrainHook::Ground::openEdgeScope(std::optional<terrainSurface::DrawScope>
+                     nullptr, look->isHd ? getHdPaint(t) : nullptr);
+ }
+ 
+-namespace {
+-    hdGround::Image decodePng(const std::string& path)
+-    {
+-        const libsiedler2::PixelBufferBGRA buffer = hdAssets::loadPng(path);
+-        hdGround::Image image;
+-        image.width = buffer.getWidth();
+-        image.height = buffer.getHeight();
+-        const uint8_t* pixels = buffer.getPixelPtr();
+-        if(pixels)
+-            image.bgra.assign(pixels, pixels + (static_cast<size_t>(image.width) * image.height * 4u));
+-        return image;
+-    }
+-
+-    /// What the HD ground is drawn from
+-    hdGround::Source getHdSource()
+-    {
+-        return reg::value(reg::Key::terrain_hd_materials) == 0 ? hdGround::Source::Texture :
+-                                                                 hdGround::Source::Materials;
+-    }
+-} // namespace
+-
+-void TerrainHook::Ground::updateHdPaints()
+-{
+-    const unsigned numTerrains = view_.getNumTerrains();
+-    hdPaints_.assign(numTerrains, hdGround::Paint{});
+-    hdTones_.clear();
+-    hdLavaStones_.clear();
+-    if(!surface_)
+-        return;
+-    const hdAssets::PackageInfo* const package = hdAssets::getGroundPackage();
+-    // (the original ground drops the textures of a package chosen before; hidden HD keeps them for showing it again)
+-    if(package && (!hdAssets::isShown() || !hdAssets::isAreaEnabled(hdAssets::Area::World)))
+-        return;
+-    if(terrainNames_.empty())
+-    {
+-        for(const auto t : view_.terrainIndices())
+-            terrainNames_.push_back(view_.get(t).name);
+-    }
+-    for(const std::string& message :
+-        hdGround::sync(package ? package->dir : std::string(), decodePng, terrainNames_, getHdSource()))
+-        LOG.write("HD ground: %1%\n") % message;
+-    if(!package)
+-        return;
+-    if(originalMeans_.size() != numTerrains)
+-    {
+-        originalMeans_.assign(numTerrains, std::nullopt);
+-        isOriginalMeanRead_.assign(numTerrains, false);
+-    }
+-    for(const auto t : view_.terrainIndices())
+-    {
+-        if(const hdGround::Tile* stones = hdGround::findLava(view_.get(t).name))
+-        {
+-            hdLavaStones_.resize(numTerrains, nullptr);
+-            hdLavaStones_[t.value] = stones;
+-        }
+-        const hdGround::Tile* tile = hdGround::find(view_.get(t).name);
+-        if(!tile || !surface_->materials[t.value])
+-            continue;
+-        hdGround::Paint& paint = hdPaints_[t.value];
+-        paint.tile = tile;
+-        if(!isOriginalMeanRead_[t.value])
+-        {
+-            originalMeans_[t.value] = lavaSurface::getTextureMeanColor(getTexture(renderer_, t));
+-            isOriginalMeanRead_[t.value] = true;
+-        }
+-        // (the colour world may move the grass closer to the original than the package does)
+-        const float colorMatch = std::max(tile->colorMatch, worldLook::getGroundColorMatch(view_.get(t).name));
+-        paint.grassMix = colorMatch > 0.f ? worldLook::getGrassMix(view_.get(t).name) : hdGround::GrassMix::None;
+-        if(colorMatch > 0.f && paint.grassMix == hdGround::GrassMix::None)
+-            paint.tint = hdGround::getTint(*tile, originalMeans_[t.value], colorMatch);
+-    }
+-    // (a ground of grass with sand or flowers takes the tint of the terrain of its grass, so that grass matches it and
+-    // the sand keeps the color of the sand next to it, the flowers their colors; the whole ground moved to the mean of
+-    // its original would tint them)
+-    for(const auto t : view_.terrainIndices())
+-    {
+-        hdGround::Paint& paint = hdPaints_[t.value];
+-        if(paint.grassMix == hdGround::GrassMix::None)
+-            continue;
+-        for(const auto other : view_.terrainIndices())
+-        {
+-            if(view_.get(other).name == worldLook::MIXED_GRASS_TERRAIN)
+-                paint.tint = hdPaints_[other.value].tint;
+-        }
+-    }
+-    for(const auto t : view_.terrainIndices())
+-    {
+-        const hdGround::Paint& paint = hdPaints_[t.value];
+-        if(!paint.tile)
+-            continue;
+-        hdTones_.resize(numTerrains, colorMatrix::IDENTITY);
+-        hdTones_[t.value] = hdGround::getTone(paint, originalMeans_[t.value]);
+-    }
+-}
+-
+-std::array<float, 9> TerrainHook::Ground::getTone(unsigned terrain) const
+-{
+-    return terrain < hdTones_.size() ? hdTones_[terrain] : colorMatrix::IDENTITY;
+-}
+-
+-const hdGround::Tile* TerrainHook::Ground::getHdLavaStones(unsigned terrain) const
+-{
+-    return terrain < hdLavaStones_.size() ? hdLavaStones_[terrain] : nullptr;
+-}
+-
+-const hdGround::Paint* TerrainHook::Ground::getHdPaint(MapIdx<MapTerrain> t) const
+-{
+-    return t.value < hdPaints_.size() && hdPaints_[t.value].tile ? &hdPaints_[t.value] : nullptr;
+-}
+-
+-waterSurface::FloeIce TerrainHook::Ground::getFloeIce() const
+-{
+-    waterSurface::FloeIce ice;
+-    for(const auto t : view_.terrainIndices())
+-    {
+-        const hdGround::Paint* paint = getHdPaint(t);
+-        if(!isIceTerrain(view_, t) || !paint || !paint->tile->texture)
+-            continue;
+-        const hdGround::Tile& tile = *paint->tile;
+-        const std::array<float, 2> groundPeriod = {{period_[0], period_[1] * frame::GROUND_Y_SCALE}};
+-        ice.texture = tile.texture;
+-        ice.uv = hdGround::getLattice(tile.pxPerNode, tile.size, groundPeriod).uv;
+-        ice.tint = paint->tint;
+-        for(unsigned c = 0; c < ice.mean.size(); c++)
+-            ice.mean[c] = tile.meanColor[c] * paint->tint[c];
+-        break;
+-    }
+-    return ice;
+-}
+-
+ void TerrainHook::Ground::drawTransitions()
+ {
+     const MapView& desc = view_;
+@@ -604,422 +430,6 @@ void TerrainHook::Ground::drawCoastWater(bool swashOnly)
+         drawShore(true);
+ }
+ 
+-void TerrainHook::Ground::buildSurface(const MapView& desc, unsigned numTriangles)
+-{
+-    const MapView& r = view_;
+-    const MapPt size = r.size;
+-    const auto& terrain = r.terrain;
+-    // Land, mountains and snow get the terrain surface shader; water, lava and other animated terrain keep their
+-    // texture (the water has its own shader) and their edges
+-    auto data = std::make_unique<TerrainSurfaceData>();
+-    data->materials.resize(r.getNumTerrains());
+-    data->details.resize(r.getNumTerrains(), terrainDetail::Kind::None);
+-    data->lavaGround.assign(r.getNumTerrains(), false);
+-    data->meadow.resize(r.getNumTerrains());
+-    data->textureExtents.resize(r.getNumTerrains(), {{0.f, 0.f}});
+-    data->mountainLooks.resize(r.getNumTerrains());
+-    std::vector<bool> soft(r.getNumTerrains(), false);
+-    // Snow look (terrainSnow): the snow blends softly as the top layer, also the snow of the greenland that cannot be
+-    // built on or mined
+-    const bool snowLook = terrainSnow::isOn();
+-    // Soft border of the ground only walked on (the layer above the other land, like the snow)
+-    const bool desertEdge = terrainSurface::getDesertEdge() > 0;
+-    data->walkOnly.assign(r.getNumTerrains(), false);
+-    // (layers: the snow and the ground only walked on above the other land, the ice above all of them)
+-    std::vector<uint8_t> layerOrder(r.getNumTerrains(), orderOf(SoftLayer::Land));
+-    for(const auto t : r.terrainIndices())
+-    {
+-        if(r.get(t).numFrames != 1u)
+-            continue;
+-        switch(desc.get(t).kind)
+-        {
+-            case MapTerrainKind::Land:
+-                if(isIceTerrain(desc, t))
+-                    data->materials[t.value] = terrainSurface::Material::Ice;
+-                else if(isWalkOnly(desc.get(t)))
+-                    data->materials[t.value] = terrainSurface::Material::Sand;
+-                else
+-                    data->materials[t.value] = terrainSurface::Material::Land;
+-                break;
+-            case MapTerrainKind::Mountain: data->materials[t.value] = terrainSurface::Material::Mountain; break;
+-            case MapTerrainKind::Snow: data->materials[t.value] = terrainSurface::Material::Snow; break;
+-            case MapTerrainKind::Water:
+-            case MapTerrainKind::Lava: break;
+-        }
+-        // Only ground that can be built on or mined blends softly: the borders of desert, ice, swamp etc. (walkable at
+-        // most) show where the player can build, so they keep their edges. With terrain_desert_edge the ground only
+-        // walked on (desert, the walkable wasteland, ice) blends softly too, with a narrower border on top of the
+-        // others (the game shows where to build with the space key)
+-        const MapTerrain& td = desc.get(t);
+-        // Fine detail of the ground by the landscape data of the game (not by the color); none on ice
+-        if(data->materials[t.value] && data->materials[t.value] != terrainSurface::Material::Ice)
+-        {
+-            const MapLandscape& ls = desc.get(td.landscape);
+-            data->details[t.value] = terrainDetail::getKind(ls.s2Id, ls.isWinter, td.s2Id);
+-            data->lavaGround[t.value] = terrainLavaGround::isGroundTerrain(ls.isWinter, ls.s2Id, td.s2Id);
+-            // Mountain meadow: the colors and shares of the materials of its texture
+-            if(terrainMountainMeadow::isMeadowTerrain(ls.isWinter, ls.s2Id, td.s2Id))
+-                data->meadow[t.value] = terrainMountainMeadow::readPalette(getTexture(renderer_, t));
+-            // Rock (not the mountain meadow): its share around the nodes damps the field at its border
+-            if(data->materials[t.value] == terrainSurface::Material::Mountain && isRockTerrain(td.s2Id))
+-                data->mountainLooks[t.value].rock = true;
+-            // Snow: the mean color of its texture
+-            if(snowLook && data->materials[t.value] == terrainSurface::Material::Snow)
+-            {
+-                if(const auto mean = lavaSurface::getTextureMeanColor(getTexture(renderer_, t)))
+-                    data->mountainLooks[t.value].meanColor = *mean;
+-                data->hasSnow = true;
+-                layerOrder[t.value] = orderOf(SoftLayer::AboveLand);
+-            }
+-            for(const auto* coords : {&r.get(t).rsuCoords, &r.get(t).usdCoords})
+-            {
+-                for(const auto& c : *coords)
+-                {
+-                    data->textureExtents[t.value][0] = std::max(data->textureExtents[t.value][0], c.x);
+-                    data->textureExtents[t.value][1] = std::max(data->textureExtents[t.value][1], c.y);
+-                }
+-            }
+-        }
+-        soft[t.value] = data->materials[t.value].has_value()
+-                        && (td.is(MapTerrainFlag::Buildable) || td.is(MapTerrainFlag::Mineable)
+-                            || (snowLook && data->materials[t.value] == terrainSurface::Material::Snow));
+-        if(desertEdge && data->materials[t.value] && isWalkOnly(td))
+-        {
+-            soft[t.value] = true;
+-            data->walkOnly[t.value] = true;
+-            layerOrder[t.value] = isIceTerrain(desc, t) ? orderOf(SoftLayer::Ice) : orderOf(SoftLayer::AboveLand);
+-        }
+-    }
+-    // Cobble ground at the lava (terrainLavaGround): closeness to the lava per node, from the nodes touching a lava
+-    // triangle; only if the map has this ground and lava
+-    {
+-        std::vector<bool> lavaNode(static_cast<size_t>(size.x) * size.y, false);
+-        bool anyLava = false;
+-        GRAPHICS_MOD_FOREACH_NODE(size)
+-        {
+-            const MapPt w = r.neighbour(pt, MapDir::West), nw = r.neighbour(pt, MapDir::NorthWest),
+-                        ne = r.neighbour(pt, MapDir::NorthEast);
+-            const std::array<MapIdx<MapTerrain>, 6> around = {
+-              {terrain[r.vertexIdx(pt)][0], terrain[r.vertexIdx(pt)][1], terrain[r.vertexIdx(w)][1],
+-               terrain[r.vertexIdx(nw)][0], terrain[r.vertexIdx(nw)][1], terrain[r.vertexIdx(ne)][0]}};
+-            const bool lava = std::any_of(around.begin(), around.end(), [&](MapIdx<MapTerrain> t) {
+-                return desc.get(t).kind == MapTerrainKind::Lava;
+-            });
+-            lavaNode[r.vertexIdx(pt)] = lava;
+-            anyLava = anyLava || lava;
+-        }
+-        // Glow of the lava (lavaGlow): the same distance over a longer reach, also without the cobble ground
+-        if(anyLava)
+-            lavaGlow::setField(size.x, size.y,
+-                               terrainLavaGround::makeNearField(size.x, size.y, lavaNode, lavaGlow::MAX_REACH_NODES));
+-        else
+-            lavaGlow::setField(0, 0, {});
+-        const bool anyGround =
+-          std::find(data->lavaGround.begin(), data->lavaGround.end(), true) != data->lavaGround.end();
+-        if(anyLava && anyGround)
+-            terrainLavaGround::setNearField(size.x, size.y, terrainLavaGround::makeNearField(size.x, size.y, lavaNode));
+-        else
+-            terrainLavaGround::setNearField(0, 0, {});
+-    }
+-    std::vector<uint16_t> ids(terrain.size() * 2);
+-    for(unsigned i = 0; i < terrain.size(); i++)
+-    {
+-        for(unsigned j = 0; j < 2; j++)
+-            ids[i * 2 + j] = static_cast<uint16_t>(terrain[i][j].value);
+-    }
+-    // Beach: ground that can only be walked on (desert) close to water blends softly with the land next to it. Further
+-    // inland its border keeps the edges, it shows where the player can build (desert). Ice close to water blends softly
+-    // with the water.
+-    std::vector<bool> beach(ids.size(), false);
+-    constexpr unsigned BEACH_NODES = 2;
+-    // (the border of the beach to the land behind it counts further, see beachBorder)
+-    constexpr unsigned BEACH_BORDER_NODES = 4;
+-    std::vector<unsigned> nodeDist(size.x * size.y, BEACH_BORDER_NODES + 1);
+-    {
+-        std::vector<MapPt> front;
+-        GRAPHICS_MOD_FOREACH_NODE(size)
+-        {
+-            // (the 6 triangles around a node: its own two, 1 of W, 0 and 1 of NW, 0 of NE)
+-            const MapPt w = r.neighbour(pt, MapDir::West), nw = r.neighbour(pt, MapDir::NorthWest),
+-                        ne = r.neighbour(pt, MapDir::NorthEast);
+-            const std::array<MapIdx<MapTerrain>, 6> around = {
+-              {terrain[r.vertexIdx(pt)][0], terrain[r.vertexIdx(pt)][1], terrain[r.vertexIdx(w)][1],
+-               terrain[r.vertexIdx(nw)][0], terrain[r.vertexIdx(nw)][1], terrain[r.vertexIdx(ne)][0]}};
+-            if(std::any_of(around.begin(), around.end(),
+-                           [&](MapIdx<MapTerrain> t) { return desc.get(t).kind == MapTerrainKind::Water; }))
+-            {
+-                nodeDist[r.vertexIdx(pt)] = 0;
+-                front.push_back(pt);
+-            }
+-        }
+-        for(unsigned d = 1; d <= BEACH_BORDER_NODES; d++)
+-        {
+-            std::vector<MapPt> next;
+-            for(const MapPt pt : front)
+-            {
+-                for(const MapDir dir : MAP_DIRS)
+-                {
+-                    const MapPt nb = r.neighbour(pt, dir);
+-                    if(nodeDist[r.vertexIdx(nb)] > d)
+-                    {
+-                        nodeDist[r.vertexIdx(nb)] = d;
+-                        next.push_back(nb);
+-                    }
+-                }
+-            }
+-            front = std::move(next);
+-        }
+-        GRAPHICS_MOD_FOREACH_NODE(size)
+-        {
+-            const unsigned pos = r.vertexIdx(pt);
+-            const MapPt sw = r.neighbour(pt, MapDir::SouthWest), se = r.neighbour(pt, MapDir::SouthEast),
+-                        e = r.neighbour(pt, MapDir::East);
+-            for(unsigned j = 0; j < 2; j++)
+-            {
+-                const MapTerrain& td = desc.get(terrain[pos][j]);
+-                // (ice of the winter next to water: soft towards the water, the edge of the water meanders onto it; its
+-                // border to the land stays sharp and keeps its edge textures, see below)
+-                const bool ice = isIceTerrain(desc, terrain[pos][j]);
+-                const bool beachGround = ice
+-                                         || (data->materials[terrain[pos][j].value] && td.kind == MapTerrainKind::Land
+-                                             && td.is(MapTerrainFlag::Walkable) && !td.is(MapTerrainFlag::Buildable)
+-                                             && !td.is(MapTerrainFlag::Mineable));
+-                if(!beachGround)
+-                    continue;
+-                const unsigned d =
+-                  std::min({nodeDist[pos], nodeDist[r.vertexIdx(se)], nodeDist[r.vertexIdx(j == 0 ? sw : e)]});
+-                beach[pos * 2 + j] = d <= BEACH_NODES;
+-            }
+-        }
+-    }
+-    // Families: terrains that look alike (the same edges in the original) and can be used alike (built on, mined, only
+-    // walked on) share linearly, so several meadows around a node do not lose against one other terrain
+-    std::vector<uint16_t> family(soft.size());
+-    for(const auto t : r.terrainIndices())
+-    {
+-        family[t.value] = static_cast<uint16_t>(t.value);
+-        const MapTerrain& td = desc.get(t);
+-        if(!data->materials[t.value] || !td.edgeType)
+-            continue;
+-        const int use = td.is(MapTerrainFlag::Buildable) ? 0 : (td.is(MapTerrainFlag::Mineable) ? 1 : 2);
+-        for(const auto u : r.terrainIndices())
+-        {
+-            if(u.value >= t.value)
+-                break;
+-            const MapTerrain& ud = desc.get(u);
+-            const int useU = ud.is(MapTerrainFlag::Buildable) ? 0 : (ud.is(MapTerrainFlag::Mineable) ? 1 : 2);
+-            if(data->materials[u.value] && ud.edgeType == td.edgeType && useU == use
+-               && isIceTerrain(desc, u) == isIceTerrain(desc, t))
+-            {
+-                family[t.value] = family[u.value];
+-                break;
+-            }
+-        }
+-    }
+-    // (the overlays are drawn by family, then by id, as Transitions orders the layers)
+-    data->drawOrder.clear();
+-    for(const auto t : r.terrainIndices())
+-        data->drawOrder.push_back(static_cast<uint16_t>(t.value));
+-    // (the snow on top of the other terrains)
+-    std::sort(data->drawOrder.begin(), data->drawOrder.end(), [&](uint16_t a, uint16_t b) {
+-        if(layerOrder[a] != layerOrder[b])
+-            return layerOrder[a] < layerOrder[b];
+-        return family[a] != family[b] ? family[a] < family[b] : a < b;
+-    });
+-    // Border of the rock to the land around it (mountainLook seam: wider, with tufts)
+-    if(helpers::containsIf(data->mountainLooks, [](const terrainMountain::Look& look) { return look.rock; }))
+-        data->rockBorder = mountainLook::getBorder(r, mountainLook::getRockTriangles(r));
+-    data->transitions[0].build(size.x, size.y, ids, soft, std::vector<bool>(),
+-                               (snowLook || desertEdge) ? layerOrder : std::vector<uint8_t>(), std::vector<uint8_t>(),
+-                               family);
+-    // Coast: the water (all water terrains as one, not the ice floes) is a soft terrain drawn on top, so the edge of
+-    // the water meanders like the other transitions (waterSurface::ShoreEdgeVertex)
+-    std::vector<uint16_t> coastIds = ids;
+-    std::vector<bool> coastSoft = soft;
+-    // (layers: land, then ice with a sharp border on top of it, then the water)
+-    std::vector<uint8_t> coastOrder(layerOrder);
+-    // (groups: ice and land do not blend into each other's triangles, their border stays on the triangle edges with
+-    // its edge textures; both blend with the water)
+-    std::vector<uint8_t> coastGroup(soft.size(), 1);
+-    for(const auto t : r.terrainIndices())
+-    {
+-        if(isIceTerrain(desc, t))
+-        {
+-            coastOrder[t.value] = orderOf(SoftLayer::Ice);
+-            // (with the soft border of the ground only walked on, ice and land blend like the other ground)
+-            coastGroup[t.value] = desertEdge ? 1 : 2;
+-        } else if(desc.get(t).kind == MapTerrainKind::Water)
+-            coastGroup[t.value] = 0;
+-    }
+-    if(water_ && water_->getWaterShore())
+-    {
+-        for(const auto t : r.terrainIndices())
+-        {
+-            if(desc.get(t).kind == MapTerrainKind::Water && r.get(t).numFrames > 1u)
+-            {
+-                data->coastWater = static_cast<uint16_t>(t.value);
+-                break;
+-            }
+-        }
+-    }
+-    if(data->coastWater)
+-    {
+-        coastSoft[*data->coastWater] = true;
+-        coastOrder[*data->coastWater] = orderOf(SoftLayer::Water);
+-        coastGroup[*data->coastWater] = 0;
+-        for(unsigned i = 0; i < ids.size(); i++)
+-        {
+-            const MapIdx<MapTerrain> t(ids[i]);
+-            if(desc.get(t).kind == MapTerrainKind::Water && !isFloeTerrain(desc, t))
+-                coastIds[i] = *data->coastWater;
+-        }
+-        // Kind of shore per node (the water meets sand, other land and ice differently, waterSurface::CoastProfile):
+-        // sandy is land with the edges of a beach (ground only walked on, e.g. desert, savannah, steppe)
+-        const std::vector<bool> sandy = terrainKinds::getSandyTerrains(desc);
+-        // (per set: the swamp is land, or water)
+-        for(unsigned cs = 0; cs < 2; cs++)
+-        {
+-            data->iceShare[cs].assign(size.x * size.y, 0.f);
+-            data->sandShare[cs].assign(size.x * size.y, 0.f);
+-            GRAPHICS_MOD_FOREACH_NODE(size)
+-            {
+-                const MapPt w = r.neighbour(pt, MapDir::West), nw = r.neighbour(pt, MapDir::NorthWest),
+-                            ne = r.neighbour(pt, MapDir::NorthEast);
+-                unsigned ice = 0, sand = 0, land = 0;
+-                for(const MapIdx<MapTerrain> t :
+-                    {terrain[r.vertexIdx(pt)][0], terrain[r.vertexIdx(pt)][1], terrain[r.vertexIdx(w)][1],
+-                     terrain[r.vertexIdx(nw)][0], terrain[r.vertexIdx(nw)][1], terrain[r.vertexIdx(ne)][0]})
+-                {
+-                    if(desc.get(t).kind == MapTerrainKind::Water || (cs == 1 && isSwampTerrain(desc, t)))
+-                        continue;
+-                    land++;
+-                    ice += isIceTerrain(desc, t) ? 1u : 0u;
+-                    sand += sandy[t.value] ? 1u : 0u;
+-                }
+-                data->iceShare[cs][r.vertexIdx(pt)] = land ? float(ice) / float(land) : 0.f;
+-                data->sandShare[cs][r.vertexIdx(pt)] = land ? float(sand) / float(land) : 0.f;
+-            }
+-        }
+-        // Border of the beach and the land behind it: nodes up to BEACH_BORDER_NODES from water with sandy ground (or
+-        // beach) and another family of land around, and their neighbours
+-        std::vector<bool> border(size.x * size.y, false);
+-        GRAPHICS_MOD_FOREACH_NODE(size)
+-        {
+-            if(nodeDist[r.vertexIdx(pt)] > BEACH_BORDER_NODES)
+-                continue;
+-            const MapPt w = r.neighbour(pt, MapDir::West), nw = r.neighbour(pt, MapDir::NorthWest),
+-                        ne = r.neighbour(pt, MapDir::NorthEast);
+-            bool onBeach = false;
+-            int firstFamily = -1;
+-            bool twoFamilies = false;
+-            for(const unsigned t : {r.vertexIdx(pt) * 2, r.vertexIdx(pt) * 2 + 1, r.vertexIdx(w) * 2 + 1,
+-                                    r.vertexIdx(nw) * 2, r.vertexIdx(nw) * 2 + 1, r.vertexIdx(ne) * 2})
+-            {
+-                const MapIdx<MapTerrain> tt = terrain[t / 2][t % 2];
+-                if(desc.get(tt).kind != MapTerrainKind::Land || isIceTerrain(desc, tt))
+-                    continue;
+-                onBeach = onBeach || beach[t] || sandy[tt.value];
+-                const int fam = family[tt.value];
+-                if(firstFamily < 0)
+-                    firstFamily = fam;
+-                else if(fam != firstFamily)
+-                    twoFamilies = true;
+-            }
+-            border[r.vertexIdx(pt)] = onBeach && twoFamilies;
+-        }
+-        data->beachBorder.assign(size.x * size.y, 0.f);
+-        GRAPHICS_MOD_FOREACH_NODE(size)
+-        {
+-            bool nearBorder = border[r.vertexIdx(pt)];
+-            for(const MapDir dir : MAP_DIRS)
+-                nearBorder = nearBorder || border[r.vertexIdx(r.neighbour(pt, dir))];
+-            data->beachBorder[r.vertexIdx(pt)] = nearBorder ? 1.f : 0.f;
+-        }
+-    }
+-    data->transitions[1].build(size.x, size.y, coastIds, coastSoft, beach, coastOrder, coastGroup, family);
+-    // The coast with the swamp as water (the swamp joins the water layer, its edges to the land get soft as those of
+-    // the water)
+-    std::vector<uint16_t> swampIds;
+-    if(data->coastWater && water_ && water_->getSwampShore())
+-    {
+-        swampIds = coastIds;
+-        for(unsigned i = 0; i < ids.size(); i++)
+-        {
+-            if(isSwampTerrain(desc, MapIdx<MapTerrain>(ids[i])))
+-                swampIds[i] = *data->coastWater;
+-        }
+-        data->transitions[2].build(size.x, size.y, swampIds, coastSoft, beach, coastOrder, coastGroup, family);
+-    }
+-    if(data->coastWater)
+-    {
+-        for(unsigned cs = 0; cs < 2; cs++)
+-        {
+-            const std::vector<uint16_t>& setIds = cs == 0 ? coastIds : swampIds;
+-            if(setIds.empty())
+-                continue;
+-            data->coastWaterTriangle[cs].resize(setIds.size());
+-            for(unsigned i = 0; i < setIds.size(); i++)
+-                data->coastWaterTriangle[cs][i] = setIds[i] == *data->coastWater;
+-            data->shoreRays[cs].assign(size.x * size.y, 0);
+-            GRAPHICS_MOD_FOREACH_NODE(size)
+-            {
+-                data->shoreRays[cs][r.vertexIdx(pt)] = static_cast<uint8_t>(
+-                  triangleBorder::getRays(size.x, size.y, data->coastWaterTriangle[cs], pt.x, pt.y));
+-            }
+-        }
+-    }
+-    data->firstEdge = size.x * size.y * 2;
+-    for(auto& edges : data->softEdges)
+-        edges.assign(numTriangles - data->firstEdge, false);
+-    const auto markEdges = [&](const std::array<MapIdx<MapEdgeType>, 2>& types, const std::array<unsigned, 2>& offsets,
+-                               unsigned a, unsigned b) {
+-        for(unsigned j = 0; j < 2; j++)
+-        {
+-            if(!types[j])
+-                continue;
+-            for(unsigned k = 0; k < data->transitions.size(); k++)
+-            {
+-                if(data->transitions[k].isSoftEdge(a, b))
+-                    data->softEdges[k][offsets[j] - data->firstEdge] = true;
+-            }
+-            // (with the swamp as water: no edges between swamp and water, they are one surface)
+-            if(!swampIds.empty() && swampIds[a] == *data->coastWater && swampIds[b] == *data->coastWater
+-               && swampIds[a] == swampIds[b] && (ids[a] != swampIds[a] || ids[b] != swampIds[b])
+-               && (isSwampTerrain(desc, terrain[a / 2][a % 2]) || isSwampTerrain(desc, terrain[b / 2][b % 2])))
+-                data->softEdges[2][offsets[j] - data->firstEdge] = true;
+-            // (ice keeps its edges towards the land: that border shows where the land ends)
+-            const bool iceA = isIceTerrain(desc, terrain[a / 2][a % 2]),
+-                       iceB = isIceTerrain(desc, terrain[b / 2][b % 2]);
+-            const bool waterA = desc.get(terrain[a / 2][a % 2]).kind == MapTerrainKind::Water,
+-                       waterB = desc.get(terrain[b / 2][b % 2]).kind == MapTerrainKind::Water;
+-            if(iceA != iceB && !waterA && !waterB && !desertEdge)
+-            {
+-                data->softEdges[1][offsets[j] - data->firstEdge] = false;
+-                data->softEdges[2][offsets[j] - data->firstEdge] = false;
+-            }
+-        }
+-    };
+-    GRAPHICS_MOD_FOREACH_NODE(size)
+-    {
+-        const unsigned pos = r.vertexIdx(pt);
+-        const MapEdges& b = r.borders[pos];
+-        const unsigned t1 = pos * 2, t2 = pos * 2 + 1;
+-        const unsigned t3 = r.vertexIdx(r.neighbour(pt, MapDir::East)) * 2;
+-        const unsigned t4 = r.vertexIdx(r.neighbour(pt, MapDir::SouthWest)) * 2 + 1;
+-        markEdges(b.left_right, b.left_right_offset, t1, t2);
+-        markEdges(b.right_left, b.right_left_offset, t2, t3);
+-        markEdges(b.top_down, b.top_down_offset, t1, t4);
+-    }
+-    data->overlays.resize(r.getNumTerrains());
+-    data->calm.assign(r.numTriangles * 3u, 0.f);
+-    data->calmNodes.assign(r.size.x * r.size.y, TerrainSurfaceData::CalmNode());
+-    data->builtCalm.assign(r.size.x * r.size.y * 6u, 0.f);
+-    data->overlayCache =
+-      std::make_unique<nodeCache::NodeCache>(size.x, size.y, sizeof(terrainSurface::OverlayVertex), r.getNumTerrains());
+-    data->shoreCache = std::make_unique<nodeCache::NodeCache>(size.x, size.y, sizeof(waterSurface::ShoreEdgeVertex), 1);
+-    surfaceData_ = std::move(data);
+-}
+-
+ float TerrainHook::Ground::getNodeCalm(const unsigned x, const unsigned y)
+ {
+     TerrainSurfaceData& s = *surface_;
+@@ -1050,6 +460,11 @@ float TerrainHook::Ground::getNodeCalm(const unsigned x, const unsigned y)
+     return calm;
+ }
+ 
++bool TerrainHook::Ground::hasMaterial(MapIdx<MapTerrain> t) const
++{
++    return surface_ && surface_->materials[t.value].has_value();
++}
++
+ terrainMountain::Look TerrainHook::Ground::getMountainLook(MapIdx<MapTerrain> t) const
+ {
+     if(!surface_)
+diff --git a/libs/s25main/graphicsMod/TerrainHookGroundHd.cpp b/libs/s25main/graphicsMod/TerrainHookGroundHd.cpp
+new file mode 100644
+index 000000000..76da6745c
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainHookGroundHd.cpp
+@@ -0,0 +1,153 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/TerrainHook.layers.h"
++#include "graphicsMod/WorldLook.h"
++#include "graphicsMod/core/ColorMatrix.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "hd/HdAssets.h"
++#include "hd/HdPackages.h"
++#include "hd/HdPng.h"
++#include "s25util/Log.h"
++#include <algorithm>
++
++// The HD ground of the ground layer of the terrain hook: the HD texture per terrain from the active HD package with its
++// tint and tone, the HD stones at the lava and the ice of the floes drawn by the water shader.
++
++namespace graphicsMod {
++
++using terrainKinds::isIceTerrain;
++
++namespace {
++    hdGround::Image decodePng(const std::string& path)
++    {
++        const libsiedler2::PixelBufferBGRA buffer = hdAssets::loadPng(path);
++        hdGround::Image image;
++        image.width = buffer.getWidth();
++        image.height = buffer.getHeight();
++        const uint8_t* pixels = buffer.getPixelPtr();
++        if(pixels)
++            image.bgra.assign(pixels, pixels + (static_cast<size_t>(image.width) * image.height * 4u));
++        return image;
++    }
++
++    /// What the HD ground is drawn from
++    hdGround::Source getHdSource()
++    {
++        return reg::value(reg::Key::terrain_hd_materials) == 0 ? hdGround::Source::Texture :
++                                                                 hdGround::Source::Materials;
++    }
++} // namespace
++
++void TerrainHook::Ground::updateHdPaints()
++{
++    const unsigned numTerrains = view_.getNumTerrains();
++    hdPaints_.assign(numTerrains, hdGround::Paint{});
++    hdTones_.clear();
++    hdLavaStones_.clear();
++    if(!surface_)
++        return;
++    const hdAssets::PackageInfo* const package = hdAssets::getGroundPackage();
++    // (the original ground drops the textures of a package chosen before; hidden HD keeps them for showing it again)
++    if(package && (!hdAssets::isShown() || !hdAssets::isAreaEnabled(hdAssets::Area::World)))
++        return;
++    if(terrainNames_.empty())
++    {
++        for(const auto t : view_.terrainIndices())
++            terrainNames_.push_back(view_.get(t).name);
++    }
++    for(const std::string& message :
++        hdGround::sync(package ? package->dir : std::string(), decodePng, terrainNames_, getHdSource()))
++        LOG.write("HD ground: %1%\n") % message;
++    if(!package)
++        return;
++    if(originalMeans_.size() != numTerrains)
++    {
++        originalMeans_.assign(numTerrains, std::nullopt);
++        isOriginalMeanRead_.assign(numTerrains, false);
++    }
++    for(const auto t : view_.terrainIndices())
++    {
++        if(const hdGround::Tile* stones = hdGround::findLava(view_.get(t).name))
++        {
++            hdLavaStones_.resize(numTerrains, nullptr);
++            hdLavaStones_[t.value] = stones;
++        }
++        const hdGround::Tile* tile = hdGround::find(view_.get(t).name);
++        if(!tile || !hasMaterial(t))
++            continue;
++        hdGround::Paint& paint = hdPaints_[t.value];
++        paint.tile = tile;
++        if(!isOriginalMeanRead_[t.value])
++        {
++            originalMeans_[t.value] = lavaSurface::getTextureMeanColor(getTexture(renderer_, t));
++            isOriginalMeanRead_[t.value] = true;
++        }
++        // (the colour world may move the grass closer to the original than the package does)
++        const float colorMatch = std::max(tile->colorMatch, worldLook::getGroundColorMatch(view_.get(t).name));
++        paint.grassMix = colorMatch > 0.f ? worldLook::getGrassMix(view_.get(t).name) : hdGround::GrassMix::None;
++        if(colorMatch > 0.f && paint.grassMix == hdGround::GrassMix::None)
++            paint.tint = hdGround::getTint(*tile, originalMeans_[t.value], colorMatch);
++    }
++    // (a ground of grass with sand or flowers takes the tint of the terrain of its grass, so that grass matches it and
++    // the sand keeps the color of the sand next to it, the flowers their colors; the whole ground moved to the mean of
++    // its original would tint them)
++    for(const auto t : view_.terrainIndices())
++    {
++        hdGround::Paint& paint = hdPaints_[t.value];
++        if(paint.grassMix == hdGround::GrassMix::None)
++            continue;
++        for(const auto other : view_.terrainIndices())
++        {
++            if(view_.get(other).name == worldLook::MIXED_GRASS_TERRAIN)
++                paint.tint = hdPaints_[other.value].tint;
++        }
++    }
++    for(const auto t : view_.terrainIndices())
++    {
++        const hdGround::Paint& paint = hdPaints_[t.value];
++        if(!paint.tile)
++            continue;
++        hdTones_.resize(numTerrains, colorMatrix::IDENTITY);
++        hdTones_[t.value] = hdGround::getTone(paint, originalMeans_[t.value]);
++    }
++}
++
++std::array<float, 9> TerrainHook::Ground::getTone(unsigned terrain) const
++{
++    return terrain < hdTones_.size() ? hdTones_[terrain] : colorMatrix::IDENTITY;
++}
++
++const hdGround::Tile* TerrainHook::Ground::getHdLavaStones(unsigned terrain) const
++{
++    return terrain < hdLavaStones_.size() ? hdLavaStones_[terrain] : nullptr;
++}
++
++const hdGround::Paint* TerrainHook::Ground::getHdPaint(MapIdx<MapTerrain> t) const
++{
++    return t.value < hdPaints_.size() && hdPaints_[t.value].tile ? &hdPaints_[t.value] : nullptr;
++}
++
++waterSurface::FloeIce TerrainHook::Ground::getFloeIce() const
++{
++    waterSurface::FloeIce ice;
++    for(const auto t : view_.terrainIndices())
++    {
++        const hdGround::Paint* paint = getHdPaint(t);
++        if(!isIceTerrain(view_, t) || !paint || !paint->tile->texture)
++            continue;
++        const hdGround::Tile& tile = *paint->tile;
++        const std::array<float, 2> groundPeriod = {{period_[0], period_[1] * frame::GROUND_Y_SCALE}};
++        ice.texture = tile.texture;
++        ice.uv = hdGround::getLattice(tile.pxPerNode, tile.size, groundPeriod).uv;
++        ice.tint = paint->tint;
++        for(unsigned c = 0; c < ice.mean.size(); c++)
++            ice.mean[c] = tile.meanColor[c] * paint->tint[c];
++        break;
++    }
++    return ice;
++}
++
++} // namespace graphicsMod
+diff --git a/libs/s25main/graphicsMod/terrain/GroundSurface.cpp b/libs/s25main/graphicsMod/terrain/GroundSurface.cpp
+new file mode 100644
+index 000000000..8fda9dadb
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/GroundSurface.cpp
+@@ -0,0 +1,542 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/terrain/GroundSurface.h"
++#include "graphicsMod/LavaSurface.h"
++#include "graphicsMod/TerrainLavaGround.h"
++#include "graphicsMod/TerrainSnow.h"
++#include "graphicsMod/core/TriangleBorder.h"
++#include "graphicsMod/lavaglow/LavaGlow.h"
++#include "graphicsMod/terrain/MapGame.h"
++#include "graphicsMod/terrain/MapView.h"
++#include "graphicsMod/terrain/MountainLook.h"
++#include "graphicsMod/terrain/TerrainKinds.h"
++#include <algorithm>
++
++// The ground of the terrain surface shader built per map, step by step: the look per terrain, the beaches, the families
++// of terrains alike and their order, the soft transitions, the coast and the edges the transitions replace.
++
++namespace graphicsMod::groundSurface {
++
++using terrainKinds::isFloeTerrain;
++using terrainKinds::isIceTerrain;
++using terrainKinds::isRockTerrain;
++using terrainKinds::isSwampTerrain;
++using terrainKinds::isWalkOnly;
++using terrainSurface::SoftLayer;
++
++namespace {
++    /// Nodes from water within which ground only walked on is a beach that blends softly with the land next to it
++    constexpr unsigned BEACH_NODES = 2;
++    /// Nodes from water within which the border of the beach to the land behind it counts (beachBorder)
++    constexpr unsigned BEACH_BORDER_NODES = 4;
++
++    constexpr uint8_t orderOf(SoftLayer layer) { return static_cast<uint8_t>(layer); }
++
++    /// The terrains of the 6 triangles around a node: its own two, 1 of W, 0 and 1 of NW, 0 of NE
++    std::array<MapIdx<MapTerrain>, 6> getTerrainsAround(const MapView& map, MapPt pt)
++    {
++        const auto& terrain = map.terrain;
++        const MapPt w = map.neighbour(pt, MapDir::West), nw = map.neighbour(pt, MapDir::NorthWest),
++                    ne = map.neighbour(pt, MapDir::NorthEast);
++        return {{terrain[map.vertexIdx(pt)][0], terrain[map.vertexIdx(pt)][1], terrain[map.vertexIdx(w)][1],
++                 terrain[map.vertexIdx(nw)][0], terrain[map.vertexIdx(nw)][1], terrain[map.vertexIdx(ne)][0]}};
++    }
++
++    /// Which terrains blend softly and in which layer of the transitions (SoftLayer), per terrain
++    struct Softness
++    {
++        std::vector<bool> soft;
++        std::vector<uint8_t> layerOrder;
++    };
++
++    /// The look of each terrain (material, fine detail, cobble ground, meadow, extent of its texture, snow and rock)
++    /// and whether it blends softly
++    Softness setLooks(GroundSurface& s, const MapView& map, const MapGame& game, bool snowLook, bool desertEdge)
++    {
++        const unsigned numTerrains = map.getNumTerrains();
++        // Land, mountains and snow get the terrain surface shader; water, lava and other animated terrain keep their
++        // texture (the water has its own shader) and their edges
++        s.materials.resize(numTerrains);
++        s.details.resize(numTerrains, terrainDetail::Kind::None);
++        s.lavaGround.assign(numTerrains, false);
++        s.meadow.resize(numTerrains);
++        s.textureExtents.resize(numTerrains, {{0.f, 0.f}});
++        s.mountainLooks.resize(numTerrains);
++        s.walkOnly.assign(numTerrains, false);
++        Softness softness;
++        softness.soft.assign(numTerrains, false);
++        // (layers: the snow and the ground only walked on above the other land, the ice above all of them)
++        softness.layerOrder.assign(numTerrains, orderOf(SoftLayer::Land));
++        for(const auto t : map.terrainIndices())
++        {
++            if(map.get(t).numFrames != 1u)
++                continue;
++            switch(map.get(t).kind)
++            {
++                case MapTerrainKind::Land:
++                    if(isIceTerrain(map, t))
++                        s.materials[t.value] = terrainSurface::Material::Ice;
++                    else if(isWalkOnly(map.get(t)))
++                        s.materials[t.value] = terrainSurface::Material::Sand;
++                    else
++                        s.materials[t.value] = terrainSurface::Material::Land;
++                    break;
++                case MapTerrainKind::Mountain: s.materials[t.value] = terrainSurface::Material::Mountain; break;
++                case MapTerrainKind::Snow: s.materials[t.value] = terrainSurface::Material::Snow; break;
++                case MapTerrainKind::Water:
++                case MapTerrainKind::Lava: break;
++            }
++            // Only ground that can be built on or mined blends softly: the borders of desert, ice, swamp etc.
++            // (walkable at most) show where the player can build, so they keep their edges. With terrain_desert_edge
++            // the ground only walked on (desert, the walkable wasteland, ice) blends softly too, with a narrower border
++            // on top of the others (the game shows where to build with the space key)
++            const MapTerrain& td = map.get(t);
++            // Fine detail of the ground by the landscape data of the game (not by the color); none on ice
++            if(s.materials[t.value] && s.materials[t.value] != terrainSurface::Material::Ice)
++            {
++                const MapLandscape& ls = map.get(td.landscape);
++                s.details[t.value] = terrainDetail::getKind(ls.s2Id, ls.isWinter, td.s2Id);
++                s.lavaGround[t.value] = terrainLavaGround::isGroundTerrain(ls.isWinter, ls.s2Id, td.s2Id);
++                // Mountain meadow: the colors and shares of the materials of its texture
++                if(terrainMountainMeadow::isMeadowTerrain(ls.isWinter, ls.s2Id, td.s2Id))
++                    s.meadow[t.value] = terrainMountainMeadow::readPalette(game.getTexture(t));
++                // Rock (not the mountain meadow): its share around the nodes damps the field at its border
++                if(s.materials[t.value] == terrainSurface::Material::Mountain && isRockTerrain(td.s2Id))
++                    s.mountainLooks[t.value].rock = true;
++                // Snow: the mean color of its texture
++                if(snowLook && s.materials[t.value] == terrainSurface::Material::Snow)
++                {
++                    if(const auto mean = lavaSurface::getTextureMeanColor(game.getTexture(t)))
++                        s.mountainLooks[t.value].meanColor = *mean;
++                    s.hasSnow = true;
++                    softness.layerOrder[t.value] = orderOf(SoftLayer::AboveLand);
++                }
++                for(const auto* coords : {&map.get(t).rsuCoords, &map.get(t).usdCoords})
++                {
++                    for(const auto& c : *coords)
++                    {
++                        s.textureExtents[t.value][0] = std::max(s.textureExtents[t.value][0], c.x);
++                        s.textureExtents[t.value][1] = std::max(s.textureExtents[t.value][1], c.y);
++                    }
++                }
++            }
++            softness.soft[t.value] = s.materials[t.value].has_value()
++                                     && (td.is(MapTerrainFlag::Buildable) || td.is(MapTerrainFlag::Mineable)
++                                         || (snowLook && s.materials[t.value] == terrainSurface::Material::Snow));
++            if(desertEdge && s.materials[t.value] && isWalkOnly(td))
++            {
++                softness.soft[t.value] = true;
++                s.walkOnly[t.value] = true;
++                softness.layerOrder[t.value] =
++                  isIceTerrain(map, t) ? orderOf(SoftLayer::Ice) : orderOf(SoftLayer::AboveLand);
++            }
++        }
++        return softness;
++    }
++
++    /// Terrain id per triangle (2 per node) as the transitions read it
++    std::vector<uint16_t> getTriangleIds(const MapView& map)
++    {
++        const auto& terrain = map.terrain;
++        std::vector<uint16_t> ids(terrain.size() * 2);
++        for(unsigned i = 0; i < terrain.size(); i++)
++        {
++            for(unsigned j = 0; j < 2; j++)
++                ids[i * 2 + j] = static_cast<uint16_t>(terrain[i][j].value);
++        }
++        return ids;
++    }
++
++    /// Distance of each node to the nearest node touching water, in nodes up to BEACH_BORDER_NODES (more: further)
++    std::vector<unsigned> getWaterDistances(const MapView& map)
++    {
++        const MapPt size = map.size;
++        std::vector<unsigned> nodeDist(size.x * size.y, BEACH_BORDER_NODES + 1);
++        std::vector<MapPt> front;
++        GRAPHICS_MOD_FOREACH_NODE(size)
++        {
++            const std::array<MapIdx<MapTerrain>, 6> around = getTerrainsAround(map, pt);
++            if(std::any_of(around.begin(), around.end(),
++                           [&](MapIdx<MapTerrain> t) { return map.get(t).kind == MapTerrainKind::Water; }))
++            {
++                nodeDist[map.vertexIdx(pt)] = 0;
++                front.push_back(pt);
++            }
++        }
++        for(unsigned d = 1; d <= BEACH_BORDER_NODES; d++)
++        {
++            std::vector<MapPt> next;
++            for(const MapPt pt : front)
++            {
++                for(const MapDir dir : MAP_DIRS)
++                {
++                    const MapPt nb = map.neighbour(pt, dir);
++                    if(nodeDist[map.vertexIdx(nb)] > d)
++                    {
++                        nodeDist[map.vertexIdx(nb)] = d;
++                        next.push_back(nb);
++                    }
++                }
++            }
++            front = std::move(next);
++        }
++        return nodeDist;
++    }
++
++    /// Per triangle: a beach. Ground that can only be walked on (desert) close to water blends softly with the land
++    /// next to it. Further inland its border keeps the edges, it shows where the player can build (desert). Ice close
++    /// to water blends softly with the water.
++    std::vector<bool> getBeach(const GroundSurface& s, const MapView& map, const std::vector<unsigned>& nodeDist)
++    {
++        const auto& terrain = map.terrain;
++        std::vector<bool> beach(terrain.size() * 2, false);
++        GRAPHICS_MOD_FOREACH_NODE(map.size)
++        {
++            const unsigned pos = map.vertexIdx(pt);
++            const MapPt sw = map.neighbour(pt, MapDir::SouthWest), se = map.neighbour(pt, MapDir::SouthEast),
++                        e = map.neighbour(pt, MapDir::East);
++            for(unsigned j = 0; j < 2; j++)
++            {
++                const MapTerrain& td = map.get(terrain[pos][j]);
++                // (ice of the winter next to water: soft towards the water, the edge of the water meanders onto it; its
++                // border to the land stays sharp and keeps its edge textures, see getCoastLayers)
++                const bool ice = isIceTerrain(map, terrain[pos][j]);
++                const bool beachGround = ice
++                                         || (s.materials[terrain[pos][j].value] && td.kind == MapTerrainKind::Land
++                                             && td.is(MapTerrainFlag::Walkable) && !td.is(MapTerrainFlag::Buildable)
++                                             && !td.is(MapTerrainFlag::Mineable));
++                if(!beachGround)
++                    continue;
++                const unsigned d =
++                  std::min({nodeDist[pos], nodeDist[map.vertexIdx(se)], nodeDist[map.vertexIdx(j == 0 ? sw : e)]});
++                beach[pos * 2 + j] = d <= BEACH_NODES;
++            }
++        }
++        return beach;
++    }
++
++    /// Families: terrains that look alike (the same edges in the original) and can be used alike (built on, mined,
++    /// only walked on) share linearly, so several meadows around a node do not lose against one other terrain
++    std::vector<uint16_t> getFamilies(const GroundSurface& s, const MapView& map)
++    {
++        std::vector<uint16_t> family(map.getNumTerrains());
++        for(const auto t : map.terrainIndices())
++        {
++            family[t.value] = static_cast<uint16_t>(t.value);
++            const MapTerrain& td = map.get(t);
++            if(!s.materials[t.value] || !td.edgeType)
++                continue;
++            const int use = td.is(MapTerrainFlag::Buildable) ? 0 : (td.is(MapTerrainFlag::Mineable) ? 1 : 2);
++            for(const auto u : map.terrainIndices())
++            {
++                if(u.value >= t.value)
++                    break;
++                const MapTerrain& ud = map.get(u);
++                const int useU = ud.is(MapTerrainFlag::Buildable) ? 0 : (ud.is(MapTerrainFlag::Mineable) ? 1 : 2);
++                if(s.materials[u.value] && ud.edgeType == td.edgeType && useU == use
++                   && isIceTerrain(map, u) == isIceTerrain(map, t))
++                {
++                    family[t.value] = family[u.value];
++                    break;
++                }
++            }
++        }
++        return family;
++    }
++
++    /// The overlays are drawn by layer (the snow on top of the other terrains), by family, then by id, as Transitions
++    /// orders the layers
++    std::vector<uint16_t> getDrawOrder(const MapView& map, const std::vector<uint8_t>& layerOrder,
++                                       const std::vector<uint16_t>& family)
++    {
++        std::vector<uint16_t> drawOrder;
++        for(const auto t : map.terrainIndices())
++            drawOrder.push_back(static_cast<uint16_t>(t.value));
++        std::sort(drawOrder.begin(), drawOrder.end(), [&](uint16_t a, uint16_t b) {
++            if(layerOrder[a] != layerOrder[b])
++                return layerOrder[a] < layerOrder[b];
++            return family[a] != family[b] ? family[a] < family[b] : a < b;
++        });
++        return drawOrder;
++    }
++
++    /// The terrains of the transitions of the coast: the water (all water terrains as one, not the ice floes) is a soft
++    /// terrain drawn on top, so the edge of the water meanders like the other transitions
++    /// (waterSurface::ShoreEdgeVertex)
++    struct CoastLayers
++    {
++        std::vector<uint16_t> ids;
++        std::vector<bool> soft;
++        /// Layers: land, then ice with a sharp border on top of it, then the water
++        std::vector<uint8_t> order;
++        /// Groups: ice and land do not blend into each other's triangles, their border stays on the triangle edges
++        /// with its edge textures; both blend with the water
++        std::vector<uint8_t> group;
++    };
++
++    CoastLayers getCoastLayers(const MapView& map, const std::vector<uint16_t>& ids, const Softness& softness,
++                               std::optional<uint16_t> coastWater, bool desertEdge)
++    {
++        CoastLayers coast{ids, softness.soft, softness.layerOrder, std::vector<uint8_t>(softness.soft.size(), 1)};
++        for(const auto t : map.terrainIndices())
++        {
++            if(isIceTerrain(map, t))
++            {
++                coast.order[t.value] = orderOf(SoftLayer::Ice);
++                // (with the soft border of the ground only walked on, ice and land blend like the other ground)
++                coast.group[t.value] = desertEdge ? 1 : 2;
++            } else if(map.get(t).kind == MapTerrainKind::Water)
++                coast.group[t.value] = 0;
++        }
++        if(!coastWater)
++            return coast;
++        coast.soft[*coastWater] = true;
++        coast.order[*coastWater] = orderOf(SoftLayer::Water);
++        coast.group[*coastWater] = 0;
++        for(unsigned i = 0; i < ids.size(); i++)
++        {
++            const MapIdx<MapTerrain> t(ids[i]);
++            if(map.get(t).kind == MapTerrainKind::Water && !isFloeTerrain(map, t))
++                coast.ids[i] = *coastWater;
++        }
++        return coast;
++    }
++
++    /// The water terrain of the layer of the coast: the first animated water
++    std::optional<uint16_t> findCoastWater(const MapView& map)
++    {
++        for(const auto t : map.terrainIndices())
++        {
++            if(map.get(t).kind == MapTerrainKind::Water && map.get(t).numFrames > 1u)
++                return static_cast<uint16_t>(t.value);
++        }
++        return std::nullopt;
++    }
++
++    /// Kind of shore per node (the water meets sand, other land and ice differently, waterSurface::CoastProfile):
++    /// sandy is land with the edges of a beach (ground only walked on, e.g. desert, savannah, steppe)
++    void setShoreShares(GroundSurface& s, const MapView& map, const std::vector<bool>& sandy)
++    {
++        const MapPt size = map.size;
++        // (per set: the swamp is land, or water)
++        for(unsigned cs = 0; cs < 2; cs++)
++        {
++            s.iceShare[cs].assign(size.x * size.y, 0.f);
++            s.sandShare[cs].assign(size.x * size.y, 0.f);
++            GRAPHICS_MOD_FOREACH_NODE(size)
++            {
++                unsigned ice = 0, sand = 0, land = 0;
++                for(const MapIdx<MapTerrain> t : getTerrainsAround(map, pt))
++                {
++                    if(map.get(t).kind == MapTerrainKind::Water || (cs == 1 && isSwampTerrain(map, t)))
++                        continue;
++                    land++;
++                    ice += isIceTerrain(map, t) ? 1u : 0u;
++                    sand += sandy[t.value] ? 1u : 0u;
++                }
++                s.iceShare[cs][map.vertexIdx(pt)] = land ? float(ice) / float(land) : 0.f;
++                s.sandShare[cs][map.vertexIdx(pt)] = land ? float(sand) / float(land) : 0.f;
++            }
++        }
++    }
++
++    /// Border of the beach and the land behind it: nodes up to BEACH_BORDER_NODES from water with sandy ground (or
++    /// beach) and another family of land around, and their neighbours
++    std::vector<float> getBeachBorder(const MapView& map, const std::vector<unsigned>& nodeDist,
++                                      const std::vector<bool>& beach, const std::vector<bool>& sandy,
++                                      const std::vector<uint16_t>& family)
++    {
++        const MapPt size = map.size;
++        const auto& terrain = map.terrain;
++        std::vector<bool> border(size.x * size.y, false);
++        GRAPHICS_MOD_FOREACH_NODE(size)
++        {
++            if(nodeDist[map.vertexIdx(pt)] > BEACH_BORDER_NODES)
++                continue;
++            const MapPt w = map.neighbour(pt, MapDir::West), nw = map.neighbour(pt, MapDir::NorthWest),
++                        ne = map.neighbour(pt, MapDir::NorthEast);
++            bool onBeach = false;
++            int firstFamily = -1;
++            bool twoFamilies = false;
++            for(const unsigned t : {map.vertexIdx(pt) * 2, map.vertexIdx(pt) * 2 + 1, map.vertexIdx(w) * 2 + 1,
++                                    map.vertexIdx(nw) * 2, map.vertexIdx(nw) * 2 + 1, map.vertexIdx(ne) * 2})
++            {
++                const MapIdx<MapTerrain> tt = terrain[t / 2][t % 2];
++                if(map.get(tt).kind != MapTerrainKind::Land || isIceTerrain(map, tt))
++                    continue;
++                onBeach = onBeach || beach[t] || sandy[tt.value];
++                const int fam = family[tt.value];
++                if(firstFamily < 0)
++                    firstFamily = fam;
++                else if(fam != firstFamily)
++                    twoFamilies = true;
++            }
++            border[map.vertexIdx(pt)] = onBeach && twoFamilies;
++        }
++        std::vector<float> beachBorder(size.x * size.y, 0.f);
++        GRAPHICS_MOD_FOREACH_NODE(size)
++        {
++            bool nearBorder = border[map.vertexIdx(pt)];
++            for(const MapDir dir : MAP_DIRS)
++                nearBorder = nearBorder || border[map.vertexIdx(map.neighbour(pt, dir))];
++            beachBorder[map.vertexIdx(pt)] = nearBorder ? 1.f : 0.f;
++        }
++        return beachBorder;
++    }
++
++    /// The triangles of the water layer of the coast and the edges of water per node, per set (coastIds, swampIds: the
++    /// terrain per triangle without and with the swamp as water, empty: the set is not built)
++    void setCoastWaterTriangles(GroundSurface& s, const MapView& map, const std::vector<uint16_t>& coastIds,
++                                const std::vector<uint16_t>& swampIds)
++    {
++        const MapPt size = map.size;
++        for(unsigned cs = 0; cs < 2; cs++)
++        {
++            const std::vector<uint16_t>& ids = cs == 0 ? coastIds : swampIds;
++            if(ids.empty())
++                continue;
++            s.coastWaterTriangle[cs].resize(ids.size());
++            for(unsigned i = 0; i < ids.size(); i++)
++                s.coastWaterTriangle[cs][i] = ids[i] == *s.coastWater;
++            s.shoreRays[cs].assign(size.x * size.y, 0);
++            GRAPHICS_MOD_FOREACH_NODE(size)
++            {
++                s.shoreRays[cs][map.vertexIdx(pt)] =
++                  static_cast<uint8_t>(triangleBorder::getRays(size.x, size.y, s.coastWaterTriangle[cs], pt.x, pt.y));
++            }
++        }
++    }
++
++    /// The edge triangles replaced by the soft transitions of each set (ids, swampIds: the terrain per triangle without
++    /// and with the swamp as water, empty: without)
++    void setSoftEdges(GroundSurface& s, const MapView& map, const std::vector<uint16_t>& ids,
++                      const std::vector<uint16_t>& swampIds, bool desertEdge)
++    {
++        const auto& terrain = map.terrain;
++        s.firstEdge = map.size.x * map.size.y * 2;
++        for(auto& edges : s.softEdges)
++            edges.assign(map.numTriangles - s.firstEdge, false);
++        const auto markEdges = [&](const std::array<MapIdx<MapEdgeType>, 2>& types,
++                                   const std::array<unsigned, 2>& offsets, unsigned a, unsigned b) {
++            for(unsigned j = 0; j < 2; j++)
++            {
++                if(!types[j])
++                    continue;
++                for(unsigned k = 0; k < s.transitions.size(); k++)
++                {
++                    if(s.transitions[k].isSoftEdge(a, b))
++                        s.softEdges[k][offsets[j] - s.firstEdge] = true;
++                }
++                // (with the swamp as water: no edges between swamp and water, they are one surface)
++                if(!swampIds.empty() && swampIds[a] == *s.coastWater && swampIds[b] == *s.coastWater
++                   && swampIds[a] == swampIds[b] && (ids[a] != swampIds[a] || ids[b] != swampIds[b])
++                   && (isSwampTerrain(map, terrain[a / 2][a % 2]) || isSwampTerrain(map, terrain[b / 2][b % 2])))
++                    s.softEdges[2][offsets[j] - s.firstEdge] = true;
++                // (ice keeps its edges towards the land: that border shows where the land ends)
++                const bool iceA = isIceTerrain(map, terrain[a / 2][a % 2]),
++                           iceB = isIceTerrain(map, terrain[b / 2][b % 2]);
++                const bool waterA = map.get(terrain[a / 2][a % 2]).kind == MapTerrainKind::Water,
++                           waterB = map.get(terrain[b / 2][b % 2]).kind == MapTerrainKind::Water;
++                if(iceA != iceB && !waterA && !waterB && !desertEdge)
++                {
++                    s.softEdges[1][offsets[j] - s.firstEdge] = false;
++                    s.softEdges[2][offsets[j] - s.firstEdge] = false;
++                }
++            }
++        };
++        GRAPHICS_MOD_FOREACH_NODE(map.size)
++        {
++            const unsigned pos = map.vertexIdx(pt);
++            const MapEdges& b = map.borders[pos];
++            const unsigned t1 = pos * 2, t2 = pos * 2 + 1;
++            const unsigned t3 = map.vertexIdx(map.neighbour(pt, MapDir::East)) * 2;
++            const unsigned t4 = map.vertexIdx(map.neighbour(pt, MapDir::SouthWest)) * 2 + 1;
++            markEdges(b.left_right, b.left_right_offset, t1, t2);
++            markEdges(b.right_left, b.right_left_offset, t2, t3);
++            markEdges(b.top_down, b.top_down_offset, t1, t4);
++        }
++    }
++} // namespace
++
++GroundSurface build(const MapView& map, const MapGame& game, const Shores shores)
++{
++    const MapPt size = map.size;
++    GroundSurface s;
++    // Snow look (terrainSnow): the snow blends softly as the top layer, also the snow of the greenland that cannot be
++    // built on or mined
++    const bool snowLook = terrainSnow::isOn();
++    // Soft border of the ground only walked on (the layer above the other land, like the snow)
++    const bool desertEdge = terrainSurface::getDesertEdge() > 0;
++    const Softness softness = setLooks(s, map, game, snowLook, desertEdge);
++    const std::vector<uint16_t> ids = getTriangleIds(map);
++    const std::vector<unsigned> nodeDist = getWaterDistances(map);
++    const std::vector<bool> beach = getBeach(s, map, nodeDist);
++    const std::vector<uint16_t> family = getFamilies(s, map);
++    s.drawOrder = getDrawOrder(map, softness.layerOrder, family);
++    // Border of the rock to the land around it (mountainLook seam: wider, with tufts)
++    if(std::any_of(s.mountainLooks.begin(), s.mountainLooks.end(),
++                   [](const terrainMountain::Look& look) { return look.rock; }))
++        s.rockBorder = mountainLook::getBorder(map, mountainLook::getRockTriangles(map));
++    s.transitions[0].build(size.x, size.y, ids, softness.soft, std::vector<bool>(),
++                           (snowLook || desertEdge) ? softness.layerOrder : std::vector<uint8_t>(),
++                           std::vector<uint8_t>(), family);
++    if(shores.hasWater)
++        s.coastWater = findCoastWater(map);
++    const CoastLayers coast = getCoastLayers(map, ids, softness, s.coastWater, desertEdge);
++    if(s.coastWater)
++    {
++        const std::vector<bool> sandy = terrainKinds::getSandyTerrains(map);
++        setShoreShares(s, map, sandy);
++        s.beachBorder = getBeachBorder(map, nodeDist, beach, sandy, family);
++    }
++    s.transitions[1].build(size.x, size.y, coast.ids, coast.soft, beach, coast.order, coast.group, family);
++    // The coast with the swamp as water (the swamp joins the water layer, its edges to the land get soft as those of
++    // the water)
++    std::vector<uint16_t> swampIds;
++    if(s.coastWater && shores.hasSwamp)
++    {
++        swampIds = coast.ids;
++        for(unsigned i = 0; i < ids.size(); i++)
++        {
++            if(isSwampTerrain(map, MapIdx<MapTerrain>(ids[i])))
++                swampIds[i] = *s.coastWater;
++        }
++        s.transitions[2].build(size.x, size.y, swampIds, coast.soft, beach, coast.order, coast.group, family);
++    }
++    if(s.coastWater)
++        setCoastWaterTriangles(s, map, coast.ids, swampIds);
++    setSoftEdges(s, map, ids, swampIds, desertEdge);
++    return s;
++}
++
++void setLavaFields(const MapView& map, const std::vector<bool>& lavaGround)
++{
++    // Closeness to the lava per node, from the nodes touching a lava triangle
++    const MapPt size = map.size;
++    std::vector<bool> lavaNode(static_cast<size_t>(size.x) * size.y, false);
++    bool anyLava = false;
++    GRAPHICS_MOD_FOREACH_NODE(size)
++    {
++        const std::array<MapIdx<MapTerrain>, 6> around = getTerrainsAround(map, pt);
++        const bool lava = std::any_of(around.begin(), around.end(),
++                                      [&](MapIdx<MapTerrain> t) { return map.get(t).kind == MapTerrainKind::Lava; });
++        lavaNode[map.vertexIdx(pt)] = lava;
++        anyLava = anyLava || lava;
++    }
++    // Glow of the lava (lavaGlow): the same distance over a longer reach, also without the cobble ground
++    if(anyLava)
++        lavaGlow::setField(size.x, size.y,
++                           terrainLavaGround::makeNearField(size.x, size.y, lavaNode, lavaGlow::MAX_REACH_NODES));
++    else
++        lavaGlow::setField(0, 0, {});
++    // Cobble ground at the lava (terrainLavaGround): only if the map has this ground and lava
++    const bool anyGround = std::find(lavaGround.begin(), lavaGround.end(), true) != lavaGround.end();
++    if(anyLava && anyGround)
++        terrainLavaGround::setNearField(size.x, size.y, terrainLavaGround::makeNearField(size.x, size.y, lavaNode));
++    else
++        terrainLavaGround::setNearField(0, 0, {});
++}
++
++} // namespace graphicsMod::groundSurface
+diff --git a/libs/s25main/graphicsMod/terrain/GroundSurface.h b/libs/s25main/graphicsMod/terrain/GroundSurface.h
+new file mode 100644
+index 000000000..a6b64884e
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/GroundSurface.h
+@@ -0,0 +1,83 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/TerrainSurface.h"
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++namespace graphicsMod {
++
++class MapGame;
++class MapView;
++
++/// What the ground layer of the terrain builds per map for the terrain surface shader (graphicsMod/TerrainSurface): the
++/// look of each terrain, the soft transitions between the terrains (without the coast, with it, with the swamp as
++/// water) and per node what the overlays of the coast and of the rock read
++struct GroundSurface
++{
++    /// Material per terrain, nullopt: drawn without the shader (water, lava, animated terrain)
++    std::vector<std::optional<terrainSurface::Material>> materials;
++    /// Kind of fine detail of the ground per terrain (terrainDetail)
++    std::vector<terrainDetail::Kind> details;
++    /// Per terrain: the cobble ground at the lava (terrainLavaGround)
++    std::vector<bool> lavaGround;
++    /// Per terrain: the palette of the mountain meadow of the greenland (terrainMountainMeadow), nullopt: not it
++    std::vector<std::optional<terrainMountainMeadow::Palette>> meadow;
++    /// Largest texture coordinates of each terrain (its region in its texture) for the smooth magnification
++    std::vector<std::array<float, 2>> textureExtents;
++    /// Soft transitions without (terrain_blend 1) and with the beaches (terrain_blend 2, coast), the latter also with
++    /// the swamp as water (waterSurface::getSwamp)
++    std::array<terrainSurface::Transitions, 3> transitions;
++    /// Per edge triangle (index - firstEdge): edge between two soft terrains, replaced by the soft transition (without
++    /// and with the beaches, with the swamp as water)
++    std::array<std::vector<bool>, 3> softEdges;
++    unsigned firstEdge = 0;
++    /// Terrain ids in the order their overlays are drawn (by family, then by id, as Transitions orders the layers)
++    std::vector<uint16_t> drawOrder;
++    /// Per terrain: ground only walked on that blends softly by terrainSurface::getDesertEdge (its narrower border)
++    std::vector<bool> walkOnly;
++    /// Coast (transitions[1], needs the water surface): all water but ice floes is one layer with this id, drawn with
++    /// the water surface on top of the others
++    std::optional<uint16_t> coastWater;
++    /// Coast, per set (without and with the swamp as water): the triangles of the water layer, per node the edges
++    /// between water and other triangles (triangleBorder::getRays, the edge of ice) and the share of ice among the land
++    /// around it
++    std::array<std::vector<bool>, 2> coastWaterTriangle;
++    std::array<std::vector<uint8_t>, 2> shoreRays;
++    std::array<std::vector<float>, 2> iceShare;
++    /// Share of sand of the land around each node (the kind of shore of the coast)
++    std::array<std::vector<float>, 2> sandShare;
++    /// Coast: per node 1 where beach and land meet close to water (the border gets wider with tufts, appendOverlay)
++    std::vector<float> beachBorder;
++    /// Per node 1 where rock and other land meet and next to it (mountainLook::getBorder): the border of the rock with
++    /// patches and flecks
++    std::vector<float> rockBorder;
++    /// Per terrain the mean color of the snow texture and whether it is rock; the map has snow terrain built with the
++    /// snow look (soft, the top layer: the snow layer builds the field of the heights for it)
++    std::vector<terrainMountain::Look> mountainLooks;
++    bool hasSnow = false;
++};
++
++namespace groundSurface {
++    /// The distances of the water to the shore the water layer has built (the coast is built only with the first, its
++    /// set with the swamp as water only with both)
++    struct Shores
++    {
++        bool hasWater = false;
++        bool hasSwamp = false;
++    };
++
++    /// Builds the ground of a map with the snow look and the soft border of the ground only walked on as set now. Reads
++    /// the textures of the snow and of the mountain meadow from the game
++    GroundSurface build(const MapView& map, const MapGame& game, Shores shores);
++    /// Sets the closeness to the lava per node for its glow (lavaGlow) and, where the map has it, for the cobble ground
++    /// at the lava (terrainLavaGround; lavaGround: per terrain, GroundSurface::lavaGround)
++    void setLavaFields(const MapView& map, const std::vector<bool>& lavaGround);
++} // namespace groundSurface
++
++} // namespace graphicsMod

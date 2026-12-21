@@ -1,0 +1,397 @@
+From 48b4a502c82724627454187620ec30568d0a2aac Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 108/677] Graphics mod: ground apron in the world look
+
+The world look runs the ground apron pass before the object shadows
+(same profile section and pass P6, which now also reads a copy
+of the scene), so the shadows lie on the apron, and switches the
+G-buffer on for it. With the apron the tall grass does not grow on the
+yard of a building and the strip around it: buildings, building sites
+and the nodes of large buildings are a new obstacle of the tall grass
+(an ellipse further behind the node than in front of it), only while
+the switch is on. Translations of the setting, tests of the stages, the
+shader interface and the obstacle.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/CMakeLists.txt                   |  1 +
+ libs/s25main/graphicsMod/TallGrass.cpp        |  9 ++
+ libs/s25main/graphicsMod/TallGrass.h          |  8 +-
+ libs/s25main/graphicsMod/TerrainHookGame.cpp  | 16 +++
+ libs/s25main/graphicsMod/WorldLook.cpp        | 11 ++-
+ libs/s25main/graphicsMod/frame/Pass.cpp       |  6 +-
+ .../graphicsMod/languages/graphicsMod.pot     |  8 ++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  8 ++
+ .../simple/testGraphicsModMenuItems.cpp       |  4 +-
+ .../simple/testGraphicsModSettings.cpp        |  5 +-
+ tests/s25Main/simple/testGroundApron.cpp      | 99 +++++++++++++++++++
+ 11 files changed, 166 insertions(+), 9 deletions(-)
+ create mode 100644 tests/s25Main/simple/testGroundApron.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index e436f2c03..249b0ee72 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -73,6 +73,7 @@ AddDirectory(figures)
+ AddDirectory(gameData)
+ AddDirectory(gameTypes)
+ AddDirectory(graphicsMod)
++AddDirectory(graphicsMod/apron)
+ AddDirectory(graphicsMod/clouds)
+ AddDirectory(graphicsMod/frame)
+ AddDirectory(graphicsMod/maplook)
+diff --git a/libs/s25main/graphicsMod/TallGrass.cpp b/libs/s25main/graphicsMod/TallGrass.cpp
+index 8207c2445..c3c8471b3 100644
+--- a/libs/s25main/graphicsMod/TallGrass.cpp
++++ b/libs/s25main/graphicsMod/TallGrass.cpp
+@@ -1113,6 +1113,8 @@ Footprint getFootprint(Obstacle obstacle)
+         case Obstacle::Large: return {18.f, 9.f, 0.f, 0.f};
+         case Obstacle::Stone: return {14.f, 7.f, 0.f, 0.f};
+         case Obstacle::Field: return {25.f, 12.f, 0.f, 0.f};
++        // (the yard of a small building is 40 to 56 wide in front of its walls, with the widest strip around it)
++        case Obstacle::Building: return {.rx = 34.f, .ry = 17.f, .bodyHalfWidth = 0.f, .bodyHeight = 0.f};
+     }
+     return {0.f, 0.f, 0.f, 0.f};
+ }
+@@ -1154,6 +1156,13 @@ float getScaleAtObstacle(const Clump& clump, Obstacle obstacle, float dx, float
+     if(obstacle == Obstacle::None)
+         return clump.scale;
+     const Footprint f = getFootprint(obstacle);
++    // (a building: none on its yard and the strip around it; in front the strip is calm ground, the clumps that grow
++    // beyond it stay as they are)
++    if(obstacle == Obstacle::Building)
++    {
++        const float bx = dx / f.rx, by = (dy + BUILDING_BACK) / f.ry;
++        return (bx * bx) + (by * by) < 1.f ? 0.f : clump.scale;
++    }
+     const float ex = dx / f.rx, ey = dy / f.ry;
+     // (on the foot of the object)
+     if(ex * ex + ey * ey < 1.f)
+diff --git a/libs/s25main/graphicsMod/TallGrass.h b/libs/s25main/graphicsMod/TallGrass.h
+index e2a48d2cc..1ebf70897 100644
+--- a/libs/s25main/graphicsMod/TallGrass.h
++++ b/libs/s25main/graphicsMod/TallGrass.h
+@@ -236,7 +236,10 @@ enum class Obstacle : uint8_t
+     Medium, ///< static objects of size 1 (big stones, dead trees, stalagmites)
+     Large,  ///< static objects of size 2 (ruins, castles)
+     Stone,  ///< granite
+-    Field   ///< grain and grape fields, harvested ones as well
++    Field,  ///< grain and grape fields, harvested ones as well
++    /// a building, a building site or a node of a large building (only with the ground apron of the buildings, the
++    /// calm ground at their foot): no clump on the ground of its yard and the strip around it
++    Building
+ };
+ /// Lower outline of an object of a kind in world pixels from the node it stands on: an ellipse on the ground (half
+ /// width rx, half height ry on the screen) where nothing grows and whose front edge is the bottom of the object, above
+@@ -247,6 +250,9 @@ struct Footprint
+     float bodyHalfWidth, bodyHeight;
+ };
+ Footprint getFootprint(Obstacle obstacle);
++/// The yard of a building and the strip around it lie further behind its node than the foot of other objects: the
++/// center of the ellipse of Obstacle::Building is this many world pixels behind (above) the node
++constexpr float BUILDING_BACK = 8.f;
+ /// Columns of one world pixel of a cell of the atlas
+ constexpr unsigned CELL_COLUMNS = 20;
+ /// Height of the blades of a variant per column of its cell above the root, in world pixels at scale 1 (0 where there
+diff --git a/libs/s25main/graphicsMod/TerrainHookGame.cpp b/libs/s25main/graphicsMod/TerrainHookGame.cpp
+index 393593cfb..615483f5a 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGame.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGame.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "CaptureMask.h"
+ #include "FOWObjects.h"
++#include "graphicsMod/Register.h"
+ #include "graphicsMod/TerrainHook.layers.h"
+ #include "graphicsMod/ViewVisibility.h"
+ #include "helpers/EnumRange.h"
+@@ -45,6 +46,16 @@ namespace {
+             default: return Obstacle::None;
+         }
+     }
++
++    /// The ground apron of the buildings is shown (graphicsMod::groundApron)
++    bool hasApron() { return reg::value(reg::Key::ground_apron) > 0; }
++
++    bool isBuilding(const noBase& obj)
++    {
++        const NodalObjectType type = obj.getType();
++        return type == NodalObjectType::Building || type == NodalObjectType::Buildingsite
++               || type == NodalObjectType::Extension;
++    }
+ } // namespace
+ 
+ namespace terrainGround {
+@@ -74,6 +85,9 @@ namespace terrainGround {
+             }
+             if(mapNode.obj)
+                 ground.obstacle = getObstacle(*mapNode.obj);
++            // (the ground apron keeps the tall grass off the yard of a building and the strip around it)
++            if(mapNode.obj && isBuilding(*mapNode.obj) && hasApron())
++                ground.obstacle = tallGrass::Obstacle::Building;
+         } else if(const FOWObject* fow = gwv.getYoungestFOWObject(pt))
+         {
+             const FoW_Type type = fow->getType();
+@@ -81,6 +95,8 @@ namespace terrainGround {
+             ground.obstacle = type == FoW_Type::Tree ?
+                                 tallGrass::Obstacle::Tree :
+                                 (type == FoW_Type::Granite ? tallGrass::Obstacle::Stone : tallGrass::Obstacle::None);
++            if((type == FoW_Type::Building || type == FoW_Type::Buildingsite) && hasApron())
++                ground.obstacle = tallGrass::Obstacle::Building;
+         }
+         const BoundaryStones& stones =
+           vis == Visibility::FogOfWar ? gwv.getYoungestFOWNode(pt).boundary_stones : mapNode.boundary_stones;
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index 334774dd4..9e132a62c 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -15,6 +15,7 @@
+ #include "graphicsMod/SpriteHook.h"
+ #include "graphicsMod/WallLight.h"
+ #include "graphicsMod/WaterReflection.h"
++#include "graphicsMod/apron/GroundApron.h"
+ #include "graphicsMod/clouds/CloudShadow.h"
+ #include "graphicsMod/core/FrameProfile.h"
+ #include "graphicsMod/core/GlContext.h"
+@@ -462,8 +463,9 @@ DrawScope::DrawScope(GameWorldView& view)
+     const bool farFull = farShare >= 1.f;
+     // Wall light: needs the mask pass, also if the look itself does not read the mask
+     const bool wallLight = !farFull && graphicsMod::wallLight::isWanted();
+-    // The G-buffer is drawn in the mask pass too, also for the object shadows that read it
+-    const bool objectShadow = !farFull && graphicsMod::objectShadow::isWanted();
++    // The G-buffer is drawn in the mask pass too, also for the object shadows and the ground apron that read it
++    const bool objectShadow =
++      !farFull && (graphicsMod::objectShadow::isWanted() || graphicsMod::groundApron::isWanted());
+     // Water reflections only where the zoom shows them: far out neither the pass nor the figures in the G-buffer
+     const float screenPerWorld = view.getZoomFactor() * VIDEODRIVER.getDpiScale();
+     const bool waterReflection = !farFull && graphicsMod::waterReflection::beginFrame(screenPerWorld);
+@@ -655,11 +657,14 @@ void DrawScope::finish()
+     context().lookDrawing = false;
+     if(s.chain)
+     {
+-        // Shadows of the objects on each other: onto the world before the passes of the look
++        // Calm ground at the foot of the buildings, then the shadows of the objects on each other on it: onto the world
++        // before the passes of the look
+         if(s.objectShadow)
+         {
+             s.objectShadow = false;
+             const graphicsMod::frameProfile::Scope profileObjectShadow(graphicsMod::frameProfile::ObjectShadow);
++            graphicsMod::groundApron::apply(s.chain->getMaskTexture(), s.objectShadowSize[0], s.objectShadowSize[1],
++                                            s.farKeep);
+             graphicsMod::objectShadow::apply(s.chain->getMaskTexture(), s.objectShadowSize[0], s.objectShadowSize[1],
+                                              s.farKeep);
+         }
+diff --git a/libs/s25main/graphicsMod/frame/Pass.cpp b/libs/s25main/graphicsMod/frame/Pass.cpp
+index b104c4c51..f00714164 100644
+--- a/libs/s25main/graphicsMod/frame/Pass.cpp
++++ b/libs/s25main/graphicsMod/frame/Pass.cpp
+@@ -28,7 +28,7 @@ const std::array<Pass, NUM_PASSES>& getPasses()
+        "P1_mask",
+        0,
+        Mask | GBuffer,
+-       {K::wall_light, K::gbuffer, K::object_shadow, K::water_reflection},
++       {K::wall_light, K::gbuffer, K::object_shadow, K::ground_apron, K::water_reflection},
+        "without the mask the passes that read it are off",
+        {fp::MaskClear, fp::MaskPass, fp::MaskTerrainPrep, fp::MaskTerrainDraw, fp::MaskOverlays, fp::MaskDeco,
+         fp::MaskPlants, fp::MaskEdges, fp::MaskRoads, fp::MaskObjects, fp::MaskShadow, fp::MaskGBufferFlush,
+@@ -52,9 +52,9 @@ const std::array<Pass, NUM_PASSES>& getPasses()
+       {PassId::ShadowBlend, "P5_shadow", Shadow, Scene, {K::cast_shadow}, "shadows of the original", {fp::Shadow}},
+       {PassId::GBufferLight,
+        "P6_object_shadow",
+-       GBuffer | Mask,
++       GBuffer | Mask | SceneCopy,
+        Scene,
+-       {K::object_shadow, K::cloud_shadow},
++       {K::object_shadow, K::cloud_shadow, K::ground_apron},
+        "pass off",
+        {fp::ObjectShadow}},
+       {PassId::Reflection,
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 62e7671d8..02176ec8d 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -65,6 +65,14 @@ msgstr ""
+ msgid "Bunch grass in the wasteland"
+ msgstr ""
+ 
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "Ground apron"
++msgstr ""
++
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "Calm ground around the buildings, without grass (0 off, 1 narrow, 2 medium, 3 wide)"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/light/switches.inc
+ msgid "Cast shadows (0 original)"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index f6a47849a..6d2130e2b 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -65,6 +65,14 @@ msgstr "Helligkeit"
+ msgid "Bunch grass in the wasteland"
+ msgstr "Horstgras im Ödland"
+ 
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "Ground apron"
++msgstr "Bodensaum"
++
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "Calm ground around the buildings, without grass (0 off, 1 narrow, 2 medium, 3 wide)"
++msgstr "Ruhiger Boden um die Gebäude, ohne Gras (0 aus, 1 schmal, 2 mittel, 3 breit)"
++
+ #: libs/s25main/graphicsMod/light/switches.inc
+ msgid "Cast shadows (0 original)"
+ msgstr "Schlagschatten (0 Original)"
+diff --git a/tests/s25Main/simple/testGraphicsModMenuItems.cpp b/tests/s25Main/simple/testGraphicsModMenuItems.cpp
+index 8eb5b300d..a403caca7 100644
+--- a/tests/s25Main/simple/testGraphicsModMenuItems.cpp
++++ b/tests/s25Main/simple/testGraphicsModMenuItems.cpp
+@@ -41,7 +41,7 @@ std::vector<std::string> getKeys(const std::vector<K>& keys)
+ 
+ BOOST_AUTO_TEST_SUITE(GraphicsModMenuItems)
+ 
+-// The menu of the target picture: 25 items for the player in six groups, four for diagnosis
++// The menu of the target picture: 31 items for the player in six groups, five for diagnosis
+ BOOST_AUTO_TEST_CASE(ItemsOfTheTargetPicture)
+ {
+     using Items = std::vector<std::pair<std::string, std::string>>;
+@@ -61,6 +61,7 @@ BOOST_AUTO_TEST_CASE(ItemsOfTheTargetPicture)
+                             {"Terrain", "Ground details"},
+                             {"Terrain", "Shore and swamp plants"},
+                             {"Terrain", "Tall grass"},
++                            {"Terrain", "Ground apron"},
+                             {"Terrain", "Soft roads"},
+                             {"Water & coast", "Water"},
+                             {"Water & coast", "Water color"},
+@@ -72,6 +73,7 @@ BOOST_AUTO_TEST_CASE(ItemsOfTheTargetPicture)
+                             {"Mountains", "Lava"},
+                             {"Light & shadow", "Shader look"},
+                             {"Light & shadow", "Shadows"},
++                            {"Light & shadow", "Cloud shadows"},
+                             {"Light & shadow", "Wall light"},
+                             {"Light & shadow", "Fire and smoke"},
+                             {"Developer/diagnosis", "Shaders without look package"},
+diff --git a/tests/s25Main/simple/testGraphicsModSettings.cpp b/tests/s25Main/simple/testGraphicsModSettings.cpp
+index 251637ca8..3edc9d6d1 100644
+--- a/tests/s25Main/simple/testGraphicsModSettings.cpp
++++ b/tests/s25Main/simple/testGraphicsModSettings.cpp
+@@ -340,7 +340,10 @@ BOOST_AUTO_TEST_CASE(OldSettingsOfTheUserLoadTheSameValues)
+                                                                                  {"map_look", 0, 0},
+                                                                                  {"map_look_onset", 2, 2},
+                                                                                  {"map_look_exponent", 7, 7},
+-                                                                                 {"map_look_roads", 3, 3}};
++                                                                                 {"map_look_roads", 3, 3},
++                                                                                 {"cloud_shadow", 1, 1},
++                                                                                 {"cloud_shadow_still", 0, 0},
++                                                                                 {"ground_apron", 1, 1}};
+ 
+     libsiedler2::ArchivItem_Ini section(GraphicsModSettings::SECTION_NAME);
+     for(const auto& it : USER_SECTION_20261023)
+diff --git a/tests/s25Main/simple/testGroundApron.cpp b/tests/s25Main/simple/testGroundApron.cpp
+new file mode 100644
+index 000000000..0c848f789
+--- /dev/null
++++ b/tests/s25Main/simple/testGroundApron.cpp
+@@ -0,0 +1,99 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "CaptureMask.h"
++#include "GlslInterface.h"
++#include "graphicsMod/GBuffer.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/TallGrass.h"
++#include "graphicsMod/apron/GroundApron.h"
++#include "graphicsMod/core/Glsl.h"
++#include <boost/test/unit_test.hpp>
++
++namespace ga = graphicsMod::groundApron;
++namespace reg = graphicsMod::reg;
++
++namespace {
++struct SwitchFixture
++{
++    SwitchFixture() { reg::set(reg::Key::ground_apron, reg::entry(reg::Key::ground_apron).defaultValue); }
++    ~SwitchFixture() { reg::set(reg::Key::ground_apron, reg::entry(reg::Key::ground_apron).defaultValue); }
++};
++
++glslTest::Interface parseFragmentShader()
++{
++    return glslTest::parse(graphicsMod::glsl::Source("apron/GroundApron.frag.glsl").text());
++}
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(GroundApronSuite, SwitchFixture)
++
++BOOST_AUTO_TEST_CASE(NarrowByDefaultAndOffAtZero)
++{
++    BOOST_TEST(reg::entry(reg::Key::ground_apron).defaultValue == 1);
++    reg::set(reg::Key::ground_apron, 0);
++    BOOST_TEST(!ga::isWanted());
++}
++
++BOOST_AUTO_TEST_CASE(WidthsGrowWithTheLevel)
++{
++    BOOST_TEST(ga::getWidth(0) == 0.f);
++    for(unsigned level = 1; level <= ga::MAX_LEVEL; level++)
++        BOOST_TEST(ga::getWidth(level) > ga::getWidth(level - 1));
++    BOOST_TEST(ga::getWidth(ga::MAX_LEVEL + 5) == ga::getWidth(ga::MAX_LEVEL));
++}
++
++BOOST_AUTO_TEST_CASE(CalmColorComesFromCoarserLevelsZoomedIn)
++{
++    // Zoomed far out a screen pixel holds the mean already: the full image
++    BOOST_TEST(ga::getCalmLod(0.25f) == 0.f);
++    BOOST_TEST(ga::getCalmLod(0.5f) == 0.f);
++    BOOST_TEST(ga::getCalmLod(2.f) == 2.f);
++    BOOST_TEST(ga::getCalmLod(3.f) > ga::getCalmLod(2.f));
++}
++
++BOOST_AUTO_TEST_CASE(ShaderReadsWhatTheCodeSets)
++{
++    const glslTest::Interface fs = parseFragmentShader();
++    const glslTest::Interface vs = glslTest::parse(graphicsMod::glsl::Source("light/ObjectShadow.vert.glsl").text());
++    BOOST_TEST(fs.version == glslTest::MOD_VERSION);
++    BOOST_TEST(glslTest::getLinkErrors(vs, fs).empty(), boost::test_tools::per_element());
++    const std::map<std::string, glslTest::Variable> expected = {
++      {"gbuffer", {"sampler2D", 0}},    {"mask", {"sampler2D", 0}},
++      {"image", {"sampler2D", 0}},      {"gbufferInvSize", {"vec2", 0}},
++      {"imageInvSize", {"vec2", 0}},    {"margin", {"float", 0}},
++      {"screenPerWorld", {"float", 0}}, {"width", {"float", 0}},
++      {"calmLod", {"float", 0}},        {"keep", {"float", 0}}};
++    BOOST_TEST((fs.uniforms == expected));
++}
++
++BOOST_AUTO_TEST_CASE(ShaderKnowsTheLayersAndIdsOfTheMasks)
++{
++    const glslTest::Interface fs = parseFragmentShader();
++    BOOST_TEST(fs.constants.at("BUILDING") == static_cast<int>(captureMask::Layer::Building));
++    BOOST_TEST(fs.constants.at("TERRAIN") == static_cast<int>(captureMask::Layer::Terrain));
++    BOOST_TEST(fs.constants.at("FIGURE_ID") == graphicsMod::gbuffer::FIGURE_ID);
++}
++
++BOOST_AUTO_TEST_CASE(NoTallGrassOnTheYardAndTheStrip)
++{
++    namespace tg = graphicsMod::tallGrass;
++    const tg::Clump clump{0, 0.3f, 0.3f, 0, 1.f, 0.f, 1.f, 0.f, 1.f, 0};
++    const tg::Footprint f = tg::getFootprint(tg::Obstacle::Building);
++    // On the node, on the yard behind it and beside the walls: none
++    BOOST_TEST(tg::getScaleAtObstacle(clump, tg::Obstacle::Building, 0.f, 0.f) == 0.f);
++    BOOST_TEST(tg::getScaleAtObstacle(clump, tg::Obstacle::Building, 0.f, -tg::BUILDING_BACK) == 0.f);
++    BOOST_TEST(tg::getScaleAtObstacle(clump, tg::Obstacle::Building, f.rx - 1.f, -tg::BUILDING_BACK) == 0.f);
++    // Beyond the strip in front, beside and behind: as it is (not shorter, the building does not stand on it)
++    const float front = f.ry - tg::BUILDING_BACK;
++    BOOST_TEST(tg::getScaleAtObstacle(clump, tg::Obstacle::Building, 0.f, front + 0.5f) == clump.scale);
++    BOOST_TEST(tg::getScaleAtObstacle(clump, tg::Obstacle::Building, f.rx + 0.5f, -tg::BUILDING_BACK) == clump.scale);
++    BOOST_TEST(tg::getScaleAtObstacle(clump, tg::Obstacle::Building, 0.f, -tg::BUILDING_BACK - f.ry - 0.5f)
++               == clump.scale);
++    // The strip reaches further behind the node than in front of it
++    BOOST_TEST(front > 0.f);
++    BOOST_TEST(f.ry + tg::BUILDING_BACK > front);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

@@ -1,0 +1,234 @@
+From 70aa63245d9d22b485694a39bbe2b22d5d357df7 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 572/677] Graphics mod: the edge of a rock takes the cast
+ shadow of the rock, no bright seam between the rock and its shadow
+
+The composite of the cast shadows darkens only pixels that equal the ground before the objects. The outermost
+pixels of a filtered sprite edge count as object and stayed bright next to the shadow. Until now only the pad of a
+ship marked such pixels. The silhouettes of rocks (granite, the rocks of the decoration) now carry a mark in the
+blue channel as well; the composite darkens their edge pixels that are close to the ground colour, up to two pixels
+from the ground. The RockScope is set at every rock length, not only above 100 percent.
+---
+ libs/s25main/graphicsMod/CastShadow.cpp       | 28 ++++++++++++----
+ libs/s25main/graphicsMod/CastShadow.h         |  7 ++++
+ libs/s25main/graphicsMod/ObjectHook.cpp       |  8 ++---
+ .../light/CastShadow.composite.frag.glsl      | 18 +++++++++-
+ tests/s25Main/simple/testCastShadow.cpp       | 33 +++++++++++++++++++
+ 5 files changed, 80 insertions(+), 14 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index e9731d992..0e75a18aa 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -119,6 +119,8 @@ namespace {
+         bool needsOwnShadow = false;
+         /// Alpha test of the sprite as drawn into the frame (getReceiveRamp)
+         GLfloat alphaMin = 0.f;
++        /// A rock (RockScope): the edge of its sprite takes the shadow too (ROCK_EDGE_MARK)
++        bool rock = false;
+     };
+ 
+     /// A vertex of a visible sprite in the receive pass (getReceiveRamp): where it is drawn, where the sun ray through
+@@ -243,6 +245,8 @@ namespace {
+         float lengthScale = 1.f;
+         /// Decoration under a DecoScope: its low sprites cast a longer shadow (getDecoLength, DECO_TALL)
+         bool decoOn = false;
++        /// Sprites under a RockScope
++        bool rockOn = false;
+         /// Sprites under an Unshaded scope: drawn as they are
+         bool unshadedOn = false;
+         /// The objects take on the shadows of the others in this frame (getReceiveRamp): every visible sprite in the
+@@ -321,10 +325,11 @@ namespace {
+     const graphicsMod::glsl::Source BLUR_SHADER("light/CastShadow.blur.frag.glsl");
+ 
+     // uFrame: the frame after the objects, uGround: the frame before them (terrain and roads), uSharp: the silhouettes
+-    // (r darkness, g darkness * relative height, b darkness of the pads of ships), uSoft: the same blurred. Only pixels
+-    // the objects left untouched get the shadow; near the foot it is sharp, towards the far end the blurred one. In the
+-    // pad of a ship, the outermost pixels of an object next to the ground (its soft edge, partly ground) get a share
+-    // (HULL_PAD_EDGE): else they stay as a bright seam between the hull and its shadow.
++    // (r darkness, g darkness * relative height, b darkness of the pads of ships, ROCK_EDGE_MARK of rocks), uSoft: the
++    // same blurred. Only pixels the objects left untouched get the shadow; near the foot it is sharp, towards the far
++    // end the blurred one. In the pad of a ship and in the shadow of a rock, the outermost pixels of an object next to
++    // the ground (its soft edge, partly ground) get a share (HULL_PAD_EDGE): else they stay as a bright seam between
++    // the object and its shadow.
+     const graphicsMod::glsl::Source COMPOSITE_SHADER("light/CastShadow.composite.frag.glsl");
+ 
+     // The silhouettes into the height buffer: the length of the shadow of each of their points, the maximum of all
+@@ -723,6 +728,7 @@ namespace {
+         q.originY = q.footY;
+         q.flat = flat;
+         q.lengthScale = s.lengthScale;
++        q.rock = s.rockOn;
+         if(s.decoOn)
+             q.lengthScale *= getDecoBoost(q.v[3] - q.v[1]);
+         q.darkness = darkness;
+@@ -996,9 +1002,10 @@ namespace {
+             const float dx = q.flat ? 0.f : shearX * h;
+             const GLubyte r = toByte(darkness / COLOR_SCALE), g = toByte(darkness * farShare / COLOR_SCALE);
+             const GLubyte a = lengthByte(h * p.length * q.lengthScale);
++            const GLubyte b = q.rock ? ROCK_EDGE_MARK : 0;
+             // left, right
+-            corners[row == 0 ? 0 : 1] = Vertex{left + dx, yOut, u0, texV, r, g, 0, a};
+-            corners[row == 0 ? 3 : 2] = Vertex{right + dx, yOut, u1, texV, r, g, 0, a};
++            corners[row == 0 ? 0 : 1] = Vertex{left + dx, yOut, u0, texV, r, g, b, a};
++            corners[row == 0 ? 3 : 2] = Vertex{right + dx, yOut, u1, texV, r, g, b, a};
+         }
+         out.insert(out.end(), corners.begin(), corners.end());
+     }
+@@ -2014,14 +2021,21 @@ const effectBatch::Cover* getEffectCover()
+     return s.active && !s.silent && s.hasCover ? &EFFECT_COVER : nullptr;
+ }
+ 
+-RockScope::RockScope() : prevLength_(state().lengthScale)
++RockScope::RockScope() : prevLength_(state().lengthScale), prevOn_(state().rockOn)
+ {
+     state().lengthScale = getRockLength();
++    state().rockOn = true;
+ }
+ 
+ RockScope::~RockScope()
+ {
+     state().lengthScale = prevLength_;
++    state().rockOn = prevOn_;
++}
++
++bool isRockScopeActive()
++{
++    return state().rockOn;
+ }
+ 
+ DecoScope::DecoScope() : prevOn_(state().decoOn)
+diff --git a/libs/s25main/graphicsMod/CastShadow.h b/libs/s25main/graphicsMod/CastShadow.h
+index f388cc60f..5bda5b402 100644
+--- a/libs/s25main/graphicsMod/CastShadow.h
++++ b/libs/s25main/graphicsMod/CastShadow.h
+@@ -121,6 +121,9 @@ constexpr float HULL_PAD_MIN_ALPHA = 0x10 / 255.f;
+ /// Share of the shadow of the pad on the outermost pixels of an object next to the shadowed ground (soft edge of the
+ /// hull, partly ground)
+ constexpr float HULL_PAD_EDGE = 0.9f;
++/// Blue channel of the silhouette of a rock in the shadow buffer: marks where the outermost pixels of an object take
++/// the shadow as at the pad of a ship (HULL_PAD_EDGE), the sprite of a rock has a filtered edge next to its shadow
++constexpr GLubyte ROCK_EDGE_MARK = 255;
+ /// Share of the darkness of the pad at heightAboveFoot sprite pixels above the foot (1 at and below the foot, 0 from
+ /// HULL_PAD_HEIGHT on)
+ float getHullPad(float heightAboveFoot);
+@@ -220,8 +223,12 @@ public:
+ 
+ private:
+     float prevLength_;
++    bool prevOn_;
+ };
+ 
++/// True while a RockScope exists
++bool isRockScopeActive();
++
+ /// Setting "cast_shadow_deco_length": length of the shadow of the low decoration (stones, bones, tufts) relative to
+ /// that of other objects, in percent (100 to 400, 100 as before). The sheared silhouette of a flat stone is a sliver
+ /// behind it and the shadow bitmap of the original is left out under cast shadows: such a stone then casts next to no
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 22d1c3d76..081be3996 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -669,8 +669,7 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+             const auto& deco = *checkedCast<const noStaticObject*>(&obj);
+             if(castShadow::isDecoRock(deco.getItemFile(), deco.getItemID()))
+             {
+-                if(castShadow::getRockLength() > 1.f)
+-                    rock_.emplace();
++                rock_.emplace();
+             } else if(castShadow::getDecoLength() > 1.f)
+                 deco_.emplace();
+             return;
+@@ -680,10 +679,7 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+         case GO_Type::Shipbuildingsite: caster_.emplace(pos); return;
+         case GO_Type::Grainfield:
+         case GO_Type::Grapefield: receiver_.emplace(); return;
+-        case GO_Type::Granite:
+-            if(castShadow::getRockLength() > 1.f)
+-                rock_.emplace();
+-            return;
++        case GO_Type::Granite: rock_.emplace(); return;
+         default: break;
+     }
+     // Buildings: their image stands on the lower edge of its body (also without a shadow bitmap of the original, the
+diff --git a/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl b/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
+index 3e2d82646..93bab68be 100644
+--- a/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
++++ b/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
+@@ -20,6 +20,13 @@ uniform sampler2D uBuildingSoft;
+ uniform float uReceivedOn;
+ uniform sampler2D uReceived;
+ varying vec2 vUv;
++// Blue channel of the silhouette of a rock from which the edge of an object takes the shadow of the rock (above the
++// pads of ships, ROCK_EDGE_MARK in CastShadow.h)
++const float ROCK_EDGE_FROM = 0.9;
++// Distance of the colour of an edge pixel from the ground (largest channel difference) below which it takes the whole
++// share of the shadow, and from which it is a pixel of the rock and takes none
++const float EDGE_NEAR_GROUND = 0.06;
++const float EDGE_FAR_GROUND = 0.18;
+ // Rounding of the frame and of the cover to 8 bits
+ const float EFFECT_TOLERANCE = 1.5 / 255.0;
+ float isGround(vec2 uv)
+@@ -71,7 +78,16 @@ void main()
+     {
+         float n = isGround(vUv + vec2(uTexel.x, 0.0)) + isGround(vUv - vec2(uTexel.x, 0.0))
+                   + isGround(vUv + vec2(0.0, uTexel.y)) + isGround(vUv - vec2(0.0, uTexel.y));
+-        edge = n > 0.5 ? uPadEdge : 0.0;
++        float share = uPadEdge;
++        if(sharp.b > ROCK_EDGE_FROM)
++        {
++            // The edge of a rock is up to two pixels wide, and only its pixels close to the ground take the shadow
++            n += isGround(vUv + vec2(2.0 * uTexel.x, 0.0)) + isGround(vUv - vec2(2.0 * uTexel.x, 0.0))
++                 + isGround(vUv + vec2(0.0, 2.0 * uTexel.y)) + isGround(vUv - vec2(0.0, 2.0 * uTexel.y));
++            vec3 off = abs(frame.rgb - groundTexel.rgb);
++            share *= 1.0 - smoothstep(EDGE_NEAR_GROUND, EDGE_FAR_GROUND, max(off.r, max(off.g, off.b)));
++        }
++        edge = n > 0.5 ? share : 0.0;
+     }
+     float dark = shadow * max(ground, edge);
+     float received = 0.0;
+diff --git a/tests/s25Main/simple/testCastShadow.cpp b/tests/s25Main/simple/testCastShadow.cpp
+index d4416f954..abf44b573 100644
+--- a/tests/s25Main/simple/testCastShadow.cpp
++++ b/tests/s25Main/simple/testCastShadow.cpp
+@@ -211,6 +211,39 @@ BOOST_AUTO_TEST_CASE(ShadowOfRocksInPercentOfOthersNeverShorterAndDrawnAsAlwaysW
+     reg::set(reg::Key::cast_shadow_rock_length, before);
+ }
+ 
++BOOST_AUTO_TEST_CASE(RockScopeMarksTheSilhouetteOfRocksAlsoWithoutLongerShadow)
++{
++    namespace reg = graphicsMod::reg;
++    const int before = reg::value(reg::Key::cast_shadow_rock_length);
++    // The edge of a rock takes the shadow (ROCK_EDGE_MARK) at the lowest length too, not only above 100 percent
++    reg::set(reg::Key::cast_shadow_rock_length, 100);
++    BOOST_TEST(!cs::isRockScopeActive());
++    {
++        const cs::RockScope rock;
++        BOOST_TEST(cs::isRockScopeActive());
++        {
++            const cs::RockScope nested;
++            BOOST_TEST(cs::isRockScopeActive());
++        }
++        BOOST_TEST(cs::isRockScopeActive());
++    }
++    BOOST_TEST(!cs::isRockScopeActive());
++    reg::set(reg::Key::cast_shadow_rock_length, before);
++}
++
++BOOST_AUTO_TEST_CASE(CompositeTellsTheEdgeOfRocksFromTheShadowOfShips)
++{
++    namespace glsl = graphicsMod::glsl;
++    const glslTest::Interface composite = glslTest::parse(glsl::Source("light/CastShadow.composite.frag.glsl").text());
++    const double mark = composite.constants.at("ROCK_EDGE_FROM");
++    // The mark of a rock is above every darkness of a pad (blue channel, at most HULL_PAD_DARKNESS) and below its own
++    // value in the buffer
++    BOOST_TEST(mark > cs::HULL_PAD_DARKNESS);
++    BOOST_TEST(mark < cs::ROCK_EDGE_MARK / 255.0);
++    BOOST_TEST(composite.constants.at("EDGE_NEAR_GROUND") < composite.constants.at("EDGE_FAR_GROUND"));
++    BOOST_TEST(composite.constants.at("EDGE_FAR_GROUND") < 1.0);
++}
++
+ BOOST_AUTO_TEST_CASE(ShadowOfLowDecorationLongerBySwitchOnlyAndNotOfTallOnes)
+ {
+     namespace reg = graphicsMod::reg;

@@ -1,0 +1,854 @@
+From 18fc2df79c553f2267225ee11ae700f9c9b455e9 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 040/677] Graphics mod: several HD packages in one folder,
+ choice in the menu
+
+The folder of --hd (or hd_package) is one package if it has hd.json, else every
+direct sub folder with one is a package. One package is active, chosen by
+hd_package_id (default oshd, else the first one that is not experimental).
+The row "Texture pack" of the graphics mod window switches to the next one
+in the running game; a graphic without HD version in the active package is
+drawn as the original. Display only.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25client/s25client.cpp                  |   9 +-
+ .../graphicsMod/GraphicsModSettings.cpp       |   2 +
+ .../s25main/graphicsMod/GraphicsModSettings.h |   5 +-
+ .../graphicsMod/GraphicsModSwitches.cpp       |   4 +-
+ .../graphicsMod/languages/graphicsMod.pot     |  16 ++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  16 ++
+ libs/s25main/hd/HdAssets.cpp                  |  17 +-
+ libs/s25main/hd/HdAssets.h                    |   4 +-
+ libs/s25main/hd/HdPackages.cpp                | 179 +++++++++++++++++
+ libs/s25main/hd/HdPackages.h                  |  53 +++++
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |  46 ++++-
+ libs/s25main/ingameWindows/iwGraphicsMod.h    |   9 +-
+ tests/s25Main/UI/testHdAssets.cpp             | 182 ++++++++++++++++++
+ 13 files changed, 529 insertions(+), 13 deletions(-)
+ create mode 100644 libs/s25main/hd/HdPackages.cpp
+ create mode 100644 libs/s25main/hd/HdPackages.h
+
+diff --git a/libs/s25client/s25client.cpp b/libs/s25client/s25client.cpp
+index e14cc5ac7..fc5d966be 100644
+--- a/libs/s25client/s25client.cpp
++++ b/libs/s25client/s25client.cpp
+@@ -25,6 +25,7 @@
+ #include "graphicsMod/WallLight.h"
+ #include "graphicsMod/WorldLook.h"
+ #include "hd/HdAssets.h"
++#include "hd/HdPackages.h"
+ #include "helpers/format.hpp"
+ #include "mygettext/mygettext.h"
+ #include "ogl/glAllocator.h"
+@@ -464,13 +465,13 @@ int runProgram(po::variables_map& options)
+         if(options.count("control") && !capture::start(options["control"].as<std::string>()))
+             return 1;
+ 
+-        // HD graphics: --hd or the package from the settings of the graphics mod. The soft player color is part of the
+-        // textures made from it.
++        // HD graphics: --hd or the package folder from the settings of the graphics mod, with the package chosen in the
++        // settings. The soft player color is part of the textures made from it.
+         const std::string hdPackage =
+           options.count("hd") ? options["hd"].as<std::string>() : SETTINGS.getGraphicsMod().hdPackage;
+         hdAssets::setPlayerSmooth(
+           static_cast<unsigned>(SETTINGS.getGraphicsMod().get(graphicsMod::reg::Key::hd_player_smooth)));
+-        if(!hdPackage.empty() && !hdAssets::load(hdPackage))
++        if(!hdPackage.empty() && !hdAssets::loadPackages(hdPackage, SETTINGS.getGraphicsMod().hdPackageId))
+             return 1;
+ 
+         // Font of the texts over the buildings: --overlay-font or the folder from the settings; without a usable
+@@ -560,7 +561,7 @@ int main(int argc, char** argv)
+         ("ai", po::value<std::vector<std::string>>(),"AI player(s) to add")
+         ("autostart", "Start the given map as single player game without lobby interaction")
+         ("control", po::value<std::string>(), "Capture mode: deterministic game controlled via this Unix socket")
+-        ("hd", po::value<std::string>(), "HD graphics from this package folder (hd.json), toggled with F6")
++        ("hd", po::value<std::string>(), "HD graphics: package folder (hd.json) or folder of packages, toggled with F6")
+         ("look", po::value<std::string>(), "Shade the game world with this look package (look.json)")
+         ("overlay-font", po::value<std::string>(), "Free font for the texts over the buildings (font folder)")
+         ("shaders", "Shaders of the world (water, terrain, coast, lava) also without a look package, F7 switches them")
+diff --git a/libs/s25main/graphicsMod/GraphicsModSettings.cpp b/libs/s25main/graphicsMod/GraphicsModSettings.cpp
+index 2886e1472..82245df84 100644
+--- a/libs/s25main/graphicsMod/GraphicsModSettings.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModSettings.cpp
+@@ -51,6 +51,7 @@ void GraphicsModSettings::load(const libsiedler2::ArchivItem_Ini* section)
+     if(!section)
+         return;
+     hdPackage = section->getValue("hd_package", hdPackage);
++    hdPackageId = section->getValue("hd_package_id", hdPackageId);
+     lookPackage = section->getValue("look_package", lookPackage);
+     overlayFont = section->getValue("overlay_font", overlayFont);
+     // Every saved switch of the register: on/off switches are on for every value other than 0, stages are clamped
+@@ -75,6 +76,7 @@ void GraphicsModSettings::load(const libsiedler2::ArchivItem_Ini* section)
+ void GraphicsModSettings::save(libsiedler2::ArchivItem_Ini& section) const
+ {
+     section.setValue("hd_package", hdPackage);
++    section.setValue("hd_package_id", hdPackageId);
+     section.setValue("look_package", lookPackage);
+     section.setValue("overlay_font", overlayFont);
+     for(unsigned i = 0; i < graphicsMod::reg::NUM_KEYS; i++)
+diff --git a/libs/s25main/graphicsMod/GraphicsModSettings.h b/libs/s25main/graphicsMod/GraphicsModSettings.h
+index 7efcc4b85..ca05859cd 100644
+--- a/libs/s25main/graphicsMod/GraphicsModSettings.h
++++ b/libs/s25main/graphicsMod/GraphicsModSettings.h
+@@ -22,8 +22,11 @@ struct GraphicsModSettings
+ {
+     static constexpr const char* SECTION_NAME = "graphics_mod";
+ 
+-    /// HD package folder (hd.json) loaded at start, empty: none. The command line option --hd takes precedence.
++    /// HD package folder loaded at start: one package (hd.json) or one in each sub folder (hdAssets::loadPackages),
++    /// empty: none. The command line option --hd takes precedence.
+     std::string hdPackage;
++    /// Id of the HD package chosen in the menu (hdAssets::selectPackage), empty: the default package
++    std::string hdPackageId;
+     /// Look package folder (look.json) loaded at start, empty: none. The command line option --look takes precedence.
+     std::string lookPackage;
+     /// Font folder (overlay_font.txt and its atlases) for the texts over the buildings, empty: original font. The
+diff --git a/libs/s25main/graphicsMod/GraphicsModSwitches.cpp b/libs/s25main/graphicsMod/GraphicsModSwitches.cpp
+index 3fe5a1a5b..3829c406a 100644
+--- a/libs/s25main/graphicsMod/GraphicsModSwitches.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModSwitches.cpp
+@@ -73,8 +73,8 @@ namespace graphicsMod { namespace switches {
+     const std::vector<std::string>& getOtherKeys()
+     {
+         static const std::vector<std::string> keys = {
+-          "hd_package", "look_package", "overlay_font",       "all_key",  "hd_key",
+-          "shader_key", "feature_key",  "feature_key_target", "dev_menu", "wall_light_k"};
++          "hd_package", "hd_package_id", "look_package",       "overlay_font", "all_key",     "hd_key",
++          "shader_key", "feature_key",   "feature_key_target", "dev_menu",     "wall_light_k"};
+         return keys;
+     }
+ 
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 881e081bd..91e8e6ca0 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -13,6 +13,10 @@ msgstr ""
+ "Content-Type: text/plain; charset=UTF-8\n"
+ "Content-Transfer-Encoding: 8bit\n"
+ 
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "%1% (experimental)"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/SwitchNotice.cpp
+ msgid "%1% not available: %2%"
+ msgstr ""
+@@ -342,6 +346,10 @@ msgstr ""
+ msgid "New look (F5)"
+ msgstr ""
+ 
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Next texture pack, saved in [graphics_mod] hd_package_id"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/light/switches.inc
+ msgid "Objects shade each other (0 off, G-buffer)"
+ msgstr ""
+@@ -560,6 +568,14 @@ msgstr ""
+ msgid "Terrain shader"
+ msgstr ""
+ 
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "No texture pack"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Texture pack"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/GraphicsModMenu.cpp
+ #: libs/s25main/graphicsMod/GraphicsModMenu.h
+ #: libs/s25main/graphicsMod/light/switches.inc
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 1be8e71ff..640bcb5e3 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -13,6 +13,10 @@ msgstr ""
+ "Content-Type: text/plain; charset=UTF-8\n"
+ "Content-Transfer-Encoding: 8bit\n"
+ 
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "%1% (experimental)"
++msgstr "%1% (experimentell)"
++
+ #: libs/s25main/graphicsMod/SwitchNotice.cpp
+ msgid "%1% not available: %2%"
+ msgstr "%1% nicht verfügbar: %2%"
+@@ -342,6 +346,10 @@ msgstr "Neue Optik"
+ msgid "New look (F5)"
+ msgstr "Neue Optik (F5)"
+ 
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Next texture pack, saved in [graphics_mod] hd_package_id"
++msgstr "Nächstes Texturpaket, gespeichert in [graphics_mod] hd_package_id"
++
+ #: libs/s25main/graphicsMod/light/switches.inc
+ msgid "Objects shade each other (0 off, G-buffer)"
+ msgstr "Objekte beschatten einander (0 aus, G-Buffer)"
+@@ -560,6 +568,14 @@ msgstr "Terrain"
+ msgid "Terrain shader"
+ msgstr "Terrain-Shader"
+ 
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "No texture pack"
++msgstr "Kein Texturpaket"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Texture pack"
++msgstr "Texturpaket"
++
+ #: libs/s25main/graphicsMod/GraphicsModMenu.cpp
+ #: libs/s25main/graphicsMod/GraphicsModMenu.h
+ #: libs/s25main/graphicsMod/light/switches.inc
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index f2e7b90db..4b6679316 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -112,6 +112,9 @@ namespace {
+         /// Number of entries with a height and with a normal map, bytes of their textures uploaded (without mipmaps)
+         unsigned numHeightMaps = 0, numNormalMaps = 0;
+         size_t geometryBytes = 0;
++        /// Sprites of the last preload in its order, and those of them not reset or destroyed since
++        std::vector<const glSmartBitmap*> preloadOrder;
++        std::unordered_set<const glSmartBitmap*> preloaded;
+     };
+ 
+     unsigned idx(Area area) { return static_cast<unsigned>(area); }
+@@ -1144,6 +1147,15 @@ void onArchiveLoaded(const ResourceId& id, const libsiedler2::Archiv& archive)
+ }
+ 
+ void preload(const std::vector<glSmartBitmap*>& sprites)
++{
++    State& s = state();
++    s.preloadOrder.assign(sprites.begin(), sprites.end());
++    s.preloaded.clear();
++    s.preloaded.insert(sprites.begin(), sprites.end());
++    repeatPreload();
++}
++
++void repeatPreload()
+ {
+     State& s = state();
+     if(!s.loaded)
+@@ -1156,8 +1168,10 @@ void preload(const std::vector<glSmartBitmap*>& sprites)
+     // Sprites of the world
+     const unsigned world = idx(Area::World);
+     std::unordered_set<const libsiedler2::ArchivItem_BitmapBase*> inSprites;
+-    for(const glSmartBitmap* sprite : sprites)
++    for(const glSmartBitmap* sprite : s.preloadOrder)
+     {
++        if(!s.preloaded.contains(sprite))
++            continue;
+         bool hasLayer = false;
+         for(const glBitmapItem& item : sprite->getItems())
+         {
+@@ -1251,6 +1265,7 @@ void extendToMargin(const int m, const Extent& size, Rect& dstArea, Rect& srcAre
+ 
+ void forget(const glSmartBitmap& bmp)
+ {
++    state().preloaded.erase(&bmp);
+     for(auto& textures : state().textures)
+     {
+         if(textures.empty())
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 5c9b4e11a..9f555b058 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -153,8 +153,10 @@ struct DirectTexture
+ /// Bitmaps of an archive loaded before under this id are forgotten.
+ void onArchiveLoaded(const ResourceId& id, const libsiedler2::Archiv& archive);
+ /// Create the HD textures of the given sprites and of the directly drawn bitmaps now instead of on first use
+-/// (called after filling the sprite caches at game start)
++/// (called after filling the sprite caches at game start). The sprites are kept for repeatPreload.
+ void preload(const std::vector<glSmartBitmap*>& sprites);
++/// Preload again with the sprites of the last preload that still exist (after loading another package)
++void repeatPreload();
+ /// HD texture for the given bitmap in the current area or nullptr if it has no HD layer (draw the original then)
+ const Texture* getTexture(const glSmartBitmap& bmp);
+ /// HD texture for a single bitmap in the current area or nullptr (draw the original then)
+diff --git a/libs/s25main/hd/HdPackages.cpp b/libs/s25main/hd/HdPackages.cpp
+new file mode 100644
+index 000000000..02f04565f
+--- /dev/null
++++ b/libs/s25main/hd/HdPackages.cpp
+@@ -0,0 +1,179 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "HdPackages.h"
++#include "HdAssets.h"
++#include "helpers/containerUtils.h"
++#include "s25util/Log.h"
++#include <boost/filesystem.hpp>
++#include <boost/property_tree/json_parser.hpp>
++#include <boost/property_tree/ptree.hpp>
++#include <algorithm>
++#include <exception>
++
++namespace bfs = boost::filesystem;
++
++namespace hdAssets {
++namespace {
++    constexpr const char* DESCRIPTION_FILE = "hd.json";
++
++    /// Packages found by loadPackages, in the order of their ids
++    std::vector<PackageInfo> packages;
++
++    /// Name of the folder, also when the path ends with a separator
++    std::string getFolderName(const bfs::path& dir)
++    {
++        const bfs::path name = dir.filename();
++        return (name.empty() || name == ".") ? dir.parent_path().filename().string() : name.string();
++    }
++
++    std::optional<PackageInfo> readPackageInfo(const bfs::path& dir)
++    {
++        const bfs::path descPath = dir / DESCRIPTION_FILE;
++        try
++        {
++            boost::property_tree::ptree tree;
++            boost::property_tree::read_json(descPath.string(), tree);
++            PackageInfo info;
++            info.id = tree.get<std::string>("id", getFolderName(dir));
++            info.title = tree.get<std::string>("titel", info.id);
++            info.isExperimental = tree.get<bool>("experimentell", false);
++            info.dir = dir.string();
++            info.numEntries = static_cast<unsigned>(tree.get_child("eintraege").size());
++            return info;
++        } catch(const std::exception& e)
++        {
++            LOG.write("HD assets: package %1% left out: %2%\n") % descPath.string() % e.what();
++            return std::nullopt;
++        }
++    }
++
++    void logPackage(const PackageInfo& info)
++    {
++        LOG.write("HD assets: package %1% \"%2%\"%3% with %4% entries in %5%\n") % info.id % info.title
++          % (info.isExperimental ? " (experimental)" : "") % info.numEntries % info.dir;
++    }
++} // namespace
++
++std::vector<PackageInfo> findPackages(const std::string& dir)
++{
++    const bfs::path dirPath(dir);
++    std::vector<PackageInfo> result;
++    boost::system::error_code ec;
++    if(bfs::exists(dirPath / DESCRIPTION_FILE, ec))
++    {
++        if(auto info = readPackageInfo(dirPath))
++            result.push_back(std::move(*info));
++        return result;
++    }
++    std::vector<bfs::path> subFolders;
++    for(bfs::directory_iterator it(dirPath, ec), end; !ec && it != end; it.increment(ec))
++    {
++        boost::system::error_code entryEc;
++        if(bfs::is_directory(it->path(), entryEc) && bfs::exists(it->path() / DESCRIPTION_FILE, entryEc))
++            subFolders.push_back(it->path());
++    }
++    // Same result on every file system: the folder name decides between packages with the same id
++    helpers::sort(subFolders);
++    for(const bfs::path& subFolder : subFolders)
++    {
++        if(auto info = readPackageInfo(subFolder))
++            result.push_back(std::move(*info));
++    }
++    std::ranges::stable_sort(result, {}, &PackageInfo::id);
++    const auto isSameId = [](const PackageInfo& lhs, const PackageInfo& rhs) { return lhs.id == rhs.id; };
++    for(auto it = std::ranges::adjacent_find(result, isSameId); it != result.end();
++        it = std::ranges::adjacent_find(it, result.end(), isSameId))
++    {
++        LOG.write("HD assets: package %1% left out: the id %2% is also that of %3%\n") % (it + 1)->dir % it->id
++          % it->dir;
++        result.erase(it + 1);
++    }
++    return result;
++}
++
++std::optional<unsigned> choosePackage(const std::vector<PackageInfo>& packages, const std::string& wantedId)
++{
++    if(packages.empty())
++        return std::nullopt;
++    const auto findIndex = [&packages](auto predicate) -> std::optional<unsigned> {
++        const std::ptrdiff_t index = helpers::indexOfIf(packages, predicate);
++        if(index < 0)
++            return std::nullopt;
++        return static_cast<unsigned>(index);
++    };
++    if(!wantedId.empty())
++    {
++        if(const auto index = findIndex([&wantedId](const PackageInfo& info) { return info.id == wantedId; }))
++            return index;
++    }
++    if(const auto index = findIndex([](const PackageInfo& info) { return info.id == DEFAULT_PACKAGE_ID; }))
++        return index;
++    if(const auto index = findIndex([](const PackageInfo& info) { return !info.isExperimental; }))
++        return index;
++    return 0u;
++}
++
++bool loadPackages(const std::string& dir, const std::string& wantedId)
++{
++    packages = findPackages(dir);
++    const std::optional<unsigned> chosen = choosePackage(packages, wantedId);
++    if(!chosen)
++    {
++        LOG.write("HD assets: no package in %1% (%2% in it or in its sub folders)\n") % dir % DESCRIPTION_FILE;
++        return false;
++    }
++    for(const PackageInfo& info : packages)
++        logPackage(info);
++    const PackageInfo& info = packages[*chosen];
++    if(!wantedId.empty() && info.id != wantedId)
++        LOG.write("HD assets: no package %1%, using %2%\n") % wantedId % info.id;
++    return load(info.dir);
++}
++
++const std::vector<PackageInfo>& getPackages()
++{
++    return packages;
++}
++
++const PackageInfo* getActivePackage()
++{
++    if(!isLoaded())
++        return nullptr;
++    const auto it = helpers::findIf(packages, [](const PackageInfo& info) { return info.dir == getDir(); });
++    return it == packages.end() ? nullptr : &*it;
++}
++
++bool selectPackage(const std::string& id)
++{
++    const auto it = helpers::findIf(packages, [&id](const PackageInfo& info) { return info.id == id; });
++    if(it == packages.end())
++    {
++        LOG.write("HD assets: no package %1%\n") % id;
++        return false;
++    }
++    if(&*it == getActivePackage())
++        return true;
++    const bool wasShown = isShown();
++    // Fails before it drops the active package if the description cannot be read
++    if(!load(it->dir))
++        return false;
++    setShown(wasShown);
++    repeatPreload();
++    LOG.write("HD assets: switched to package %1% \"%2%\"\n") % it->id % it->title;
++    return true;
++}
++
++std::string getNextPackageId()
++{
++    if(packages.empty())
++        return "";
++    const PackageInfo* active = getActivePackage();
++    if(!active)
++        return packages.front().id;
++    const auto next = static_cast<size_t>(active - packages.data()) + 1;
++    return packages[next % packages.size()].id;
++}
++
++} // namespace hdAssets
+diff --git a/libs/s25main/hd/HdPackages.h b/libs/s25main/hd/HdPackages.h
+new file mode 100644
+index 000000000..722ab3377
+--- /dev/null
++++ b/libs/s25main/hd/HdPackages.h
+@@ -0,0 +1,53 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <optional>
++#include <string>
++#include <vector>
++
++/// Several HD packages in one folder (--hd <dir>): the folder is a single package if it has a description hd.json,
++/// else every direct sub folder with one is a package. One package is loaded at a time (hdAssets::load), another one
++/// can replace it in the running game. A graphic the active package has no HD version of is drawn as the original,
++/// never from another package. Display only: nothing here touches game state, savegames, replays or network.
++namespace hdAssets {
++
++/// Id of the package chosen when no valid one is wanted
++constexpr const char* DEFAULT_PACKAGE_ID = "oshd";
++
++struct PackageInfo
++{
++    /// Stable id (field "id" of the description, else the name of the folder)
++    std::string id;
++    /// Name shown (field "titel", else the id)
++    std::string title;
++    /// Field "experimentell": only shown, the package is loaded like any other
++    bool isExperimental = false;
++    std::string dir;
++    unsigned numEntries = 0;
++};
++
++/// Packages of the folder sorted by id, empty if it has none. A package whose description cannot be read and a second
++/// package with the same id are left out (with a log line).
++std::vector<PackageInfo> findPackages(const std::string& dir);
++/// Index of the package with the wanted id, else of DEFAULT_PACKAGE_ID, else of the first package that is not
++/// experimental, else of the first one; nullopt without packages
++std::optional<unsigned> choosePackage(const std::vector<PackageInfo>& packages, const std::string& wantedId);
++
++/// Find the packages of the folder and load the chosen one (choosePackage). Returns false if the folder has no package
++/// or the chosen one cannot be loaded.
++bool loadPackages(const std::string& dir, const std::string& wantedId);
++/// Packages found by the last loadPackages
++const std::vector<PackageInfo>& getPackages();
++/// Package loaded now, nullptr without one
++const PackageInfo* getActivePackage();
++/// Load the package with this id instead of the active one and create its textures (repeatPreload). HD stays shown or
++/// hidden as before. Returns false and keeps the active package for an unknown id or a package that cannot be loaded.
++bool selectPackage(const std::string& id);
++/// Id of the package after the active one in the order of the ids (the first one after the last), empty without
++/// packages
++std::string getNextPackageId();
++
++} // namespace hdAssets
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index 8fda2cc5f..bc735a1bb 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -9,8 +9,12 @@
+ #include "controls/ctrlGroup.h"
+ #include "controls/ctrlOptionGroup.h"
+ #include "controls/ctrlText.h"
++#include "controls/ctrlTextButton.h"
+ #include "graphicsMod/GraphicsModMenu.h"
++#include "graphicsMod/GraphicsModSettings.h"
+ #include "graphicsMod/GraphicsModSwitches.h"
++#include "hd/HdPackages.h"
++#include "helpers/format.hpp"
+ #include "helpers/toString.h"
+ #include "gameData/const_gui_ids.h"
+ #include "s25util/colors.h"
+@@ -27,6 +31,8 @@ enum
+     ID_grpGroups = 1,
+     ID_btDefaults,
+     ID_txtHint,
++    ID_txtPackage,
++    ID_btPackage,
+     ID_grpCategory = 10, // + group
+     ID_txtRow = 100,     // + index of the item
+     ID_grpRow = 1000,    // + index of the item
+@@ -47,6 +53,10 @@ constexpr unsigned buttonSpacing = 2;
+ constexpr int right = left;
+ /// Group shown above the others (Neue Optik, Farbwelt)
+ constexpr unsigned topGroup = 0;
++/// Rows of the top group besides the items of the menu: the HD package
++constexpr unsigned numExtraTopRows = 1;
++/// The package button is as wide as five stage buttons
++constexpr unsigned packageButtonWidth = (5 * (levelButtonWidth + buttonSpacing)) - buttonSpacing;
+ 
+ unsigned getGroupOf(const menu::Item& item)
+ {
+@@ -72,7 +82,7 @@ Extent getWindowSize()
+         if(rows[g] > 0)
+             numGroups++;
+     }
+-    const unsigned contentTop = top + rows[topGroup] * rowHeight + 10;
++    const unsigned contentTop = top + (rows[topGroup] + numExtraTopRows) * rowHeight + 10;
+     const unsigned bottom = contentTop + std::max(maxRows, numGroups) * rowHeight + 8;
+     // Room for the item with the most stages (at least 5)
+     unsigned maxStages = 5;
+@@ -106,6 +116,12 @@ std::string getStageTooltip(const menu::Item& item, unsigned value)
+     return tooltip;
+ }
+ 
++/// Name of an HD package in the menu
++std::string getPackageLabel(const hdAssets::PackageInfo& package)
++{
++    return package.isExperimental ? helpers::format(_("%1% (experimental)"), package.title) : package.title;
++}
++
+ /// Value of the item with the defaults of the register
+ unsigned getDefault(const menu::Item& item)
+ {
+@@ -160,6 +176,10 @@ iwGraphicsMod::iwGraphicsMod()
+         addRow(*this, i, pos);
+         pos.y += rowHeight;
+     }
++    addText(ID_txtPackage, pos + DrawPoint(0, 4), _("Texture pack"), COLOR_YELLOW, FontStyle{}, NormalFont);
++    addTextButton(ID_btPackage, DrawPoint(stagesX, pos.y), Extent(packageButtonWidth, ctrlHeight), TextureColor::Grey,
++                  "", NormalFont, _("Next texture pack, saved in [graphics_mod] hd_package_id"));
++    pos.y += rowHeight;
+     const int contentTop = pos.y + 10;
+ 
+     // Groups on the left, their items on the right (one group shown)
+@@ -239,6 +259,11 @@ void iwGraphicsMod::msgGroupOptionGroupChange(unsigned /*group_id*/, const unsig
+ 
+ void iwGraphicsMod::msgButtonClick(const unsigned ctrl_id)
+ {
++    if(ctrl_id == ID_btPackage)
++    {
++        selectNextPackage();
++        return;
++    }
+     if(ctrl_id != ID_btDefaults)
+         return;
+     switches::restoreDefaults(SETTINGS.getGraphicsMod());
+@@ -262,6 +287,16 @@ void iwGraphicsMod::setItem(const unsigned index, const unsigned value)
+     updateRows();
+ }
+ 
++void iwGraphicsMod::selectNextPackage()
++{
++    const std::string id = hdAssets::getNextPackageId();
++    if(id.empty() || !hdAssets::selectPackage(id))
++        return;
++    SETTINGS.getGraphicsMod().hdPackageId = id;
++    SETTINGS.save();
++    updatePackageRow();
++}
++
+ void iwGraphicsMod::showGroup(const unsigned group)
+ {
+     shownGroup_ = group;
+@@ -283,4 +318,13 @@ void iwGraphicsMod::updateRows()
+         showStage(*getRowGroup(*this, i), menu::getCurrent(items[i]));
+         getRowText(*this, i)->setTextColor(menu::isAvailable(items[i]) ? COLOR_YELLOW : COLOR_GREY);
+     }
++    updatePackageRow();
++}
++
++void iwGraphicsMod::updatePackageRow()
++{
++    const hdAssets::PackageInfo* active = hdAssets::getActivePackage();
++    getCtrl<ctrlTextButton>(ID_btPackage)->setText(active ? getPackageLabel(*active) : _("No texture pack"));
++    // Something to choose from only with two packages or more
++    getCtrl<ctrlText>(ID_txtPackage)->setTextColor(hdAssets::getPackages().size() > 1 ? COLOR_YELLOW : COLOR_GREY);
+ }
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.h b/libs/s25main/ingameWindows/iwGraphicsMod.h
+index 26ab995f8..e436e2821 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.h
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.h
+@@ -8,9 +8,9 @@
+ 
+ /// Developer menu of the graphics mod (setting dev_menu, opened by the HD key): the items of graphicsMod::menu (one
+ /// per building block or group of them) with their stages, by group, the top group (new look, colour world)
+-/// above. A change acts at once in the running game (as the control channel does) and is saved in the settings file.
+-/// Display only: nothing here touches game state, savegames, replays or network, and the game runs on while the window
+-/// is open.
++/// above, and the HD package (hdAssets::getPackages). A change acts at once in the running game (as the control channel
++/// does) and is saved in the settings file. Display only: nothing here touches game state, savegames, replays or
++/// network, and the game runs on while the window is open.
+ class iwGraphicsMod : public IngameWindow
+ {
+ public:
+@@ -25,8 +25,11 @@ private:
+     void addRow(Window& parent, unsigned index, const DrawPoint& pos);
+     void setItem(unsigned index, unsigned value);
+     void showGroup(unsigned group);
++    /// Loads the next HD package and saves the choice in the settings
++    void selectNextPackage();
+     /// Selection of every row from the value in the running game (keys and control channel change it too)
+     void updateRows();
++    void updatePackageRow();
+ 
+     unsigned shownGroup_;
+ };
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index 5fdf030f2..3088ed87d 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -3,7 +3,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "hd/HdAssets.h"
++#include "hd/HdPackages.h"
+ #include "hd/HdPng.h"
++#include "helpers/OptionalIO.h"
+ #include "ogl/glSmartBitmap.h"
+ #include "resources/ResourceId.h"
+ #include "uiHelper/uiHelpers.hpp"
+@@ -696,3 +698,183 @@ BOOST_AUTO_TEST_CASE(WallLightRange)
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()
++
++/// Several packages in one folder: each sub folder with a description is one
++struct HdPackagesFixture : HdFixture
++{
++    /// Package in the sub folder with an entry for archive[1] and the given head fields
++    bfs::path addPackage(const std::string& folder, const std::string& archive, const std::string& head)
++    {
++        const bfs::path packageDir = dir / folder;
++        bfs::create_directories(packageDir);
++        writePng(packageDir / "img.png", PixelBufferBGRA(8, 6, ColorBGRA(0xFF808080)));
++        writePackage(packageDir, entry(archive, 1, "img.png", 2), 1, head);
++        return packageDir;
++    }
++    static std::string head(const std::string& id, const std::string& title, bool isExperimental)
++    {
++        return "\"id\": \"" + id + "\", \"titel\": \"" + title
++               + "\", \"experimentell\": " + (isExperimental ? "true" : "false") + ", ";
++    }
++    static std::vector<std::string> getIds(const std::vector<hdAssets::PackageInfo>& packages)
++    {
++        std::vector<std::string> ids;
++        for(const hdAssets::PackageInfo& package : packages)
++            ids.push_back(package.id);
++        return ids;
++    }
++};
++
++BOOST_FIXTURE_TEST_SUITE(HdPackages, HdPackagesFixture)
++
++BOOST_AUTO_TEST_CASE(PackagesOfAFolderAreItsSubFolders)
++{
++    addPackage("uhd", "testarch", head("uhd-exp", "Experimental UHD", true));
++    addPackage("welt61", "testarch", head("oshd", "Open Source HD", false));
++    // Without head fields: the name of the folder
++    addPackage("plain", "testarch", "");
++    bfs::create_directories(dir / "no-package");
++    bfs::create_directories(dir / "broken");
++    boost::nowide::ofstream((dir / "broken" / "hd.json").string()) << "{";
++    BOOST_TEST(hdAssets::findPackages(dir.get().string()).size() == 3u);
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("broken", false);
++    // The same id again
++    addPackage("zcopy", "testarch", head("oshd", "Copy", false));
++
++    const auto packages = hdAssets::findPackages(dir.get().string());
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("the id oshd is also that of", false);
++    BOOST_TEST(getIds(packages) == (std::vector<std::string>{"oshd", "plain", "uhd-exp"}),
++               boost::test_tools::per_element());
++    BOOST_TEST_REQUIRE(packages.size() == 3u);
++    BOOST_TEST(packages[0].title == "Open Source HD");
++    BOOST_TEST(!packages[0].isExperimental);
++    BOOST_TEST(packages[0].dir == (dir / "welt61").string());
++    BOOST_TEST(packages[1].title == "plain");
++    BOOST_TEST(packages[2].isExperimental);
++    BOOST_TEST(packages[2].numEntries == 1u);
++}
++
++BOOST_AUTO_TEST_CASE(FolderWithDescriptionIsOnePackage)
++{
++    addPackage("other", "testarch", head("uhd-exp", "Experimental UHD", true));
++    writePackage(dir, entry("testarch", 1, "img.png", 2) + ", " + entry("otherarch", 1, "img.png", 2));
++    const auto packages = hdAssets::findPackages(dir.get().string());
++    BOOST_TEST_REQUIRE(packages.size() == 1u);
++    BOOST_TEST(packages[0].id == dir.get().filename().string());
++    BOOST_TEST(packages[0].title == packages[0].id);
++    BOOST_TEST(packages[0].numEntries == 2u);
++    BOOST_TEST(hdAssets::findPackages((dir / "missing").string()).empty());
++    BOOST_TEST(hdAssets::findPackages((dir / "other" / "img.png").string()).empty());
++}
++
++BOOST_AUTO_TEST_CASE(DefaultChoice)
++{
++    using hdAssets::PackageInfo;
++    const auto package = [](const std::string& id, bool isExperimental) {
++        PackageInfo info;
++        info.id = id;
++        info.isExperimental = isExperimental;
++        return info;
++    };
++    BOOST_TEST(!hdAssets::choosePackage({}, "oshd"));
++    const std::vector<PackageInfo> packages = {package("a-exp", true), package("b", false), package("oshd", false),
++                                               package("uhd-exp", true)};
++    BOOST_TEST(hdAssets::choosePackage(packages, "uhd-exp") == 3u);
++    // Unknown or no id: the default package
++    BOOST_TEST(hdAssets::choosePackage(packages, "unknown") == 2u);
++    BOOST_TEST(hdAssets::choosePackage(packages, "") == 2u);
++    // Without it the first one that is not experimental, else the first one
++    BOOST_TEST(hdAssets::choosePackage({package("a-exp", true), package("b", false)}, "") == 1u);
++    BOOST_TEST(hdAssets::choosePackage({package("a-exp", true), package("c-exp", true)}, "unknown") == 0u);
++}
++
++BOOST_AUTO_TEST_CASE(SwitchLoadsTheOtherPackage)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    // The experimental package has an HD version of otherarch only
++    addPackage("welt61", "testarch", head("oshd", "Open Source HD", false));
++    addPackage("uhd", "otherarch", head("uhd-exp", "Experimental UHD", true));
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), "unknown"));
++    BOOST_TEST_REQUIRE(hdAssets::getActivePackage());
++    BOOST_TEST(hdAssets::getActivePackage()->id == "oshd");
++    BOOST_TEST(hdAssets::getNextPackageId() == "uhd-exp");
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("package uhd-exp \"Experimental UHD\" (experimental) with 1 entries", false);
++
++    const auto archive = makeArchive(), other = makeArchive();
++    const auto loadArchives = [&]() {
++        hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++        hdAssets::onArchiveLoaded(ResourceId("otherarch"), *other);
++    };
++    loadArchives();
++    auto& bmp = dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archive)[1]);
++    glSmartBitmap sprite;
++    sprite.add(&bmp);
++    hdAssets::preload({&sprite});
++    {
++        const hdAssets::WorldScope world;
++        BOOST_TEST(hdAssets::getTexture(sprite));
++        BOOST_TEST(!hdAssets::getDirectTexture(getBitmap(*other)));
++    }
++
++    // HD hidden stays hidden
++    hdAssets::setShown(false);
++    BOOST_TEST(hdAssets::selectPackage("uhd-exp"));
++    BOOST_TEST(hdAssets::getActivePackage()->id == "uhd-exp");
++    BOOST_TEST(!hdAssets::isShown());
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("switched to package uhd-exp", false);
++    hdAssets::setShown(true);
++    loadArchives();
++    {
++        // A graphic without HD version in the active package is the original, also if another package has one
++        const hdAssets::WorldScope world;
++        BOOST_TEST(!hdAssets::getTexture(sprite));
++        BOOST_TEST(!hdAssets::getDirectTexture(bmp));
++        BOOST_TEST(hdAssets::getDirectTexture(getBitmap(*other)));
++    }
++    BOOST_TEST(hdAssets::getNextPackageId() == "oshd");
++
++    // Unknown id: the active package stays
++    BOOST_TEST(!hdAssets::selectPackage("unknown"));
++    BOOST_TEST(hdAssets::getActivePackage()->id == "uhd-exp");
++    BOOST_TEST(hdAssets::getNumEntries() == 1u);
++    sprite.reset();
++}
++
++BOOST_AUTO_TEST_CASE(SwitchPreloadsTheSpritesAgain)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    addPackage("a", "testarch", head("oshd", "A", false));
++    addPackage("b", "testarch", head("other", "B", false));
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), ""));
++    const auto archive = makeArchive();
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++    auto& bmp = dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archive)[1]);
++    glSmartBitmap sprite, resetSprite;
++    sprite.add(&bmp);
++    resetSprite.add(&bmp);
++    hdAssets::preload({&sprite, &resetSprite});
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("1 layers match the loaded graphics, 2 textures", false);
++    // The new package matches the archives loaded so far (none of the loader here)
++    BOOST_TEST(hdAssets::selectPackage("other"));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("0 layers match the loaded graphics, 0 textures", false);
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++    // A sprite reset since the preload is left out, also when it is filled again (the next preload names it)
++    resetSprite.reset();
++    resetSprite.add(&bmp);
++    hdAssets::repeatPreload();
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("1 layers match the loaded graphics, 1 textures", false);
++    sprite.reset();
++}
++
++BOOST_AUTO_TEST_CASE(NoPackageInTheFolder)
++{
++    bfs::create_directories(dir / "empty");
++    BOOST_TEST(!hdAssets::loadPackages(dir.get().string(), ""));
++    BOOST_TEST(!hdAssets::isLoaded());
++    BOOST_TEST(!hdAssets::getActivePackage());
++    BOOST_TEST(hdAssets::getNextPackageId().empty());
++}
++
++BOOST_AUTO_TEST_SUITE_END()

@@ -1,0 +1,354 @@
+From e6929480152c9441751ee6718e8e392820c2a9ff Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 401/677] Graphics mod: what the game draws on top of a
+ building, the catapult on the roof of the catapult house, moves by the offset
+ that the entry of the HD body names in its field aufsatz_versatz, so that it
+ sits on the platform of the HD body; without the field, without HD graphics
+ or with the original body it stays where the original draws it (prototype)
+
+---
+ libs/s25main/graphicsMod/ObjectHook.cpp       | 20 ++++++
+ libs/s25main/graphicsMod/ObjectHook.h         |  4 ++
+ libs/s25main/graphicsMod/SpriteHook.cpp       | 20 ++++++
+ libs/s25main/graphicsMod/SpriteHook.h         | 18 +++++
+ libs/s25main/hd/HdAssets.cpp                  | 30 ++++++++
+ libs/s25main/hd/HdAssets.h                    |  3 +
+ .../ogl/glArchivItem_Bitmap_Player.cpp        |  4 ++
+ tests/s25Main/UI/testHdAssets.cpp             | 70 +++++++++++++++++++
+ 8 files changed, 169 insertions(+)
+
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 801c4db70..3b0aeaa37 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -241,6 +241,12 @@ namespace {
+         return key;
+     }
+ 
++    /// The sprite of the catapult house of a nation: the catapult on its roof is an attachment on it
++    const glSmartBitmap& getCatapultHouse(const Nation nation)
++    {
++        return LOADER.building_cache[nation][BuildingType::Catapult].building;
++    }
++
+     /// A fire drawn by the rendered fire instead of its sprites
+     bool isRenderedFire(const noBase& obj) { return obj.getGOT() == GO_Type::Fire && fire::isActive(frameContext()); }
+ 
+@@ -557,6 +563,12 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+         wind_.emplace(pt.x, pt.y, world.getWidth(), world.getHeight());
+     if(captureMask::layerOf(obj) == captureMask::Layer::Nature)
+         lavaFoot_.emplace(world, pt);
++    if(obj.getGOT() == GO_Type::NobUsual)
++    {
++        const auto& building = *checkedCast<const noBuilding*>(&obj);
++        if(building.getBuildingType() == BuildingType::Catapult)
++            attachment_.emplace(getCatapultHouse(building.getNation()));
++    }
+     if(canSmoke(obj))
+     {
+         objectEffects().beginSmoke(checkedCast<const noCoordBase*>(&obj)->getPos());
+@@ -634,6 +646,14 @@ FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawP
+ {
+     if(castShadow::isActive())
+         ownShadow_.emplace(figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
++    if(figure.getGOT() == GO_Type::NofCatapultman)
++    {
++        using State = nofBuildingWorker::State;
++        const auto& catapultMan = *checkedCast<const nofBuildingWorker*>(&figure);
++        const State state = catapultMan.getState();
++        if(state == State::CatapultTargetBuilding || state == State::CatapultBackoff)
++            attachment_.emplace(getCatapultHouse(world.getPlayer(catapultMan.getPlayer()).nation));
++    }
+     if(figure.getGOT() != GO_Type::NofMiller || millSails::getStage() == 0 || !hdAssets::isActive())
+         return;
+     const auto& miller = *checkedCast<const nofBuildingWorker*>(&figure);
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 6eab24258..0a5e6716c 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -108,6 +108,8 @@ private:
+     std::optional<lavaFoot::NodeScope> lavaFoot_;
+     /// A tree leaning in the gusts
+     std::optional<forestWind::TreeScope> wind_;
++    /// The idle catapult on the roof of a catapult house sits on its HD body
++    std::optional<spriteHook::AttachmentScope> attachment_;
+     bool isObjectDrawn_;
+     UnwindCheck unwind_;
+ };
+@@ -132,6 +134,8 @@ private:
+     std::optional<castShadow::OwnShadowScope> ownShadow_;
+     /// The sails of the mill of a working miller turn smoothly
+     std::optional<millSails::SailsScope> sails_;
++    /// The catapult a working catapult man turns on the roof sits on the HD body of the catapult house
++    std::optional<spriteHook::AttachmentScope> attachment_;
+ };
+ 
+ /// GameWorldView::Draw: the object in the fog of war at node pt, drawn at pos
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index fc30d4a5b..7036d4054 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -31,6 +31,7 @@ namespace {
+     constexpr GLsizei QUAD_VERTICES = 4;
+     Replacement* currentReplacement = nullptr;
+     std::optional<Position> currentFoot;
++    PointF currentAttachmentShift(0.f, 0.f);
+ 
+     /// Alpha test of a sprite in the colours of the map look: without the shadow of the original drawn into it
+     float getColourMinAlpha(const Texture& texture, const castShadow::SpriteUse use)
+@@ -91,6 +92,25 @@ FootScope::~FootScope()
+     currentFoot = prev_;
+ }
+ 
++AttachmentScope::AttachmentScope(const glSmartBitmap& body) : prev_(currentAttachmentShift)
++{
++    currentAttachmentShift = PointF(0.f, 0.f);
++    if(!hdAssets::isActive())
++        return;
++    if(const hdAssets::Texture* hdTex = hdAssets::getTexture(body))
++        currentAttachmentShift = hdTex->attachmentOffset.value_or(PointF(0.f, 0.f));
++}
++
++AttachmentScope::~AttachmentScope()
++{
++    currentAttachmentShift = prev_;
++}
++
++PointF getAttachmentShift()
++{
++    return currentAttachmentShift;
++}
++
+ ReplaceScope::ReplaceScope(Replacement& replacement) : prev_(currentReplacement)
+ {
+     currentReplacement = &replacement;
+diff --git a/libs/s25main/graphicsMod/SpriteHook.h b/libs/s25main/graphicsMod/SpriteHook.h
+index 043ac9b4a..5ad0ea1ee 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.h
++++ b/libs/s25main/graphicsMod/SpriteHook.h
+@@ -44,6 +44,24 @@ private:
+     std::optional<Position> prev_;
+ };
+ 
++/// While an instance exists, the single player bitmaps drawn are an attachment on top of body (the catapult on the roof
++/// of the catapult house): they move by the attachment offset of the HD texture of body (hdAssets::Texture), so they
++/// sit on its HD platform. Without HD graphics or without the field they stay where the original draws them.
++class AttachmentScope
++{
++public:
++    explicit AttachmentScope(const glSmartBitmap& body);
++    ~AttachmentScope();
++    AttachmentScope(const AttachmentScope&) = delete;
++    AttachmentScope& operator=(const AttachmentScope&) = delete;
++
++private:
++    PointF prev_;
++};
++/// glArchivItem_Bitmap_Player::Draw: how far the bitmap is moved in pixels of the original, (0, 0) outside of an
++/// AttachmentScope
++PointF getAttachmentShift();
++
+ /// An effect of the mod drawn instead of single bitmaps of the original (the smoke and the fire of the objects in the
+ /// world, set by the object hook of the adapter around an object that has them)
+ class Replacement
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 006f5af91..59098d82e 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -8,6 +8,7 @@
+ #include "RTTR_Assert.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/JsonNumber.h"
+ #include "graphicsMod/core/MathHelpers.h"
+ #include "helpers/containerUtils.h"
+ #include "ogl/glBitmapItem.h"
+@@ -92,6 +93,8 @@ namespace {
+         bool groundFoot = false;
+         /// Field "schatten_flach": the object lies on the ground, its shadow is flat (DirectTexture::flatShadow)
+         bool flatShadow = false;
++        /// Field "aufsatz_versatz" (Texture::attachmentOffset)
++        std::optional<PointF> attachmentOffset;
+         bool isShadow = false;
+         /// Shadow only: index in State::specs of the building layer of the same entry (-1: none). The shadow is bound
+         /// only while that layer is bound, so several variants of the same graphic (an addon replaces the archive with
+@@ -505,6 +508,27 @@ namespace {
+         }
+     };
+ 
++    /// Largest move of an attachment in pixels of the original (field "aufsatz_versatz"): the platform of an HD body
++    /// lies a few pixels off that of the original, a larger value is a broken entry
++    constexpr float MAX_ATTACHMENT_OFFSET = 16.f;
++
++    /// Field "aufsatz_versatz": [dx, dy] in pixels of the original
++    PointF readAttachmentOffset(const boost::property_tree::ptree& node)
++    {
++        std::vector<float> values;
++        for(const auto& child : node)
++            values.push_back(graphicsMod::jsonNumber::get<float>(child.second));
++        if(values.size() != 2 || std::any_of(values.begin(), values.end(), [](const float value) {
++               return !(std::abs(value) <= MAX_ATTACHMENT_OFFSET);
++           }))
++        {
++            const std::string limit = std::to_string(static_cast<int>(MAX_ATTACHMENT_OFFSET));
++            throw std::runtime_error("'aufsatz_versatz' must be [dx, dy] with values in [-" + limit + ", " + limit
++                                     + "]");
++        }
++        return PointF(values[0], values[1]);
++    }
++
+     LayerSpec readLayer(const boost::property_tree::ptree& node, const boost::filesystem::path& dir,
+                         const std::string& imageKey)
+     {
+@@ -878,6 +902,7 @@ namespace {
+         GeometryMaps geometry(bufSize);
+         HalfMap groundColor = makeGroundColorMap(bufSize);
+         bool groundFoot = false;
++        std::optional<PointF> attachmentOffset;
+ 
+         // Same composition as glSmartBitmap::drawTo, in HD
+         for(const glBitmapItem& item : bmp.getItems())
+@@ -899,6 +924,8 @@ namespace {
+             if(item.type != glBitmapItemType::ShadowBitmap)
+             {
+                 groundFoot = groundFoot || (spec && spec->groundFoot);
++                if(spec && spec->attachmentOffset)
++                    attachmentOffset = spec->attachmentOffset;
+                 geometry.put(layers.height, layers.normal, layers.ground, offset + layers.lightPos);
+                 if(layers.groundColor)
+                     groundColor.put(*layers.groundColor, offset + layers.lightPos);
+@@ -951,6 +978,7 @@ namespace {
+             result.groundFootMap = makeGroundMap(std::move(geometry.ground), result.geometryScale);
+         if(groundColor.used)
+             uploadGroundColor(buffer, groundColor, result);
++        result.attachmentOffset = attachmentOffset;
+ 
+         // Layout as in glSmartBitmap::generateTexture:
+         //  0--3  4--7
+@@ -1232,6 +1260,8 @@ namespace {
+             readPath("bodenfarbe", spec.groundColorMap);
+             spec.groundFoot = entry.get<bool>("fuss_ohne_boden", false);
+             spec.flatShadow = entry.get<bool>("schatten_flach", false);
++            if(const auto offset = entry.get_child_optional("aufsatz_versatz"))
++                spec.attachmentOffset = readAttachmentOffset(*offset);
+             std::optional<LayerSpec> shadow;
+             if(const auto shadowNode = entry.get_child_optional("schatten"))
+             {
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 424cfd30a..f834c42ef 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -141,6 +141,9 @@ struct Texture
+     /// ground drawn under them, both in the layout of the texture
+     unsigned groundBodyTexture = 0;
+     unsigned groundShadeTexture = 0;
++    /// Field "aufsatz_versatz" of the entry of the body (not the shadow): what the game draws on top of the sprite (the
++    /// catapult on the roof of the catapult house) is moved by this many pixels of the original to sit on the HD body
++    std::optional<PointF> attachmentOffset;
+ };
+ 
+ /// G-buffer (fields "hoehe" and "normale" next to "licht"): height of every texel
+diff --git a/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp b/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
+index 52b868ed9..3872f2354 100644
+--- a/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
++++ b/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
+@@ -79,6 +79,10 @@ void glArchivItem_Bitmap_Player::draw(Rect dstArea, Rect srcArea, unsigned color
+     vertices[2].x = vertices[3].x = GLfloat(dstArea.right);
+     vertices[0].y = vertices[3].y = GLfloat(dstArea.top);
+     vertices[1].y = vertices[2].y = GLfloat(dstArea.bottom);
++    // Graphics mod: an attachment moved onto its HD body
++    const Point<GLfloat> shift = graphicsMod::spriteHook::getAttachmentShift();
++    for(unsigned i = 0; i < 4; i++)
++        vertices[i] += shift;
+ 
+     // Graphics mod: texture or its HD replacement (same vertices)
+     const graphicsMod::spriteHook::Texture tex = graphicsMod::spriteHook::getTexture(*this, origin);
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index f93df8b71..5a51e9196 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/ObjectHook.h"
++#include "graphicsMod/SpriteHook.h"
+ #include "hd/HdAssets.h"
+ #include "hd/HdPackages.h"
+ #include "hd/HdPng.h"
+@@ -1270,6 +1271,75 @@ BOOST_AUTO_TEST_CASE(GroundColorOfSprites)
+     BOOST_TEST(hdAssets::getNumGroundColors() == 0u);
+ }
+ 
++BOOST_AUTO_TEST_CASE(AttachmentMovesOntoTheBodyWithTheField)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    writePackage(dir, withField(entry("bodyarch", 1, "img.png", 2), "aufsatz_versatz", "[1.5, -3]") + ", "
++                        + entry("plainarch", 1, "img.png", 2));
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    const std::array<const char*, 2> names = {"bodyarch", "plainarch"};
++    std::vector<std::unique_ptr<libsiedler2::Archiv>> archives;
++    for(const char* name : names)
++    {
++        archives.push_back(makeArchive());
++        hdAssets::onArchiveLoaded(ResourceId(name), *archives.back());
++    }
++    glSmartBitmap body, plain;
++    body.add(&dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archives[0])[1]));
++    plain.add(&dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archives[1])[1]));
++    const auto isShift = [](const float x, const float y) {
++        const PointF shift = graphicsMod::spriteHook::getAttachmentShift();
++        return shift.x == x && shift.y == y;
++    };
++    {
++        const hdAssets::WorldScope world;
++        const hdAssets::Texture* bodyTex = hdAssets::getTexture(body);
++        const hdAssets::Texture* plainTex = hdAssets::getTexture(plain);
++        BOOST_TEST_REQUIRE(bodyTex);
++        BOOST_TEST_REQUIRE(plainTex);
++        BOOST_TEST_REQUIRE(bodyTex->attachmentOffset.has_value());
++        BOOST_TEST(bodyTex->attachmentOffset->x == 1.5f);
++        BOOST_TEST(bodyTex->attachmentOffset->y == -3.f);
++        BOOST_TEST(!plainTex->attachmentOffset);
++        // Outside of a scope and on a body without the field the attachment stays where the original draws it
++        BOOST_TEST(isShift(0.f, 0.f));
++        {
++            const graphicsMod::spriteHook::AttachmentScope onBody(body);
++            BOOST_TEST(isShift(1.5f, -3.f));
++            {
++                const graphicsMod::spriteHook::AttachmentScope onPlain(plain);
++                BOOST_TEST(isShift(0.f, 0.f));
++            }
++            BOOST_TEST(isShift(1.5f, -3.f));
++        }
++        BOOST_TEST(isShift(0.f, 0.f));
++        // The original body is drawn: the attachment too
++        hdAssets::setShown(false);
++        {
++            const graphicsMod::spriteHook::AttachmentScope onBody(body);
++            BOOST_TEST(isShift(0.f, 0.f));
++        }
++        hdAssets::setShown(true);
++    }
++    body.reset();
++    plain.reset();
++    hdAssets::unload();
++}
++
++BOOST_AUTO_TEST_CASE(BrokenAttachmentOffsetIsRejected)
++{
++    writePackage(dir, withField(entry("bodyarch", 1, "img.png", 2), "aufsatz_versatz", "[-16, 16]"));
++    BOOST_TEST(hdAssets::load(dir.get().string()) == hdAssets::isPngSupported());
++    hdAssets::unload();
++    for(const std::string value : {"[1]", "[1, 2, 3]", "[16.5, 0]", "[0, \"x\"]", "2"})
++    {
++        writePackage(dir, withField(entry("bodyarch", 1, "img.png", 2), "aufsatz_versatz", value));
++        BOOST_TEST(!hdAssets::load(dir.get().string()), value);
++        hdAssets::unload();
++    }
++}
++
+ BOOST_AUTO_TEST_CASE(WallLightRange)
+ {
+     BOOST_TEST(hdAssets::parseLightRange(std::nullopt) == hdAssets::DEFAULT_LIGHT_RANGE);

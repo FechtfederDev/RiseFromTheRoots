@@ -1,0 +1,723 @@
+From aa918bfe575fd6b238383b8233b1915f0f3ed2cc Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 350/677] Graphics mod: the military view as a plan, its own
+ military buildings highlighted and glowing by their troops, the reach of the
+ catapults as a band, the troops over the buildings and the own soldiers
+ walking lit (prototype)
+
+---
+ libs/s25main/graphicsMod/ObjectHook.cpp       |   3 +-
+ libs/s25main/graphicsMod/ObjectHook.h         |   1 +
+ libs/s25main/graphicsMod/WorldViewHook.cpp    |   4 +
+ .../graphicsMod/farview/FarViewBlueprint.cpp  |   3 +-
+ .../graphicsMod/farview/FarViewGame.cpp       |  77 ++++++++
+ .../s25main/graphicsMod/farview/FarViewGame.h |  16 +-
+ .../farview/FarViewMilitaryPlan.cpp           | 177 ++++++++++++++++++
+ .../graphicsMod/farview/FarViewMilitaryPlan.h |  83 ++++++++
+ .../graphicsMod/farview/FarViewMode.cpp       |   7 +-
+ .../s25main/graphicsMod/farview/FarViewMode.h |   5 +-
+ .../graphicsMod/farview/FarViewOverlay.cpp    |   6 +
+ .../graphicsMod/farview/FarViewOverlay.glsl   |  43 ++++-
+ .../graphicsMod/farview/FarViewOverlay.h      |   4 +
+ .../graphicsMod/farview/FarViewRenderer.cpp   |   7 +
+ .../graphicsMod/farview/FarViewRenderer.h     |   6 +-
+ 15 files changed, 434 insertions(+), 8 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h
+
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 55e2c9974..624cfceb2 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -627,7 +627,8 @@ NodeScope::~NodeScope()
+ 
+ FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawPoint& pos, const MapPoint pt)
+     : list_(objectList::Kind::Figure, &world, &figure, nullptr, pt, pos), maskLayer_(figureLayer(figure)),
+-      gbuffer_(frameContext(), world, figure, pos, pt), carrier_(frameContext(), figure, pos)
++      gbuffer_(frameContext(), world, figure, pos, pt), carrier_(frameContext(), figure, pos),
++      soldier_(frameContext(), figure, pos)
+ {
+     if(castShadow::isActive())
+         ownShadow_.emplace(figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 788ce5277..6b6e8ab45 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -126,6 +126,7 @@ private:
+     captureMask::ScopedLayer maskLayer_;
+     gbuffer::FigureScope gbuffer_;
+     farView::CarrierScope carrier_;
++    farView::SoldierScope soldier_;
+     std::optional<castShadow::OwnShadowScope> ownShadow_;
+     /// The sails of the mill of a working miller turn smoothly
+     std::optional<millSails::SailsScope> sails_;
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index 17b235554..0ff7d6a21 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -10,6 +10,7 @@
+ #include "graphicsMod/ViewVisibility.h"
+ #include "graphicsMod/farview/FarViewGame.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
++#include "graphicsMod/farview/FarViewMilitaryPlan.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/maplook/MapLook.h"
+@@ -61,6 +62,7 @@ bool DrawScope::beginObjects()
+     profile_.emplace(frameProfile::Objects);
+     const bool drawObjects = objectHook::beginObjects(view_);
+     farView::goods::beginFrame();
++    farView::militaryPlan::beginFrame();
+     // The views of the far view add the spots of the buildings round the drawn nodes (their glow reaches in)
+     if(drawObjects)
+         farView::observeSurroundings(frame::current(), view_.getWorld(), view_.getViewer().getTerrainRenderer(),
+@@ -80,6 +82,8 @@ void DrawScope::endObjects()
+     // The threads of the goods and roads view over the map
+     farView::goods::drawThreads(frame::current(), view_.getWorld());
+     mapLook::endObjects();
++    // The symbols of the troops of the military view over the map (after the sprites of the map look are collected)
++    farView::militaryPlan::drawTroops(frame::current());
+     profile_.emplace(frameProfile::Gui);
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+index 2f51bb400..46d510483 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+@@ -309,7 +309,8 @@ Params getParams()
+ 
+ GoldRoads::GoldRoads(const GameWorldViewer& viewer)
+ {
+-    if(!showsPlanLook())
++    // (the military view as a plan has no gold roads: they would join all its buildings)
++    if(!showsBlueprint() && !showsGoodsPlan())
+         return;
+     Cache& c = cache();
+     const GameWorldBase& world = viewer.getWorld();
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 42a1a9f24..ccbbffb77 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -12,11 +12,13 @@
+ #include "buildings/nobBaseWarehouse.h"
+ #include "buildings/nobMilitary.h"
+ #include "buildings/nobUsual.h"
++#include "figures/noFigure.h"
+ #include "figures/nofCarrier.h"
+ #include "figures/nofPassiveSoldier.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewBlueprint.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
++#include "graphicsMod/farview/FarViewMilitaryPlan.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
+ #include "graphicsMod/farview/FarViewRenderer.h"
+@@ -111,6 +113,8 @@ namespace {
+         switch(current())
+         {
+             case View::Military:
++                if(showsMilitaryPlan())
++                    return militaryPlan::CATAPULT_REACH_NODES * NODE_WIDTH;
+                 return (reg::value(reg::Key::far_view_military_look) == 0 ?
+                           static_cast<float>(reg::value(reg::Key::far_view_heat_radius)) :
+                           AURA_REACH_NODES)
+@@ -156,9 +160,50 @@ namespace {
+     }
+ } // namespace
+ 
++namespace {
++    /// The military view as a plan: the light and the band of the own military buildings and catapults, the troops for
++    /// the symbols over them
++    void observeMilitary(const frame::FrameContext& context, const GameWorldBase& world, const noBase& object,
++                         const DrawPoint& pos)
++    {
++        if(object.getGOT() != GO_Type::NobMilitary && object.getGOT() != GO_Type::NobUsual)
++            return;
++        const auto& building = static_cast<const noBaseBuilding&>(object);
++        if(!militaryPlan::isHighlighted(context.world.viewer->getPlayerId(), building.getPlayer(),
++                                        building.getBuildingType()))
++            return;
++        BuildingFacts facts;
++        if(object.getGOT() == GO_Type::NobMilitary)
++        {
++            facts = getMilitaryFacts(static_cast<const nobMilitary&>(object));
++            militaryPlan::addTroops(PointF(static_cast<float>(pos.x),
++                                           static_cast<float>(pos.y) - militaryPlan::getTopHeight(building.getSize())),
++                                    facts.soldiersByRank);
++        } else if(building.getBuildingType() == BuildingType::Catapult)
++            facts.kind = BuildingFacts::Kind::Catapult;
++        else
++            return;
++        const Renderer* renderer = getRenderer(View::Military);
++        if(!renderer)
++            return;
++        facts.x = static_cast<float>(pos.x);
++        facts.y = static_cast<float>(pos.y);
++        facts.color = world.getPlayer(building.getPlayer()).color;
++        for(const Spot& spot : renderer->getSpots(facts))
++            overlay::add(spot);
++    }
++} // namespace
++
+ bool isHighlightedBuilding(const unsigned viewerId, const noBase& object)
+ {
+     // (called for every object drawn: the cheap tests first)
++    if(showsMilitaryPlan())
++    {
++        if(object.getGOT() != GO_Type::NobMilitary && object.getGOT() != GO_Type::NobUsual)
++            return false;
++        const auto& building = static_cast<const noBaseBuilding&>(object);
++        return militaryPlan::isHighlighted(viewerId, building.getPlayer(), building.getBuildingType());
++    }
+     if(showsGoodsPlan())
+     {
+         if(!isBuilding(object.getGOT()))
+@@ -267,6 +312,33 @@ bool glowsFlags()
+     return showsRoadLight();
+ }
+ 
++SoldierScope::SoldierScope(const frame::FrameContext& context, const noBase& figure, const DrawPoint& pos)
++{
++    // (called for every figure drawn: the cheap tests first)
++    if(!showsMilitaryPlan() || !context.world.viewer || !mapLook::isGlowing(context))
++        return;
++    switch(figure.getGOT())
++    {
++        case GO_Type::NofAttacker:
++        case GO_Type::NofDefender:
++        case GO_Type::NofAggressivedefender:
++        case GO_Type::NofPassivesoldier: break;
++        default: return;
++    }
++    // Only the own soldiers: where those of others walk is no business of the viewer
++    isLit_ = isOwnLand(context.world.viewer->getPlayerId(), static_cast<const noFigure&>(figure).getPlayer() + 1u);
++    if(!isLit_)
++        return;
++    mapLook::setHighlight(true);
++    overlay::add(militaryPlan::getSoldierSpot(static_cast<float>(pos.x), static_cast<float>(pos.y)));
++}
++
++SoldierScope::~SoldierScope()
++{
++    if(isLit_)
++        mapLook::setHighlight(false);
++}
++
+ bool hidesObject(const frame::FrameContext& context, const captureMask::Layer layer)
+ {
+     return (layer == captureMask::Layer::Tree || layer == captureMask::Layer::Nature) && showsPlanLook()
+@@ -282,6 +354,11 @@ void observeObject(const frame::FrameContext& context, const GameWorldBase& worl
+         observeChain(context, world, object, pos);
+         return;
+     }
++    if(showsMilitaryPlan() && context.world.viewer)
++    {
++        observeMilitary(context, world, object, pos);
++        return;
++    }
+     if(object.getGOT() != GO_Type::NobMilitary && object.getGOT() != GO_Type::NobUsual)
+         return;
+     const Renderer* renderer = getRenderer(current());
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.h b/libs/s25main/graphicsMod/farview/FarViewGame.h
+index 0ab386bce..a5139229a 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.h
+@@ -75,8 +75,22 @@ private:
+     bool isLit_ = false;
+ };
+ 
++/// GameWorldView draws a figure at pos: in the military view as a plan an own soldier walking (to a building, to an
++/// attack, to defend) keeps his colour and glows. While it lives, what is drawn is highlighted.
++class SoldierScope
++{
++public:
++    SoldierScope(const frame::FrameContext& context, const noBase& figure, const DrawPoint& pos);
++    ~SoldierScope();
++    SoldierScope(const SoldierScope&) = delete;
++    SoldierScope& operator=(const SoldierScope&) = delete;
++
++private:
++    bool isLit_ = false;
++};
++
+ /// The object is one of the buildings the plan look of the far view highlights for the viewer (a player number): an
+-/// own building of the goods chosen in the view
++/// own building of the goods chosen in the view, or an own military building in the military view as a plan
+ bool isHighlightedBuilding(unsigned viewerId, const noBase& object);
+ 
+ /// The plan look of the far view leaves out the nature of the map drawn in layer (trees, granite, static and
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp
+new file mode 100644
+index 000000000..814f9ed40
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp
+@@ -0,0 +1,177 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewMilitaryPlan.h"
++#include "Loader.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/farview/FarViewMilitary.h"
++#include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/maplook/MapLook.h"
++#include "ogl/glArchivItem_Bitmap.h"
++#include "gameData/BuildingProperties.h"
++#include <algorithm>
++#include <cmath>
++
++namespace graphicsMod::farView::militaryPlan {
++
++namespace {
++    /// The light under a building: its radius in nodes with a single private and how much it grows to the full power,
++    /// and its share with a single private and at the full power (a white of 1 would wash out the ground)
++    constexpr float GLOW_LEAST_NODES = 1.2f;
++    constexpr float GLOW_GROWTH_NODES = 1.8f;
++    constexpr float GLOW_LEAST_SHARE = 0.3f;
++    constexpr float GLOW_FULL_SHARE = 0.8f;
++    constexpr unsigned GLOW_COLOR = 0xFFFFFFFF;
++    /// The light rises from the ground round the foot (a little above it: the middle of the base)
++    constexpr float GLOW_UP = 6.f;
++    /// The band of a catapult: brick red, it is the reach of danger
++    constexpr unsigned BAND_COLOR = 0xFFD2643C;
++    /// A soldier walking: a light the size of a carried ware (FarViewGoods) round his body
++    constexpr float SOLDIER_RADIUS_NODES = 0.7f;
++    constexpr float SOLDIER_SHARE = 0.9f;
++    constexpr unsigned SOLDIER_COLOR = 0xFFF4F6FF;
++    constexpr float SOLDIER_UP = 10.f;
++    /// The first of the bitmaps of the ranks in the map textures (as the window of a military building draws them)
++    constexpr unsigned RANK_TEXTURE = 2321;
++    /// Pixels of the screen between two symbols of the troops and between the row of them and the building below
++    constexpr float SYMBOL_GAP_PX = 1.f;
++    constexpr float SYMBOL_LIFT_PX = 6.f;
++
++    struct Troops
++    {
++        PointF top;
++        std::array<unsigned, NUM_RANKS> soldiersByRank;
++    };
++    std::vector<Troops>& frameTroops()
++    {
++        static std::vector<Troops> troops;
++        return troops;
++    }
++} // namespace
++
++Params getParams()
++{
++    const auto share = [](const reg::Key key) { return static_cast<float>(reg::value(key)) / 100.f; };
++    return Params{share(reg::Key::far_view_military_glow_percent), share(reg::Key::far_view_military_band_percent),
++                  share(reg::Key::far_view_military_troops_percent)};
++}
++
++bool isMilitaryType(const BuildingType type)
++{
++    return BuildingProperties::isMilitary(type) || type == BuildingType::Catapult || type == BuildingType::LookoutTower;
++}
++
++bool isHighlighted(const unsigned viewerId, const unsigned ownerId, const BuildingType type)
++{
++    return isOwnLand(viewerId, ownerId + 1u) && isMilitaryType(type);
++}
++
++std::vector<Spot> PlanRenderer::getSpots(const BuildingFacts& building) const
++{
++    switch(building.kind)
++    {
++        case BuildingFacts::Kind::Military:
++        {
++            const float power = getMilitaryStrength(building.soldiersByRank);
++            if(power <= 0.f || params_.glow <= 0.f)
++                return {};
++            return {Spot{building.x, building.y - GLOW_UP, (GLOW_LEAST_NODES + GLOW_GROWTH_NODES * power) * NODE_WIDTH,
++                         params_.glow * (GLOW_LEAST_SHARE + ((GLOW_FULL_SHARE - GLOW_LEAST_SHARE) * power)),
++                         GLOW_COLOR}};
++        }
++        case BuildingFacts::Kind::Catapult:
++            return {Spot{building.x, building.y, CATAPULT_REACH_NODES, params_.band, BAND_COLOR, SpotKind::Band}};
++        case BuildingFacts::Kind::Production:
++        case BuildingFacts::Kind::Chain: break;
++    }
++    return {};
++}
++
++Spot getSoldierSpot(const float x, const float y)
++{
++    return Spot{x, y - SOLDIER_UP, SOLDIER_RADIUS_NODES * NODE_WIDTH, SOLDIER_SHARE, SOLDIER_COLOR};
++}
++
++std::vector<SymbolPlace> getSymbolPlaces(const PointF& top, const std::array<unsigned, NUM_RANKS>& soldiersByRank,
++                                         const float width, const float step)
++{
++    std::vector<SymbolPlace> places;
++    unsigned count = 0;
++    for(const unsigned soldiers : soldiersByRank)
++        count += soldiers;
++    if(count == 0)
++        return places;
++    const float rowWidth = width + step * static_cast<float>(count - 1);
++    float x = top.x - (rowWidth / 2.f) + (width / 2.f);
++    for(unsigned rank = NUM_RANKS; rank-- > 0;)
++    {
++        for(unsigned i = 0; i < soldiersByRank[rank]; i++)
++        {
++            places.push_back(SymbolPlace{rank, PointF(x, top.y)});
++            x += step;
++        }
++    }
++    return places;
++}
++
++void beginFrame()
++{
++    frameTroops().clear();
++}
++
++float getTopHeight(const BuildingQuality size)
++{
++    switch(size)
++    {
++        case BuildingQuality::Castle:
++        case BuildingQuality::Harbor: return 60.f;
++        case BuildingQuality::House: return 44.f;
++        case BuildingQuality::Nothing:
++        case BuildingQuality::Flag:
++        case BuildingQuality::Mine:
++        case BuildingQuality::Hut: return 32.f;
++    }
++    return 32.f;
++}
++
++void addTroops(const PointF& top, const std::array<unsigned, NUM_RANKS>& soldiersByRank)
++{
++    frameTroops().push_back(Troops{top, soldiersByRank});
++}
++
++void drawTroops(const frame::FrameContext& context)
++{
++    const float scale = getParams().troopsScale;
++    if(!showsMilitaryPlan() || frameTroops().empty() || scale <= 0.f || !mapLook::isGlowing(context))
++        return;
++    // The symbols keep the size of the window of a building: one pixel of a bitmap is scale pixels of the interface
++    const float perPixel = scale / context.world.zoom;
++    std::array<glArchivItem_Bitmap*, NUM_RANKS> bitmaps{};
++    for(unsigned rank = 0; rank < NUM_RANKS; rank++)
++        bitmaps[rank] = LOADER.getMapImage(RANK_TEXTURE + rank);
++    const glArchivItem_Bitmap* widest = *std::ranges::max_element(
++      bitmaps, [](const auto* a, const auto* b) { return (a ? a->getWidth() : 0) < (b ? b->getWidth() : 0); });
++    if(!widest)
++        return;
++    const float width = static_cast<float>(widest->getWidth()) * perPixel;
++    const float step = width + SYMBOL_GAP_PX * perPixel;
++    for(const Troops& troops : frameTroops())
++    {
++        for(const SymbolPlace& place : getSymbolPlaces(troops.top, troops.soldiersByRank, width, step))
++        {
++            glArchivItem_Bitmap* bmp = bitmaps[place.rank];
++            if(!bmp)
++                continue;
++            const Extent size(static_cast<unsigned>(std::lround(static_cast<float>(bmp->getWidth()) * perPixel)),
++                              static_cast<unsigned>(std::lround(static_cast<float>(bmp->getHeight()) * perPixel)));
++            const DrawPoint origin(
++              static_cast<int>(std::lround(place.centre.x - (static_cast<float>(size.x) / 2.f))),
++              static_cast<int>(std::lround(place.centre.y - (SYMBOL_LIFT_PX * perPixel) - static_cast<float>(size.y))));
++            bmp->drawFull(Rect(origin, size));
++        }
++    }
++}
++
++} // namespace graphicsMod::farView::militaryPlan
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h
+new file mode 100644
+index 000000000..b061beb1e
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h
+@@ -0,0 +1,83 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "graphicsMod/farview/FarViewRenderer.h"
++#include "gameTypes/BuildingQuality.h"
++#include "gameTypes/BuildingType.h"
++#include <array>
++#include <vector>
++
++namespace graphicsMod::frame {
++struct FrameContext;
++}
++
++/// The military view as a plan (register far_view_military_plan): on the slate blue map of the blueprint view the own
++/// military buildings are highlighted, glow white from below by the power of their troops, the catapults show their
++/// reach as a band and the troops of a building stand over it as the symbols of their ranks. Own soldiers walking glow
++/// like the wares of the goods and roads view.
++///
++/// Display only: what is shown is read of the buildings and soldiers of the viewer, nothing of other players.
++namespace graphicsMod::farView::militaryPlan {
++
++/// Reach of a catapult in nodes: it throws at buildings fewer than 14 nodes away (nofCatapultMan), so the band ends
++/// halfway between the farthest node it reaches and the first it does not
++constexpr float CATAPULT_REACH_NODES = 13.5f;
++
++/// The values of the settings in their units
++struct Params
++{
++    float glow;        ///< "far_view_military_glow_percent" as a share
++    float band;        ///< "far_view_military_band_percent" as a share
++    float troopsScale; ///< "far_view_military_troops_percent" as a share of the size of the symbols
++};
++Params getParams();
++
++/// The type of building belongs to the military view: the military buildings, the catapult and the lookout tower
++bool isMilitaryType(BuildingType type);
++/// The building is highlighted in the military view as a plan: it belongs to the viewer (owner and viewer are player
++/// numbers) and is of a military type. What others own is never highlighted.
++bool isHighlighted(unsigned viewerId, unsigned ownerId, BuildingType type);
++
++/// The spots of the military view as a plan: a white light on the ground under a military building, the stronger and
++/// wider the more power its troops have (getMilitaryStrength), and the band of the reach of a catapult
++class PlanRenderer final : public Renderer
++{
++public:
++    explicit PlanRenderer(const Params& params) : params_(params) {}
++    std::vector<Spot> getSpots(const BuildingFacts& building) const override;
++
++private:
++    Params params_;
++};
++
++/// The light of an own soldier walking at (x, y), its foot as drawn
++Spot getSoldierSpot(float x, float y);
++
++/// A symbol of a soldier over a building: the rank and the middle of its bitmap, in pixels of the world
++struct SymbolPlace
++{
++    unsigned rank;
++    PointF centre;
++};
++/// The symbols of the troops of a building in a row centred over top (the highest ranks first, as the window of the
++/// building lists them), each width wide and the next one step further
++std::vector<SymbolPlace> getSymbolPlaces(const PointF& top, const std::array<unsigned, NUM_RANKS>& soldiersByRank,
++                                         float width, float step);
++
++/// The height of the top of a building of a size above its foot, in pixels of the world: where its troops stand (a
++/// hut and a mine are some 40 pixels high, a house 55, a castle and a harbour 75)
++float getTopHeight(BuildingQuality size);
++
++/// The frame starts: no troops yet
++void beginFrame();
++/// A highlighted military building of the viewer drawn now, the top of its body at top in pixels of the world
++void addTroops(const PointF& top, const std::array<unsigned, NUM_RANKS>& soldiersByRank);
++/// Draws the symbols of the troops added this frame over their buildings, after the map look (in the coordinates of
++/// the world view; their size stays that of the window of a building whatever the zoom)
++void drawTroops(const frame::FrameContext& context);
++
++} // namespace graphicsMod::farView::militaryPlan
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMode.cpp b/libs/s25main/graphicsMod/farview/FarViewMode.cpp
+index 85999271f..a29e552fb 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMode.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewMode.cpp
+@@ -99,9 +99,14 @@ bool showsGoodsPlan()
+     return isEnabled() && current() == View::Transport && reg::value(reg::Key::far_view_goods_plan) != 0;
+ }
+ 
++bool showsMilitaryPlan()
++{
++    return isEnabled() && current() == View::Military && reg::value(reg::Key::far_view_military_plan) != 0;
++}
++
+ bool showsPlanLook()
+ {
+-    return showsBlueprint() || showsGoodsPlan();
++    return showsBlueprint() || showsGoodsPlan() || showsMilitaryPlan();
+ }
+ 
+ bool isOwnLand(const unsigned viewerId, const unsigned nodeOwnerPlusOne)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMode.h b/libs/s25main/graphicsMod/farview/FarViewMode.h
+index 240e631c8..e294be957 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMode.h
++++ b/libs/s25main/graphicsMod/farview/FarViewMode.h
+@@ -60,7 +60,10 @@ bool showsRoadLight();
+ bool showsBlueprint();
+ /// The goods and roads view is shown as a plan (register far_view_goods_plan): on the map of the blueprint view
+ bool showsGoodsPlan();
+-/// The map is the slate blue plan of the blueprint view: in that view or in the goods and roads view as a plan
++/// The military view is shown as a plan (register far_view_military_plan): on the map of the blueprint view
++bool showsMilitaryPlan();
++/// The map is the slate blue plan of the blueprint view: in that view, in the goods and roads view or in the military
++/// view as a plan
+ bool showsPlanLook();
+ 
+ /// What a view shows is shown for the own land only, never for that of others (allies count as others for now): true
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp b/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+index 929e3bee0..fc738f20a 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+@@ -85,6 +85,12 @@ float getReachDistance(const float dx, const float dy)
+     return std::sqrt(std::sqrt((v * v * v * v) + (h * h * h * h)));
+ }
+ 
++float getNodeDistance(const float dx, const float dy)
++{
++    const float rows = std::abs(dy) / NODE_HEIGHT;
++    return std::max(rows, (std::abs(dx) / NODE_WIDTH) + (rows / 2.f));
++}
++
+ void upload(const unsigned program, const DrawPoint& mapOffset)
+ {
+     const auto count = static_cast<GLint>(spots().size());
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+index 11f09bcbf..1a24b5719 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+@@ -7,7 +7,8 @@
+ // Spots: fvA = (x, y in pixels of the map, radius, strength), fvB = (colour rgb, kind). Kinds: 0 a soft round light
+ // on
+ // the ground (radius in pixels), 1 lines of the strength (radius = reach in nodes), 2 an aura of the reach (nodes),
+-// 3 a mark that shines over everything (pixels).
++// 3 a mark that shines over everything (pixels), 4 an even band of a reach with a fixed edge (radius in nodes as the
++// game counts them, strength the opacity inside of the edge).
+ #ifndef GRAPHICS_MOD_FAR_VIEW_OVERLAY_GLSL
+ #define GRAPHICS_MOD_FAR_VIEW_OVERLAY_GLSL
+ 
+@@ -64,6 +65,22 @@ float fvReach(vec2 d, out vec2 g)
+     return r;
+ }
+ 
++// Width of the fixed edge of a band in pixels of the screen, and its opacity
++const float FV_BAND_EDGE_PX = 2.0;
++const float FV_BAND_EDGE_ALPHA = 0.85;
++
++// Distance in nodes as the game counts it (World::CalcDistance, FarViewOverlay::getNodeDistance), a hexagon flat at the
++// top and the bottom; px the pixels of the map per node across its edge there
++float fvNodes(vec2 d, out float px)
++{
++    vec2 a = abs(d);
++    float rows = a.y / 28.0;
++    float across = a.x / 56.0 + rows * 0.5;
++    // (across the slanted sides a node is 56 pixels along the row and 28 down: 56 / sqrt(2) across the edge)
++    px = rows >= across ? 28.0 : 39.6;
++    return max(rows, across);
++}
++
+ // Layer over: premultiplied top over the layers below
+ vec4 fvOver(vec4 below, vec3 colour, float alpha)
+ {
+@@ -83,6 +100,10 @@ void fvOverlay(vec2 w, out vec4 ink, out vec3 add, out vec3 mark)
+     // Lines: the nearest building by its reach
+     float nearR = 1e9, nearPower = 0.0, nearReach = 1.0;
+     vec2 nearGrad = vec2(0.0);
++    // Bands: the signed distance of the union of all to their edge in pixels of the map (positive inside), the colour and
++    // opacity of the one reaching farthest
++    float bandSd = -1e9, bandFill = 0.0;
++    vec3 bandColour = vec3(0.0);
+     for(int i = 0; i < FV_MAX; i++)
+     {
+         if(i >= fvCount)
+@@ -106,6 +127,18 @@ void fvOverlay(vec2 w, out vec4 ink, out vec3 add, out vec3 mark)
+         }
+         if(abs(d.x) > 80.0 * a.z || abs(d.y) > 40.0 * a.z)
+             continue;
++        if(kind == 4)
++        {
++            float px;
++            float sd = (a.z - fvNodes(d, px)) * px;
++            if(sd > bandSd)
++            {
++                bandSd = sd;
++                bandFill = a.w;
++                bandColour = b.rgb;
++            }
++            continue;
++        }
+         vec2 g;
+         float r = fvReach(d, g) / a.z;
+         if(kind == 2)
+@@ -124,6 +157,14 @@ void fvOverlay(vec2 w, out vec4 ink, out vec3 add, out vec3 mark)
+             nearGrad = g;
+         }
+     }
++    float screenPx = abs(planScale.x);
++    if(bandSd > -2.0 * screenPx)
++    {
++        float inside = smoothstep(-screenPx, screenPx, bandSd);
++        float rimA = inside * (1.0 - smoothstep(FV_BAND_EDGE_PX * screenPx, (FV_BAND_EDGE_PX + 1.0) * screenPx, bandSd));
++        ink = fvOver(ink, bandColour, bandFill * inside);
++        ink = fvOver(ink, bandColour, FV_BAND_EDGE_ALPHA * rimA);
++    }
+     // (the derivatives are taken for every pixel, outside of the branches)
+     float merge = fvP.w;
+     float field = mix(fMax, fSum, merge);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.h b/libs/s25main/graphicsMod/farview/FarViewOverlay.h
+index 7624f1f38..8ca2082a9 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.h
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.h
+@@ -47,6 +47,10 @@ unsigned getNumLines(float power);
+ /// as a rounded hexagon (a node is 56 pixels wide and 28 high, the rows stand half a node apart). The shader has the
+ /// same measure.
+ float getReachDistance(float dx, float dy);
++/// The distance of a map offset (dx, dy in world pixels) in nodes as the game counts it (World::calcDistance): a step
++/// along a row or to a neighbour in the next row each counts one, so the nodes at one distance form a hexagon, flat at
++/// the top and the bottom. The band of a reach (SpotKind::Band) has the same measure in the shader.
++float getNodeDistance(float dx, float dy);
+ 
+ /// Sets the uniforms of the overlay of this frame in the colour program (bound): the spots moved by mapOffset (the
+ /// objects are drawn this far before the map), the values of the settings and the time. No spots: only the count 0.
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp b/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
+index cd6da2274..1ae80cc46 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
+@@ -7,6 +7,7 @@
+ #include "graphicsMod/farview/FarViewEconomy.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewMilitary.h"
++#include "graphicsMod/farview/FarViewMilitaryPlan.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ 
+ namespace graphicsMod::farView {
+@@ -22,9 +23,15 @@ const Renderer* getRenderer(const View view)
+     static MilitaryRenderer military(0.f, 0.f);
+     static EconomyRenderer economy(0.f, 0.f);
+     static goods::GoodsRenderer goodsPlan(0.f);
++    static militaryPlan::PlanRenderer militaryPlan(militaryPlan::Params{});
+     switch(view)
+     {
+         case View::Military:
++            if(showsMilitaryPlan())
++            {
++                militaryPlan = militaryPlan::PlanRenderer(militaryPlan::getParams());
++                return &militaryPlan;
++            }
+             military = MilitaryRenderer(static_cast<float>(reg::value(reg::Key::far_view_heat_radius)), getOpacity(),
+                                         static_cast<MilitaryLook>(reg::value(reg::Key::far_view_military_look)));
+             return &military;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRenderer.h b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+index d929b8222..59277609f 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRenderer.h
++++ b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+@@ -34,7 +34,8 @@ struct BuildingFacts
+     {
+         Military,   ///< a military building: soldiersByRank and coinsAccepted are valid
+         Production, ///< a building that produces: productivity is valid
+-        Chain       ///< a building in the chain of the chosen good: role, stage and stored are valid
++        Chain,      ///< a building in the chain of the chosen good: role, stage and stored are valid
++        Catapult    ///< a catapult: only where it stands
+     };
+     Kind kind = Kind::Production;
+     /// Foot of the building in world pixels as the objects draw it
+@@ -60,7 +61,8 @@ enum class SpotKind : unsigned
+     Round, ///< a soft round light of the colour, on the ground only (radius in world pixels)
+     Lines, ///< lines of the strength round the building like contour lines, on the ground only (radius in nodes)
+     Aura,  ///< an aura of the reach with a bright edge, on the ground only (radius in nodes)
+-    Mark   ///< a small mark that shines over the building too (radius in world pixels)
++    Mark,  ///< a small mark that shines over the building too (radius in world pixels)
++    Band   ///< an even band of a reach with a fixed edge, on the ground only (radius in nodes as the game counts them)
+ };
+ 
+ /// A mark of a view on the map, drawn by the overlay of the far view (FarViewOverlay): centre in world pixels, radius

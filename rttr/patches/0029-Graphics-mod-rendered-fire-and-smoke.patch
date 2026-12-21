@@ -1,0 +1,2671 @@
+From d44f6106c1f8ea758e3a7e347209b1ef907b9085 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 029/677] Graphics mod: rendered fire and smoke
+
+---
+ libs/s25main/graphicsMod/EffectBatch.cpp      | 304 ++++++++
+ libs/s25main/graphicsMod/EffectBatch.h        |  90 +++
+ libs/s25main/graphicsMod/Fire.cpp             | 699 ++++++++++++++++++
+ libs/s25main/graphicsMod/Fire.h               | 213 ++++++
+ libs/s25main/graphicsMod/Smoke.cpp            | 269 +++++++
+ libs/s25main/graphicsMod/Smoke.h              | 114 +++
+ .../graphicsMod/light/Fire.flame.frag.glsl    | 135 ++++
+ .../graphicsMod/light/Fire.ruin.frag.glsl     | 114 +++
+ libs/s25main/graphicsMod/light/Fire.vert.glsl |  11 +
+ .../s25main/graphicsMod/light/Smoke.frag.glsl |  88 +++
+ .../s25main/graphicsMod/light/Smoke.vert.glsl |  11 +
+ libs/s25main/graphicsMod/light/switches.inc   |   6 +
+ tests/s25Main/simple/testEffectBatch.cpp      |  82 ++
+ tests/s25Main/simple/testFire.cpp             | 285 +++++++
+ tests/s25Main/simple/testSmoke.cpp            | 118 +++
+ 15 files changed, 2539 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/EffectBatch.cpp
+ create mode 100644 libs/s25main/graphicsMod/EffectBatch.h
+ create mode 100644 libs/s25main/graphicsMod/Fire.cpp
+ create mode 100644 libs/s25main/graphicsMod/Fire.h
+ create mode 100644 libs/s25main/graphicsMod/Smoke.cpp
+ create mode 100644 libs/s25main/graphicsMod/Smoke.h
+ create mode 100644 libs/s25main/graphicsMod/light/Fire.flame.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/light/Fire.ruin.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/light/Fire.vert.glsl
+ create mode 100644 libs/s25main/graphicsMod/light/Smoke.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/light/Smoke.vert.glsl
+ create mode 100644 tests/s25Main/simple/testEffectBatch.cpp
+ create mode 100644 tests/s25Main/simple/testFire.cpp
+ create mode 100644 tests/s25Main/simple/testSmoke.cpp
+
+diff --git a/libs/s25main/graphicsMod/EffectBatch.cpp b/libs/s25main/graphicsMod/EffectBatch.cpp
+new file mode 100644
+index 000000000..04a53e0ba
+--- /dev/null
++++ b/libs/s25main/graphicsMod/EffectBatch.cpp
+@@ -0,0 +1,304 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/EffectBatch.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/SpriteBatch.h"
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace graphicsMod::effectBatch {
++
++namespace {
++    /// Grid for the quick test of a sprite against the collected effects: cells of CELL units, GRID x GRID cells
++    /// repeating over the world (a repeat only costs an exact test)
++    constexpr float CELL = 64.f;
++    constexpr int GRID = 64;
++    /// A sprite spanning more cells is tested against every effect
++    constexpr int MAX_CELLS = 16;
++
++    struct Item
++    {
++        const Kind* kind;
++        unsigned index;
++        Box box;
++    };
++
++    struct State
++    {
++        bool collecting = false;
++        std::vector<Item> items;
++        std::vector<GLfloat> vertices, coords;
++        std::array<uint16_t, GRID * GRID> grid{};
++        Stats stats;
++        // (reused by flush)
++        std::vector<unsigned> kinds;
++        std::vector<Box> boxes;
++        std::vector<const Kind*> kindOf;
++    };
++
++    State& state()
++    {
++        static State s;
++        return s;
++    }
++
++    int cellOf(float v) { return static_cast<int>(std::floor(v / CELL)); }
++
++    unsigned slot(int cx, int cy)
++    {
++        return static_cast<unsigned>(cy & (GRID - 1)) * GRID + static_cast<unsigned>(cx & (GRID - 1));
++    }
++
++    /// Adds (+1) or removes (-1) a box in the grid
++    void mark(State& s, const Box& b, int delta)
++    {
++        const int cx0 = cellOf(b.x0 - 1.f), cx1 = cellOf(b.x1 + 1.f);
++        const int cy0 = cellOf(b.y0 - 1.f), cy1 = cellOf(b.y1 + 1.f);
++        for(int cy = cy0; cy <= std::min(cy1, cy0 + GRID - 1); cy++)
++            for(int cx = cx0; cx <= std::min(cx1, cx0 + GRID - 1); cx++)
++                s.grid[slot(cx, cy)] = static_cast<uint16_t>(s.grid[slot(cx, cy)] + delta);
++    }
++
++    /// True if the box overlaps a collected effect
++    bool hits(const State& s, const Box& b)
++    {
++        const int cx0 = cellOf(b.x0 - 1.f), cx1 = cellOf(b.x1 + 1.f);
++        const int cy0 = cellOf(b.y0 - 1.f), cy1 = cellOf(b.y1 + 1.f);
++        if((cx1 - cx0 + 1) * (cy1 - cy0 + 1) <= MAX_CELLS)
++        {
++            bool any = false;
++            for(int cy = cy0; cy <= cy1 && !any; cy++)
++                for(int cx = cx0; cx <= cx1 && !any; cx++)
++                    any = s.grid[slot(cx, cy)] != 0;
++            if(!any)
++                return false;
++        }
++        return std::any_of(s.items.begin(), s.items.end(), [&b](const Item& it) { return overlaps(it.box, b); });
++    }
++} // namespace
++
++Quad makeQuad(int originX, int originY, float left, float right, float bottom, float top)
++{
++    const std::array<std::array<float, 2>, 4> local = {{{left, top}, {left, bottom}, {right, bottom}, {right, top}}};
++    Quad q;
++    for(unsigned i = 0; i < 4; i++)
++    {
++        q.vertices[i * 2] = static_cast<float>(originX) + local[i][0];
++        q.vertices[i * 2 + 1] = static_cast<float>(originY) - local[i][1];
++        q.coords[i * 2] = local[i][0];
++        q.coords[i * 2 + 1] = local[i][1];
++    }
++    return q;
++}
++
++Box boxOf(const GLfloat* vertices, unsigned numVertices)
++{
++    Box b{vertices[0], vertices[1], vertices[0], vertices[1]};
++    for(unsigned i = 1; i < numVertices; i++)
++    {
++        b.x0 = std::min(b.x0, vertices[i * 2]);
++        b.x1 = std::max(b.x1, vertices[i * 2]);
++        b.y0 = std::min(b.y0, vertices[i * 2 + 1]);
++        b.y1 = std::max(b.y1, vertices[i * 2 + 1]);
++    }
++    return b;
++}
++
++bool overlaps(const Box& a, const Box& b)
++{
++    return a.x0 < b.x1 + 1.f && b.x0 < a.x1 + 1.f && a.y0 < b.y1 + 1.f && b.y0 < a.y1 + 1.f;
++}
++
++std::vector<unsigned> makeRuns(const std::vector<unsigned>& kinds, const std::vector<Box>& boxes)
++{
++    std::vector<unsigned> runOf(kinds.size());
++    // per run its kind and its effects
++    std::vector<unsigned> runKind;
++    std::vector<std::vector<unsigned>> members;
++    for(unsigned i = 0; i < kinds.size(); i++)
++    {
++        // last run of the kind
++        int last = -1;
++        for(int r = static_cast<int>(runKind.size()) - 1; r >= 0; r--)
++        {
++            if(runKind[r] == kinds[i])
++            {
++                last = r;
++                break;
++            }
++        }
++        bool free = last >= 0;
++        for(unsigned r = static_cast<unsigned>(last + 1); free && r < runKind.size(); r++)
++            free = std::none_of(members[r].begin(), members[r].end(),
++                                [&](unsigned j) { return overlaps(boxes[i], boxes[j]); });
++        if(free)
++        {
++            runOf[i] = static_cast<unsigned>(last);
++            members[last].push_back(i);
++        } else
++        {
++            runOf[i] = static_cast<unsigned>(runKind.size());
++            runKind.push_back(kinds[i]);
++            members.push_back({i});
++        }
++    }
++    return runOf;
++}
++
++void begin()
++{
++    State& s = state();
++    // (a batch left over from an image that was not finished is dropped)
++    for(const Item& it : s.items)
++        it.kind->clear();
++    s.items.clear();
++    s.vertices.clear();
++    s.coords.clear();
++    s.grid.fill(0);
++    s.collecting = true;
++}
++
++void end()
++{
++    State& s = state();
++    if(!s.collecting)
++        return;
++    flush();
++    s.collecting = false;
++}
++
++bool isCollecting()
++{
++    return state().collecting;
++}
++
++void add(const Kind& kind, unsigned item, const Quad& quad)
++{
++    State& s = state();
++    const Box box = boxOf(quad.vertices.data(), 4);
++    s.items.push_back(Item{&kind, item, box});
++    s.vertices.insert(s.vertices.end(), quad.vertices.begin(), quad.vertices.end());
++    s.coords.insert(s.coords.end(), quad.coords.begin(), quad.coords.end());
++    if(s.collecting)
++        mark(s, box, 1);
++    else
++        flush();
++}
++
++void flush()
++{
++    // (the sprites collected before the effects come first)
++    spriteBatch::flush();
++    State& s = state();
++    if(s.items.empty())
++        return;
++    // Runs of one kind (any id per kind: its address)
++    s.kinds.clear();
++    s.boxes.clear();
++    s.kindOf.clear();
++    for(const Item& it : s.items)
++    {
++        auto k = std::find(s.kindOf.begin(), s.kindOf.end(), it.kind);
++        if(k == s.kindOf.end())
++            k = s.kindOf.insert(s.kindOf.end(), it.kind);
++        s.kinds.push_back(static_cast<unsigned>(k - s.kindOf.begin()));
++        s.boxes.push_back(it.box);
++    }
++    const std::vector<unsigned> runOf = makeRuns(s.kinds, s.boxes);
++    const unsigned numRuns = runOf.empty() ? 0u : *std::max_element(runOf.begin(), runOf.end()) + 1u;
++
++    // As each effect drawn alone: the quads from client arrays, no alpha test (soft edges)
++    GLint prevBuffer = 0;
++    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
++    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    const GLboolean alphaTest = glIsEnabled(GL_ALPHA_TEST);
++    if(alphaTest)
++        glDisable(GL_ALPHA_TEST);
++    glVertexPointer(2, GL_FLOAT, 0, s.vertices.data());
++    glTexCoordPointer(2, GL_FLOAT, 0, s.coords.data());
++    for(unsigned r = 0; r < numRuns; r++)
++    {
++        const Kind* kind = nullptr;
++        for(unsigned i = 0; i < s.items.size(); i++)
++        {
++            if(runOf[i] != r)
++                continue;
++            if(!kind)
++            {
++                kind = s.items[i].kind;
++                kind->begin();
++            }
++            kind->draw(s.items[i].index, static_cast<GLint>(i * 4u));
++        }
++        if(kind)
++            kind->end();
++    }
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    if(alphaTest)
++        glEnable(GL_ALPHA_TEST);
++    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevBuffer));
++    glUseProgram(0);
++
++    s.stats.effects += static_cast<unsigned>(s.items.size());
++    s.stats.runs += numRuns;
++    s.stats.batches++;
++    for(const Kind* kind : s.kindOf)
++        kind->clear();
++    if(s.collecting)
++    {
++        for(const Item& it : s.items)
++            mark(s, it.box, -1);
++    }
++    s.items.clear();
++    s.vertices.clear();
++    s.coords.clear();
++}
++
++void beforeSprite(const frame::SpriteArrays* arrays, GLsizei numVertices, unsigned texture)
++{
++    State& s = state();
++    if(s.items.empty())
++        return;
++    if(arrays && !hits(s, boxOf(arrays->vertices, static_cast<unsigned>(numVertices))))
++        return;
++    const GLvoid* vertices = arrays ? arrays->vertices : nullptr;
++    const GLvoid* texCoords = arrays ? arrays->texCoords : nullptr;
++    bool colors = arrays && arrays->colors;
++    if(!arrays)
++    {
++        GLvoid* p = nullptr;
++        glGetPointerv(GL_VERTEX_ARRAY_POINTER, &p);
++        vertices = p;
++        glGetPointerv(GL_TEXTURE_COORD_ARRAY_POINTER, &p);
++        texCoords = p;
++        colors = glIsEnabled(GL_COLOR_ARRAY) == GL_TRUE;
++    }
++    // (the quads of the batch have no colors)
++    if(colors)
++        glDisableClientState(GL_COLOR_ARRAY);
++    flush();
++    if(colors)
++        glEnableClientState(GL_COLOR_ARRAY);
++    glVertexPointer(2, GL_FLOAT, 0, vertices);
++    glTexCoordPointer(2, GL_FLOAT, 0, texCoords);
++    // (the fire unbinds its textures)
++    VIDEODRIVER.bindTexture(texture);
++}
++
++void beforeOther()
++{
++    flush();
++}
++
++Stats getStats()
++{
++    State& s = state();
++    const Stats result = s.stats;
++    s.stats = Stats{};
++    return result;
++}
++
++} // namespace graphicsMod::effectBatch
+diff --git a/libs/s25main/graphicsMod/EffectBatch.h b/libs/s25main/graphicsMod/EffectBatch.h
+new file mode 100644
+index 000000000..4c7145171
+--- /dev/null
++++ b/libs/s25main/graphicsMod/EffectBatch.h
+@@ -0,0 +1,90 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/frame/SpriteDraw.h"
++#include <glad/glad.h>
++#include <array>
++#include <vector>
++
++/// Batch of the rendered fire and smoke (graphicsMod::fire, graphicsMod::smoke) in the object pass. Drawn one by one,
++/// every plume and every fire switched the program, set the blending, the alpha test and the array buffer and asked GL
++/// twice for its state (a query waits for the GL thread of the driver). Between begin() and end() (the objects of the
++/// image, graphicsMod::objectHook) the effects only collect their quads and values; they are drawn in runs of one
++/// program each: the state once per batch, the program once per run, per effect its uniforms and its draw.
++///
++/// The image stays the same as drawn one by one, bit for bit. Each effect keeps its own draw with the same vertices
++/// (one client array, first vertex 4 * i) and the same uniforms. The order only changes where nothing overlaps:
++/// - Before a sprite is drawn over a collected effect (its quad overlaps one, beforeSprite) or text is drawn
++///   (beforeOther), the batch is drawn first.
++/// - An effect joins the last run of its kind only if no quad of a later run overlaps its quad (makeRuns), else it
++///   starts a new run. Within a run the effects keep their order.
++/// Outside of begin()/end() an effect draws at once (a batch of its own).
++namespace graphicsMod::effectBatch {
++
++/// Quad of an effect: position in the world as the sprites (2 floats per vertex) and the local coordinates (x right,
++/// h up from the origin) in texture coordinate 0
++struct Quad
++{
++    std::array<GLfloat, 8> vertices{};
++    std::array<GLfloat, 8> coords{};
++};
++/// Quad at origin with the local corners left..right, bottom..top in the order of the sprites of the game (left top,
++/// left bottom, right bottom, right top)
++Quad makeQuad(int originX, int originY, float left, float right, float bottom, float top);
++
++/// How a kind of effect is drawn (one program): begin sets the program and the state of a run, draw sets the uniforms
++/// of the effect item (index of the kind) and draws its quad from first, end leaves the state as after a single
++/// effect, clear forgets the items after the batch was drawn
++struct Kind
++{
++    void (*begin)();
++    void (*draw)(unsigned item, GLint first);
++    void (*end)();
++    void (*clear)();
++};
++
++/// The objects of the image start: collect the effects from now on
++void begin();
++/// The objects are drawn: draw the collected effects, then draw at once again
++void end();
++/// True between begin() and end()
++bool isCollecting();
++/// Adds an effect (item of kind) with its quad. Outside of begin()/end() it is drawn at once.
++void add(const Kind& kind, unsigned item, const Quad& quad);
++/// Draws the collected effects now (blending, alpha test and array buffer as after a single effect, program 0)
++void flush();
++/// A sprite is about to be drawn from these vertex arrays (graphicsMod::spriteHook::draw) with this texture: if its
++/// quads overlap a collected effect, the batch is drawn first and the arrays, the color array and the texture of the
++/// sprite are set again. arrays nullptr: always (the arrays are asked from GL).
++void beforeSprite(const frame::SpriteArrays* arrays, GLsizei numVertices, unsigned texture);
++/// Something else is about to be drawn whose area is not known (text): draws the collected effects. The caller sets
++/// its vertex arrays after this call.
++void beforeOther();
++
++/// Bounding box of quads
++struct Box
++{
++    float x0, y0, x1, y1;
++};
++/// Box of numVertices vertices (2 floats each)
++Box boxOf(const GLfloat* vertices, unsigned numVertices);
++/// True if the boxes overlap or lie closer than a pixel (conservative: a shared edge counts)
++bool overlaps(const Box& a, const Box& b);
++/// Run of each effect for the kinds (any ids) and boxes in drawing order: an effect joins the last run of its kind if
++/// no effect of a later run overlaps it, else a new run starts. The runs are drawn in their order (0, 1, ...), the
++/// effects of a run in their order.
++std::vector<unsigned> makeRuns(const std::vector<unsigned>& kinds, const std::vector<Box>& boxes);
++
++/// Effects, runs and batches drawn since the last call (for the status and the tests)
++struct Stats
++{
++    unsigned effects = 0;
++    unsigned runs = 0;
++    unsigned batches = 0;
++};
++Stats getStats();
++
++} // namespace graphicsMod::effectBatch
+diff --git a/libs/s25main/graphicsMod/Fire.cpp b/libs/s25main/graphicsMod/Fire.cpp
+new file mode 100644
+index 000000000..50fa5e313
+--- /dev/null
++++ b/libs/s25main/graphicsMod/Fire.cpp
+@@ -0,0 +1,699 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Fire.h"
++#include "CaptureMask.h"
++#include "GameTime.h"
++#include "Loader.h"
++#include "Register.h"
++#include "Smoke.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/EffectBatch.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/frame/SpriteDraw.h"
++#include "ogl/glArchivItem_Bitmap.h"
++#include "world/World.h"
++#include "nodeObjs/noBase.h"
++#include "gameTypes/GO_Type.h"
++#include "libsiedler2/ColorBGRA.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace graphicsMod::fire {
++
++namespace {
++    // Quads in local coordinates (x right, h up from the origin of the sprite, in sprite pixels), GLSL 1.20 with the
++    // fixed function inputs: the vertex array has the position in the world, texture coordinate 0 the local
++    // coordinates.
++    const graphicsMod::glsl::Source VERTEX_SHADER("light/Fire.vert.glsl");
++
++    // Flames, sparks and embers, and the warm light of the fire on the ground around them (in the same pass: one draw
++    // and one program per fire, the switches cost more than the light). The output is premultiplied: colour = emitted
++    // light, alpha = how much of the ground is hidden. The hot core hides less than it emits, it lightens what is
++    // behind it.
++    const graphicsMod::glsl::Source FLAME_SHADER("light/Fire.flame.frag.glsl");
++
++    // Flames in the ruin (style Ruin): the flames of the burning sprite of the original (mask texture, built from its
++    // pixels), blended from one frame into the next while they rise a bit, with soft licking edges from rising noise
++    // and the colour of the original flames of that heat (ramp in the mask texture). The dark parts of the rubble hide
++    // the flames behind them, the flames light the heap around them, embers glow there in the rubble phase.
++    // Premultiplied like the flame shader.
++    const graphicsMod::glsl::Source RUIN_SHADER("light/Fire.ruin.frag.glsl");
++
++    struct Programs
++    {
++        gl::Program flame;
++        GLint heap = -1, flameParams = -1, move = -1, seed = -1, clip = -1, glow = -1;
++        gl::Program ruin;
++        GLint rMask = -1, rRubble = -1, rFrames = -1, rRubbleMap = -1, rLook = -1, rMove = -1, rGlow = -1, rShape = -1;
++    };
++
++    /// Uniforms of the flames of a fire in the batch of the effects
++    struct Licks
++    {
++        std::array<float, 4> heap, flame, move, seed, clip, glow;
++    };
++    struct Ruin
++    {
++        std::array<float, 4> frames, rubbleMap, look, move, glow, shape;
++        GLuint rubble;
++    };
++
++    struct State
++    {
++        Programs prog;
++        /// Mask texture of the burning sprites (style Ruin), invalid until built; maskFailed: the sprites are missing
++        gl::Texture mask;
++        bool maskFailed = false;
++        Stats stats;
++        /// Fires collected in the batch of the effects (graphicsMod::effectBatch)
++        std::vector<Licks> licks;
++        std::vector<Ruin> ruins;
++    };
++
++    void releaseGl(bool /*contextCurrent*/);
++    State& state()
++    {
++        static State s;
++        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return s;
++    }
++    /// The GL context goes away: delete the programs (if it is still current) and create them again on the next use
++    void releaseGl(bool /*contextCurrent*/)
++    {
++        State& s = state();
++        s.prog = Programs{};
++        s.mask.reset();
++        s.maskFailed = false;
++    }
++
++    gl::Program link(const char* fragment, const char* name)
++    {
++        return graphicsMod::glProgram::build(VERTEX_SHADER, fragment, "fire shader (vertex)",
++                                             std::string("fire shader (") + name + ")",
++                                             std::string("fire shader (link ") + name + ")");
++    }
++
++    /// Programs for the current GL context, created on first use. nullptr if the driver lacks something.
++    const Programs* getPrograms()
++    {
++        State& s = state();
++        if(s.prog.flame.isValid() || reg::isFailed(reg::Key::fire_render))
++            return s.prog.flame.isValid() ? &s.prog : nullptr;
++        try
++        {
++            graphicsMod::fallback::require(glCreateShader && glUseProgram && glBlendFuncSeparate && glActiveTexture,
++                                           "OpenGL shaders (2.0) are not available");
++            Programs p;
++            p.flame = link(FLAME_SHADER, "flame");
++            p.heap = glGetUniformLocation(p.flame.get(), "uHeap");
++            p.flameParams = glGetUniformLocation(p.flame.get(), "uFlame");
++            p.move = glGetUniformLocation(p.flame.get(), "uMove");
++            p.seed = glGetUniformLocation(p.flame.get(), "uSeed");
++            p.clip = glGetUniformLocation(p.flame.get(), "uClip");
++            p.glow = glGetUniformLocation(p.flame.get(), "uGlow");
++            p.ruin = link(RUIN_SHADER, "ruin");
++            p.rMask = glGetUniformLocation(p.ruin.get(), "uMask");
++            p.rRubble = glGetUniformLocation(p.ruin.get(), "uRubble");
++            p.rFrames = glGetUniformLocation(p.ruin.get(), "uFrames");
++            p.rRubbleMap = glGetUniformLocation(p.ruin.get(), "uRubbleMap");
++            p.rLook = glGetUniformLocation(p.ruin.get(), "uLook");
++            p.rMove = glGetUniformLocation(p.ruin.get(), "uMove");
++            p.rGlow = glGetUniformLocation(p.ruin.get(), "uGlow");
++            p.rShape = glGetUniformLocation(p.ruin.get(), "uShape");
++            s.prog = std::move(p);
++            return &s.prog;
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::fire_render, e.what());
++            LOG.write("Fire shader is not available, drawing the sprites of the original: %1%\n") % e.what();
++            return nullptr;
++        }
++    }
++
++    /// Heap of the small and the big fire (centre x, centre h, half width, half height): the burning heap and the
++    /// rubble of the original are 69 x 33 and 94 x 38 pixels, the ground ellipse spans about x -33..33, y -12..12
++    /// and x -45..42, y -14..9 around the origin
++    constexpr std::array<std::array<float, 4>, 2> HEAP = {{{0.f, -1.f, 31.f, 11.f}, {-1.5f, 2.f, 43.f, 11.f}}};
++    /// Height of the highest flames at level 1 (the flames of the original reach 33 and 39 pixels above the origin)
++    constexpr std::array<float, 2> FLAME_HEIGHT = {{32.f, 38.f}};
++    /// Height of the plume (the dark smoke of the original rises 65 and 73 pixels)
++    constexpr std::array<float, 2> SMOKE_HEIGHT = {{64.f, 80.f}};
++    // Per level 1..4. The styles Ruin and Sprites use the plume of level 1 and their own look (RUIN_LOOK).
++    constexpr std::array<float, 4> FLAME_SCALE = {{1.0f, 1.0f, 1.0f, 1.0f}};
++    constexpr std::array<float, 4> FLAME_ALPHA = {{0.85f, 0.85f, 0.85f, 0.85f}};
++    constexpr std::array<float, 4> SPARKS = {{0.04f, 0.f, 0.f, 0.f}};
++    constexpr std::array<float, 4> EMBERS = {{0.8f, 0.8f, 0.8f, 0.8f}};
++    constexpr std::array<float, 4> GLOW = {{0.0f, 0.08f, 0.16f, 0.08f}};
++    constexpr std::array<float, 4> SMOKE_SCALE = {{1.0f, 1.0f, 1.0f, 1.0f}};
++    constexpr std::array<float, 4> SMOKE_ALPHA = {{0.6f, 0.6f, 0.6f, 0.6f}};
++    /// Look of the levels 2 to 4: opacity of the flames, hiding by the dark rubble, light on the heap, embers
++    constexpr std::array<std::array<float, 4>, 3> RUIN_LOOK = {
++      {{1.0f, 0.85f, 0.3f, 0.7f}, {1.0f, 0.85f, 0.55f, 0.9f}, {0.0f, 0.0f, 0.0f, 0.7f}}};
++    /// The flames rise this many pixels while one frame of the original blends into the next
++    constexpr float RUIN_RISE_PX = 1.5f;
++    /// Darkness of the plume (smoke::drawPlume: 0 the smoke of the buildings, 1 the darkest soot)
++    constexpr float SMOKE_DARK = 0.8f;
++    /// Soot at the root of the plume (smoke::Params::soot)
++    constexpr float SMOKE_SOOT = 1.f;
++    /// Half width of the plume at the source per half width of the heap
++    constexpr float SMOKE_WIDTH = 0.36f;
++    /// Radius of the light on the ground per half width of the heap
++    constexpr float GLOW_RADIUS = 2.2f;
++
++    /// Smooth value noise in one dimension from a hash of the whole numbers (0..1)
++    double noise1(double t, unsigned seed)
++    {
++        const auto h = [seed](unsigned i) {
++            unsigned v = (i + seed) * 0x9E3779B1u;
++            v ^= v >> 15;
++            v *= 0x85EBCA6Bu;
++            v ^= v >> 13;
++            return static_cast<double>(v & 0xFFFFu) / 65535.;
++        };
++        const double fl = std::floor(t);
++        const double f = t - fl;
++        const auto i = static_cast<unsigned>(static_cast<long long>(fl) & 0xFFFFFFFFll);
++        const double s = f * f * (3. - 2. * f);
++        return h(i) * (1. - s) + h(i + 1u) * s;
++    }
++} // namespace
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::fire_render).maxValue);
++void setLevel(unsigned level)
++{
++    reg::set(reg::Key::fire_render, static_cast<int>(std::min(level, MAX_LEVEL)));
++}
++
++unsigned getLevel()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::fire_render));
++}
++
++bool isShown(const frame::FrameContext& context)
++{
++    return static_cast<unsigned>(reg::value(reg::Key::fire_render)) > 0 && context.isLookActive()
++           && !captureMask::isActive();
++}
++
++bool isAvailable()
++{
++    return getPrograms() != nullptr;
++}
++
++bool isActive(const frame::FrameContext& context)
++{
++    return isShown(context) && isAvailable();
++}
++
++Style getStyle(unsigned level)
++{
++    if(level <= 1)
++        return Style::Licks;
++    return level >= 4 ? Style::Sprites : Style::Ruin;
++}
++
++bool drawsSprites(const frame::FrameContext& context)
++{
++    return getStyle(static_cast<unsigned>(reg::value(reg::Key::fire_render))) == Style::Sprites && isActive(context);
++}
++
++RuinLook getRuinLook(unsigned level)
++{
++    const auto& l = RUIN_LOOK[std::clamp(level, 2u, MAX_LEVEL) - 2u];
++    RuinLook r;
++    r.flameAlpha = l[0];
++    r.hide = l[1];
++    r.heapLight = l[2];
++    r.embers = l[3];
++    r.glow = GLOW[std::clamp(level, 2u, MAX_LEVEL) - 1u];
++    return r;
++}
++
++MaskTexel classifyPixel(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
++{
++    MaskTexel t;
++    t.alpha = a;
++    if(a == 0)
++        return t;
++    const float lum = 0.3f * r + 0.59f * g + 0.11f * b;
++    // Bright orange to yellow (red well above blue) or white: a flame. Its heat from the brightness: the darkest orange
++    // of the original flames has about 117, white 255.
++    if(r >= 150 && (r - b >= 80 || lum >= 240.f))
++    {
++        t.flame = 255;
++        t.heat = static_cast<uint8_t>(std::lround(std::clamp((lum - 110.f) / 145.f, 0.f, 1.f) * 255.f));
++    } else if(lum < 40.f)
++        t.charred = 255;
++    return t;
++}
++
++std::vector<std::array<uint8_t, 3>> makeRamp(const std::vector<std::pair<uint8_t, std::array<uint8_t, 3>>>& pixels)
++{
++    std::array<std::array<double, 4>, MASK_RAMP> sum{};
++    for(const auto& px : pixels)
++    {
++        auto& bin = sum[px.first * (MASK_RAMP - 1u) / 255u];
++        for(unsigned c = 0; c < 3; c++)
++            bin[c] += px.second[c];
++        bin[3] += 1.;
++    }
++    std::vector<int> filled;
++    for(unsigned i = 0; i < MASK_RAMP; i++)
++        if(sum[i][3] > 0.)
++            filled.push_back(static_cast<int>(i));
++    std::vector<std::array<uint8_t, 3>> ramp(MASK_RAMP, std::array<uint8_t, 3>{{0, 0, 0}});
++    if(filled.empty())
++        return ramp;
++    const auto mean = [&sum](int i, unsigned c) { return sum[i][c] / sum[i][3]; };
++    for(int i = 0; i < static_cast<int>(MASK_RAMP); i++)
++    {
++        // Between the nearest filled bins below and above, held at the ends
++        auto above = std::lower_bound(filled.begin(), filled.end(), i);
++        const int hi = above == filled.end() ? filled.back() : *above;
++        const int lo = above == filled.begin() ? filled.front() : (*above == i ? i : *(above - 1));
++        const double t = hi == lo ? 0. : static_cast<double>(i - lo) / (hi - lo);
++        for(unsigned c = 0; c < 3; c++)
++            ramp[i][c] = static_cast<uint8_t>(std::lround(mean(lo, c) * (1. - t) + mean(hi, c) * t));
++    }
++    return ramp;
++}
++
++FrameBlend getFrameBlend(float frame)
++{
++    const float f = std::max(frame, 0.f);
++    const auto whole = static_cast<unsigned>(std::floor(f));
++    FrameBlend r;
++    r.a = whole % MASK_FRAMES;
++    r.b = (whole + 1u) % MASK_FRAMES;
++    r.t = f - std::floor(f);
++    return r;
++}
++
++Phase getPhase(unsigned progress, unsigned duration)
++{
++    duration = std::max(duration, 1u);
++    Phase ph;
++    // The original burns while progress < duration * 2 / 3, then shows the rubble
++    const unsigned burnEnd = duration * 2 / 3;
++    ph.burning = progress < burnEnd;
++    const float p = static_cast<float>(progress) / static_cast<float>(duration);
++    const float end = static_cast<float>(burnEnd) / static_cast<float>(duration);
++    if(ph.burning)
++    {
++        // Full fire for the first 30 % of the time, then smaller, nearly out where the original shows the rubble
++        ph.flames = 1.f - 0.92f * math::smoothstep(0.3f, end, p);
++        ph.embers = 1.f;
++        ph.smoke = 0.55f + 0.45f * ph.flames;
++    } else
++    {
++        ph.flames = 0.f;
++        ph.embers = 1.f - math::smoothstep(end, end + 0.22f, p);
++        ph.smoke = 0.58f * (1.f - math::smoothstep(end, end + 0.25f, p));
++    }
++    return ph;
++}
++
++Params getParams(unsigned level, bool big)
++{
++    const unsigned l = std::clamp(level, 1u, MAX_LEVEL) - 1u;
++    const unsigned b = big ? 1u : 0u;
++    Params p;
++    p.heapX = HEAP[b][0];
++    p.heapH = HEAP[b][1];
++    p.heapRx = HEAP[b][2];
++    p.heapRh = HEAP[b][3];
++    p.flameHeight = FLAME_HEIGHT[b] * FLAME_SCALE[l];
++    p.flameAlpha = FLAME_ALPHA[l];
++    p.sparks = SPARKS[l];
++    p.embers = EMBERS[l];
++    p.glow = GLOW[l];
++    p.smokeHeight = SMOKE_HEIGHT[b] * SMOKE_SCALE[l];
++    p.smokeAlpha = SMOKE_ALPHA[l];
++    return p;
++}
++
++unsigned getSeed(unsigned x, unsigned y)
++{
++    // (the hash of the smoke with its own number, so a fire differs from a plume at the same place)
++    return smoke::getSeed(x, y, 16);
++}
++
++Motion getMotion(double seconds, unsigned seed)
++{
++    Motion m;
++    // The flame noise has 0.06 cells per pixel along the rise, the hot spots drift by about two cells a second
++    m.rise = static_cast<float>(math::wrapPeriod(seconds * FLAME_RISE_PX_S * 0.06, NOISE_WRAP));
++    m.flicker =
++      static_cast<float>(math::wrapPeriod(seconds * 2.2 + static_cast<double>((seed >> 4) & 63u), NOISE_WRAP));
++    m.sparkRise = static_cast<float>(math::wrapPeriod(seconds * SPARK_RISE_PX_S, 10. * NOISE_WRAP));
++    m.pulse = static_cast<float>(
++      math::wrapPeriod(seconds * 2.1 + math::TWO_PI * static_cast<double>((seed >> 10) & 1023u) / 1024., math::TWO_PI));
++    m.twinkle = static_cast<float>(math::wrapPeriod(seconds * 9.0, math::TWO_PI));
++    m.light = static_cast<float>(0.75 + 0.25 * noise1(seconds * 5.0, seed));
++    m.seedX = static_cast<float>(seed & 63u) + static_cast<float>((seed >> 6) & 255u) / 256.f;
++    m.seedY = static_cast<float>((seed >> 14) & 63u) + static_cast<float>((seed >> 20) & 255u) / 256.f;
++    return m;
++}
++
++unsigned getPlumeSixths(unsigned neighbours)
++{
++    // one or two fires side by side keep their plumes, in a burning town every second or third fire smokes
++    if(neighbours < 2)
++        return 6;
++    return neighbours < 4 ? 3 : 2;
++}
++
++bool hasPlume(unsigned seed, unsigned neighbours)
++{
++    // (other bits of the seed than the ones of the motion, mixed, so neighbouring fires do not choose alike)
++    const unsigned h = ((seed >> 5) * 2654435761u) >> 16;
++    return h % 6u < getPlumeSixths(neighbours);
++}
++
++unsigned countNeighbours(const World& world, const MapPoint pt)
++{
++    unsigned n = 0;
++    world.checkPointsInRadius(
++      pt, CROWD_RADIUS,
++      [&world, &n](const MapPoint p, unsigned) {
++          const noBase* no = world.getNO(p);
++          if(no && no->getGOT() == GO_Type::Fire)
++              n++;
++          return false;
++      },
++      false);
++    return n;
++}
++
++namespace {
++    /// Mask texture of the burning sprites of the original (style Ruin), built on first use; 0 if they are missing
++    GLuint getMask()
++    {
++        State& s = state();
++        if(s.mask.isValid() || s.maskFailed)
++            return s.mask.get();
++        std::vector<uint8_t> texels(static_cast<size_t>(MASK_WIDTH) * MASK_HEIGHT * 4u, 0);
++        std::vector<std::pair<uint8_t, std::array<uint8_t, 3>>> flamePixels;
++        for(unsigned big = 0; big < 2; big++)
++        {
++            for(unsigned k = 0; k < MASK_FRAMES; k++)
++            {
++                const glArchivItem_Bitmap* bmp = LOADER.getMapImage(FIRE_SPRITE + MASK_FRAMES * big + k);
++                if(!bmp)
++                {
++                    s.maskFailed = true;
++                    LOG.write("Fire: burning sprite %1% is missing, drawing the licks instead of the ruin\n")
++                      % (FIRE_SPRITE + MASK_FRAMES * big + k);
++                    return 0;
++                }
++                const int x0 = static_cast<int>(k * MASK_CELL + MASK_ORIGIN_X) - bmp->getNx();
++                const int y0 = static_cast<int>(big * MASK_CELL + MASK_ORIGIN_Y) - bmp->getNy();
++                for(uint16_t y = 0; y < bmp->getHeight(); y++)
++                {
++                    for(uint16_t x = 0; x < bmp->getWidth(); x++)
++                    {
++                        const int cx = x0 + x, cy = y0 + y;
++                        if(cx < static_cast<int>(k * MASK_CELL) || cx >= static_cast<int>((k + 1) * MASK_CELL)
++                           || cy < static_cast<int>(big * MASK_CELL) || cy >= static_cast<int>((big + 1) * MASK_CELL))
++                            continue;
++                        const libsiedler2::ColorBGRA c = bmp->getPixel(x, y);
++                        const MaskTexel t = classifyPixel(c.getRed(), c.getGreen(), c.getBlue(), c.getAlpha());
++                        uint8_t* out = &texels[(static_cast<size_t>(cy) * MASK_WIDTH + cx) * 4u];
++                        out[0] = t.heat;
++                        out[1] = t.flame;
++                        out[2] = t.charred;
++                        out[3] = t.alpha;
++                        if(t.flame)
++                            flamePixels.emplace_back(t.heat,
++                                                     std::array<uint8_t, 3>{{c.getRed(), c.getGreen(), c.getBlue()}});
++                    }
++                }
++            }
++        }
++        // The ramp heat -> colour of the flames in the last rows (after an empty gap, so no cell reaches it)
++        const std::vector<std::array<uint8_t, 3>> ramp = makeRamp(flamePixels);
++        for(unsigned y = MASK_HEIGHT - 3; y < MASK_HEIGHT; y++)
++        {
++            for(unsigned i = 0; i < MASK_RAMP; i++)
++            {
++                uint8_t* out = &texels[(static_cast<size_t>(y) * MASK_WIDTH + i) * 4u];
++                std::copy(ramp[i].begin(), ramp[i].end(), out);
++                out[3] = 255;
++            }
++        }
++        s.mask.create();
++        glBindTexture(GL_TEXTURE_2D, s.mask.get());
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, MASK_WIDTH, MASK_HEIGHT, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
++        glBindTexture(GL_TEXTURE_2D, 0);
++        VIDEODRIVER.bindTexture(0);
++        return s.mask.get();
++    }
++
++    void drawPlume(const Position& origin, const Params& p, const Phase& ph, float flameHeight, unsigned seed)
++    {
++        smoke::Params sp;
++        sp.height = p.smokeHeight * (0.7f + 0.3f * ph.smoke);
++        sp.radius0 = SMOKE_WIDTH * p.heapRx;
++        sp.radius1 = sp.radius0 * 2.6f;
++        sp.lean = 0.28f;
++        sp.sway = 2.4f;
++        sp.alpha = p.smokeAlpha * ph.smoke;
++        sp.soot = SMOKE_SOOT;
++        sp.pitch = 0.55f * sp.height;
++        sp.speed = sp.pitch / static_cast<float>(smoke::PERIOD_S);
++        const Position source(origin.x + static_cast<int>(std::lround(p.heapX + 2.f)),
++                              origin.y - static_cast<int>(std::lround(p.heapH + 0.35f * flameHeight)));
++        smoke::drawPlume(source, sp, seed, SMOKE_DARK);
++    }
++
++    // Runs of the flames in the batch of the effects: program, blending (premultiplied light over what is drawn, the
++    // alpha of the target stays) and the mask once, per fire its uniforms (and the rubble texture)
++    void beginLicks()
++    {
++        glUseProgram(state().prog.flame.get());
++        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
++    }
++
++    void drawLicksItem(unsigned item, GLint first)
++    {
++        const State& s = state();
++        const Programs& prog = s.prog;
++        const Licks& l = s.licks[item];
++        glUniform4f(prog.heap, l.heap[0], l.heap[1], l.heap[2], l.heap[3]);
++        glUniform4f(prog.flameParams, l.flame[0], l.flame[1], l.flame[2], l.flame[3]);
++        glUniform4f(prog.move, l.move[0], l.move[1], l.move[2], l.move[3]);
++        glUniform4f(prog.seed, l.seed[0], l.seed[1], l.seed[2], l.seed[3]);
++        glUniform4f(prog.clip, l.clip[0], l.clip[1], l.clip[2], l.clip[3]);
++        glUniform4f(prog.glow, l.glow[0], l.glow[1], l.glow[2], l.glow[3]);
++        glDrawArrays(GL_QUADS, first, 4);
++    }
++
++    void endLicks() {}
++
++    void clearLicks() { state().licks.clear(); }
++
++    void beginRuins()
++    {
++        const State& s = state();
++        glUseProgram(s.prog.ruin.get());
++        glUniform1i(s.prog.rMask, 0);
++        glUniform1i(s.prog.rRubble, 1);
++        glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
++        glActiveTexture(GL_TEXTURE0);
++        glBindTexture(GL_TEXTURE_2D, s.mask.get());
++    }
++
++    void drawRuinItem(unsigned item, GLint first)
++    {
++        const State& s = state();
++        const Programs& prog = s.prog;
++        const Ruin& r = s.ruins[item];
++        glUniform4f(prog.rFrames, r.frames[0], r.frames[1], r.frames[2], r.frames[3]);
++        glUniform4f(prog.rRubbleMap, r.rubbleMap[0], r.rubbleMap[1], r.rubbleMap[2], r.rubbleMap[3]);
++        glUniform4f(prog.rLook, r.look[0], r.look[1], r.look[2], r.look[3]);
++        glUniform4f(prog.rMove, r.move[0], r.move[1], r.move[2], r.move[3]);
++        glUniform4f(prog.rGlow, r.glow[0], r.glow[1], r.glow[2], r.glow[3]);
++        glUniform4f(prog.rShape, r.shape[0], r.shape[1], r.shape[2], r.shape[3]);
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, r.rubble);
++        glActiveTexture(GL_TEXTURE0);
++        glDrawArrays(GL_QUADS, first, 4);
++    }
++
++    void endRuins()
++    {
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        glActiveTexture(GL_TEXTURE0);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        VIDEODRIVER.bindTexture(0);
++    }
++
++    void clearRuins() { state().ruins.clear(); }
++
++    constexpr effectBatch::Kind LICKS_KIND = {beginLicks, drawLicksItem, endLicks, clearLicks};
++    constexpr effectBatch::Kind RUIN_KIND = {beginRuins, drawRuinItem, endRuins, clearRuins};
++
++    /// Style Licks: light on the ground, embers, flames and sparks in one quad
++    void drawLicks(const Position& origin, const Params& p, const Phase& ph, const Motion& m, float flameHeight)
++    {
++        const float flameAlpha = p.flameAlpha * math::smoothstep(0.f, 0.15f, ph.flames);
++        const float glow = p.glow * (0.65f * ph.flames + 0.35f * ph.embers) * m.light;
++        if(flameHeight <= 0.f && ph.embers <= 0.f && glow <= 0.f)
++            return;
++        const float clipX = p.heapRx + 4.f, bottom = p.heapH - p.heapRh - 2.f;
++        const float top = p.heapH + std::max(p.heapRh, 1.6f * flameHeight) + 3.f;
++        const float r = GLOW_RADIUS * p.heapRx;
++        const float halfW = glow > 0.f ? std::max(clipX, r) : clipX;
++        std::vector<Licks>& licks = state().licks;
++        licks.push_back(Licks{{p.heapX, p.heapH, p.heapRx, p.heapRh},
++                              {flameHeight, flameAlpha, ph.flames > 0.f ? p.sparks : 0.f, p.embers * ph.embers},
++                              {m.rise, m.flicker, m.sparkRise, m.pulse},
++                              {m.seedX, m.seedY, m.twinkle, 0.f},
++                              {clipX, bottom, top, 0.f},
++                              {p.heapX, p.heapH, r, glow}});
++        effectBatch::add(LICKS_KIND, static_cast<unsigned>(licks.size() - 1u),
++                         effectBatch::makeQuad(origin.x, origin.y, p.heapX - halfW, p.heapX + halfW,
++                                               glow > 0.f ? std::min(bottom, p.heapH - 0.5f * r) : bottom,
++                                               glow > 0.f ? std::max(top, p.heapH + 0.5f * r) : top));
++    }
++
++    /// Styles Ruin and Sprites: the flames of the original frame in the rubble (Ruin), light on the heap, embers and
++    /// light on the ground in one quad over the cell of the mask
++    void drawRuin(const Position& origin, bool big, const Params& p, const Phase& ph, const Motion& m, float frame,
++                  const frame::SpriteTextureOf textureOf)
++    {
++        const RuinLook look = getRuinLook(static_cast<unsigned>(reg::value(reg::Key::fire_render)));
++        const float glow = look.glow * (0.65f * ph.flames + 0.35f * ph.embers) * m.light;
++        const float flames = look.flameAlpha * math::smoothstep(0.f, 0.15f, ph.flames);
++        // (the light on the heap comes from its flames: in the style Sprites the sprite has its own flames)
++        const float heapLight = look.flameAlpha > 0.f ? look.heapLight : 0.f;
++        const float embers = look.embers * (ph.burning ? 0.f : ph.embers);
++        if(flames <= 0.f && embers <= 0.f && glow <= 0.f)
++            return;
++        // The rubble under the flames (HD texture if the package has one)
++        glArchivItem_Bitmap* rubble = LOADER.getMapImage(RUBBLE_SPRITE + (big ? 1u : 0u));
++        if(!rubble)
++            return;
++        // (the texture as the sprite hook of the adapter draws it, set in the frame context while the world is drawn)
++        if(!textureOf)
++            return;
++        const frame::SpriteTexture rubbleTex = textureOf(*rubble);
++        const FrameBlend fb = getFrameBlend(frame);
++        const float cell = static_cast<float>(MASK_CELL);
++        const float r = GLOW_RADIUS * p.heapRx;
++        std::vector<Ruin>& ruins = state().ruins;
++        ruins.push_back(Ruin{{fb.a * cell, fb.b * cell, big ? cell : 0.f, fb.t},
++                             {static_cast<float>(rubble->getNx() + rubbleTex.margin),
++                              static_cast<float>(rubble->getNy() + rubbleTex.margin), 1.f / rubbleTex.texSize.x,
++                              1.f / rubbleTex.texSize.y},
++                             {flames, look.hide, heapLight, embers},
++                             {m.rise, m.seedX, m.seedY, m.pulse * 3.f},
++                             {p.heapX, p.heapH, r, glow},
++                             {ph.flames, RUIN_RISE_PX, 1.f / MASK_WIDTH, 1.f / MASK_HEIGHT},
++                             rubbleTex.texture});
++        // The cell of the mask: x -50..46, h -16..80 around the origin; wider for the light on the ground
++        const float left = -static_cast<float>(MASK_ORIGIN_X), right = cell - MASK_ORIGIN_X;
++        const float bottom = static_cast<float>(MASK_ORIGIN_Y) - cell, top = static_cast<float>(MASK_ORIGIN_Y);
++        const auto item = static_cast<unsigned>(ruins.size() - 1u);
++        if(glow > 0.f)
++            effectBatch::add(RUIN_KIND, item,
++                             effectBatch::makeQuad(origin.x, origin.y, std::min(left, p.heapX - r),
++                                                   std::max(right, p.heapX + r), std::min(bottom, p.heapH - 0.5f * r),
++                                                   top));
++        else
++            effectBatch::add(RUIN_KIND, item, effectBatch::makeQuad(origin.x, origin.y, left, right, bottom, top));
++    }
++} // namespace
++
++bool draw(const frame::FrameContext& context, const Position& origin, bool big, unsigned progress, unsigned duration,
++          float frame, unsigned seed, unsigned neighbours)
++{
++    if(!isShown(context))
++        return false;
++    const Programs* prog = getPrograms();
++    if(!prog)
++        return false;
++    const Phase ph = getPhase(progress, duration);
++    if(ph.flames <= 0.f && ph.embers <= 0.f && ph.smoke <= 0.f)
++        return false;
++    const auto start = std::chrono::steady_clock::now();
++    const Params p = getParams(static_cast<unsigned>(reg::value(reg::Key::fire_render)), big);
++    const Motion m = getMotion(gameTime::getSeconds(), seed);
++    const Style style = getStyle(static_cast<unsigned>(reg::value(reg::Key::fire_render)));
++    // (the ruin needs the mask of the original sprites; without them it falls back to the licks)
++    const GLuint mask = style == Style::Licks ? 0 : getMask();
++    // Flames shrink to a quarter of their height and fade out on the last bit
++    const float flameHeight = ph.flames > 0.f ? p.flameHeight * (0.25f + 0.75f * ph.flames) : 0.f;
++
++    // Plume and flames in one batch of the effects: the one of the objects of the image, else an own one drawn at once
++    const bool ownBatch = !effectBatch::isCollecting();
++    if(ownBatch)
++        effectBatch::begin();
++
++    // 1. Plume over the flames (drawn before them, the flames are in front of its root)
++    const bool plume = ph.smoke > 0.f && hasPlume(seed, neighbours);
++    if(plume)
++        drawPlume(origin, p, ph, flameHeight, seed);
++
++    // 2. Flames, embers and light
++    if(mask)
++        drawRuin(origin, big, p, ph, m, frame, context.spriteTexture);
++    else if(style != Style::Sprites)
++        drawLicks(origin, p, ph, m, flameHeight);
++
++    if(ownBatch)
++        effectBatch::end();
++    State& s = state();
++    s.stats.fires++;
++    if(plume)
++        s.stats.plumes++;
++    s.stats.cpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++    return true;
++}
++
++const char* getVertexShader()
++{
++    return VERTEX_SHADER;
++}
++
++const char* getFlameShader()
++{
++    return FLAME_SHADER;
++}
++
++const char* getRuinShader()
++{
++    return RUIN_SHADER;
++}
++
++Stats getStats()
++{
++    State& s = state();
++    const Stats result = s.stats;
++    s.stats = Stats{};
++    return result;
++}
++
++} // namespace graphicsMod::fire
+diff --git a/libs/s25main/graphicsMod/Fire.h b/libs/s25main/graphicsMod/Fire.h
+new file mode 100644
+index 000000000..48be37c4f
+--- /dev/null
++++ b/libs/s25main/graphicsMod/Fire.h
+@@ -0,0 +1,213 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "gameTypes/MapCoordinates.h"
++#include <array>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++namespace graphicsMod::frame {
++struct FrameContext;
++} // namespace graphicsMod::frame
++
++class World;
++
++/// Rendered fire of burning buildings (graphics mod: scaling up the fire pixels is not the way, real fire shaders would
++/// be). A building that burns down leaves a noFire: for the first two thirds of its time the sprites of the original
++/// show a burning heap (FIRE_SPRITE + 8 * big + animation) with dark smoke over it (shadow bitmaps FIRE_SMOKE_SPRITE +
++/// 8 * big + animation), then the charred rubble (RUBBLE_SPRITE + big). With the switch the rubble is drawn from the
++/// start as the charred heap, and a fragment shader puts flames on it: licks rising from a few hot spots, torn by
++/// turbulence, yellow near the embers and dark orange and red further up, a few sparks and flickering embers on the
++/// heap, under them a faint warm light on the ground (levels 2 and 3), over them a dark plume of the rendered smoke
++/// (graphicsMod::smoke::drawPlume).
++///
++/// The phases follow the timer of the original (the progress of the noFire to its end, GAMECLIENT.Interpolate): the
++/// fire burns at full height, gets smaller in the second half of the burning time and goes out where the original
++/// switches to the rubble, the embers glow on and fade, the smoke thins out. Everything is fixed to the map position
++/// of the fire and follows the game time (graphicsMod::gameTime): no flicker while scrolling, a pause stops it, a
++/// replay or a capture shows the same image at the same game frame. Nothing comes from the game random numbers,
++/// nothing of the game state is changed.
++///
++/// Level 1 draws these licks. They look prettier than the fire pixels of the original, but not believable: a generic
++/// fireplace fire in front of a burnt house, too many and too big flames in other colours than the game. From level 2
++/// the flames burn inside the ruin like in the original: where the burning sprite of the original has flame pixels, in
++/// its frame and with the colours of its flames (style Ruin, levels 2 and 3), or the burning sprites themselves are
++/// drawn, with their HD version if the HD package has one (style Sprites, level 4).
++///
++/// Style Ruin: a mask texture is built from the burning sprites of the original when first needed (classifyPixel per
++/// pixel: heat and coverage of the flame pixels, charred beams; a colour ramp from the flame pixels, heat to colour).
++/// The shader draws the flames of the current frame of the original, blended into the next one while it rises a bit,
++/// with soft, licking edges from rising noise and the colour of the original flame of that heat. The flames come out
++/// of the charred heap (the rubble sprite, HD or original): its dark beams and posts hide them, and they light the
++/// heap around them. The plume of the rendered smoke replaces the dark smoke sprites, a faint warm light lies on the
++/// ground. In the rubble phase embers glow where the flames were.
++///
++/// Without the switch (setting "fire_render" 0), without the world look, in the mask pass of the capture mode or when
++/// the shader does not build, the sprites of the original are drawn exactly as before.
++namespace graphicsMod::fire {
++
++/// Setting "fire_render": 0 the sprites of the original, 1 licks from hot spots, 2 flames in the ruin,
++/// 3 flames in the ruin with a stronger light, 4 the burning sprites (HD if packaged) with plume and light
++constexpr unsigned DEFAULT_LEVEL = 0;
++constexpr unsigned MAX_LEVEL = 4;
++/// Level of the F4 toggle when it was switched off before
++constexpr unsigned TOGGLE_LEVEL = 2;
++void setLevel(unsigned level);
++unsigned getLevel();
++
++/// How a level draws the fire
++enum class Style
++{
++    Licks,  ///< level 1: licks from hot spots over the rubble
++    Ruin,   ///< levels 2, 3: the flames of the original sprite in the rubble, from the shader
++    Sprites ///< level 4: the burning sprites of the original (HD if packaged) with plume and light
++};
++Style getStyle(unsigned level);
++
++/// True if the fire is rendered now: switched on, the world look applies, not in the mask pass
++bool isShown(const frame::FrameContext& context);
++/// True if the shaders can be used (GLSL 1.20 in the driver, built without error); builds them on first use and so
++/// needs the GL context
++bool isAvailable();
++/// isShown() and isAvailable(): the object hook of the adapter draws the charred heap instead of the fire sprites (or
++/// the burning sprite without its dark smoke if drawsSprites()) and then calls draw
++bool isActive(const frame::FrameContext& context);
++/// Style Sprites: the burning sprite of the original is drawn as before but not its dark smoke sprite
++bool drawsSprites(const frame::FrameContext& context);
++
++/// Sprites of the original (map_0_z): the burning heap (MASK_FRAMES frames of the small fire, then of the big one), its
++/// dark smoke in the same order, the rubble of the small and of the big fire
++constexpr unsigned FIRE_SPRITE = 2500;
++constexpr unsigned FIRE_SMOKE_SPRITE = 2530;
++constexpr unsigned RUBBLE_SPRITE = 2524;
++
++/// Strength of the parts of a fire in its course, 0 (gone) to 1 (full), from the timer of the original
++struct Phase
++{
++    bool burning; ///< the original shows the burning sprites (first two thirds), else the rubble
++    float flames; ///< height and opacity of the flames: full, smaller in the second half, out at the rubble
++    float embers; ///< glow of the embers on the heap, fades in the rubble phase
++    float smoke;  ///< opacity of the plume, thins out in the rubble phase
++};
++/// progress and duration as in noFire::Draw (GAMECLIENT.Interpolate(duration, dead_event))
++Phase getPhase(unsigned progress, unsigned duration);
++
++/// Shape of a fire in pixels of the original sprite (x right, h up from the origin of the sprite)
++struct Params
++{
++    float heapX, heapH;   ///< centre of the heap (an ellipse on the ground, as wide as the rubble sprite)
++    float heapRx, heapRh; ///< half width and half height of the heap
++    float flameHeight;    ///< height of the highest flames above the heap at full fire
++    float flameAlpha;     ///< opacity of the flames
++    float sparks;         ///< share of the cells of the spark lattice with a spark (0..1)
++    float embers;         ///< strength of the glow of the embers
++    float glow;           ///< strength of the light on the ground (0 none)
++    float smokeHeight;    ///< height of the plume
++    float smokeAlpha;     ///< opacity of the plume
++};
++/// big: fire of a big building (the sprites of the original are 94 instead of 69 pixels wide); level 1..MAX_LEVEL
++Params getParams(unsigned level, bool big);
++
++/// Look of the styles Ruin and Sprites (levels 2 to 4)
++struct RuinLook
++{
++    float flameAlpha; ///< opacity of the flames (0: none, style Sprites)
++    float hide;       ///< how much the dark parts of the rubble hide the flames behind them (0..1)
++    float heapLight;  ///< light of the flames on the heap around them
++    float embers;     ///< glow of the embers in the heap where the flames were (rubble phase)
++    float glow;       ///< light on the ground
++};
++RuinLook getRuinLook(unsigned level);
++
++/// Mask of the burning sprites of the original (style Ruin): one texel per pixel of a burning frame
++struct MaskTexel
++{
++    uint8_t heat = 0;    ///< temperature of a flame pixel from its brightness, 0 the darkest orange, 255 white
++    uint8_t flame = 0;   ///< 255 for a flame pixel
++    uint8_t charred = 0; ///< 255 for a black pixel (charred beams)
++    uint8_t alpha = 0;   ///< opacity of the sprite
++};
++/// Class of a pixel of a burning sprite: flame pixels are bright and orange to yellow (red well above blue) or white
++MaskTexel classifyPixel(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
++/// Layout of the mask texture: 8 frames side by side, small and big fire in two rows, each in a cell with the origin
++/// of the sprite at (MASK_ORIGIN_X, MASK_ORIGIN_Y) from the top left; below them a gap and in the last three rows a
++/// ramp heat -> colour of the flames. The ruin shader keeps the same constants (light/Fire.ruin.frag.glsl).
++constexpr unsigned MASK_FRAMES = 8;
++constexpr unsigned MASK_CELL = 96;
++constexpr unsigned MASK_ORIGIN_X = 50;
++constexpr unsigned MASK_ORIGIN_Y = 80;
++constexpr unsigned MASK_RAMP = 64;
++constexpr unsigned MASK_WIDTH = MASK_FRAMES * MASK_CELL;
++constexpr unsigned MASK_HEIGHT = 2 * MASK_CELL + 6;
++/// Colour of the flames by heat (MASK_RAMP steps) from the flame pixels as (heat, colour): the mean colour of the
++/// pixels of each heat, in between interpolated, the ends held. RGB in 0..255; black without flame pixels.
++std::vector<std::array<uint8_t, 3>> makeRamp(const std::vector<std::pair<uint8_t, std::array<uint8_t, 3>>>& pixels);
++
++/// Speeds of the fire in pixels per second and the period of the noise lattice (64 cells)
++constexpr double FLAME_RISE_PX_S = 46.;
++constexpr double SPARK_RISE_PX_S = 24.;
++constexpr double NOISE_WRAP = 64.;
++
++/// Values of a fire that the shader gets, from its seed and the time (also used by the tests and the benchmark)
++struct Motion
++{
++    float rise;      ///< offset of the flame noise along the rise in noise cells (0..NOISE_WRAP)
++    float flicker;   ///< position in time of the drift of the hot spots (0..NOISE_WRAP)
++    float sparkRise; ///< offset of the spark lattice along the rise in pixels (0..10 * NOISE_WRAP)
++    float pulse;     ///< phase of the pulse of the embers (0..2 pi)
++    float twinkle;   ///< phase of the twinkle of the sparks (0..2 pi)
++    float light;     ///< flicker of the light on the ground (0.75..1)
++    float seedX;     ///< shift of the noise lattice, different for every fire
++    float seedY;
++};
++Motion getMotion(double seconds, unsigned seed);
++
++/// Seed of a fire from its map position. A hash, not a random number of the game.
++unsigned getSeed(unsigned x, unsigned y);
++
++/// Burning neighbours share their smoke: where many fires burn close together (a burning town), only some of them draw
++/// a plume, the plumes would merge into one dark cloud anyway. This bounds the cost of a mass fire (about 40 fires at
++/// once at 1280x800), the same on every machine. Neighbours are the other fires within CROWD_RADIUS nodes.
++constexpr unsigned CROWD_RADIUS = 3;
++/// Share of the fires that draw a plume, in sixths, by the number of burning neighbours (6: all)
++unsigned getPlumeSixths(unsigned neighbours);
++/// Whether the fire with this seed draws a plume among that many burning neighbours (fixed for a fire, a hash)
++bool hasPlume(unsigned seed, unsigned neighbours);
++/// Number of other fires within CROWD_RADIUS of pt (only read from the world)
++unsigned countNeighbours(const World& world, MapPoint pt);
++
++/// Draws light, plume and flames of a fire whose charred heap was just drawn at origin (the draw point of the noFire).
++/// progress, duration: as for getPhase. frame: animation of the original sprites with fraction (progress with
++/// fraction, the original shows frame frame % 8). neighbours: as for hasPlume. Returns false if nothing was drawn (not
++/// active or the fire is out).
++bool draw(const frame::FrameContext& context, const Position& origin, bool big, unsigned progress, unsigned duration,
++          float frame, unsigned seed, unsigned neighbours = 0);
++
++/// Frames of the original between which the style Ruin blends (0..7) and the blend (0..1) for an animation position
++struct FrameBlend
++{
++    unsigned a, b;
++    float t;
++};
++FrameBlend getFrameBlend(float frame);
++
++/// The shaders (GLSL 1.20), for benchmarks
++const char* getVertexShader();
++const char* getFlameShader();
++const char* getRuinShader();
++
++/// Number of fires and plumes and CPU time since the last call (for the status)
++struct Stats
++{
++    unsigned fires = 0;
++    unsigned plumes = 0; ///< fires that drew a plume (the others share the smoke of their neighbours)
++    double cpuMs = 0.;
++};
++Stats getStats();
++
++} // namespace graphicsMod::fire
+diff --git a/libs/s25main/graphicsMod/Smoke.cpp b/libs/s25main/graphicsMod/Smoke.cpp
+new file mode 100644
+index 000000000..1a6253e1b
+--- /dev/null
++++ b/libs/s25main/graphicsMod/Smoke.cpp
+@@ -0,0 +1,269 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Smoke.h"
++#include "CaptureMask.h"
++#include "GameTime.h"
++#include "Register.h"
++#include "graphicsMod/EffectBatch.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace graphicsMod::smoke {
++
++namespace {
++    // Plume in local coordinates (x right, h up from the source, in sprite pixels), GLSL 1.20 with the fixed function
++    // inputs: the vertex array has the position in the world, texture coordinate 0 the local coordinates.
++    const graphicsMod::glsl::Source VERTEX_SHADER("light/Smoke.vert.glsl");
++
++    const graphicsMod::glsl::Source FRAGMENT_SHADER("light/Smoke.frag.glsl");
++
++    struct Program
++    {
++        gl::Program program;
++        GLint shape = -1, move = -1, look = -1, seed = -1, dark = -1;
++    };
++
++    /// Uniforms of a plume in the batch of the effects
++    struct Plume
++    {
++        std::array<float, 4> shape, move, look, seed;
++        float dark;
++    };
++
++    struct State
++    {
++        Program prog;
++        Stats stats;
++        unsigned drawCount = 0;
++        std::vector<Plume> plumes;
++    };
++
++    void releaseGl(bool /*contextCurrent*/);
++    State& state()
++    {
++        static State s;
++        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return s;
++    }
++    /// The GL context goes away: delete the program (if it is still current) and create it again on the next use
++    void releaseGl(bool /*contextCurrent*/)
++    {
++        State& s = state();
++        s.prog = Program{};
++    }
++
++    /// Program for the current GL context, created on first use. nullptr if the driver lacks something.
++    const Program* getProgram()
++    {
++        State& s = state();
++        if(s.prog.program.isValid() || reg::isFailed(reg::Key::smoke_render))
++            return s.prog.program.isValid() ? &s.prog : nullptr;
++        try
++        {
++            graphicsMod::fallback::require(glCreateShader && glUseProgram && glBlendFuncSeparate,
++                                           "OpenGL shaders (2.0) are not available");
++            Program& p = s.prog;
++            p.program = graphicsMod::glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "smoke shader (vertex)",
++                                                      "smoke shader (fragment)", "smoke shader (link)");
++            const GLuint program = p.program.get();
++            p.shape = glGetUniformLocation(program, "uShape");
++            p.move = glGetUniformLocation(program, "uMove");
++            p.look = glGetUniformLocation(program, "uLook");
++            p.seed = glGetUniformLocation(program, "uSeed");
++            p.dark = glGetUniformLocation(program, "uDark");
++            return &s.prog;
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::smoke_render, e.what());
++            LOG.write("Smoke shader is not available, drawing the sprites of the original: %1%\n") % e.what();
++            return nullptr;
++        }
++    }
++
++    /// Size of the plumes by smoke type (1 to 4): height and radius at the source in sprite pixels, about the size of
++    /// the sprites of the original (12 x 21 to 18 x 45)
++    constexpr std::array<std::array<float, 2>, 4> TYPE_SIZE = {
++      {{26.f, 2.6f}, {28.f, 3.0f}, {32.f, 3.4f}, {46.f, 4.6f}}};
++    constexpr std::array<float, 3> HEIGHT_SCALE = {{1.0f, 1.25f, 1.55f}};
++    constexpr std::array<float, 3> WIDTH_SCALE = {{1.0f, 1.2f, 1.45f}};
++    constexpr std::array<float, 3> ALPHA = {{0.42f, 0.58f, 0.76f}};
++    constexpr std::array<float, 3> SOOT = {{0.35f, 0.5f, 0.65f}};
++    /// Lean of the axis (the sprites of the original lean to the right, the wind blows from the left)
++    constexpr float LEAN = 0.28f;
++    /// Share of the radius at the top to the one at the source
++    constexpr float WIDEN = 2.3f;
++
++    // A run of plumes in the batch of the effects: the program and the blending once, per plume its uniforms
++    void beginPlumes()
++    {
++        const Program& prog = state().prog;
++        glUseProgram(prog.program.get());
++        // Coverage in the alpha over what is drawn, the alpha of the target stays (like the soft roads)
++        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
++    }
++
++    void drawPlumeItem(unsigned item, GLint first)
++    {
++        const State& s = state();
++        const Program& prog = s.prog;
++        const Plume& p = s.plumes[item];
++        glUniform4f(prog.shape, p.shape[0], p.shape[1], p.shape[2], p.shape[3]);
++        glUniform4f(prog.move, p.move[0], p.move[1], p.move[2], p.move[3]);
++        glUniform4f(prog.look, p.look[0], p.look[1], p.look[2], p.look[3]);
++        glUniform4f(prog.seed, p.seed[0], p.seed[1], p.seed[2], p.seed[3]);
++        glUniform1f(prog.dark, p.dark);
++        glDrawArrays(GL_QUADS, first, 4);
++    }
++
++    void endPlumes() {}
++
++    void clearPlumes() { state().plumes.clear(); }
++
++    constexpr effectBatch::Kind PLUME_KIND = {beginPlumes, drawPlumeItem, endPlumes, clearPlumes};
++} // namespace
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::smoke_render).maxValue);
++void setLevel(unsigned level)
++{
++    reg::set(reg::Key::smoke_render, static_cast<int>(std::min(level, MAX_LEVEL)));
++}
++
++unsigned getLevel()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::smoke_render));
++}
++
++bool isShown(const frame::FrameContext& context)
++{
++    return static_cast<unsigned>(reg::value(reg::Key::smoke_render)) > 0 && context.isLookActive()
++           && !captureMask::isActive();
++}
++
++bool isAvailable()
++{
++    return getProgram() != nullptr;
++}
++
++Params getParams(unsigned level, unsigned type)
++{
++    const unsigned l = std::clamp(level, 1u, MAX_LEVEL) - 1u;
++    const auto& size = TYPE_SIZE[std::clamp(type, 1u, 4u) - 1u];
++    Params p;
++    p.height = size[0] * HEIGHT_SCALE[l];
++    p.radius0 = size[1] * WIDTH_SCALE[l];
++    p.radius1 = p.radius0 * WIDEN;
++    p.lean = LEAN;
++    p.sway = 1.6f * WIDTH_SCALE[l];
++    p.alpha = ALPHA[l];
++    p.soot = SOOT[l];
++    p.pitch = 0.55f * p.height;
++    p.speed = p.pitch / static_cast<float>(PERIOD_S);
++    return p;
++}
++
++unsigned getSeed(unsigned x, unsigned y, unsigned number)
++{
++    // (a 32 bit finalizer of the murmur hash over the three numbers)
++    unsigned h = x * 0x9E3779B1u ^ (y + 0x7F4A7C15u) * 0x85EBCA6Bu ^ (number + 1u) * 0xC2B2AE35u;
++    h ^= h >> 16;
++    h *= 0x85EBCA6Bu;
++    h ^= h >> 13;
++    h *= 0xC2B2AE35u;
++    h ^= h >> 16;
++    return h;
++}
++
++Motion getMotion(double seconds, unsigned seed, const Params& params)
++{
++    Motion m;
++    m.scroll = static_cast<float>(std::fmod(seconds * params.speed, SCROLL_WRAP_PX));
++    m.warpScroll = static_cast<float>(std::fmod(seconds * params.speed * 0.45, WARP_WRAP_PX));
++    const double phase = static_cast<double>((seed >> 8) & 1023u) / 1024.;
++    double pulse = std::fmod(seconds / PERIOD_S + phase, 1.);
++    if(pulse < 0.)
++        pulse += 1.;
++    m.pulse = static_cast<float>(pulse);
++    m.swayPhase = static_cast<float>(std::fmod(
++      seconds * math::TWO_PI / 6.3 + math::TWO_PI * static_cast<double>((seed >> 18) & 1023u) / 1024., math::TWO_PI));
++    m.seedX = static_cast<float>(seed & 63u) + static_cast<float>((seed >> 6) & 255u) / 256.f;
++    m.seedY = static_cast<float>((seed >> 14) & 63u) + static_cast<float>((seed >> 20) & 255u) / 256.f;
++    return m;
++}
++
++bool draw(const frame::FrameContext& context, const Position& origin, unsigned type, unsigned seed)
++{
++    if(!isShown(context))
++        return false;
++    const auto start = std::chrono::steady_clock::now();
++    if(!drawPlume(origin, getParams(static_cast<unsigned>(reg::value(reg::Key::smoke_render)), type), seed, 0.f))
++        return false;
++    State& s = state();
++    s.stats.plumes++;
++    s.drawCount++;
++    s.stats.cpuMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
++    return true;
++}
++
++bool drawPlume(const Position& origin, const Params& p, unsigned seed, float dark)
++{
++    if(!getProgram())
++        return false;
++    const Motion m = getMotion(gameTime::getSeconds(), seed, p);
++    // Box around the plume: the axis leans, sways and the warp moves the edge by up to 0.6 radii
++    const float left = -(p.radius0 * 1.5f + p.sway + 3.f);
++    const float right = p.lean * p.height + p.sway + p.radius1 * 1.6f + 3.f;
++    const float bottom = -3.f;
++    const float top = p.height;
++    // The uniforms of the plume, drawn with the batch of the effects (graphicsMod::effectBatch, at once outside of it)
++    std::vector<Plume>& plumes = state().plumes;
++    plumes.push_back(Plume{{p.height, p.radius0, p.radius1, p.lean},
++                           {m.scroll, m.warpScroll, m.pulse, m.swayPhase},
++                           {p.alpha, p.soot, p.pitch, p.sway},
++                           {m.seedX, m.seedY, left, right},
++                           dark});
++    effectBatch::add(PLUME_KIND, static_cast<unsigned>(plumes.size() - 1u),
++                     effectBatch::makeQuad(origin.x, origin.y, left, right, bottom, top));
++    return true;
++}
++
++const char* getVertexShader()
++{
++    return VERTEX_SHADER;
++}
++
++const char* getFragmentShader()
++{
++    return FRAGMENT_SHADER;
++}
++
++unsigned getDrawCount()
++{
++    return state().drawCount;
++}
++
++Stats getStats()
++{
++    State& s = state();
++    const Stats result = s.stats;
++    s.stats = Stats{};
++    return result;
++}
++
++} // namespace graphicsMod::smoke
+diff --git a/libs/s25main/graphicsMod/Smoke.h b/libs/s25main/graphicsMod/Smoke.h
+new file mode 100644
+index 000000000..a82af18ae
+--- /dev/null
++++ b/libs/s25main/graphicsMod/Smoke.h
+@@ -0,0 +1,114 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include <array>
++
++namespace graphicsMod::frame {
++struct FrameContext;
++} // namespace graphicsMod::frame
++
++/// Rendered smoke of the working buildings (graphics mod: the buildings steam while they work, the smoke of the
++/// original is speckled: sprites of 12 to 20 pixels with hard edges, drawn four times larger). Instead of the smoke
++/// sprite (SMOKE_SPRITE, drawn by nobUsual::Draw and noCharburnerPile::Draw at the smoke offset of
++/// BUILDING_SMOKE_CONSTS, replaced by the object hook of the adapter) a soft plume is drawn on a quad at the same
++/// place: a fragment shader builds it from domain warped noise, widening and fading out as it rises, leaning and
++/// swaying in the wind, darker at the root, lit from the upper left.
++///
++/// The picture is fixed to the building (the noise lives in coordinates of the plume, not of the screen) and follows
++/// the game time (graphicsMod::gameTime): no flicker while scrolling, a pause stops it, a replay or a capture shows the
++/// same image at the same game frame. Everything comes from the position of the source and the game time, nothing from
++/// the game random numbers. Display only: the state of the building (is_working) is only read.
++///
++/// Without the switch (setting "smoke_render" 0), without the world look, in the mask pass of the capture mode or when
++/// the shader does not build, the original sprite is drawn exactly as before.
++namespace graphicsMod::smoke {
++
++/// Setting "smoke_render": 0 the sprites of the original, 1 subtle, 2 standard, 3 full and dense
++constexpr unsigned DEFAULT_LEVEL = 0;
++constexpr unsigned MAX_LEVEL = 3;
++/// Level of the F4 toggle when it was switched off before
++constexpr unsigned TOGGLE_LEVEL = 2;
++void setLevel(unsigned level);
++unsigned getLevel();
++
++/// True if the plume is drawn now: switched on, the world look applies, not in the mask pass
++bool isShown(const frame::FrameContext& context);
++/// True if the shader can be used (GLSL 1.20 in the driver, built without error); builds it on first use and so needs
++/// the GL context
++bool isAvailable();
++
++/// Shape of a plume in pixels of the original sprite (the unit of the game world, 1 pixel per sprite pixel at zoom 1)
++struct Params
++{
++    float height;  ///< height above the source where the plume has faded out
++    float radius0; ///< half width at the source
++    float radius1; ///< half width at the top
++    float lean;    ///< sideways lean of the axis per pixel of height (wind from the left)
++    float sway;    ///< amplitude of the swaying of the axis
++    float alpha;   ///< opacity of the densest places
++    float soot;    ///< darkness at the source (0 light grey, 1 dark)
++    float pitch;   ///< height between two puffs; one puff rises per animation period of the original
++    float speed;   ///< rising speed in pixels per second (pitch / period)
++};
++/// Smoke types of the original (1 to 4: 12 x 21 up to 18 x 45 pixel sprites, BUILDING_SMOKE_CONSTS) at a level (1..3)
++Params getParams(unsigned level, unsigned type);
++
++/// Period of the smoke animation of the original in seconds (8 frames of 197 ms)
++constexpr double PERIOD_S = 1.575;
++/// Period of the noise in pixels along the rise: the scroll of the noise wraps there without a visible jump
++constexpr double SCROLL_WRAP_PX = 400.;
++constexpr double WARP_WRAP_PX = 640.;
++
++/// Values of a source that the shader gets, from its seed and the time (also used by the tests)
++struct Motion
++{
++    float scroll;     ///< offset of the noise along the rise (0..SCROLL_WRAP_PX)
++    float warpScroll; ///< the same for the warp noise (slower, 0..WARP_WRAP_PX)
++    float pulse;      ///< phase of the puffs (0..1)
++    float swayPhase;  ///< phase of the sway in radians (0..2 pi)
++    float seedX;      ///< shift of the noise lattice (whole cells plus a share), different for every source
++    float seedY;
++};
++Motion getMotion(double seconds, unsigned seed, const Params& params);
++
++/// Smoke sprites of the original (map_0_z): SMOKE_FRAMES frames of each smoke type 1..NUM_SMOKE_TYPES, those of type t
++/// from SMOKE_SPRITE + SMOKE_FRAMES * t
++constexpr unsigned SMOKE_SPRITE = 692;
++constexpr unsigned SMOKE_FRAMES = 8;
++constexpr unsigned NUM_SMOKE_TYPES = 4;
++
++/// Seed of a source from the map position of the building and the number of the plume at it. A hash, not a random
++/// number of the game.
++unsigned getSeed(unsigned x, unsigned y, unsigned number = 0);
++
++/// Draws the plume of a source: origin is the point where the smoke sprite of the original has its origin (drawPt plus
++/// the smoke offset), type its smoke type 1..NUM_SMOKE_TYPES, seed see getSeed. Returns false if nothing was drawn,
++/// then the original sprite is drawn.
++bool draw(const frame::FrameContext& context, const Position& origin, unsigned type, unsigned seed);
++
++/// Draws a plume of the given shape at origin, whatever the level of smoke_render (the rendered fire,
++/// graphicsMod::fire, puts its own plume over the flames). dark 0 is the smoke of the working buildings, 1 the darkest
++/// soot. Not counted in getStats. Returns false if the shader is not available. In the objects of the image the plume
++/// is drawn with the batch of the effects (graphicsMod::effectBatch), else at once.
++bool drawPlume(const Position& origin, const Params& params, unsigned seed, float dark);
++
++/// The fragment shader (GLSL 1.20) and the vertex shader, for benchmarks
++const char* getVertexShader();
++const char* getFragmentShader();
++
++/// Number of plumes and CPU time of the last frame (for the status)
++struct Stats
++{
++    unsigned plumes = 0;
++    double cpuMs = 0.;
++};
++Stats getStats();
++/// Number of plumes draw() has drawn so far (not reset): an object whose drawing changes it drew a plume instead of its
++/// smoke sprite (the object list of the mask pass draws it again there)
++unsigned getDrawCount();
++
++} // namespace graphicsMod::smoke
+diff --git a/libs/s25main/graphicsMod/light/Fire.flame.frag.glsl b/libs/s25main/graphicsMod/light/Fire.flame.frag.glsl
+new file mode 100644
+index 000000000..0d1bc6b5c
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/Fire.flame.frag.glsl
+@@ -0,0 +1,135 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform vec4 uHeap;  // centre x, centre h, half width, half height of the heap (an ellipse on the ground)
++uniform vec4 uFlame; // height of the flames, opacity, share of the cells with a spark, strength of the embers
++uniform vec4 uMove;  // rise of the flame noise, drift of the hot spots, rise of the sparks, pulse of the embers
++uniform vec4 uSeed;  // shift of the noise lattice (x, y), twinkle of the sparks, unused
++uniform vec4 uClip;  // flames, sparks and embers only within: half width around the heap centre, bottom, top
++uniform vec4 uGlow;  // light on the ground: centre x, centre h, radius along x (half of it along h), strength
++varying vec2 vLocal;
++
++#include "core/glsl/noise.glsl"
++
++// Three octaves around 0.5; an octave fades out where its cells are smaller than about 1.5 pixels (cells per pixel
++// in fp), so the fire stays calm zoomed out
++float fbm(vec2 p, float fp)
++{
++    float s = 0.0;
++    float a = 0.55;
++    for(int i = 0; i < 3; i++)
++    {
++        float w = clamp((0.67 - fp) / 0.34, 0.0, 1.0);
++        s += a * w * (valueNoise(p) - 0.5);
++        p = p * 2.0 + vec2(5.0, 3.0);
++        fp *= 2.0;
++        a *= 0.5;
++    }
++    return 0.5 + s;
++}
++
++// Colour of the flame by temperature (a black body seen through smoke): deep red where it is thin and cool, orange,
++// yellow, a pale yellow core only where it is hottest
++vec3 ramp(float t)
++{
++    vec3 c = mix(vec3(0.42, 0.05, 0.01), vec3(0.95, 0.30, 0.04), smoothstep(0.05, 0.40, t));
++    c = mix(c, vec3(1.0, 0.58, 0.12), smoothstep(0.35, 0.65, t));
++    c = mix(c, vec3(1.0, 0.80, 0.34), smoothstep(0.62, 0.86, t));
++    return mix(c, vec3(1.0, 0.95, 0.78), smoothstep(0.86, 1.0, t));
++}
++
++void main()
++{
++    vec2 p = vLocal;
++    float fp = max(0.5 * (fwidth(p.x) + fwidth(p.y)), 0.001);
++    vec2 e = vec2((p.x - uHeap.x) / uHeap.z, (p.y - uHeap.y) / uHeap.w);
++    float w = sqrt(max(1.0 - e.x * e.x, 0.0));
++    vec3 col = vec3(0.0);
++    float cover = 0.0;
++    bool inFire = abs(p.x - uHeap.x) < uClip.x && p.y > uClip.y && p.y < uClip.z;
++
++    // Embers: glowing spots in the rubble, each flickering on its own
++    float r = length(e);
++    if(inFire && uFlame.w > 0.0 && r < 1.0)
++    {
++        float g = fbm(vec2(p.x * 0.17, p.y * 0.3) + uSeed.yx, fp * 0.3);
++        float fl = 0.62 + 0.22 * sin(uMove.w * 2.0 + g * 31.0) + 0.16 * sin(uMove.w * 5.0 + g * 57.0);
++        float ember = smoothstep(0.48, 0.66, g) * (1.0 - smoothstep(0.45, 1.0, r)) * uFlame.w * fl;
++        col += vec3(1.0, 0.30, 0.05) * ember + vec3(0.40, 0.26, 0.06) * ember * ember;
++        cover += 0.35 * ember;
++    }
++
++    // Flames: rise from a few hot spots in the heap (a back and a front layer, the spots drift slowly), torn by
++    // turbulence that rises fast: the noise eats the fire from the top into single licks with soft, thin edges.
++    float H = uFlame.x;
++    float above = p.y - uHeap.y;
++    if(inFire && H > 0.5 && above < 1.2 * H + uHeap.w)
++    {
++        float yh = clamp(above / H, 0.0, 1.3);
++        // sideways licking, stronger further up
++        float wn = fbm(vec2(p.x * 0.05, p.y * 0.035 - uMove.x * 0.5) + uSeed.yx, fp * 0.05) - 0.5;
++        float qx = p.x + wn * (3.0 + 30.0 * yh);
++        // rising turbulence, stretched along the rise (licks), two speeds so the shapes change quickly
++        float t1 = fbm(vec2(qx * 0.09, p.y * 0.05 - uMove.x) + uSeed.xy, fp * 0.09);
++        float t2 = fbm(vec2(qx * 0.21, p.y * 0.11 - uMove.x * 2.0) + uSeed.yx * 1.7, fp * 0.21);
++        float turb = mix(t1, t2, 0.3 + 0.35 * yh);
++        float I = 0.0;
++        float Tk = 0.0;
++        for(int k = 0; k < 2; k++)
++        {
++            float front = float(k);
++            float base = uHeap.y + (0.35 - 0.75 * front) * uHeap.w * w;
++            float hot = valueNoise(vec2(qx * (0.055 + 0.02 * front) + uSeed.x + 17.0 * front, uMove.y * 0.3 + 5.0 * front));
++            float src = sqrt(w) * smoothstep(0.25, 0.7, hot);
++            float hb = p.y - base;
++            float y = hb / (H * (0.45 + 0.55 * src) * (0.85 + 0.15 * front));
++            float ik = 1.25 * sqrt(src) - y + (turb - 0.5) * (0.6 + 2.6 * clamp(y, 0.0, 1.2));
++            ik *= smoothstep(-5.0, 2.0, hb + (t2 - 0.5) * 10.0);
++            float tk = ik * (1.0 - 0.75 * clamp(y, 0.0, 1.0)) * (0.5 + 0.5 * src) * (0.85 + 0.3 * (t2 - 0.5));
++            I = max(I, ik);
++            Tk = max(Tk, tk);
++        }
++        I = clamp(I, 0.0, 1.0);
++        float a = smoothstep(0.04, 0.7, I) * smoothstep(0.0, 0.25, Tk) * uFlame.y;
++        // hot near the embers, cooling fast upwards
++        vec3 fc = ramp(clamp(Tk * 0.92, 0.0, 1.0));
++        col = col * (1.0 - a) + fc * a;
++        // the flame hides less than it emits: the hot core lightens what is behind it, the thin top is see-through
++        cover = cover * (1.0 - a) + a * (0.2 + 0.55 * smoothstep(0.1, 0.6, I) - 0.25 * smoothstep(0.6, 1.0, Tk));
++    }
++
++    // Sparks: few and small, one in some cells of a lattice that rises with the hot air, fading out above the flames
++    if(inFire && uFlame.z > 0.0)
++    {
++        vec2 cs = vec2(7.0, 12.0);
++        vec2 g = vec2(p.x, p.y - uMove.z) / cs;
++        vec2 cell = floor(g);
++        vec2 f = fract(g);
++        float h0 = hashUnit(mod(cell + uSeed.xy * 3.0 + 9.0, 64.0));
++        if(h0 < uFlame.z)
++        {
++            vec2 c = vec2(0.2 + 0.6 * hashUnit(mod(cell + 3.7, 64.0)), 0.2 + 0.6 * hashUnit(mod(cell + 7.3, 64.0)));
++            c.x += 0.12 * sin(p.y * 0.21 + h0 * 40.0);
++            float d = length((f - c) * cs);
++            float rad = max(0.45, 0.8 * fp);
++            float above = p.y - uHeap.y;
++            float life = (1.0 - smoothstep(H * 0.7, H * 1.7, above)) * smoothstep(H * 0.3, H * 0.7, above);
++            life *= 1.0 - smoothstep(0.6, 0.8, abs(e.x));
++            float s = (1.0 - smoothstep(rad * 0.3, rad, d)) * life * (0.55 + 0.45 * sin(uSeed.z + h0 * 61.0));
++            col += vec3(1.0, 0.70, 0.32) * s * 0.8;
++            cover += 0.2 * s;
++        }
++    }
++    cover = clamp(cover, 0.0, 1.0);
++
++    // Warm light on the ground, under the flames (only added)
++    if(uGlow.w > 0.0)
++    {
++        vec2 d = vec2((p.x - uGlow.x) / uGlow.z, (p.y - uGlow.y) / (0.5 * uGlow.z));
++        float g = 1.0 - smoothstep(0.0, 1.0, length(d));
++        col += vec3(1.0, 0.55, 0.22) * (g * g * uGlow.w) * (1.0 - cover);
++    }
++    gl_FragColor = vec4(col, cover);
++}
+diff --git a/libs/s25main/graphicsMod/light/Fire.ruin.frag.glsl b/libs/s25main/graphicsMod/light/Fire.ruin.frag.glsl
+new file mode 100644
+index 000000000..93a548511
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/Fire.ruin.frag.glsl
+@@ -0,0 +1,114 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform sampler2D uMask;   // heat, flame, charred, opacity of the original frames (8 x 2 cells), ramp in the last rows
++uniform sampler2D uRubble; // the rubble sprite under the flames (HD or original)
++uniform vec4 uFrames;      // left edge of the cells of frame A and B, top edge of the row (texels), blend A -> B
++uniform vec4 uRubbleMap;   // origin of the rubble in its texture (texels) x, y; 1 / size of its texture x, y
++uniform vec4 uLook;        // opacity of the flames, hiding by the dark rubble, light on the heap, embers
++uniform vec4 uMove;        // rise of the noise, seed x, seed y, flicker of the embers
++uniform vec4 uGlow;        // light on the ground: centre x, centre h, radius along x (half of it along h), strength
++uniform vec4 uShape;       // size of the flames (1 full, 0 out), rise in pixels per frame, 1 / size of the mask x, y
++varying vec2 vLocal;
++
++// Layout of uMask (the same constants in Fire.h): each frame lies in a cell of MASK_CELL texels with its origin at
++// (MASK_ORIGIN_X, MASK_ORIGIN_Y), the colour ramp of MASK_RAMP texels fills the last rows of the MASK_HEIGHT
++const float MASK_ORIGIN_X = 50.0;
++const float MASK_ORIGIN_Y = 80.0;
++const float MASK_CELL = 96.0;
++const float MASK_HEIGHT = 198.0;
++const float MASK_RAMP = 64.0;
++
++#include "core/glsl/noise.glsl"
++
++// Two octaves around 0.5, an octave fades out where its cells get smaller than about 1.5 pixels
++float fbm(vec2 p, float fp)
++{
++    float s = 0.0;
++    float a = 0.6;
++    for(int i = 0; i < 2; i++)
++    {
++        float w = clamp((0.67 - fp) / 0.34, 0.0, 1.0);
++        s += a * w * (valueNoise(p) - 0.5);
++        p = p * 2.0 + vec2(5.0, 3.0);
++        fp *= 2.0;
++        a *= 0.5;
++    }
++    return 0.5 + s;
++}
++
++// Mask of a frame at the local point q (x right, h up from the origin of the sprite), cell column at cx; nothing
++// outside the cell (the quad is wider for the light on the ground)
++vec4 mask(float cx, vec2 q)
++{
++    vec2 c = clamp(vec2(MASK_ORIGIN_X + q.x, MASK_ORIGIN_Y - q.y), vec2(0.5), vec2(MASK_CELL - 0.5));
++    return texture2D(uMask, (vec2(cx, uFrames.z) + c) * uShape.zw);
++}
++
++// A flame pixel licks upwards: the mask a bit below counts too
++vec4 lick(float cx, vec2 q)
++{
++    return max(mask(cx, q), 0.8 * mask(cx, q - vec2(0.0, 1.5)));
++}
++
++// Colour of the original flames of heat t
++vec3 ramp(float t)
++{
++    return texture2D(uMask, vec2(0.5 + (MASK_RAMP - 1.0) * clamp(t, 0.0, 1.0), MASK_HEIGHT - 1.5) * uShape.zw).rgb;
++}
++
++void main()
++{
++    vec2 p = vLocal;
++    float fp = max(0.5 * (fwidth(p.x) + fwidth(p.y)), 0.001);
++    vec3 col = vec3(0.0);
++    float cover = 0.0;
++    // The rubble under the flames
++    vec4 rb = texture2D(uRubble, vec2(uRubbleMap.x + p.x, uRubbleMap.y - p.y) * uRubbleMap.zw);
++    float lum = dot(rb.rgb, vec3(0.3, 0.59, 0.11));
++    float dark = rb.a * (1.0 - smoothstep(0.1, 0.3, lum));
++    // (the flames stand on the heap: only the posts and beams that rise above its middle hide them)
++    float upright = smoothstep(uGlow.y - 2.0, uGlow.y + 8.0, p.y);
++
++    // Flames: sideways licking, the mask of frame A rising away and B rising in, edges eaten by fine rising noise
++    float wn = fbm(vec2(p.x * 0.3, p.y * 0.2 - uMove.x) + uMove.yz, fp * 0.3) - 0.5;
++    vec2 q = vec2(p.x + wn * 1.8, p.y);
++    float s = uShape.y;
++    vec4 m = mix(lick(uFrames.x, q - vec2(0.0, s * uFrames.w)), lick(uFrames.y, q + vec2(0.0, s * (1.0 - uFrames.w))), uFrames.w);
++    float en = fbm(vec2(q.x * 0.8, q.y * 0.5 - uMove.x * 2.0) + uMove.zy, fp * 0.8);
++    float a = 0.0;
++    if(uLook.x > 0.0 && uShape.x > 0.0)
++    {
++        float edge = m.g - (1.0 - 0.5 * uShape.x) + (en - 0.5) * 0.6;
++        float w = 0.03 + 0.3 * fp;
++        a = smoothstep(-w, w, edge) * uLook.x * (1.0 - uLook.y * dark * upright);
++        // hot inside (most of the original flame is its darkest orange, yellow and white only in the hot spots),
++        // cooler where the flame is thin
++        float heat = smoothstep(0.12, 0.9, m.r / max(m.g, 0.02));
++        vec3 fc = ramp(heat + (en - 0.5) * 0.25 + 0.1 * (m.g - 0.6) - 0.2 * (1.0 - smoothstep(0.2, 0.9, a)));
++        col = fc * a;
++        cover = a;
++    }
++
++    // Light of the flames on the heap around them, embers where they were (rubble phase)
++    float g = 0.25 * (mask(uFrames.x, q + vec2(3.0, 1.0)).g + mask(uFrames.x, q + vec2(-3.0, 1.0)).g + mask(uFrames.x, q + vec2(0.0, 4.0)).g + mask(uFrames.x, q + vec2(0.0, -2.0)).g);
++    float heap = rb.a * (1.0 - 0.6 * dark);
++    float ember = smoothstep(0.45, 0.7, en) * (0.65 + 0.35 * sin(uMove.w + en * 23.0));
++    float light = g * heap * (uLook.z * uShape.x + uLook.w * ember);
++    col += vec3(1.0, 0.42, 0.08) * light * (1.0 - cover);
++    cover += 0.25 * uLook.w * ember * g * heap * (1.0 - cover);
++
++    // Warm light on the ground (only added)
++    if(uGlow.w > 0.0)
++    {
++        vec2 d = vec2((p.x - uGlow.x) / uGlow.z, (p.y - uGlow.y) / (0.5 * uGlow.z));
++        float gl = 1.0 - smoothstep(0.0, 1.0, length(d));
++        float lg = gl * gl * uGlow.w * (1.0 - cover);
++        // (a warm light on green grass must not turn it yellow green: it also takes a bit of the green away)
++        col += vec3(1.0, 0.5, 0.18) * lg;
++        cover += 0.35 * lg;
++    }
++    gl_FragColor = vec4(col, clamp(cover, 0.0, 1.0));
++}
+diff --git a/libs/s25main/graphicsMod/light/Fire.vert.glsl b/libs/s25main/graphicsMod/light/Fire.vert.glsl
+new file mode 100644
+index 000000000..20935d20e
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/Fire.vert.glsl
+@@ -0,0 +1,11 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++varying vec2 vLocal;
++void main()
++{
++    gl_Position = ftransform();
++    vLocal = gl_MultiTexCoord0.xy;
++}
+diff --git a/libs/s25main/graphicsMod/light/Smoke.frag.glsl b/libs/s25main/graphicsMod/light/Smoke.frag.glsl
+new file mode 100644
+index 000000000..4c2473d53
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/Smoke.frag.glsl
+@@ -0,0 +1,88 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform vec4 uShape; // height, radius at the source, radius at the top, lean per pixel of height
++uniform vec4 uMove;  // scroll of the noise, scroll of the warp, phase of the puffs, phase of the sway
++uniform vec4 uLook;  // opacity, soot, height between two puffs, amplitude of the sway
++uniform vec4 uSeed;  // shift of the noise lattice (x, y), left and right edge of the quad
++uniform float uDark; // 0 smoke of the buildings, up to 1 dark soot (plume over a fire)
++varying vec2 vLocal;
++
++float gN;
++float gFp;
++
++#include "core/glsl/noise.glsl"
++#include "core/glsl/sun.glsl"
++
++// Four octaves around 0.5; an octave fades out where its cells are smaller than about 1.5 pixels (cells per pixel
++// in fp), so the picture stays calm zoomed out
++float fbm(vec2 p, float fp)
++{
++    float s = 0.0;
++    float a = 0.55;
++    for(int i = 0; i < 4; i++)
++    {
++        float w = clamp((0.67 - fp) / 0.34, 0.0, 1.0);
++        s += a * w * (valueNoise(p) - 0.5);
++        p = p * 2.0 + vec2(5.0, 3.0);
++        fp *= 2.0;
++        a *= 0.5;
++    }
++    return 0.5 + s;
++}
++
++float radiusAt(float u)
++{
++    return mix(uShape.y, uShape.z, pow(clamp(u, 0.0, 1.0), 0.7));
++}
++
++// Density of the plume at a place p (x, h) with the warp of the place at the sample
++float dens(vec2 p, vec2 warp)
++{
++    float u = p.y / uShape.x;
++    float ru = radiusAt(u);
++    vec2 pw = p + warp * (1.9 * ru);
++    float xc = uShape.w * p.y + uLook.w * smoothstep(0.0, 0.6, u) * sin(p.y * 0.12 + uMove.w);
++    float core = 1.0 - abs(pw.x - xc) / ru;
++    float body = smoothstep(0.0, 0.7, core);
++    float n = fbm(vec2(pw.x, pw.y - uMove.x) * 0.16 + uSeed.xy, gFp * 0.16);
++    gN = n;
++    float pulse = 0.82 + 0.18 * cos(6.2831853 * (p.y / uLook.z - uMove.z));
++    return body * clamp(0.25 + 1.5 * n, 0.0, 1.5) * pulse;
++}
++
++void main()
++{
++    vec2 p = vLocal;
++    gFp = max(0.5 * (fwidth(p.x) + fwidth(p.y)), 0.001);
++    float u = p.y / uShape.x;
++    vec2 wq = vec2(p.x, p.y - uMove.y) * 0.1 + uSeed.xy;
++    vec2 warp = vec2(fbm(wq, gFp * 0.1), fbm(wq + vec2(7.0, 3.0), gFp * 0.1)) - 0.5;
++    float d0 = dens(p, warp);
++    float n0 = gN;
++    float reach = max(2.6, 1.6 * gFp);
++    // towards the sun in the plane of the plume (x, h): it faces the viewer, the part of the light towards the front
++    // does not show
++    float d1 = dens(p + normalize(SUN_LIGHT.xz) * reach, warp);
++    float lit = clamp(0.5 + (d0 - d1) * 1.1, 0.0, 1.0);
++
++    float env = smoothstep(-2.0, 1.5, p.y) * (1.0 - smoothstep(0.35, 1.0, u));
++    env *= smoothstep(uSeed.z, uSeed.z + 2.0, p.x) * (1.0 - smoothstep(uSeed.w - 2.0, uSeed.w, p.x));
++    float a = smoothstep(0.12, 1.0, d0) * env * uLook.x;
++    // over a fire (uDark): denser at the root, torn open further up
++    a = min(a * (1.0 + 0.7 * uDark * (1.0 - smoothstep(0.0, 0.4, u))), 1.0);
++    a *= 1.0 - uDark * smoothstep(0.3, 0.9, u) * (1.0 - smoothstep(0.32, 0.6, n0));
++
++    float tone = smoothstep(0.0, 0.8, u + 0.25 * (n0 - 0.5));
++    vec3 col = mix(vec3(0.46, 0.47, 0.50), vec3(0.90, 0.91, 0.92), tone);
++    col = mix(col, vec3(0.26, 0.27, 0.29), uLook.y * (1.0 - smoothstep(0.0, 0.35, u)));
++    col *= 0.80 + 0.40 * lit;
++    col += vec3(0.06, 0.045, 0.02) * lit * tone;
++    col *= mix(vec3(0.94, 0.97, 1.03), vec3(1.0), lit);
++    col = mix(col, col * vec3(0.36, 0.33, 0.31), uDark);
++    // the flames light the root of a plume over a fire from below
++    col += uDark * vec3(0.45, 0.17, 0.03) * (1.0 - smoothstep(0.0, 0.2, u)) * (1.0 - 0.5 * lit);
++    gl_FragColor = vec4(col, a);
++}
+diff --git a/libs/s25main/graphicsMod/light/Smoke.vert.glsl b/libs/s25main/graphicsMod/light/Smoke.vert.glsl
+new file mode 100644
+index 000000000..20935d20e
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/Smoke.vert.glsl
+@@ -0,0 +1,11 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++varying vec2 vLocal;
++void main()
++{
++    gl_Position = ftransform();
++    vLocal = gl_MultiTexCoord0.xy;
++}
+diff --git a/libs/s25main/graphicsMod/light/switches.inc b/libs/s25main/graphicsMod/light/switches.inc
+index 4244a1d5a..9737bfecf 100644
+--- a/libs/s25main/graphicsMod/light/switches.inc
++++ b/libs/s25main/graphicsMod/light/switches.inc
+@@ -34,6 +34,12 @@ GM_SWITCH(wall_light_slope_objects, Light, false, false, 0, 1, 0, 1, 1, Internal
+ GM_SWITCH(wall_light_sun_height, Light, false, false, 0, 3, 0, 1, 1, Internal, Accepted, "2026-10-24",
+           gettext_noop("Light & shadow"), gettext_noop("Light"), gettext_noop("Wall light: fine values"), "wall_light",
+           gettext_noop("Wall light: objects in the mountain shadow by height (0 off, 1 soft, 2/3 steps)"))
++GM_SWITCH(smoke_render, Smoke, false, true, 0, 3, 0, 3, 3, Switch, Accepted, "2026-10-24",
++          gettext_noop("Light & shadow"), gettext_noop("Fire & smoke"), gettext_noop("Fire and smoke"), "",
++          gettext_noop("Rendered smoke"))
++GM_SWITCH(fire_render, Smoke, false, true, 0, 4, 0, 2, 2, Switch, Accepted, "2026-10-24",
++          gettext_noop("Light & shadow"), gettext_noop("Fire & smoke"), gettext_noop("Fire and smoke"), "",
++          gettext_noop("Rendered fire"))
+ GM_SWITCH(gbuffer, Diagnosis, false, false, 0, 1, 0, 1, 1, Fixed, Accepted, "2026-10-24",
+           gettext_noop("Light & shadow"), gettext_noop("Shadows"), gettext_noop("G-buffer"), "",
+           gettext_noop("G-buffer in the mask pass"))
+diff --git a/tests/s25Main/simple/testEffectBatch.cpp b/tests/s25Main/simple/testEffectBatch.cpp
+new file mode 100644
+index 000000000..563070e62
+--- /dev/null
++++ b/tests/s25Main/simple/testEffectBatch.cpp
+@@ -0,0 +1,82 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/EffectBatch.h"
++#include <boost/test/unit_test.hpp>
++#include <vector>
++
++namespace eb = graphicsMod::effectBatch;
++
++namespace {
++eb::Box box(float x0, float y0, float x1, float y1)
++{
++    return eb::Box{x0, y0, x1, y1};
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(GraphicsModEffectBatch)
++
++BOOST_AUTO_TEST_CASE(QuadAsTheEffectsDrawIt)
++{
++    // (local x, h) left top, left bottom, right bottom, right top; h up is y down in the world
++    const eb::Quad q = eb::makeQuad(100, 50, -4.5f, 7.f, -3.f, 20.f);
++    const std::vector<float> vertices(q.vertices.begin(), q.vertices.end());
++    const std::vector<float> coords(q.coords.begin(), q.coords.end());
++    BOOST_TEST(vertices == (std::vector<float>{95.5f, 30.f, 95.5f, 53.f, 107.f, 53.f, 107.f, 30.f}),
++               boost::test_tools::per_element());
++    BOOST_TEST(coords == (std::vector<float>{-4.5f, 20.f, -4.5f, -3.f, 7.f, -3.f, 7.f, 20.f}),
++               boost::test_tools::per_element());
++    const eb::Box b = eb::boxOf(q.vertices.data(), 4);
++    BOOST_TEST(b.x0 == 95.5f);
++    BOOST_TEST(b.y0 == 30.f);
++    BOOST_TEST(b.x1 == 107.f);
++    BOOST_TEST(b.y1 == 53.f);
++}
++
++BOOST_AUTO_TEST_CASE(OverlapIsConservative)
++{
++    BOOST_TEST(eb::overlaps(box(0, 0, 10, 10), box(5, 5, 20, 20)));
++    // a shared edge and a gap below a pixel count, a gap of a pixel does not
++    BOOST_TEST(eb::overlaps(box(0, 0, 10, 10), box(10, 0, 20, 10)));
++    BOOST_TEST(eb::overlaps(box(0, 0, 10, 10), box(10.5f, 0, 20, 10)));
++    BOOST_TEST(!eb::overlaps(box(0, 0, 10, 10), box(11, 0, 20, 10)));
++    BOOST_TEST(!eb::overlaps(box(0, 0, 10, 10), box(0, 12, 10, 20)));
++}
++
++BOOST_AUTO_TEST_CASE(RunsKeepTheOrderWhereQuadsOverlap)
++{
++    // Plumes (kind 0) and fires (kind 1, plume then flames) apart from each other: one run per kind
++    {
++        const std::vector<unsigned> kinds = {0, 0, 1, 0, 1};
++        const std::vector<eb::Box> boxes = {box(0, 0, 10, 10), box(100, 0, 110, 10), box(200, 0, 210, 10),
++                                            box(300, 0, 310, 10), box(400, 0, 410, 10)};
++        BOOST_TEST(eb::makeRuns(kinds, boxes) == (std::vector<unsigned>{0, 0, 1, 0, 1}),
++                   boost::test_tools::per_element());
++    }
++    // The plume of a fire under its flames (overlapping): the next plume may not move before those flames, the next
++    // flames apart from them join the first run of flames
++    {
++        const std::vector<unsigned> kinds = {0, 1, 0, 1};
++        const std::vector<eb::Box> boxes = {box(0, 0, 10, 10), box(0, 5, 10, 15), box(5, 12, 15, 20),
++                                            box(100, 0, 110, 10)};
++        BOOST_TEST(eb::makeRuns(kinds, boxes) == (std::vector<unsigned>{0, 1, 2, 1}), boost::test_tools::per_element());
++    }
++    // An effect overlapping one of its own run only stays in that run (drawn after it, as before)
++    {
++        const std::vector<unsigned> kinds = {0, 1, 0};
++        const std::vector<eb::Box> boxes = {box(0, 0, 10, 10), box(100, 0, 110, 10), box(5, 5, 15, 15)};
++        BOOST_TEST(eb::makeRuns(kinds, boxes) == (std::vector<unsigned>{0, 1, 0}), boost::test_tools::per_element());
++    }
++    // Joins the last run of its kind, not an earlier one
++    {
++        const std::vector<unsigned> kinds = {0, 1, 0, 1, 0};
++        const std::vector<eb::Box> boxes = {box(0, 0, 10, 10), box(0, 0, 10, 10), box(0, 0, 10, 10),
++                                            box(200, 0, 210, 10), box(400, 0, 410, 10)};
++        BOOST_TEST(eb::makeRuns(kinds, boxes) == (std::vector<unsigned>{0, 1, 2, 1, 2}),
++                   boost::test_tools::per_element());
++    }
++    BOOST_TEST(eb::makeRuns({}, {}).empty());
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testFire.cpp b/tests/s25Main/simple/testFire.cpp
+new file mode 100644
+index 000000000..2c8913053
+--- /dev/null
++++ b/tests/s25Main/simple/testFire.cpp
+@@ -0,0 +1,285 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GlslInterface.h"
++#include "graphicsMod/Fire.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include <boost/test/unit_test.hpp>
++#include <array>
++#include <cmath>
++#include <map>
++#include <set>
++#include <string>
++
++namespace fi = graphicsMod::fire;
++
++BOOST_AUTO_TEST_SUITE(FireSuite)
++
++BOOST_AUTO_TEST_CASE(LevelIsClampedAndNotShownWithoutLook)
++{
++    const unsigned before = fi::getLevel();
++    fi::setLevel(9);
++    BOOST_TEST(fi::getLevel() == fi::MAX_LEVEL);
++    BOOST_TEST(!fi::isShown(graphicsMod::frame::current())); // no world look in the tests
++    BOOST_TEST(!fi::isActive(graphicsMod::frame::current()));
++    fi::setLevel(0);
++    BOOST_TEST(fi::getLevel() == 0u);
++    BOOST_TEST(!fi::isShown(graphicsMod::frame::current()));
++    fi::setLevel(before);
++    BOOST_TEST(fi::DEFAULT_LEVEL == 0u); // Off by default
++}
++
++BOOST_AUTO_TEST_CASE(PhasesFollowTheTimerOfTheOriginal)
++{
++    for(const unsigned duration : {1000u, 750u, 500u, 250u, 100u, 1500u, 2000u})
++    {
++        const unsigned burnEnd = duration * 2 / 3;
++        // Burning exactly while the original shows the burning sprites
++        BOOST_TEST(fi::getPhase(0, duration).burning);
++        BOOST_TEST(fi::getPhase(burnEnd - 1, duration).burning);
++        BOOST_TEST(!fi::getPhase(burnEnd, duration).burning);
++        BOOST_TEST(!fi::getPhase(duration, duration).burning);
++        // Full fire at the start, smaller later, out in the rubble
++        BOOST_TEST(fi::getPhase(0, duration).flames == 1.f);
++        BOOST_TEST(fi::getPhase(burnEnd - 1, duration).flames < 0.3f);
++        BOOST_TEST(fi::getPhase(burnEnd, duration).flames == 0.f);
++        // The embers glow on into the rubble phase and go out, the smoke thins out
++        BOOST_TEST(fi::getPhase(burnEnd, duration).embers > 0.9f);
++        BOOST_TEST(fi::getPhase(duration, duration).embers == 0.f);
++        BOOST_TEST(fi::getPhase(duration, duration).smoke == 0.f);
++        // Nothing grows again while the fire burns down
++        fi::Phase prev = fi::getPhase(0, duration);
++        for(unsigned id = 1; id <= duration; id++)
++        {
++            const fi::Phase ph = fi::getPhase(id, duration);
++            BOOST_TEST(ph.flames <= prev.flames);
++            BOOST_TEST(ph.embers <= prev.embers);
++            BOOST_TEST(ph.smoke <= prev.smoke + 1e-6f);
++            BOOST_TEST(ph.flames >= 0.f);
++            BOOST_TEST(ph.smoke >= 0.f);
++            prev = ph;
++        }
++    }
++    BOOST_TEST(fi::getPhase(5, 0).flames >= 0.f); // no division by zero
++}
++
++BOOST_AUTO_TEST_CASE(StylesAndSizesOfTheLevels)
++{
++    // Level 1: the licks of flame, 2 and 3 flames in the ruin, 4 the sprites
++    BOOST_TEST((fi::getStyle(1) == fi::Style::Licks));
++    BOOST_TEST((fi::getStyle(2) == fi::Style::Ruin));
++    BOOST_TEST((fi::getStyle(3) == fi::Style::Ruin));
++    BOOST_TEST((fi::getStyle(4) == fi::Style::Sprites));
++    BOOST_TEST(fi::MAX_LEVEL == 4u);                              // the menu has room for 5 stages
++    BOOST_TEST(!fi::drawsSprites(graphicsMod::frame::current())); // not active in the tests
++    for(const bool big : {false, true})
++    {
++        const fi::Params p = fi::getParams(1, big);
++        BOOST_TEST(p.glow == 0.f); // no light on the ground at level 1
++        BOOST_TEST(p.flameAlpha > 0.f);
++        BOOST_TEST(p.flameAlpha <= 1.f);
++        BOOST_TEST(p.heapRx > p.heapRh);
++    }
++    for(unsigned level = 1; level <= fi::MAX_LEVEL; level++)
++    {
++        BOOST_TEST(fi::getParams(level, true).heapRx > fi::getParams(level, false).heapRx);
++        BOOST_TEST(fi::getParams(level, true).smokeHeight > fi::getParams(level, false).smokeHeight);
++    }
++    // At level 1 the flames are about as high as those of the original (33 and 39 pixels above the origin)
++    BOOST_TEST(fi::getParams(1, false).flameHeight <= 33.f);
++    BOOST_TEST(fi::getParams(1, true).flameHeight <= 39.f);
++    // Out of range levels are clamped
++    BOOST_TEST(fi::getParams(0, false).flameHeight == fi::getParams(1, false).flameHeight);
++    BOOST_TEST(fi::getParams(7, true).smokeAlpha == fi::getParams(fi::MAX_LEVEL, true).smokeAlpha);
++    // The ruin: flames only from the shader at levels 2 and 3, a stronger light at 3, the sprites have their own flames
++    BOOST_TEST(fi::getRuinLook(2).flameAlpha > 0.f);
++    BOOST_TEST(fi::getRuinLook(3).heapLight > fi::getRuinLook(2).heapLight);
++    BOOST_TEST(fi::getRuinLook(3).glow > fi::getRuinLook(2).glow);
++    BOOST_TEST(fi::getRuinLook(4).flameAlpha == 0.f);
++    BOOST_TEST(fi::getRuinLook(4).glow > 0.f);
++    for(unsigned level = 2; level <= fi::MAX_LEVEL; level++)
++    {
++        BOOST_TEST(fi::getRuinLook(level).hide >= 0.f);
++        BOOST_TEST(fi::getRuinLook(level).hide <= 1.f);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(PixelsOfTheBurningSprites)
++{
++    // The colours of the flames of the original, from the darkest orange to white: all flames, hotter and hotter
++    const std::array<std::array<uint8_t, 3>, 7> flames = {
++      {{187, 99, 19}, {219, 127, 43}, {251, 159, 75}, {255, 191, 51}, {255, 219, 23}, {255, 255, 0}, {255, 255, 255}}};
++    int prevHeat = -1;
++    for(const auto& c : flames)
++    {
++        const fi::MaskTexel t = fi::classifyPixel(c[0], c[1], c[2], 255);
++        BOOST_TEST(t.flame == 255u);
++        BOOST_TEST(t.charred == 0u);
++        BOOST_TEST(static_cast<int>(t.heat) > prevHeat);
++        prevHeat = t.heat;
++    }
++    BOOST_TEST(fi::classifyPixel(187, 99, 19, 255).heat < 20u);
++    BOOST_TEST(fi::classifyPixel(255, 255, 255, 255).heat == 255u);
++    // Charred beams are black, ash and wood are neither
++    BOOST_TEST(fi::classifyPixel(0, 0, 0, 255).charred == 255u);
++    for(const auto& c :
++        std::array<std::array<uint8_t, 3>, 4>{{{79, 87, 79}, {87, 51, 39}, {163, 135, 115}, {131, 127, 111}}})
++    {
++        const fi::MaskTexel t = fi::classifyPixel(c[0], c[1], c[2], 255);
++        BOOST_TEST(t.flame == 0u);
++        BOOST_TEST(t.charred == 0u);
++        BOOST_TEST(t.alpha == 255u);
++    }
++    // Transparent pixels are nothing
++    const fi::MaskTexel none = fi::classifyPixel(255, 255, 0, 0);
++    BOOST_TEST(none.flame == 0u);
++    BOOST_TEST(none.alpha == 0u);
++}
++
++BOOST_AUTO_TEST_CASE(RampOfTheFlameColours)
++{
++    // Empty: black
++    BOOST_TEST(fi::makeRamp({}).size() == fi::MASK_RAMP);
++    BOOST_TEST(fi::makeRamp({})[10][0] == 0u);
++    // Two heats: the mean colour at their heat, interpolated between, held at the ends
++    std::vector<std::pair<uint8_t, std::array<uint8_t, 3>>> px = {
++      {0, {{180, 100, 20}}}, {0, {{190, 100, 20}}}, {255, {{255, 255, 0}}}};
++    const auto ramp = fi::makeRamp(px);
++    BOOST_TEST(ramp.front()[0] == 185u);
++    BOOST_TEST(ramp.back()[1] == 255u);
++    BOOST_TEST(ramp[fi::MASK_RAMP / 2][1] > 150u);
++    BOOST_TEST(ramp[fi::MASK_RAMP / 2][1] < 200u);
++    px = {{128, {{200, 150, 50}}}};
++    for(const auto& c : fi::makeRamp(px))
++        BOOST_TEST(c[1] == 150u);
++}
++
++BOOST_AUTO_TEST_CASE(FramesOfTheOriginalBlend)
++{
++    // The original shows frame id % 8, the ruin blends into the next one with the fraction
++    const fi::FrameBlend a = fi::getFrameBlend(13.25f);
++    BOOST_TEST(a.a == 5u);
++    BOOST_TEST(a.b == 6u);
++    BOOST_TEST(a.t == 0.25f);
++    const fi::FrameBlend b = fi::getFrameBlend(7.5f);
++    BOOST_TEST(b.a == 7u);
++    BOOST_TEST(b.b == 0u);
++    BOOST_TEST(fi::getFrameBlend(-1.f).a == 0u);
++    // Every frame fits its cell of the mask texture with the largest sprite (94 x 84, origin 49 / 74)
++    BOOST_TEST(fi::MASK_ORIGIN_X >= 49u);
++    BOOST_TEST(fi::MASK_CELL - fi::MASK_ORIGIN_X >= 94u - 49u);
++    BOOST_TEST(fi::MASK_ORIGIN_Y >= 74u);
++    BOOST_TEST(fi::MASK_CELL - fi::MASK_ORIGIN_Y >= 84u - 74u);
++    BOOST_TEST(fi::MASK_HEIGHT > 2u * fi::MASK_CELL);
++}
++
++BOOST_AUTO_TEST_CASE(SeedIsAHashOfThePosition)
++{
++    std::set<unsigned> seeds;
++    for(unsigned x = 0; x < 40; x++)
++        for(unsigned y = 0; y < 40; y++)
++            seeds.insert(fi::getSeed(x, y));
++    BOOST_TEST(seeds.size() == 1600u);
++    BOOST_TEST(fi::getSeed(3, 4) == fi::getSeed(3, 4));
++    BOOST_TEST(fi::getSeed(3, 4) != fi::getSeed(4, 3));
++}
++
++BOOST_AUTO_TEST_CASE(MotionIsDeterministicAndWraps)
++{
++    const unsigned seed = fi::getSeed(12, 34);
++    const fi::Motion a = fi::getMotion(123.456, seed), b = fi::getMotion(123.456, seed);
++    BOOST_TEST(a.rise == b.rise);
++    BOOST_TEST(a.flicker == b.flicker);
++    BOOST_TEST(a.light == b.light);
++    for(const double t : {0., 0.37, 1.575, 59.9, 3600.1, 36000.7, 1e6})
++    {
++        const fi::Motion m = fi::getMotion(t, seed);
++        BOOST_TEST(m.rise >= 0.f);
++        BOOST_TEST(m.rise < fi::NOISE_WRAP);
++        BOOST_TEST(m.flicker >= 0.f);
++        BOOST_TEST(m.flicker < fi::NOISE_WRAP);
++        BOOST_TEST(m.sparkRise >= 0.f);
++        BOOST_TEST(m.sparkRise < 10. * fi::NOISE_WRAP);
++        BOOST_TEST(m.pulse >= 0.f);
++        BOOST_TEST(m.pulse < 6.2832f);
++        BOOST_TEST(m.light >= 0.75f);
++        BOOST_TEST(m.light <= 1.f);
++        BOOST_TEST(m.seedX < 65.f);
++        BOOST_TEST(m.seedY < 65.f);
++    }
++    // The flames rise: the noise moves with the rising speed (until it wraps)
++    const fi::Motion m0 = fi::getMotion(1.0, seed), m1 = fi::getMotion(2.0, seed);
++    BOOST_TEST(m1.rise - m0.rise == fi::FLAME_RISE_PX_S * 0.06, boost::test_tools::tolerance(1e-3));
++    BOOST_TEST(m1.sparkRise - m0.sparkRise == fi::SPARK_RISE_PX_S, boost::test_tools::tolerance(1e-3));
++    // Fires at other places have another noise
++    BOOST_TEST(fi::getMotion(5.0, fi::getSeed(13, 34)).seedX != fi::getMotion(5.0, seed).seedX);
++}
++
++BOOST_AUTO_TEST_CASE(CrowdSharesPlumes)
++{
++    // Single fires and pairs keep their plume, the more neighbours burn, the fewer plumes (never none)
++    BOOST_TEST(fi::getPlumeSixths(0) == 6u);
++    BOOST_TEST(fi::getPlumeSixths(1) == 6u);
++    for(unsigned n = 0; n < 20; n++)
++    {
++        BOOST_TEST(fi::getPlumeSixths(n + 1) <= fi::getPlumeSixths(n));
++        BOOST_TEST(fi::getPlumeSixths(n) >= 1u);
++    }
++    // Every fire alone has a plume; in a crowd about the share of them, chosen by place, the same every time
++    unsigned withPlume = 0, total = 0;
++    for(unsigned y = 0; y < 40; y++)
++    {
++        for(unsigned x = 0; x < 40; x++)
++        {
++            const unsigned seed = fi::getSeed(x, y);
++            BOOST_TEST(fi::hasPlume(seed, 0));
++            BOOST_TEST(fi::hasPlume(seed, 5) == fi::hasPlume(seed, 5));
++            total++;
++            if(fi::hasPlume(seed, 5))
++                withPlume++;
++        }
++    }
++    const double share = static_cast<double>(withPlume) / total;
++    BOOST_TEST(share > fi::getPlumeSixths(5) / 6. - 0.06);
++    BOOST_TEST(share < fi::getPlumeSixths(5) / 6. + 0.06);
++}
++
++BOOST_AUTO_TEST_CASE(ShaderSources)
++{
++    const glslTest::Interface vs = glslTest::parse(fi::getVertexShader());
++    const glslTest::Interface flame = glslTest::parse(fi::getFlameShader());
++    const glslTest::Interface ruin = glslTest::parse(fi::getRuinShader());
++    for(const glslTest::Interface* stage : {&vs, &flame, &ruin})
++        BOOST_TEST(stage->version == glslTest::MOD_VERSION);
++    BOOST_TEST(glslTest::getLinkErrors(vs, flame).empty(), boost::test_tools::per_element());
++    BOOST_TEST(glslTest::getLinkErrors(vs, ruin).empty(), boost::test_tools::per_element());
++    // Only the position of the fire, its state and the time reach the shaders (no random numbers of the game, no
++    // clock): these uniforms are all they read. The light on the ground is part of the flame pass (one draw per fire).
++    BOOST_TEST(flame.getUniformNames()
++                 == (std::set<std::string>{"uClip", "uFlame", "uGlow", "uHeap", "uMove", "uSeed"}),
++               boost::test_tools::per_element());
++    BOOST_TEST(
++      ruin.getUniformNames()
++        == (std::set<std::string>{"uFrames", "uGlow", "uLook", "uMask", "uMove", "uRubble", "uRubbleMap", "uShape"}),
++      boost::test_tools::per_element());
++    // (both filter their noise by the footprint of the pixel)
++    BOOST_TEST(flame.uses("fwidth"));
++    BOOST_TEST(ruin.uses("fwidth"));
++    // The layout of the mask texture: the shader keeps the constants of the code
++    const std::map<std::string, unsigned> layout = {{"MASK_ORIGIN_X", fi::MASK_ORIGIN_X},
++                                                    {"MASK_ORIGIN_Y", fi::MASK_ORIGIN_Y},
++                                                    {"MASK_CELL", fi::MASK_CELL},
++                                                    {"MASK_HEIGHT", fi::MASK_HEIGHT},
++                                                    {"MASK_RAMP", fi::MASK_RAMP}};
++    for(const auto& constant : layout)
++    {
++        BOOST_TEST_CONTEXT(constant.first)
++        {
++            BOOST_TEST_REQUIRE(ruin.constants.count(constant.first) == 1u);
++            BOOST_TEST(ruin.constants.at(constant.first) == static_cast<double>(constant.second));
++        }
++    }
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testSmoke.cpp b/tests/s25Main/simple/testSmoke.cpp
+new file mode 100644
+index 000000000..70251ffcc
+--- /dev/null
++++ b/tests/s25Main/simple/testSmoke.cpp
+@@ -0,0 +1,118 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GlslInterface.h"
++#include "graphicsMod/Smoke.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include <boost/test/unit_test.hpp>
++#include <cmath>
++#include <set>
++#include <string>
++
++namespace sm = graphicsMod::smoke;
++
++BOOST_AUTO_TEST_SUITE(SmokeSuite)
++
++BOOST_AUTO_TEST_CASE(LevelIsClampedAndNotShownWithoutLook)
++{
++    const unsigned before = sm::getLevel();
++    sm::setLevel(9);
++    BOOST_TEST(sm::getLevel() == sm::MAX_LEVEL);
++    BOOST_TEST(!sm::isShown(graphicsMod::frame::current())); // no world look in the tests
++    sm::setLevel(0);
++    BOOST_TEST(sm::getLevel() == 0u);
++    BOOST_TEST(!sm::isShown(graphicsMod::frame::current()));
++    sm::setLevel(before);
++    BOOST_TEST(sm::DEFAULT_LEVEL == 0u); // Off by default
++}
++
++BOOST_AUTO_TEST_CASE(LevelsGrowAndTypesAreOrdered)
++{
++    for(unsigned type = 1; type <= 4; type++)
++    {
++        for(unsigned level = 2; level <= sm::MAX_LEVEL; level++)
++        {
++            const sm::Params a = sm::getParams(level - 1, type), b = sm::getParams(level, type);
++            BOOST_TEST(b.height > a.height);
++            BOOST_TEST(b.radius0 > a.radius0);
++            BOOST_TEST(b.alpha > a.alpha);
++        }
++    }
++    for(unsigned level = 1; level <= sm::MAX_LEVEL; level++)
++    {
++        for(unsigned type = 2; type <= 4; type++)
++            BOOST_TEST(sm::getParams(level, type).height > sm::getParams(level, type - 1).height);
++        const sm::Params p = sm::getParams(level, 1);
++        BOOST_TEST(p.radius1 > p.radius0); // the plume widens
++        BOOST_TEST(p.alpha > 0.f);
++        BOOST_TEST(p.alpha <= 1.f);
++        // One puff rises per animation period of the original
++        BOOST_TEST(p.speed * sm::PERIOD_S == p.pitch, boost::test_tools::tolerance(1e-4));
++    }
++    // Out of range types and levels are clamped
++    BOOST_TEST(sm::getParams(0, 0).height == sm::getParams(1, 1).height);
++    BOOST_TEST(sm::getParams(7, 9).height == sm::getParams(3, 4).height);
++}
++
++BOOST_AUTO_TEST_CASE(SeedIsAHashOfThePosition)
++{
++    std::set<unsigned> seeds;
++    for(unsigned x = 0; x < 40; x++)
++        for(unsigned y = 0; y < 40; y++)
++            seeds.insert(sm::getSeed(x, y));
++    BOOST_TEST(seeds.size() == 1600u); // no collisions in a patch of the map
++    BOOST_TEST(sm::getSeed(3, 4) == sm::getSeed(3, 4));
++    BOOST_TEST(sm::getSeed(3, 4, 0) != sm::getSeed(3, 4, 1));
++    BOOST_TEST(sm::getSeed(3, 4) != sm::getSeed(4, 3));
++}
++
++BOOST_AUTO_TEST_CASE(MotionIsDeterministicAndWraps)
++{
++    const sm::Params p = sm::getParams(2, 2);
++    const unsigned seed = sm::getSeed(12, 34);
++    const sm::Motion a = sm::getMotion(123.456, seed, p), b = sm::getMotion(123.456, seed, p);
++    BOOST_TEST(a.scroll == b.scroll);
++    BOOST_TEST(a.pulse == b.pulse);
++    BOOST_TEST(a.seedX == b.seedX);
++    for(const double t : {0., 0.37, 1.575, 59.9, 3600.1, 36000.7, 1e6})
++    {
++        const sm::Motion m = sm::getMotion(t, seed, p);
++        BOOST_TEST(m.scroll >= 0.f);
++        BOOST_TEST(m.scroll < sm::SCROLL_WRAP_PX);
++        BOOST_TEST(m.warpScroll >= 0.f);
++        BOOST_TEST(m.warpScroll < sm::WARP_WRAP_PX);
++        BOOST_TEST(m.pulse >= 0.f);
++        BOOST_TEST(m.pulse < 1.f);
++        BOOST_TEST(m.seedX >= 0.f);
++        BOOST_TEST(m.seedX < 65.f);
++        BOOST_TEST(m.seedY < 65.f);
++    }
++    // The plume rises: the scroll grows with the speed of the plume (until it wraps)
++    const sm::Motion m0 = sm::getMotion(1.0, seed, p), m1 = sm::getMotion(2.0, seed, p);
++    BOOST_TEST(m1.scroll - m0.scroll == p.speed, boost::test_tools::tolerance(1e-3));
++    // A puff passes every period
++    const sm::Motion q0 = sm::getMotion(5.0, seed, p), q1 = sm::getMotion(5.0 + sm::PERIOD_S, seed, p);
++    BOOST_TEST(std::abs(q0.pulse - q1.pulse) < 1e-3f);
++    // Sources at other places have another phase and another noise
++    const sm::Motion other = sm::getMotion(5.0, sm::getSeed(13, 34), p);
++    BOOST_TEST((other.pulse != q0.pulse || other.seedX != q0.seedX));
++}
++
++BOOST_AUTO_TEST_CASE(ShaderSources)
++{
++    const glslTest::Interface vs = glslTest::parse(sm::getVertexShader()),
++                              fs = glslTest::parse(sm::getFragmentShader());
++    BOOST_TEST(vs.version == glslTest::MOD_VERSION);
++    BOOST_TEST(fs.version == glslTest::MOD_VERSION);
++    BOOST_TEST(glslTest::getLinkErrors(vs, fs).empty(), boost::test_tools::per_element());
++    // Only the position of the source, its look and the time reach the shader (no random numbers of the game, no
++    // clock): these uniforms are all it reads
++    BOOST_TEST(fs.getUniformNames() == (std::set<std::string>{"uDark", "uLook", "uMove", "uSeed", "uShape"}),
++               boost::test_tools::per_element());
++    // (the noise is filtered by the footprint of the pixel; the light is the sun of the library)
++    BOOST_TEST(fs.uses("fwidth"));
++    BOOST_TEST(fs.uses("SUN_LIGHT"));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

@@ -1,0 +1,466 @@
+From e7c2c7a92c6f0c1f3e6aaf42e7f1fd4bed79de33 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 320/677] Graphics mod: the goods and roads view as a plan
+ shows a chosen good or all goods of a category at once (prototype)
+
+---
+ .../graphicsMod/farview/FarViewBlueprint.cpp  |  55 ++++---
+ .../graphicsMod/farview/FarViewGame.cpp       |   8 +-
+ .../graphicsMod/farview/FarViewGoods.cpp      | 149 +++++++++++++++++-
+ .../graphicsMod/farview/FarViewGoods.h        |  50 +++++-
+ .../graphicsMod/languages/graphicsMod.pot     |  24 +++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  24 +++
+ 6 files changed, 279 insertions(+), 31 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+index 167c2166d..7e7210e50 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+@@ -53,7 +53,7 @@ namespace {
+         Group group = Group::Wood;
+         /// The goods and roads view: the chain of the good with links of suppliers instead of the group
+         bool isGoods = false;
+-        GoodType good = GoodType::Nothing;
++        std::vector<GoodType> goods;
+         unsigned links = 0;
+         bool isValid = false;
+         /// The edges of the gold roads with their share of the gold
+@@ -180,31 +180,36 @@ namespace {
+             // The goods and roads view: the ways of the links of the chain only, not between all of its buildings
+             const GamePlayer& player = world.getPlayer(c.player);
+             const BuildingCount count = player.getBuildingRegister().getBuildingNums();
+-            c.chainPlaces = goods::getChainPlaces(
+-              c.good, c.links, [&count](const BuildingType type) { return count.buildings[type] > 0; });
+-            const std::vector<goods::ChainMember> members =
+-              goods::getChainMembers(player, c.good, c.chainPlaces, MAX_CHAIN_MEMBERS);
+-            std::vector<goods::ChainPlace> places;
+-            for(const goods::ChainMember& member : members)
+-                places.push_back(member.place);
+-            std::map<size_t, std::map<const noFlag*, Way>> ways;
+-            const auto waysFrom = [&](const size_t i) -> const std::map<const noFlag*, Way>& {
+-                auto it = ways.find(i);
++            const auto has = [&count](const BuildingType type) { return count.buildings[type] > 0; };
++            c.chainPlaces = goods::PlaceTable{};
++            // (the ways from a flag, once for all goods)
++            std::map<const noFlag*, std::map<const noFlag*, Way>> ways;
++            const auto waysFrom = [&](const noFlag* flag) -> const std::map<const noFlag*, Way>& {
++                auto it = ways.find(flag);
+                 if(it == ways.end())
+-                    it = ways.emplace(i, getWays(*members[i].building->getFlag())).first;
++                    it = ways.emplace(flag, getWays(*flag)).first;
+                 return it->second;
+             };
+-            const auto distance = [&](const size_t from, const size_t to) -> std::optional<unsigned> {
+-                const noFlag* flag = members[to].building->getFlag();
+-                const auto& found = waysFrom(from);
+-                const auto it = found.find(flag);
+-                return it != found.end() ? std::optional<unsigned>(it->second.length) : std::nullopt;
+-            };
+-            for(const auto& [from, to] : goods::getLinks(c.good, places, distance))
++            for(const GoodType good : c.goods)
+             {
+-                const float share =
+-                  std::min(goods::getLinkShare(places[from].stage), goods::getLinkShare(places[to].stage));
+-                addWay(waysFrom(from), members[to].building->getFlag(), share);
++                const goods::PlaceTable chainPlaces = goods::getChainPlaces(good, c.links, has);
++                goods::mergePlaces(c.chainPlaces, chainPlaces);
++                const std::vector<goods::ChainMember> members =
++                  goods::getChainMembers(player, good, chainPlaces, MAX_CHAIN_MEMBERS);
++                std::vector<goods::ChainPlace> places;
++                for(const goods::ChainMember& member : members)
++                    places.push_back(member.place);
++                const auto distance = [&](const size_t from, const size_t to) -> std::optional<unsigned> {
++                    const auto& found = waysFrom(members[from].building->getFlag());
++                    const auto it = found.find(members[to].building->getFlag());
++                    return it != found.end() ? std::optional<unsigned>(it->second.length) : std::nullopt;
++                };
++                for(const auto& [from, to] : goods::getLinks(good, places, distance))
++                {
++                    const float share =
++                      std::min(goods::getLinkShare(places[from].stage), goods::getLinkShare(places[to].stage));
++                    addWay(waysFrom(members[from].building->getFlag()), members[to].building->getFlag(), share);
++                }
+             }
+         } else
+         {
+@@ -310,16 +315,16 @@ GoldRoads::GoldRoads(const GameWorldViewer& viewer)
+     const unsigned period = world.getEvMgr().getCurrentGF() / SEARCH_PERIOD_GF;
+     const Group group = getGroup();
+     const bool isGoods = showsGoodsPlan();
+-    const GoodType good = goods::getGood();
++    const std::vector<GoodType> goods = goods::getGoods();
+     const unsigned links = goods::getParams().links;
+     if(!c.isValid || c.world != &world || c.period != period || c.group != group || c.isGoods != isGoods
+-       || (isGoods && (c.good != good || c.links != links)) || c.player != viewer.getPlayerId())
++       || (isGoods && (c.goods != goods || c.links != links)) || c.player != viewer.getPlayerId())
+     {
+         c.world = &world;
+         c.period = period;
+         c.group = group;
+         c.isGoods = isGoods;
+-        c.good = good;
++        c.goods = goods;
+         c.links = links;
+         c.player = viewer.getPlayerId();
+         c.isValid = true;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 4d981d83d..484a853b5 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -61,15 +61,19 @@ namespace {
+     {
+         BuildingFacts facts;
+         facts.kind = BuildingFacts::Kind::Chain;
+-        const GoodType good = goods::getGood();
+         switch(building.getGOT())
+         {
+             case GO_Type::NobHq:
+             case GO_Type::NobStorehouse:
+             case GO_Type::NobHarborbuilding:
+-                facts.stored = static_cast<const nobBaseWarehouse&>(building).getInventory()[good];
++            {
++                const auto& store = static_cast<const nobBaseWarehouse&>(building);
++                facts.stored = 0;
++                for(const GoodType good : goods::getGoods())
++                    facts.stored += store.getInventory()[good];
+                 facts.role = facts.stored > 0 ? ChainRole::Store : ChainRole::None;
+                 break;
++            }
+             default:
+             {
+                 const goods::ChainPlace& place = blueprint::getChainPlace(building.getBuildingType());
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+index 2bedebed8..b5fb18221 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+@@ -5,6 +5,7 @@
+ #include "graphicsMod/farview/FarViewGoods.h"
+ #include "BuildingRegister.h"
+ #include "GamePlayer.h"
++#include "RTTR_Assert.h"
+ #include "buildings/nobBaseWarehouse.h"
+ #include "buildings/nobMilitary.h"
+ #include "buildings/nobUsual.h"
+@@ -24,10 +25,13 @@
+ #include "gameData/BuildingProperties.h"
+ #include "gameData/GoodConsts.h"
+ #include "gameData/MapConsts.h"
++#include "gameData/ShieldConsts.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
++#include <iterator>
++#include <limits>
+ #include <optional>
+ #include <unordered_map>
+ 
+@@ -133,6 +137,20 @@ namespace {
+     unsigned getStored(const nobBaseWarehouse& store, const GoodType good) { return store.getInventory()[good]; }
+ } // namespace
+ 
++namespace {
++    /// What the window chose: a good or a category (none: the good of the register)
++    struct WindowChoice
++    {
++        std::optional<GoodType> good;
++        std::optional<Category> category;
++    };
++    WindowChoice& windowChoice()
++    {
++        static WindowChoice choice;
++        return choice;
++    }
++} // namespace
++
+ GoodType getGood()
+ {
+     const int value = reg::value(reg::Key::far_view_goods);
+@@ -141,11 +159,15 @@ GoodType getGood()
+ 
+ std::string getGoodName()
+ {
+-    return _(WARE_NAMES[getGood()]);
++    const WindowChoice& choice = windowChoice();
++    if(choice.category)
++        return getCategoryName(*choice.category);
++    return _(WARE_NAMES[choice.good.value_or(getGood())]);
+ }
+ 
+ void choose(const int step)
+ {
++    windowChoice() = WindowChoice{};
+     const auto num = static_cast<int>(CHOICES.size());
+     const auto at = std::ranges::find(CHOICES, getGood()) - CHOICES.begin();
+     switches::setByKey(reg::entry(reg::Key::far_view_goods).key, static_cast<int>((((at + step) % num) + num) % num));
+@@ -170,6 +192,131 @@ ChainPlace getStorePlace(const BuildingType type)
+     return ChainPlace{ChainRole::Store, type, 1};
+ }
+ 
++Category getCategory(const GoodType good)
++{
++    switch(convertShields(good))
++    {
++        case GoodType::Wood:
++        case GoodType::Boards:
++        case GoodType::Stones: return Category::BuildingMaterials;
++        case GoodType::Grain:
++        case GoodType::Flour:
++        case GoodType::Bread:
++        case GoodType::Fish:
++        case GoodType::Meat:
++        case GoodType::Ham:
++        case GoodType::Water:
++        case GoodType::WaterEmpty:
++        case GoodType::Beer:
++        case GoodType::Grapes:
++        case GoodType::Wine: return Category::Food;
++        case GoodType::Coal:
++        case GoodType::IronOre:
++        case GoodType::Iron:
++        case GoodType::Gold:
++        case GoodType::Coins: return Category::Metal;
++        case GoodType::Tongs:
++        case GoodType::Hammer:
++        case GoodType::Axe:
++        case GoodType::Saw:
++        case GoodType::PickAxe:
++        case GoodType::Shovel:
++        case GoodType::Crucible:
++        case GoodType::RodAndLine:
++        case GoodType::Scythe:
++        case GoodType::Cleaver:
++        case GoodType::Rollingpin:
++        case GoodType::Bow: return Category::Tools;
++        case GoodType::Sword:
++        case GoodType::ShieldRomans:
++        case GoodType::ShieldVikings:
++        case GoodType::ShieldAfricans:
++        case GoodType::ShieldJapanese:
++        case GoodType::Armor: return Category::Weapons;
++        case GoodType::Boat:
++        case GoodType::Skins:
++        case GoodType::Leather:
++        case GoodType::Nothing: break;
++    }
++    return Category::Other;
++}
++
++std::vector<GoodType> getGoodsOf(const Category category)
++{
++    std::vector<GoodType> result;
++    std::ranges::copy_if(GOODS, std::back_inserter(result),
++                         [category](const GoodType good) { return getCategory(good) == category; });
++    return result;
++}
++
++std::string getCategoryName(const Category category)
++{
++    switch(category)
++    {
++        case Category::BuildingMaterials: return _("Building materials");
++        case Category::Food: return _("Food");
++        case Category::Metal: return _("Metal");
++        case Category::Tools: return _("Tools");
++        case Category::Weapons: return _("Weapons");
++        case Category::Other: break;
++    }
++    return _("Other");
++}
++
++void chooseGood(const GoodType good)
++{
++    RTTR_Assert(std::ranges::find(GOODS, convertShields(good)) != GOODS.end());
++    windowChoice() = WindowChoice{convertShields(good), std::nullopt};
++}
++
++void chooseCategory(const Category category)
++{
++    windowChoice() = WindowChoice{std::nullopt, category};
++}
++
++std::optional<Category> getChosenCategory()
++{
++    return windowChoice().category;
++}
++
++std::vector<GoodType> getGoods()
++{
++    const WindowChoice& choice = windowChoice();
++    if(choice.category)
++        return getGoodsOf(*choice.category);
++    return {choice.good.value_or(getGood())};
++}
++
++bool isChosen(const GoodType good)
++{
++    const WindowChoice& choice = windowChoice();
++    const GoodType general = convertShields(good);
++    if(choice.category)
++        return std::ranges::find(GOODS, general) != GOODS.end() && getCategory(general) == *choice.category;
++    return general == choice.good.value_or(getGood());
++}
++
++void mergePlaces(PlaceTable& into, const PlaceTable& from)
++{
++    // Producers first, then the suppliers nearest the producers, then the consumers
++    const auto rank = [](const ChainPlace& place) {
++        switch(place.role)
++        {
++            case ChainRole::Producer: return 0;
++            case ChainRole::Supplier: return -place.stage;
++            case ChainRole::Consumer:
++            case ChainRole::Store: return std::numeric_limits<int>::max() - 1;
++            case ChainRole::None: break;
++        }
++        return std::numeric_limits<int>::max();
++    };
++    for(const BuildingType type : helpers::EnumRange<BuildingType>{})
++    {
++        if(rank(from[type]) < rank(into[type]))
++            into[type] = from[type];
++    }
++}
++
+ ChainRole getRole(const GoodType good, const BuildingType type, const unsigned maxLinks)
+ {
+     return getPlace(good, type, maxLinks).role;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.h b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+index 8132e7a77..6cb1f6dd5 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+@@ -38,11 +38,52 @@ constexpr std::array<GoodType, 16> CHOICES = {GoodType::Wood,  GoodType::Boards,
+ 
+ /// The good chosen in the register, the first one for a value out of range
+ GoodType getGood();
+-/// Name of the chosen good in the language of the game
++/// Name of what is chosen in the language of the game: the good, or the category chosen in the window
+ std::string getGoodName();
+-/// Chooses the good step places after (before for a negative step) the chosen one, round
++/// Chooses the good of the register step places after (before for a negative step) the one there, round; what the
++/// window chose gives way to it
+ void choose(int step);
+ 
++/// The categories of the goods in the window of the view
++enum class Category : uint8_t
++{
++    BuildingMaterials,
++    Food,
++    Metal,
++    Tools,
++    Weapons,
++    Other
++};
++constexpr unsigned NUM_CATEGORIES = 6;
++/// The goods of the window in the order of their categories, the shields as those of the Romans (as the stock shows
++/// them, the shield of the nation of the player stands for them)
++constexpr std::array<GoodType, 36> GOODS = {
++  GoodType::Wood,       GoodType::Boards,       GoodType::Stones,  GoodType::Grain,      GoodType::Flour,
++  GoodType::Bread,      GoodType::Fish,         GoodType::Meat,    GoodType::Ham,        GoodType::Water,
++  GoodType::Beer,       GoodType::Grapes,       GoodType::Wine,    GoodType::Coal,       GoodType::IronOre,
++  GoodType::Iron,       GoodType::Gold,         GoodType::Coins,   GoodType::Tongs,      GoodType::Hammer,
++  GoodType::Axe,        GoodType::Saw,          GoodType::PickAxe, GoodType::Shovel,     GoodType::Crucible,
++  GoodType::RodAndLine, GoodType::Scythe,       GoodType::Cleaver, GoodType::Rollingpin, GoodType::Bow,
++  GoodType::Sword,      GoodType::ShieldRomans, GoodType::Armor,   GoodType::Boat,       GoodType::Skins,
++  GoodType::Leather};
++/// The category of a good of GOODS (shields of all nations are weapons)
++Category getCategory(GoodType good);
++/// The goods of GOODS in the category, in their order
++std::vector<GoodType> getGoodsOf(Category category);
++/// Name of a category in the language of the game
++std::string getCategoryName(Category category);
++/// Chooses a good of GOODS in the window: the view shows its chain
++void chooseGood(GoodType good);
++/// Chooses a category in the window: the view shows the chains of all its goods at once
++void chooseCategory(Category category);
++/// The category chosen in the window, none while a good is chosen
++std::optional<Category> getChosenCategory();
++/// The goods the view shows: those of the chosen category, else the good chosen in the window, else the one of the
++/// register. A shield stands for the shields of all nations.
++std::vector<GoodType> getGoods();
++/// The good is one the view shows (a shield of any nation for a chosen shield)
++bool isChosen(GoodType good);
++
+ /// The role of a type of building in the chain of good. A producer makes the good, a supplier makes what a producer
+ /// (or a supplier nearer to it) needs, at most maxLinks links before the producers, a consumer needs the good. The
+ /// provisions of the miners are no material of what a mine yields: the chain does not follow them. Stores have no
+@@ -66,10 +107,13 @@ ChainPlace getStorePlace(BuildingType type);
+ /// of suppliers, half for each link further off, so the heart of the chain stands out from its farther suppliers
+ float getLinkShare(int stage);
+ 
++/// Puts the places of the chain of another good into a table of places: a type of building that is in both keeps the
++/// place that is nearer the heart of a chain, a producer before a supplier before a consumer
++using PlaceTable = helpers::EnumArray<ChainPlace, BuildingType>;
++void mergePlaces(PlaceTable& into, const PlaceTable& from);
+ /// The places of all types of buildings in the chain of good with maxLinks links of suppliers, of the types the player
+ /// has (has): a supplier only where the player has a building it delivers to straight on, so the chain shows what the
+ /// economy of the player makes of the good
+-using PlaceTable = helpers::EnumArray<ChainPlace, BuildingType>;
+ PlaceTable getChainPlaces(GoodType good, unsigned maxLinks, const std::function<bool(BuildingType)>& has);
+ 
+ /// Whether the good of the chain goes from a building at the place from straight on to one at the place to: a supplier
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 1c1e44a0a..bbe77e92a 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2461,3 +2461,27 @@ msgstr ""
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Links of suppliers"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Building materials"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Food"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Metal"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Tools"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Weapons"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Other"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 85003bd7d..90edf264e 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2462,3 +2462,27 @@ msgstr "Ware (Taste W)"
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Links of suppliers"
+ msgstr "Glieder der Zulieferer"
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Building materials"
++msgstr "Baustoffe"
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Food"
++msgstr "Nahrung"
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Metal"
++msgstr "Metall"
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Tools"
++msgstr "Werkzeuge"
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Weapons"
++msgstr "Waffen"
++
++#: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++msgid "Other"
++msgstr "Sonstiges"

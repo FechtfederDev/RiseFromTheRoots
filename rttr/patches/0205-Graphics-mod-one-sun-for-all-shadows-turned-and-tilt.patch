@@ -1,0 +1,1077 @@
+From 068596104fe1399c3d83300e0ea3901b1ab3137a Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 205/677] Graphics mod: one sun for all shadows, turned and
+ tilted by angles in degrees
+
+The cast shadows, the shadows of the objects on each other, the terrain shadow,
+the tall grass, the ground detail, the light of the mountains and the GLSL
+library of the sun take the sun from frame::getSun: the sun measured on the
+shadows of the original, turned on the ground plane and tilted by the settings
+sun_azimuth and sun_elevation, looked up by their keys (the measured sun
+without them, exactly). The shaders are built anew when they change.
+---
+ libs/s25main/graphicsMod/CastShadow.cpp       |   6 +-
+ libs/s25main/graphicsMod/CastShadow.h         |   5 -
+ libs/s25main/graphicsMod/ObjectShadow.cpp     |  11 +-
+ libs/s25main/graphicsMod/ObjectShadow.h       |   9 +-
+ libs/s25main/graphicsMod/TallGrass.cpp        |  13 +-
+ libs/s25main/graphicsMod/TerrainHook.layers.h |   2 +
+ .../s25main/graphicsMod/TerrainHookShadow.cpp |  12 +-
+ libs/s25main/graphicsMod/TerrainMatte.cpp     |   6 +-
+ libs/s25main/graphicsMod/TerrainMatte.h       |   6 -
+ libs/s25main/graphicsMod/TerrainMountain.cpp  |  11 +-
+ libs/s25main/graphicsMod/TerrainMountain.h    |   6 +-
+ libs/s25main/graphicsMod/TerrainShadow.cpp    |   5 +-
+ libs/s25main/graphicsMod/TerrainShadow.h      |  12 +-
+ libs/s25main/graphicsMod/WorldLook.cpp        |   2 +
+ libs/s25main/graphicsMod/core/Glsl.cpp        |  39 ++-
+ libs/s25main/graphicsMod/core/Glsl.h          |   6 +
+ libs/s25main/graphicsMod/core/glsl/sun.glsl   |  18 +-
+ .../graphicsMod/frame/FrameContext.cpp        | 123 +++++++++-
+ libs/s25main/graphicsMod/frame/FrameContext.h |  44 +++-
+ .../s25main/graphicsMod/terrain/SnowLayer.cpp |   4 +-
+ tests/s25Main/simple/testCastShadow.cpp       |   6 +-
+ tests/s25Main/simple/testGlsl.cpp             |  13 +-
+ tests/s25Main/simple/testObjectShadow.cpp     |   2 +-
+ tests/s25Main/simple/testSun.cpp              | 222 ++++++++++++++++++
+ 24 files changed, 499 insertions(+), 84 deletions(-)
+ create mode 100644 tests/s25Main/simple/testSun.cpp
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index 0d579a180..f48630a60 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -559,7 +559,8 @@ namespace {
+         const float u0 = q.tc[0], u1 = q.tc[4];
+         const float vTop = q.tc[1], vBottom = q.tc[3];
+         const float fadeHeight = std::max(q.footY - top, MIN_FADE_HEIGHT);
+-        const float shearX = SUN_X * p.length * q.lengthScale, shearY = SUN_Y * p.length * q.lengthScale;
++        const frame::Sun sun = frame::getSun();
++        const float shearX = sun.x * p.length * q.lengthScale, shearY = sun.y * p.length * q.lengthScale;
+         // Corner rows: y and texture v
+         const std::array<float, 2> ys = {y0, y1};
+         std::array<Vertex, 4> corners;
+@@ -603,7 +604,8 @@ namespace {
+         const float u0 = q.tc[0], u1 = q.tc[4];
+         const float vTop = q.tc[1], vBottom = q.tc[3];
+         const float fadeHeight = std::max(q.footY - top, MIN_FADE_HEIGHT);
+-        const float shearX = SUN_X * p.length, shearY = SUN_Y * p.length;
++        const frame::Sun sun = frame::getSun();
++        const float shearX = sun.x * p.length, shearY = sun.y * p.length;
+         const auto corner = [&](size_t point, bool upper) {
+             const float t = static_cast<float>(foot.columns[point]) / static_cast<float>(foot.width);
+             const float footY = std::min(q.originY - foot.raises[point], bottom);
+diff --git a/libs/s25main/graphicsMod/CastShadow.h b/libs/s25main/graphicsMod/CastShadow.h
+index 102fd548e..4c95581d4 100644
+--- a/libs/s25main/graphicsMod/CastShadow.h
++++ b/libs/s25main/graphicsMod/CastShadow.h
+@@ -46,11 +46,6 @@ unsigned getLength();
+ void setSoftness(unsigned value);
+ unsigned getSoftness();
+ 
+-/// Direction of the sun (frame::SUN_X, SUN_Y): a point h pixels above the foot of a sprite casts its shadow to
+-/// (SUN_X * h, -SUN_Y * h) from the foot, right and up (backwards) on the screen. The light comes from the front left.
+-constexpr float SUN_X = frame::SUN_X;
+-constexpr float SUN_Y = frame::SUN_Y;
+-
+ /// Effective parameters of the shadow
+ struct Params
+ {
+diff --git a/libs/s25main/graphicsMod/ObjectShadow.cpp b/libs/s25main/graphicsMod/ObjectShadow.cpp
+index 0323e33e1..111e82fd8 100644
+--- a/libs/s25main/graphicsMod/ObjectShadow.cpp
++++ b/libs/s25main/graphicsMod/ObjectShadow.cpp
+@@ -4,7 +4,6 @@
+ 
+ #include "graphicsMod/ObjectShadow.h"
+ #include "CaptureMask.h"
+-#include "graphicsMod/CastShadow.h"
+ #include "graphicsMod/GBuffer.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/Fallback.h"
+@@ -12,6 +11,7 @@
+ #include "graphicsMod/core/GlHandle.h"
+ #include "graphicsMod/core/GlProgram.h"
+ #include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/frame/FrameContext.h"
+ #include "s25util/Log.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+@@ -118,8 +118,9 @@ bool isWanted()
+ Point<int> stepOffset(unsigned k, float screenPerWorld)
+ {
+     const float t = T_MAX * static_cast<float>(k) / static_cast<float>(STEPS);
+-    const float dx = -castShadow::SUN_X * screenPerWorld * t;
+-    const float dy = -(1.f - castShadow::SUN_Y) * screenPerWorld * t;
++    const frame::Sun sun = frame::getSun();
++    const float dx = -sun.x * screenPerWorld * t;
++    const float dy = -(1.f - sun.y) * screenPerWorld * t;
+     return Point<int>(static_cast<int>(std::floor(dx + 0.5f)), static_cast<int>(std::floor(dy + 0.5f)));
+ }
+ 
+@@ -150,8 +151,8 @@ void apply(unsigned maskTexture, unsigned width, unsigned height, const float ke
+     glUniform2f(s.gl.gbufferInvSize, 1.f / static_cast<float>(target.width), 1.f / static_cast<float>(target.height));
+     glUniform2f(s.gl.maskInvSize, 1.f / static_cast<float>(width), 1.f / static_cast<float>(height));
+     glUniform1f(s.gl.margin, static_cast<float>(target.margin));
+-    glUniform2f(s.gl.ray, -castShadow::SUN_X * target.screenPerWorld,
+-                -(1.f - castShadow::SUN_Y) * target.screenPerWorld);
++    const frame::Sun sun = frame::getSun();
++    glUniform2f(s.gl.ray, -sun.x * target.screenPerWorld, -(1.f - sun.y) * target.screenPerWorld);
+     const float strength = getStrength(getLevel()) * keep;
+     glUniform1f(s.gl.strength, strength);
+     glActiveTexture(GL_TEXTURE1);
+diff --git a/libs/s25main/graphicsMod/ObjectShadow.h b/libs/s25main/graphicsMod/ObjectShadow.h
+index e1fd233a9..99848c578 100644
+--- a/libs/s25main/graphicsMod/ObjectShadow.h
++++ b/libs/s25main/graphicsMod/ObjectShadow.h
+@@ -11,10 +11,11 @@
+ ///
+ /// The cast shadows of castShadow only fall on the ground (pixels the objects left untouched). This pass reads the
+ /// G-buffer of the mask pass (graphicsMod::gbuffer: absolute height and object id per pixel) and, for every pixel of an
+-/// object, marches from its height towards the sun: per world pixel of height t the ray moves (-SUN_X, -(1 - SUN_Y))
+-/// * zoom on the screen (left and up). If the G-buffer there holds another object that is higher than the ray and not
+-/// thicker than THICKNESS below it, the pixel is in its shadow. The own object never shades itself (its own shading
+-/// is in the sprite). Figures, flags, signs and player colors receive nothing, the ground keeps castShadow.
++/// object, marches from its height towards the sun: per world pixel of height t the ray moves (-x, -(1 - y)) of the
++/// sun (frame::getSun) * zoom on the screen (left and up for the sun of the original). If the G-buffer there holds
++/// another object that is higher than the ray and not thicker than THICKNESS below it, the pixel is in its shadow. The
++/// own object never shades itself (its own shading is in the sprite). Figures, flags, signs and player colors receive
++/// nothing, the ground keeps castShadow.
+ ///
+ /// The pass is a full screen quad multiplied onto the world (blending, no copy of the image) after the objects and
+ /// before the passes of the world look: in sRGB the factor (1 - strength * shadow)^(1 / 2.2), close to darkening in
+diff --git a/libs/s25main/graphicsMod/TallGrass.cpp b/libs/s25main/graphicsMod/TallGrass.cpp
+index c3c8471b3..8efd386bb 100644
+--- a/libs/s25main/graphicsMod/TallGrass.cpp
++++ b/libs/s25main/graphicsMod/TallGrass.cpp
+@@ -44,10 +44,9 @@ namespace {
+ 
+     // BEGIN TALL GRASS PAINT (parsed by external tools)
+     // Space of a clump: x to the right, y on the ground towards the viewer (drawn shortened by CLUMP_Y_SCALE, a little
+-    // more than the ground of the map), z up. The light is the sun of the frame: its shadow falls to (SUN_X, -SUN_Y) *
+-    // height on the screen, i.e. (SUN_X, -CLUMP_Y_SCALE * SUN_Y) on the ground per unit of height.
++    // more than the ground of the map), z up. The light is the sun of the frame: its shadow falls to (x, -y) * height
++    // on the screen, i.e. (x, -CLUMP_Y_SCALE * y) on the ground per unit of height.
+     constexpr float CLUMP_Y_SCALE = 2.f;
+-    const Vec3 LIGHT = graphicsMod::frame::getSunLight(CLUMP_Y_SCALE);
+     const Vec3 VIEW = normalized({{0.f, 0.87f, 0.5f}});
+     // Brightness: ambient, the lit side, light through a blade seen from its back (no gloss)
+     constexpr float AMBIENT = 0.72f;
+@@ -230,7 +229,8 @@ namespace {
+         {
+             std::stable_sort(strokes.begin(), strokes.end(),
+                              [](const Stroke& a, const Stroke& b) { return a.depth < b.depth; });
+-            // Shadows first: each point of a stroke falls to its foot plus (SUN_X, -SUN_Y) * height on the screen
++            // Shadows first: each point of a stroke falls to its foot plus (x, -y) * height of the sun on the screen
++            const graphicsMod::frame::Sun sun = graphicsMod::frame::getSun();
+             for(const Stroke& s : strokes)
+             {
+                 if(!s.castsShadow)
+@@ -239,8 +239,7 @@ namespace {
+                 for(unsigned i = 0; i < pts.size(); i++)
+                 {
+                     const float h = s.height[i];
+-                    pts[i] = {
+-                      {s.pts[i][0] + graphicsMod::frame::SUN_X * h, s.pts[i][1] + h - graphicsMod::frame::SUN_Y * h}};
++                    pts[i] = {{s.pts[i][0] + sun.x * h, s.pts[i][1] + h - sun.y * h}};
+                 }
+                 rasterize(s, pts,
+                           [&](unsigned idx, float cov, unsigned, float) { shadow[idx] = std::max(shadow[idx], cov); });
+@@ -281,7 +280,7 @@ namespace {
+             Vec3 n = normal;
+             if(math::dot(n, VIEW) < 0.f)
+                 n = scaled(n, -1.f);
+-            const float nl = math::dot(n, LIGHT);
++            const float nl = math::dot(n, graphicsMod::frame::getSunLight(CLUMP_Y_SCALE));
+             const float lit = AMBIENT + DIFFUSE * std::max(nl, 0.f) + TRANSLUCENT * std::max(-nl, 0.f);
+             const float occ = (OCCLUSION_ROOT + (1.f - OCCLUSION_ROOT) * math::smoothstep(0.f, 0.75f, heightShare))
+                               * (behind ? OCCLUSION_BACK : 1.f);
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index 2c664771e..55c19df76 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -327,6 +327,8 @@ private:
+     /// their offset (only while the ground shadow is shown), the brightness factor of the ground per node for the level
+     /// shadowFactorsLevel_ (0: to be computed)
+     std::unique_ptr<terrainShadow::Field> shadowField_;
++    /// The sun the field was built for (frame::getSunKey)
++    unsigned shadowSun_ = 0;
+     std::vector<unsigned> shadowChanged_;
+     bool shadow_ = false;
+     std::vector<std::pair<unsigned, MapPos>> shadowNodes_;
+diff --git a/libs/s25main/graphicsMod/TerrainHookShadow.cpp b/libs/s25main/graphicsMod/TerrainHookShadow.cpp
+index 55a5a7a7f..4db9db77a 100644
+--- a/libs/s25main/graphicsMod/TerrainHookShadow.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookShadow.cpp
+@@ -62,11 +62,21 @@ void TerrainHook::Shadow::beginFrame(const frame::FrameContext& context)
+         }
+         return;
+     }
++    // A new sun casts new shadows
++    if(shadowField_ && shadowSun_ != frame::getSunKey())
++    {
++        if(context.world.shadowField == shadowField_.get())
++            frame::detail::edit().world.shadowField = nullptr;
++        shadowField_.reset();
++        shadowChanged_.clear();
++    }
+     if(!shadowField_)
+     {
+         const auto start = std::chrono::steady_clock::now();
+         shadowField_ = std::make_unique<terrainShadow::Field>();
+-        shadowField_->build(view_.size.x, view_.size.y, getNodeHeights(), terrainShadow::LENGTH);
++        shadowField_->build(view_.size.x, view_.size.y, getNodeHeights(),
++                            terrainShadow::LENGTH * frame::getSunLengthScale());
++        shadowSun_ = frame::getSunKey();
+         shadowFactorsLevel_ = 0;
+         const auto ms = static_cast<float>(msSince(start));
+         terrainShadow::setBuildStats(true, countShaded(*shadowField_), ms);
+diff --git a/libs/s25main/graphicsMod/TerrainMatte.cpp b/libs/s25main/graphicsMod/TerrainMatte.cpp
+index fbc376ec9..be005fdd6 100644
+--- a/libs/s25main/graphicsMod/TerrainMatte.cpp
++++ b/libs/s25main/graphicsMod/TerrainMatte.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "TerrainMatte.h"
+ #include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
+ #include <algorithm>
+ #include <cmath>
+ 
+@@ -146,7 +147,8 @@ namespace {
+             }
+             return blades;
+         };
+-        // Shadows on the ground: the point s texels up a blade casts to its foot plus (SUN_X, -SUN_Y) * s
++        // Shadows on the ground: the point s texels up a blade casts to its foot plus (x, -y) * s of the sun
++        const graphicsMod::frame::Sun sun = graphicsMod::frame::getSun();
+         std::vector<float> shadow(n * n, 0.f);
+         for(const Clump& c : clumps)
+             for(const Blade& b : bladesOf(c))
+@@ -155,7 +157,7 @@ namespace {
+                 for(int s = 1; s <= steps; s++)
+                 {
+                     const float fs = std::min(static_cast<float>(s), b.height);
+-                    const float x = b.x + b.lean * fs + SUN_X * fs, y = b.y - SUN_Y * fs;
++                    const float x = b.x + b.lean * fs + sun.x * fs, y = b.y - sun.y * fs;
+                     const int x0 = static_cast<int>(std::floor(x)), y0 = static_cast<int>(std::floor(y));
+                     const float fx = x - static_cast<float>(x0), fy = y - static_cast<float>(y0);
+                     const float v = 1.f - 0.5f * fs / b.height;
+diff --git a/libs/s25main/graphicsMod/TerrainMatte.h b/libs/s25main/graphicsMod/TerrainMatte.h
+index 94d05871d..0a899c426 100644
+--- a/libs/s25main/graphicsMod/TerrainMatte.h
++++ b/libs/s25main/graphicsMod/TerrainMatte.h
+@@ -5,7 +5,6 @@
+ #pragma once
+ 
+ #include "TerrainDetailBase.h"
+-#include "graphicsMod/frame/FrameContext.h"
+ #include <array>
+ #include <cstdint>
+ #include <vector>
+@@ -28,11 +27,6 @@ namespace graphicsMod::terrainMatte {
+ 
+ constexpr unsigned MATTE_TEXTURE_SIZE = 512;
+ 
+-/// Direction of the sun (graphicsMod::frame::SUN_X, SUN_Y): a point h texels above the ground casts its shadow to
+-/// (SUN_X * h, -SUN_Y * h) on the screen, right and backwards; the light comes from the front left
+-constexpr float SUN_X = graphicsMod::frame::SUN_X;
+-constexpr float SUN_Y = graphicsMod::frame::SUN_Y;
+-
+ /// Weights of the terms per kind of ground (relative brightness change at +-1 of a term, before the level gain)
+ struct Weights
+ {
+diff --git a/libs/s25main/graphicsMod/TerrainMountain.cpp b/libs/s25main/graphicsMod/TerrainMountain.cpp
+index d2ca6fb53..b6432c19f 100644
+--- a/libs/s25main/graphicsMod/TerrainMountain.cpp
++++ b/libs/s25main/graphicsMod/TerrainMountain.cpp
+@@ -104,13 +104,10 @@ namespace {
+     }
+ } // namespace
+ 
+-const std::array<float, 3>& getLight()
++std::array<float, 3> getLight()
+ {
+-    static const std::array<float, 3> light = [] {
+-        const std::array<float, 2> sun = frame::getSunOnGround();
+-        return normalized({{sun[0], sun[1], LIGHT_ELEVATION_TAN}});
+-    }();
+-    return light;
++    const std::array<float, 2> sun = frame::getSunOnGround();
++    return normalized({{sun[0], sun[1], LIGHT_ELEVATION_TAN / frame::getSunLengthScale()}});
+ }
+ 
+ float getOriginalShade(float shadow)
+@@ -230,7 +227,7 @@ void Field::compute(int x0, int y0, int radius)
+         }
+         return res;
+     };
+-    const std::array<float, 3>& light = getLight();
++    const std::array<float, 3> light = getLight();
+     const float horiz = std::sqrt(light[0] * light[0] + light[1] * light[1]);
+     const std::array<float, 2> toLight = {{light[0] / horiz, light[1] / horiz}};
+     const float tanLight = light[2] / horiz;
+diff --git a/libs/s25main/graphicsMod/TerrainMountain.h b/libs/s25main/graphicsMod/TerrainMountain.h
+index c7a4448dc..1fa28435d 100644
+--- a/libs/s25main/graphicsMod/TerrainMountain.h
++++ b/libs/s25main/graphicsMod/TerrainMountain.h
+@@ -24,9 +24,9 @@ namespace graphicsMod::terrainMountain {
+ constexpr float NODE_DY = 48.497423f;
+ constexpr float HEIGHT_PER_UNIT = 6.1237244f;
+ 
+-/// Light from the front left, normalized: x to the right, y towards the viewer (down the screen), z up; on the ground
+-/// towards the sun (frame::getSunOnGround), lower than it
+-const std::array<float, 3>& getLight();
++/// Light from the sun, normalized: x to the right, y towards the viewer (down the screen), z up; on the ground towards
++/// the sun (frame::getSunOnGround), lower than it by the same factor (frame::getSunLengthScale)
++std::array<float, 3> getLight();
+ 
+ /// Field per node, the attribute per vertex of the shader (vec4 on ATTRIBUTE_UNIT)
+ struct NodeField
+diff --git a/libs/s25main/graphicsMod/TerrainShadow.cpp b/libs/s25main/graphicsMod/TerrainShadow.cpp
+index 22306b423..f1a95b7c1 100644
+--- a/libs/s25main/graphicsMod/TerrainShadow.cpp
++++ b/libs/s25main/graphicsMod/TerrainShadow.cpp
+@@ -121,7 +121,7 @@ float Field::getTerrainHeight(float x, float y) const
+ 
+ NodeShadow Field::computeNode(unsigned x, unsigned y) const
+ {
+-    const std::array<float, 2> dir = frame::getSunOnScreen();
++    const std::array<float, 2>& dir = sunDir_;
+     const std::array<float, 2> p = flatPos(static_cast<int>(x), static_cast<int>(y));
+     const float h0 = heights_[y * width_ + x];
+     const float slope = 1.f / length_;
+@@ -158,6 +158,7 @@ void Field::build(unsigned width, unsigned height, const std::vector<float>& hei
+     width_ = width;
+     height_ = height;
+     length_ = std::max(length, 0.1f);
++    sunDir_ = frame::getSunOnScreen();
+     heights_ = heights;
+     heights_.resize(static_cast<size_t>(width_) * height_, 0.f);
+     maxHeight_ = heights_.empty() ? 0.f : *std::max_element(heights_.begin(), heights_.end());
+@@ -174,7 +175,7 @@ unsigned Field::update(const std::vector<unsigned>& changed, const std::vector<f
+     heights_ = heights;
+     maxHeight_ = *std::max_element(heights_.begin(), heights_.end());
+     const float minHeight = *std::min_element(heights_.begin(), heights_.end());
+-    const std::array<float, 2> dir = frame::getSunOnScreen();
++    const std::array<float, 2>& dir = sunDir_;
+     const float flattest = (1.f / length_) * (1.f + SOFT_PER_DISTANCE * RAY_SPREAD[0]);
+     // A node whose ray can reach a changed node lies behind it, against the direction of the sun, at most this far
+     const float reach = (maxHeight_ - minHeight - FLOOR) / flattest + static_cast<float>(TR_W);
+diff --git a/libs/s25main/graphicsMod/TerrainShadow.h b/libs/s25main/graphicsMod/TerrainShadow.h
+index 433470a8e..f966065da 100644
+--- a/libs/s25main/graphicsMod/TerrainShadow.h
++++ b/libs/s25main/graphicsMod/TerrainShadow.h
+@@ -21,10 +21,10 @@ struct FrameContext;
+ /// the shadow height) is darkened after the terrain and the roads are drawn; objects can be lit per pixel by their
+ /// height above their foot (graphicsMod::wallLight).
+ ///
+-/// The direction of the sun on the ground is that of the cast shadows of the objects (frame::SUN_X and SUN_Y: the
+-/// light comes from the front left). Its elevation is lower than the one of the shadows of the original
++/// The direction of the sun on the ground is that of the cast shadows of the objects (frame::getSun: for the sun of the
++/// original the light comes from the front left). Its elevation is lower than the one of the shadows of the original
+ /// sprites: with that steep sun no hill of the maps would throw a shadow at all. The length of the shadow per pixel of
+-/// height is fixed (LENGTH).
++/// height is LENGTH for the sun of the original and grows with its shadows (frame::getSunLengthScale).
+ ///
+ /// The shadow heights are kept per node and computed again only where the game changes heights (the leveller at
+ /// construction sites): for the nodes in the shadow direction behind the changed node. Display only: nothing in game
+@@ -37,8 +37,7 @@ constexpr unsigned MAX_LEVEL = 3;
+ constexpr std::array<float, MAX_LEVEL + 1> SHADE = {1.f, 0.7f, 0.55f, 0.43f};
+ void setLevel(unsigned level);
+ unsigned getLevel();
+-/// Length of the shadow on the ground per pixel of height (a general length for the shadows of all objects may
+-/// follow)
++/// Length of the shadow on the ground per pixel of height for the sun of the original
+ constexpr float LENGTH = 2.5f;
+ /// True if the ground shadow is drawn now: level > 0, the world look applies and not the mask pass of the capture mode
+ bool isShown(const frame::FrameContext& context);
+@@ -74,6 +73,7 @@ float getNodeShade(unsigned shadow);
+ class Field
+ {
+ public:
++    /// Along the direction of the sun of now (frame::getSunOnScreen), kept for the updates
+     void build(unsigned width, unsigned height, const std::vector<float>& heights, float length);
+     /// Heights changed at these nodes (new heights of all nodes): only the nodes whose ray may cross them again
+     /// (returns how many nodes were computed)
+@@ -98,6 +98,8 @@ private:
+     float heightAt(int x, int y) const;
+     unsigned width_ = 0, height_ = 0;
+     float length_ = 0.f;
++    /// Unit direction towards the sun on the screen at the build
++    std::array<float, 2> sunDir_ = {{0.f, 0.f}};
+     float maxHeight_ = 0.f;
+     std::vector<float> heights_;
+     std::vector<NodeShadow> nodes_;
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index f16384798..350bd873e 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -424,6 +424,8 @@ DrawScope::DrawScope(GameWorldView& view)
+     : view_(view), active_(false), prevViewer_(context().world.viewer), prevZoom_(context().world.zoom),
+       prevScreenArea_(context().world.screenArea), prevScreenPerView_(context().world.screenPerView)
+ {
++    // The shaders follow the sun of the settings before anything of the world is drawn
++    graphicsMod::frame::detail::followSun();
+     // The ground decoration of the terrain leaves out what the game shows on the ground in this view
+     graphicsMod::frame::FrameContext& ctx = context();
+     ctx.world.viewer = &view.getViewer();
+diff --git a/libs/s25main/graphicsMod/core/Glsl.cpp b/libs/s25main/graphicsMod/core/Glsl.cpp
+index 0a28a602f..a57f6b2b7 100644
+--- a/libs/s25main/graphicsMod/core/Glsl.cpp
++++ b/libs/s25main/graphicsMod/core/Glsl.cpp
+@@ -48,6 +48,28 @@ namespace {
+         return path.find('"') == std::string::npos ? path : "";
+     }
+ 
++    constexpr char DEFINE[] = "#define ";
++    constexpr std::size_t DEFINE_LENGTH = sizeof(DEFINE) - 1;
++    /// Values of the defines set by the program (setDefine), by name
++    std::map<std::string, std::string> definesSet;
++
++    /// The line text[begin, end) as the program wants it: with the value set for its define, if any
++    void appendLine(std::string& result, const std::string& text, std::size_t begin, std::size_t end)
++    {
++        if(!definesSet.empty() && text.compare(begin, DEFINE_LENGTH, DEFINE) == 0)
++        {
++            const std::size_t nameBegin = begin + DEFINE_LENGTH;
++            const std::size_t nameEnd = std::min(text.find(' ', nameBegin), end);
++            const auto it = definesSet.find(text.substr(nameBegin, nameEnd - nameBegin));
++            if(it != definesSet.end())
++            {
++                result += DEFINE + it->first + " " + it->second;
++                return;
++            }
++        }
++        result.append(text, begin, end - begin);
++    }
++
+     std::string resolve(const std::string& path, const std::function<std::string(const std::string&)>& lookup,
+                         std::vector<std::string>& open)
+     {
+@@ -64,7 +86,7 @@ namespace {
+             const std::size_t end = newline == std::string::npos ? text.size() : newline;
+             const std::string included = includedPath(text, begin, end);
+             if(included.empty())
+-                result.append(text, begin, end - begin);
++                appendLine(result, text, begin, end);
+             else
+             {
+                 std::string sub = resolve(included, lookup, open);
+@@ -164,7 +186,7 @@ const char* Source::text() const
+         return it->second.c_str();
+     }
+     // Files without an include are their embedded text (most of them)
+-    if(!std::strstr(embedded, INCLUDE))
++    if(!std::strstr(embedded, INCLUDE) && definesSet.empty())
+         return embedded;
+     auto it = resolvedTexts.find(path_);
+     if(it == resolvedTexts.end())
+@@ -219,6 +241,19 @@ std::size_t reload()
+     return found;
+ }
+ 
++void setDefine(const std::string& name, const std::string& value)
++{
++    const auto it = definesSet.find(name);
++    if(value.empty() ? it == definesSet.end() : (it != definesSet.end() && it->second == value))
++        return;
++    if(value.empty())
++        definesSet.erase(it);
++    else
++        definesSet[name] = value;
++    resolvedTexts.clear();
++    reload();
++}
++
+ unsigned getGeneration()
+ {
+     return files().generation;
+diff --git a/libs/s25main/graphicsMod/core/Glsl.h b/libs/s25main/graphicsMod/core/Glsl.h
+index 54e35675c..bb2a0c709 100644
+--- a/libs/s25main/graphicsMod/core/Glsl.h
++++ b/libs/s25main/graphicsMod/core/Glsl.h
+@@ -62,6 +62,12 @@ using Check = std::function<void(const std::string& path, const std::string& tex
+ /// if the files were read again.
+ std::string reloadChecked(const Check& check);
+ 
++/// Value of a constant of the GLSL files set by the program (e.g. from the settings): a line `#define <name> <value>`
++/// of a file gets this value instead of the one written there; an empty value keeps that of the file. Texts joined
++/// from the files are stale then (getGeneration changes); shaders take the new value once they are built anew
++/// (glContext::rebuildShaders).
++void setDefine(const std::string& name, const std::string& value);
++
+ /// Text joined from GLSL files (e.g. a snippet inserted after the version line), built on first use and again after a
+ /// reload of the files. Stands in for a static std::string of the text.
+ class Joined
+diff --git a/libs/s25main/graphicsMod/core/glsl/sun.glsl b/libs/s25main/graphicsMod/core/glsl/sun.glsl
+index b40d56663..0b8fb40c9 100644
+--- a/libs/s25main/graphicsMod/core/glsl/sun.glsl
++++ b/libs/s25main/graphicsMod/core/glsl/sun.glsl
+@@ -4,15 +4,19 @@
+ 
+ #ifndef GRAPHICS_MOD_SUN_GLSL
+ #define GRAPHICS_MOD_SUN_GLSL
+-// Sun of the graphics mod (core/glsl/sun.glsl): light from the front left for shading by a normal (x right, y towards
+-// the front as on the screen, z up), (-SUN_X, SUN_Y) of graphicsMod::frame (FrameContext.h, the direction of the cast
+-// shadows) and a height of 0.70; not normalized. A test (GlslSuite/SunOfTheFrame) keeps it equal to frame::SUN_X and
+-// SUN_Y and GROUND_Y_SCALE equal to frame::GROUND_Y_SCALE.
+-const vec3 SUN_LIGHT = vec3(-0.55, 0.45, 0.70);
+-// Offset of the shadow on the screen (x right, y down) per pixel of height above the ground: (SUN_X, -SUN_Y)
++// Shear of the cast shadows, the sun of graphicsMod::frame::getSun (FrameContext.h): a point h pixels above the ground
++// casts its shadow to (x * h, -y * h) on the screen. Written here is the measured sun (frame::SUN_X, SUN_Y), the
++// program sets that of the settings sun_azimuth and sun_elevation (frame::detail::followSun, glsl::setDefine).
++#define GRAPHICS_MOD_SUN_X 0.55
++#define GRAPHICS_MOD_SUN_Y 0.45
++// Sun of the graphics mod (core/glsl/sun.glsl): light for shading by a normal (x right, y towards the front as on the
++// screen, z up), (-x, y) of the shear and a height of 0.70, from the front left for the measured sun; not normalized.
++// A test (GlslSuite/SunOfTheFrame) keeps it equal to frame::getSun and GROUND_Y_SCALE equal to frame::GROUND_Y_SCALE.
++const vec3 SUN_LIGHT = vec3(-GRAPHICS_MOD_SUN_X, GRAPHICS_MOD_SUN_Y, 0.70);
++// Offset of the shadow on the screen (x right, y down) per pixel of height above the ground: (x, -y) of the shear
+ const vec2 SUN_SHADOW = -SUN_LIGHT.xy;
+ // The sun as seen on the screen (x right, y down) per pixel of height: the way back from a cast shadow to the point
+-// casting it, (-SUN_X, -(1 - SUN_Y)). The lit side of a dome on the ground lies this way on the screen.
++// casting it, (-x, -(1 - y)) of the shear. The lit side of a dome on the ground lies this way on the screen.
+ const vec2 SUN_ON_SCREEN = vec2(SUN_LIGHT.x, SUN_LIGHT.y - 1.0);
+ // Ground plane: screen y of the map times this (graphicsMod::frame::GROUND_Y_SCALE)
+ const float GROUND_Y_SCALE = 1.7320508;
+diff --git a/libs/s25main/graphicsMod/frame/FrameContext.cpp b/libs/s25main/graphicsMod/frame/FrameContext.cpp
+index c5f6f52db..07b7d4f53 100644
+--- a/libs/s25main/graphicsMod/frame/FrameContext.cpp
++++ b/libs/s25main/graphicsMod/frame/FrameContext.cpp
+@@ -5,30 +5,124 @@
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "RTTR_Assert.h"
+ #include "graphicsMod/Register.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/core/MathHelpers.h"
+ #include "gameData/GuiConsts.h"
+ #include <algorithm>
+ #include <cmath>
++#include <iomanip>
++#include <locale>
++#include <sstream>
+ 
+ namespace graphicsMod::frame {
+ 
++namespace {
++    constexpr float RADIANS_PER_DEGREE = math::PI / 180.f;
++    /// Names of the shear in the GLSL library of the sun (core/glsl/sun.glsl)
++    constexpr const char* GLSL_SUN_X = "GRAPHICS_MOD_SUN_X";
++    constexpr const char* GLSL_SUN_Y = "GRAPHICS_MOD_SUN_Y";
++
++    // (the settings are looked up by their keys: the measured sun without them)
++    int getAzimuthSetting()
++    {
++        static const reg::Entry* const entry = reg::find("sun_azimuth");
++        return entry ? reg::value(reg::keyOf(*entry)) : SUN_AZIMUTH_DEG;
++    }
++    int getElevationSetting()
++    {
++        static const reg::Entry* const entry = reg::find("sun_elevation");
++        return entry ? reg::value(reg::keyOf(*entry)) : SUN_ELEVATION_DEG;
++    }
++    /// Number of a sun by its angles (elevations below 100 degrees)
++    constexpr unsigned toKey(const int azimuthDeg, const int elevationDeg)
++    {
++        return (static_cast<unsigned>(azimuthDeg) * 100u) + static_cast<unsigned>(elevationDeg);
++    }
++
++    /// Value of a #define of the GLSL library: a float literal with a point (GLSL 1.20 converts no int), in brackets if
++    /// negative (it follows a minus there)
++    std::string toGlsl(const float value)
++    {
++        std::ostringstream out;
++        out.imbue(std::locale::classic());
++        out << std::fixed << std::setprecision(7) << value;
++        return value < 0.f ? "(" + out.str() + ")" : out.str();
++    }
++} // namespace
++
++Sun getSun(const int azimuthDeg, const int elevationDeg)
++{
++    Sun sun;
++    if(azimuthDeg != SUN_AZIMUTH_DEG)
++    {
++        // Turned clockwise as seen from above on the ground plane (x right, y towards the back: screen y up times
++        // GROUND_Y_SCALE)
++        const float turn = static_cast<float>(azimuthDeg - SUN_AZIMUTH_DEG) * RADIANS_PER_DEGREE;
++        const float c = std::cos(turn), s = std::sin(turn);
++        const float groundY = SUN_Y * GROUND_Y_SCALE;
++        sun.x = (SUN_X * c) + (groundY * s);
++        sun.y = ((groundY * c) - (SUN_X * s)) / GROUND_Y_SCALE;
++    }
++    const float scale = getSunLengthScale(elevationDeg);
++    sun.x *= scale;
++    sun.y *= scale;
++    return sun;
++}
++
++Sun getSun()
++{
++    // (asked many times per frame: computed again only when the settings change)
++    static int azimuth = SUN_AZIMUTH_DEG, elevation = SUN_ELEVATION_DEG;
++    static Sun sun;
++    if(azimuth != getAzimuthSetting() || elevation != getElevationSetting())
++    {
++        azimuth = getAzimuthSetting();
++        elevation = getElevationSetting();
++        sun = getSun(azimuth, elevation);
++    }
++    return sun;
++}
++
++float getSunLengthScale(const int elevationDeg)
++{
++    RTTR_Assert(elevationDeg > 0 && elevationDeg < 90);
++    if(elevationDeg == SUN_ELEVATION_DEG)
++        return 1.f;
++    return std::tan(static_cast<float>(SUN_ELEVATION_DEG) * RADIANS_PER_DEGREE)
++           / std::tan(static_cast<float>(elevationDeg) * RADIANS_PER_DEGREE);
++}
++
++float getSunLengthScale()
++{
++    return getSunLengthScale(getElevationSetting());
++}
++
++unsigned getSunKey()
++{
++    return toKey(getAzimuthSetting(), getElevationSetting());
++}
++
+ std::array<float, 2> getSunOnScreen()
+ {
+-    const float n = std::hypot(SUN_X, SUN_Y);
+-    return {{-SUN_X / n, SUN_Y / n}};
++    const Sun sun = getSun();
++    const float n = std::hypot(sun.x, sun.y);
++    return {{-sun.x / n, sun.y / n}};
+ }
+ 
+ std::array<float, 2> getSunOnGround()
+ {
+-    const float y = GROUND_Y_SCALE * SUN_Y;
+-    const float n = std::hypot(SUN_X, y);
+-    return {{-SUN_X / n, y / n}};
++    const Sun sun = getSun();
++    const float y = GROUND_Y_SCALE * sun.y;
++    const float n = std::hypot(sun.x, y);
++    return {{-sun.x / n, y / n}};
+ }
+ 
+ std::array<float, 3> getSunLight(const float yScale) noexcept
+ {
+-    // (per unit of height the shadow lies (SUN_X, -yScale * SUN_Y) away on the ground)
+-    const std::array<float, 3> v = {{-SUN_X, yScale * SUN_Y, 1.f}};
++    // (per unit of height the shadow lies (x, -yScale * y) of the sun away on the ground)
++    const Sun sun = getSun();
++    const std::array<float, 3> v = {{-sun.x, yScale * sun.y, 1.f}};
+     const float k = 1.f / std::sqrt((v[0] * v[0]) + (v[1] * v[1]) + (v[2] * v[2]));
+     return {{v[0] * k, v[1] * k, v[2] * k}};
+ }
+@@ -130,6 +224,21 @@ namespace detail {
+         static FrameContext context;
+         return context;
+     }
++
++    void followSun()
++    {
++        static unsigned shown = toKey(SUN_AZIMUTH_DEG, SUN_ELEVATION_DEG);
++        const unsigned key = getSunKey();
++        if(key == shown)
++            return;
++        shown = key;
++        // (the measured sun is the text of the file)
++        const bool isMeasured = key == toKey(SUN_AZIMUTH_DEG, SUN_ELEVATION_DEG);
++        const Sun sun = getSun();
++        glsl::setDefine(GLSL_SUN_X, isMeasured ? "" : toGlsl(sun.x));
++        glsl::setDefine(GLSL_SUN_Y, isMeasured ? "" : toGlsl(sun.y));
++        glContext::rebuildShaders();
++    }
+ } // namespace detail
+ 
+ const FrameContext& current()
+diff --git a/libs/s25main/graphicsMod/frame/FrameContext.h b/libs/s25main/graphicsMod/frame/FrameContext.h
+index cd8bf3cc2..0a25d592f 100644
+--- a/libs/s25main/graphicsMod/frame/FrameContext.h
++++ b/libs/s25main/graphicsMod/frame/FrameContext.h
+@@ -27,11 +27,17 @@ namespace graphicsMod::frame {
+ 
+ /// Direction of the sun, measured on the shadow bitmaps of the original (trees MAP_0_Z 200..320 against 350..470,
+ /// best overlap of the sheared silhouette): a point h pixels above the ground casts its shadow to (SUN_X * h,
+-/// -SUN_Y * h) on the screen, right and up (backwards). The light comes from the front left. One direction for the
+-/// shadows of the objects, the terrain, the tall grass, the ground detail and the light of the mountains; fixed until
+-/// the sun can move.
++/// -SUN_Y * h) on the screen, right and up (backwards). The light comes from the front left. The sun of the settings
++/// (getSun) is this one turned and tilted; at their defaults it is this one exactly.
+ constexpr float SUN_X = 0.55f;
+ constexpr float SUN_Y = 0.45f;
++/// The measured sun in degrees, rounded: its azimuth on the ground plane as seen from above (clockwise from the back
++/// of the map, so 90 is from the right, 180 from the front, 270 from the left) and its elevation (the shadow of
++/// SUN_X, SUN_Y lies 0.95 pixels of the ground plane away per pixel of height on the screen, a pixel of height is 1.22
++/// pixels of the ground as the map is seen from 35.3 degrees: tan 52 degrees). Defaults of the settings sun_azimuth
++/// and sun_elevation.
++constexpr int SUN_AZIMUTH_DEG = 215;
++constexpr int SUN_ELEVATION_DEG = 52;
+ 
+ /// Ground plane: screen y of the map times this (rows 28 pixels apart for nodes 56 pixels wide: the triangles of the
+ /// map are equilateral on the ground)
+@@ -39,12 +45,37 @@ constexpr float GROUND_Y_SCALE = 1.7320508f;
+ /// Distance of two nodes in a row of the map in world pixels (on the screen and on the ground plane)
+ constexpr float NODE_DX = 56.f;
+ 
+-/// Unit direction towards the sun along the ground as seen on the screen (x right, y down): (-SUN_X, SUN_Y)
++/// The sun as the shear of the cast shadows: a point h pixels above the ground casts its shadow to (x * h, -y * h) on
++/// the screen
++struct Sun
++{
++    float x = SUN_X;
++    float y = SUN_Y;
++
++    bool operator==(const Sun& other) const { return x == other.x && y == other.y; }
++    bool operator!=(const Sun& other) const { return !(*this == other); }
++};
++/// The sun at these angles in degrees (see SUN_AZIMUTH_DEG): the measured one turned on the ground plane by
++/// azimuthDeg - SUN_AZIMUTH_DEG and its shadows longer by getSunLengthScale(elevationDeg); the measured one exactly
++/// at the defaults
++Sun getSun(int azimuthDeg, int elevationDeg);
++/// The sun of the settings sun_azimuth and sun_elevation, one for the shadows of the objects, the terrain, the tall
++/// grass, the ground detail, the light of the mountains and the light of the shaders (core/glsl/sun.glsl)
++Sun getSun();
++/// Length of the shadows at an elevation relative to the measured sun: tan(SUN_ELEVATION_DEG) / tan(elevationDeg),
++/// exactly 1 at SUN_ELEVATION_DEG
++float getSunLengthScale(int elevationDeg);
++/// That of the settings: the shadows with a length of their own (terrain, light of the mountains) scale with it
++float getSunLengthScale();
++/// Number of the sun of the settings, changes with it (for data built from it)
++unsigned getSunKey();
++
++/// Unit direction towards the sun along the ground as seen on the screen (x right, y down): (-x, y) of getSun()
+ std::array<float, 2> getSunOnScreen();
+ /// Unit direction towards the sun on the ground plane (x right, y towards the front: screen y times GROUND_Y_SCALE)
+ std::array<float, 2> getSunOnGround();
+ /// Unit vector towards the sun in a space with x right, y on the ground towards the front and z up, whose y is drawn
+-/// shortened by yScale: the sun whose shadow of a point h above the ground falls to (SUN_X * h, -SUN_Y * h) on the
++/// shortened by yScale: the sun whose shadow of a point h above the ground falls to (x * h, -y * h) of getSun() on the
+ /// screen, i.e. its elevation
+ std::array<float, 3> getSunLight(float yScale) noexcept;
+ 
+@@ -183,6 +214,9 @@ const FrameContext& current();
+ namespace detail {
+     /// Writable context: only for the adapter (world look, terrain hook), never for the features
+     FrameContext& edit();
++    /// Adapter, at the start of a frame: the sun of the GLSL library (core/glsl/sun.glsl) follows the settings; when
++    /// they changed, the shaders and the textures made from the sun are built anew (glContext::rebuildShaders)
++    void followSun();
+ } // namespace detail
+ 
+ } // namespace graphicsMod::frame
+diff --git a/libs/s25main/graphicsMod/terrain/SnowLayer.cpp b/libs/s25main/graphicsMod/terrain/SnowLayer.cpp
+index d13304365..5ac9cd641 100644
+--- a/libs/s25main/graphicsMod/terrain/SnowLayer.cpp
++++ b/libs/s25main/graphicsMod/terrain/SnowLayer.cpp
+@@ -5,6 +5,7 @@
+ #include "graphicsMod/terrain/SnowLayer.h"
+ #include "graphicsMod/TerrainSnow.h"
+ #include "graphicsMod/TerrainSurface.h"
++#include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/terrain/MountainLook.h"
+ #include <algorithm>
+ 
+@@ -15,7 +16,8 @@ namespace graphicsMod {
+ 
+ unsigned SnowLayer::getKey() const
+ {
+-    return (ground_.getGeneration() * 2u) + (mountainLook::hasMaterial() ? 1u : 0u);
++    // (the light of the field follows the sun: its number in the upper bits)
++    return ((ground_.getGeneration() * 2u) + (mountainLook::hasMaterial() ? 1u : 0u)) ^ (frame::getSunKey() << 16u);
+ }
+ 
+ void SnowLayer::build()
+diff --git a/tests/s25Main/simple/testCastShadow.cpp b/tests/s25Main/simple/testCastShadow.cpp
+index 2f84b9a0a..cd285ce29 100644
+--- a/tests/s25Main/simple/testCastShadow.cpp
++++ b/tests/s25Main/simple/testCastShadow.cpp
+@@ -97,9 +97,9 @@ BOOST_AUTO_TEST_CASE(FineValuesReplaceThePreset)
+ BOOST_AUTO_TEST_CASE(SunFromTheFrontLeft)
+ {
+     // Measured on the shadow bitmaps of the original trees: the shadow falls to the right and backwards (up)
+-    BOOST_TEST(cs::SUN_X > 0.f);
+-    BOOST_TEST(cs::SUN_Y > 0.f);
+-    BOOST_TEST(cs::SUN_X > cs::SUN_Y);
++    BOOST_TEST(graphicsMod::frame::SUN_X > 0.f);
++    BOOST_TEST(graphicsMod::frame::SUN_Y > 0.f);
++    BOOST_TEST(graphicsMod::frame::SUN_X > graphicsMod::frame::SUN_Y);
+     // The baked shadow of a glSmartBitmap (alpha 0x40) fails the alpha test of a body
+     BOOST_TEST(0x40 / 255.f < cs::BODY_MIN_ALPHA);
+     BOOST_TEST(cs::BODY_MIN_ALPHA < 0.5f);
+diff --git a/tests/s25Main/simple/testGlsl.cpp b/tests/s25Main/simple/testGlsl.cpp
+index c10d72e92..252c557eb 100644
+--- a/tests/s25Main/simple/testGlsl.cpp
++++ b/tests/s25Main/simple/testGlsl.cpp
+@@ -211,17 +211,12 @@ BOOST_AUTO_TEST_CASE(ChangedFilesAreTakenOnlyIfTheirShadersPass)
+ 
+ BOOST_AUTO_TEST_CASE(SunOfTheFrame)
+ {
+-    // The light of the GLSL library is (-SUN_X, SUN_Y) of the frame, the direction of the cast shadows
++    // The shear of the GLSL library written in the file is the measured sun of the frame, the direction of the cast
++    // shadows
+     const std::string text = glsl::Source("core/glsl/sun.glsl").text();
+-    const std::string head = "const vec3 SUN_LIGHT = vec3(";
+-    const std::size_t at = text.find(head);
+-    BOOST_TEST_REQUIRE(at != std::string::npos);
+-    std::size_t used = 0;
+-    const float x = std::stof(text.substr(at + head.size()), &used);
+-    const float y = std::stof(text.substr(at + head.size() + used + 1));
+-    BOOST_TEST(x == -graphicsMod::frame::SUN_X);
+-    BOOST_TEST(y == graphicsMod::frame::SUN_Y);
+     const glslTest::Interface sun = glslTest::parse("#version 120\n" + text);
++    BOOST_TEST(std::stof(sun.defines.at("GRAPHICS_MOD_SUN_X")) == graphicsMod::frame::SUN_X);
++    BOOST_TEST(std::stof(sun.defines.at("GRAPHICS_MOD_SUN_Y")) == graphicsMod::frame::SUN_Y);
+     BOOST_TEST(sun.constants.at("GROUND_Y_SCALE") == graphicsMod::frame::GROUND_Y_SCALE,
+                boost::test_tools::tolerance(1e-6));
+ }
+diff --git a/tests/s25Main/simple/testObjectShadow.cpp b/tests/s25Main/simple/testObjectShadow.cpp
+index 483d83c96..9f0221adb 100644
+--- a/tests/s25Main/simple/testObjectShadow.cpp
++++ b/tests/s25Main/simple/testObjectShadow.cpp
+@@ -30,7 +30,7 @@ BOOST_AUTO_TEST_CASE(LevelsAndStrengths)
+ 
+ BOOST_AUTO_TEST_CASE(RayGoesLeftAndUp)
+ {
+-    // Per world pixel of height (-0.55, -0.55) * zoom on the screen (castShadow::SUN_X, 1 - SUN_Y)
++    // Per world pixel of height (-0.55, -0.55) * zoom on the screen (x, 1 - y of the sun of the original)
+     for(const float zoom : {0.5f, 1.f, 2.f, 3.f})
+     {
+         for(unsigned k = 1; k <= os::STEPS; k++)
+diff --git a/tests/s25Main/simple/testSun.cpp b/tests/s25Main/simple/testSun.cpp
+new file mode 100644
+index 000000000..d8fa20110
+--- /dev/null
++++ b/tests/s25Main/simple/testSun.cpp
+@@ -0,0 +1,222 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GlslInterface.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/TerrainMountain.h"
++#include "graphicsMod/TerrainShadow.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include <boost/test/unit_test.hpp>
++#include <cmath>
++#include <string>
++#include <vector>
++
++namespace frame = graphicsMod::frame;
++namespace reg = graphicsMod::reg;
++
++namespace {
++/// Every switch at its default before and after each test, the GLSL library with them
++struct SunFixture
++{
++    SunFixture() { reset(); }
++    ~SunFixture() { reset(); }
++    static void reset()
++    {
++        reg::resetToDefaults();
++        frame::detail::followSun();
++    }
++};
++
++float groundLength(const frame::Sun& sun)
++{
++    return std::hypot(sun.x, sun.y * frame::GROUND_Y_SCALE);
++}
++
++/// The setting of the sun by its key, nullptr without it
++const reg::Entry* findSetting(const char* key)
++{
++    return reg::find(key);
++}
++
++/// Sets the sun of the settings; false without them (the measured sun stays)
++bool setSun(const int azimuthDeg, const int elevationDeg)
++{
++    const reg::Entry* azimuth = findSetting("sun_azimuth");
++    const reg::Entry* elevation = findSetting("sun_elevation");
++    if(!azimuth || !elevation)
++        return false;
++    reg::set(reg::keyOf(*azimuth), azimuthDeg);
++    reg::set(reg::keyOf(*elevation), elevationDeg);
++    return true;
++}
++
++/// Shear written into the GLSL library of the sun now
++frame::Sun getGlslSun()
++{
++    const glslTest::Interface sun =
++      glslTest::parse("#version 120\n" + std::string(graphicsMod::glsl::Source("core/glsl/sun.glsl").text()));
++    const auto value = [&sun](const char* name) {
++        std::string text = sun.defines.at(name);
++        if(text.front() == '(')
++            text = text.substr(1, text.size() - 2);
++        return std::stof(text);
++    };
++    return frame::Sun{value("GRAPHICS_MOD_SUN_X"), value("GRAPHICS_MOD_SUN_Y")};
++}
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(SunSuite, SunFixture)
++
++BOOST_AUTO_TEST_CASE(DefaultsAreTheMeasuredSun)
++{
++    if(const reg::Entry* azimuth = findSetting("sun_azimuth"))
++        BOOST_TEST(azimuth->defaultValue == frame::SUN_AZIMUTH_DEG);
++    if(const reg::Entry* elevation = findSetting("sun_elevation"))
++        BOOST_TEST(elevation->defaultValue == frame::SUN_ELEVATION_DEG);
++    // Exactly the measured shear: the original look keeps every bit
++    const frame::Sun sun = frame::getSun();
++    BOOST_TEST(sun.x == frame::SUN_X);
++    BOOST_TEST(sun.y == frame::SUN_Y);
++    BOOST_TEST((frame::getSun(frame::SUN_AZIMUTH_DEG, frame::SUN_ELEVATION_DEG) == frame::Sun{}));
++    BOOST_TEST(frame::getSunLengthScale() == 1.f);
++    // The rounded angles fit the measurement: from the front left, 0.95 ground pixels per pixel of height on the
++    // screen, 1.22 ground pixels per pixel of height of the terrain (terrainMountain)
++    const float azimuth =
++      std::atan2(-frame::SUN_X, -frame::SUN_Y * frame::GROUND_Y_SCALE) * 180.f / graphicsMod::math::PI;
++    BOOST_TEST(azimuth + 360.f == static_cast<float>(frame::SUN_AZIMUTH_DEG), boost::test_tools::tolerance(0.01f));
++    const float heightPerPixel = graphicsMod::terrainMountain::HEIGHT_PER_UNIT / 5.f;
++    const float elevation = std::atan(heightPerPixel / groundLength(sun)) * 180.f / graphicsMod::math::PI;
++    BOOST_TEST(std::abs(elevation - static_cast<float>(frame::SUN_ELEVATION_DEG)) < 0.5f);
++}
++
++BOOST_AUTO_TEST_CASE(SettingsAreClamped)
++{
++    const reg::Entry* azimuth = findSetting("sun_azimuth");
++    const reg::Entry* elevation = findSetting("sun_elevation");
++    if(!azimuth || !elevation)
++        return;
++    const reg::Key azimuthKey = reg::keyOf(*azimuth), elevationKey = reg::keyOf(*elevation);
++    reg::set(azimuthKey, 400);
++    BOOST_TEST(reg::value(azimuthKey) == 359);
++    reg::set(azimuthKey, -10);
++    BOOST_TEST(reg::value(azimuthKey) == 0);
++    reg::set(elevationKey, 0);
++    BOOST_TEST(reg::value(elevationKey) == 15);
++    reg::set(elevationKey, 90);
++    BOOST_TEST(reg::value(elevationKey) == 80);
++    // (no menu item: set in the settings file or by the control channel, not in stages)
++    for(const reg::Entry* e : {azimuth, elevation})
++    {
++        BOOST_TEST(e->saved);
++        BOOST_TEST(e->menuStages == 0u);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(TheSunTurnsOnTheGround)
++{
++    const frame::Sun measured;
++    // From the left: the shadow falls to the right, as long on the ground
++    const frame::Sun left = frame::getSun(270, frame::SUN_ELEVATION_DEG);
++    BOOST_TEST(left.x > 0.f);
++    BOOST_TEST(std::abs(left.y) < 0.01f);
++    BOOST_TEST(groundLength(left) == groundLength(measured), boost::test_tools::tolerance(1e-5f));
++    // From the right to the left, from the back to the front
++    BOOST_TEST(frame::getSun(90, frame::SUN_ELEVATION_DEG).x < 0.f);
++    BOOST_TEST(frame::getSun(0, frame::SUN_ELEVATION_DEG).y < 0.f);
++    // Opposite: the shadow the other way
++    const frame::Sun opposite = frame::getSun(frame::SUN_AZIMUTH_DEG - 180, frame::SUN_ELEVATION_DEG);
++    BOOST_TEST(opposite.x == -measured.x, boost::test_tools::tolerance(1e-5f));
++    BOOST_TEST(opposite.y == -measured.y, boost::test_tools::tolerance(1e-5f));
++}
++
++BOOST_AUTO_TEST_CASE(ALowerSunCastsLongerShadows)
++{
++    const frame::Sun measured;
++    float last = 0.f;
++    for(const int elevation : {80, 60, 52, 45, 30, 15})
++    {
++        const frame::Sun sun = frame::getSun(frame::SUN_AZIMUTH_DEG, elevation);
++        const float scale = frame::getSunLengthScale(elevation);
++        BOOST_TEST(scale > last);
++        last = scale;
++        BOOST_TEST(sun.x == measured.x * scale);
++        BOOST_TEST(sun.y == measured.y * scale);
++    }
++    BOOST_TEST(frame::getSunLengthScale(30)
++                 == std::tan(52.f * graphicsMod::math::PI / 180.f) / std::tan(30.f * graphicsMod::math::PI / 180.f),
++               boost::test_tools::tolerance(1e-5f));
++}
++
++BOOST_AUTO_TEST_CASE(TheConsumersFollowTheSettings)
++{
++    if(!setSun(270, 30))
++        return;
++    const frame::Sun sun = frame::getSun();
++    BOOST_TEST((sun == frame::getSun(270, 30)));
++    // Towards the sun: to the left
++    const std::array<float, 2> onScreen = frame::getSunOnScreen();
++    BOOST_TEST(onScreen[0] == -1.f, boost::test_tools::tolerance(1e-4f));
++    const std::array<float, 2> onGround = frame::getSunOnGround();
++    BOOST_TEST(onGround[0] == -1.f, boost::test_tools::tolerance(1e-4f));
++    // The light of the mountains: towards the sun, lower by the same factor
++    const std::array<float, 3> light = graphicsMod::terrainMountain::getLight();
++    BOOST_TEST(light[0] < 0.f);
++    BOOST_TEST(std::abs(light[1]) < 0.01f);
++    reg::resetToDefaults();
++    const std::array<float, 3> measured = graphicsMod::terrainMountain::getLight();
++    const float tanLow = light[2] / std::hypot(light[0], light[1]);
++    const float tanMeasured = measured[2] / std::hypot(measured[0], measured[1]);
++    BOOST_TEST(tanLow * frame::getSunLengthScale(30) == tanMeasured, boost::test_tools::tolerance(1e-4f));
++}
++
++BOOST_AUTO_TEST_CASE(TheTerrainCastsAlongTheSun)
++{
++    // A wall of nodes: from the left its shadow falls on the nodes to its right, from the right on those to its left
++    constexpr unsigned w = 32, h = 32, wallX = 16;
++    std::vector<float> heights(w * h, 50.f);
++    for(unsigned y = 0; y < h; y++)
++        heights[y * w + wallX] += 60.f;
++    if(!setSun(frame::SUN_AZIMUTH_DEG, frame::SUN_ELEVATION_DEG))
++        return;
++    const auto shadowAt = [&](const int azimuth, const unsigned x) {
++        setSun(azimuth, frame::SUN_ELEVATION_DEG);
++        graphicsMod::terrainShadow::Field field;
++        field.build(w, h, heights, graphicsMod::terrainShadow::LENGTH * frame::getSunLengthScale());
++        return field.get(h / 2 * w + x).height;
++    };
++    BOOST_TEST(shadowAt(270, wallX + 2) > 0.f);
++    BOOST_TEST(shadowAt(270, wallX - 2) <= 0.f);
++    BOOST_TEST(shadowAt(90, wallX - 2) > 0.f);
++    BOOST_TEST(shadowAt(90, wallX + 2) <= 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(TheShadersFollowTheSettings)
++{
++    // The measured sun is the text of the file
++    BOOST_TEST((getGlslSun() == frame::Sun{}));
++    const std::string measuredText = graphicsMod::glsl::Source("core/glsl/sun.glsl").text();
++    if(!setSun(300, 25))
++        return;
++    // Not before the start of the next frame
++    BOOST_TEST((getGlslSun() == frame::Sun{}));
++    const unsigned generation = graphicsMod::glsl::getGeneration();
++    frame::detail::followSun();
++    BOOST_TEST(graphicsMod::glsl::getGeneration() != generation);
++    const frame::Sun glslSun = getGlslSun(), sun = frame::getSun();
++    BOOST_TEST(glslSun.x == sun.x, boost::test_tools::tolerance(1e-5f));
++    BOOST_TEST(glslSun.y == sun.y, boost::test_tools::tolerance(1e-5f));
++    // A sun from behind casts towards the front: a negative value in the library
++    setSun(0, 25);
++    frame::detail::followSun();
++    BOOST_TEST(getGlslSun().y == frame::getSun().y, boost::test_tools::tolerance(1e-5f));
++    BOOST_TEST(getGlslSun().y < 0.f);
++    // Back to the defaults: the text of the file again, every character
++    reg::resetToDefaults();
++    frame::detail::followSun();
++    BOOST_TEST(graphicsMod::glsl::Source("core/glsl/sun.glsl").text() == measuredText);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

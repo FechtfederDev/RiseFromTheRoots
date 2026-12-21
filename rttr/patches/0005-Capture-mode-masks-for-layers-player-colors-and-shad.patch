@@ -1,0 +1,658 @@
+From e47bc222cff8340fb875774292391cd67048fb36 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 005/677] Capture mode: masks for layers, player colors and
+ shadows
+
+The world command takes an optional mask path. The world is then drawn a
+third time in the same frame with flat values instead of colors (texture
+environment GL_CONSTANT plus alpha test): red = layer (terrain, water,
+lava, road, building, flag, figure, tree, nature, border, other), green =
+player index + 1 on player color pixels, blue = shadow. Layers are set per
+object in GameWorldView, per terrain kind in TerrainRenderer; workers
+inside buildings draw building animations and count as building. Outside
+of the mask pass nothing changes.
+---
+ libs/s25main/CaptureControl.cpp               |  41 +++-
+ libs/s25main/CaptureMask.cpp                  | 186 ++++++++++++++++++
+ libs/s25main/CaptureMask.h                    |  70 +++++++
+ libs/s25main/TerrainRenderer.cpp              |  22 ++-
+ libs/s25main/figures/nofBuildingWorker.cpp    |   7 +
+ libs/s25main/ogl/glArchivItem_Bitmap.cpp      |   6 +-
+ .../ogl/glArchivItem_Bitmap_Player.cpp        |   3 +-
+ libs/s25main/ogl/glSmartBitmap.cpp            |   3 +-
+ libs/s25main/world/GameWorldView.cpp          |  19 +-
+ 9 files changed, 341 insertions(+), 16 deletions(-)
+ create mode 100644 libs/s25main/CaptureMask.cpp
+ create mode 100644 libs/s25main/CaptureMask.h
+
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index 2e2ba5d0c..6b7c5c295 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -3,6 +3,8 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "CaptureControl.h"
++#include "CaptureMask.h"
++#include "GamePlayer.h"
+ #include "GlobalVars.h"
+ #include "WindowManager.h"
+ #include "desktops/dskGameInterface.h"
+@@ -57,6 +59,8 @@ namespace {
+         std::string path;
+         /// World: size of the image
+         Extent size;
++        /// World: path of the mask image, empty for none
++        std::string maskPath;
+     };
+ 
+     struct Server
+@@ -285,7 +289,7 @@ namespace {
+     /// Draws only the game world (no UI, no mouse cursor, no road building) into an offscreen buffer of the given
+     /// size, independent of the window size. The current camera offset is the top left corner of the image.
+     /// Returns the pixels bottom-up as RGBA.
+-    std::vector<uint8_t> renderWorld(GameWorldView& view, const Extent& size)
++    std::vector<uint8_t> renderWorld(GameWorldView& view, const Extent& size, bool mask = false)
+     {
+         GLint prevFramebuffer = 0;
+         glGetIntegerv(fbo::FRAMEBUFFER_BINDING, &prevFramebuffer);
+@@ -308,7 +312,17 @@ namespace {
+         view.resize(size);
+         RoadBuildState road;
+         road.mode = RoadBuildMode::Disabled;
+-        view.draw(road, MapPoint::invalid(), false);
++        if(mask)
++        {
++            const GameWorldBase& world = view.getWorld();
++            std::vector<unsigned> playerColors;
++            for(unsigned i = 0; i < world.getNumPlayers(); i++)
++                playerColors.push_back(world.getPlayer(i).isUsed() ? world.getPlayer(i).color : 0u);
++            captureMask::begin(playerColors);
++            view.draw(road, MapPoint::invalid(), false);
++            captureMask::end();
++        } else
++            view.draw(road, MapPoint::invalid(), false);
+         view.setPos(oldPos);
+         view.resize(oldSize);
+ 
+@@ -328,13 +342,18 @@ namespace {
+         return rgba;
+     }
+ 
+-    void captureWorld(json::object& res, const std::string& path, const Extent& size)
++    void captureWorld(json::object& res, const std::string& path, const Extent& size, const std::string& maskPath)
+     {
+         GameWorldView* view = getView();
+         if(!view)
+             throw CommandError("game ended");
+         writePng(path, size.x, size.y, renderWorld(*view, size));
+         res["path"] = path;
++        if(!maskPath.empty())
++        {
++            writePng(maskPath, size.x, size.y, renderWorld(*view, size, true));
++            res["mask"] = maskPath;
++        }
+         res["size"] = toArray(size.x, size.y);
+         addGameInfo(res, *view);
+     }
+@@ -457,7 +476,7 @@ namespace {
+                 throw CommandError("'draw' must be a bool");
+             const unsigned target = GAMECLIENT.getGFNumber() + static_cast<unsigned>(n);
+             GAMECLIENT.setCaptureHold(target);
+-            server->pending = Pending{Pending::Kind::Step, res, target, !draw || draw->as_bool(), {}, {}};
++            server->pending = Pending{Pending::Kind::Step, res, target, !draw || draw->as_bool(), {}, {}, {}};
+             return false;
+         } else if(cmd == "camera")
+         {
+@@ -500,7 +519,7 @@ namespace {
+             const json::value* path = req.if_contains("path");
+             if(!path || !path->is_string() || path->as_string().empty())
+                 throw CommandError("missing 'path'");
+-            server->pending = Pending{Pending::Kind::Frame, res, 0, true, std::string(path->as_string()), {}};
++            server->pending = Pending{Pending::Kind::Frame, res, 0, true, std::string(path->as_string()), {}, {}};
+             return false;
+         } else if(cmd == "world")
+         {
+@@ -516,7 +535,15 @@ namespace {
+                     throw CommandError("'size' must be in [1, 8192]");
+                 size = Extent(reqSize->first, reqSize->second);
+             }
+-            server->pending = Pending{Pending::Kind::World, res, 0, true, std::string(path->as_string()), size};
++            std::string maskPath;
++            if(const json::value* mask = req.if_contains("mask"))
++            {
++                if(!mask->is_string() || mask->as_string().empty())
++                    throw CommandError("'mask' must be a path");
++                maskPath = std::string(mask->as_string());
++            }
++            server->pending =
++              Pending{Pending::Kind::World, res, 0, true, std::string(path->as_string()), size, maskPath};
+             return false;
+         } else if(cmd == "quit")
+             GLOBALVARS.notdone = false;
+@@ -685,7 +712,7 @@ void afterDraw()
+             }
+             addGameInfo(res, *view);
+         } else if(pending.kind == Pending::Kind::World)
+-            captureWorld(res, pending.path, pending.size);
++            captureWorld(res, pending.path, pending.size, pending.maskPath);
+         else
+             captureFrame(res, pending.path);
+     } catch(const std::exception& e)
+diff --git a/libs/s25main/CaptureMask.cpp b/libs/s25main/CaptureMask.cpp
+new file mode 100644
+index 000000000..9e7e700f1
+--- /dev/null
++++ b/libs/s25main/CaptureMask.cpp
+@@ -0,0 +1,186 @@
++// Copyright (C) 2005 - 2021 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "CaptureMask.h"
++#include "FoWObject.h"
++#include "gameTypes/GO_Type.h"
++#include "gameData/TerrainDesc.h"
++#include <algorithm>
++#include <array>
++#include <utility>
++
++namespace captureMask {
++namespace {
++    bool active = false;
++    Layer curLayer = Layer::Other;
++    std::vector<unsigned> colors;
++
++    /// Alpha of the shadow pixels of a glSmartBitmap is 0x40, the body is opaque
++    constexpr GLfloat BODY_MIN_ALPHA = 0.5f;
++
++    /// Output = constant color, alpha = texture alpha; only the channels in `mask` are written
++    void setup(std::array<uint8_t, 3> rgb, std::array<GLboolean, 3> mask, GLfloat minAlpha)
++    {
++        const std::array<GLfloat, 4> color = {rgb[0] / 255.f, rgb[1] / 255.f, rgb[2] / 255.f, 1.f};
++        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
++        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_REPLACE);
++        glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_CONSTANT);
++        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
++        glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
++        glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.f);
++        glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, color.data());
++        glDisable(GL_BLEND);
++        glAlphaFunc(GL_GREATER, minAlpha);
++        glColorMask(mask[0], mask[1], mask[2], GL_FALSE);
++    }
++
++    uint8_t layerValue() { return static_cast<uint8_t>(curLayer); }
++
++    uint8_t playerValue(unsigned color)
++    {
++        const auto it = std::find(colors.begin(), colors.end(), color);
++        return it == colors.end() ? UNKNOWN_PLAYER : static_cast<uint8_t>(it - colors.begin() + 1);
++    }
++
++    void drawBody(GLenum mode, GLint first, GLsizei count)
++    {
++        // Semi-transparent pixels are the shadow: mark all, then the opaque body overwrites its pixels
++        setup({0, 0, 255}, {GL_FALSE, GL_FALSE, GL_TRUE}, 0.f);
++        glDrawArrays(mode, first, count);
++        setup({layerValue(), 0, 0}, {GL_TRUE, GL_TRUE, GL_TRUE}, BODY_MIN_ALPHA);
++        glDrawArrays(mode, first, count);
++    }
++} // namespace
++
++bool isActive()
++{
++    return active;
++}
++
++void begin(std::vector<unsigned> playerColors)
++{
++    active = true;
++    curLayer = Layer::Other;
++    colors = std::move(playerColors);
++}
++
++void end()
++{
++    active = false;
++    // Defaults as set by VideoDriverWrapper::Initialize and expected by TerrainRenderer (GL_COMBINE)
++    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
++    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
++    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_MODULATE);
++    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
++    glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.f);
++    const std::array<GLfloat, 4> black = {0.f, 0.f, 0.f, 0.f};
++    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, black.data());
++    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    glAlphaFunc(GL_GREATER, 0.f);
++    glEnable(GL_BLEND);
++}
++
++Layer layerOf(GO_Type got)
++{
++    switch(got)
++    {
++        case GO_Type::NobHq:
++        case GO_Type::NobMilitary:
++        case GO_Type::NobStorehouse:
++        case GO_Type::NobUsual:
++        case GO_Type::NobShipyard:
++        case GO_Type::NobHarborbuilding:
++        case GO_Type::NobTemple:
++        case GO_Type::Buildingsite:
++        case GO_Type::Shipbuildingsite:
++        case GO_Type::Extension: return Layer::Building;
++        case GO_Type::Flag: return Layer::Flag;
++        case GO_Type::Tree: return Layer::Tree;
++        case GO_Type::Granite:
++        case GO_Type::Grainfield:
++        case GO_Type::Grapefield:
++        case GO_Type::Envobject:
++        case GO_Type::Staticobject:
++        case GO_Type::Disappearingmapenvobject: return Layer::Nature;
++        case GO_Type::Animal:
++        case GO_Type::Ship:
++        case GO_Type::Fighting: return Layer::Figure;
++        case GO_Type::Nothing:
++        case GO_Type::Fire:
++        case GO_Type::Sign:
++        case GO_Type::Skeleton:
++        case GO_Type::Roadsegment:
++        case GO_Type::Ware:
++        case GO_Type::Catapultstone:
++        case GO_Type::Burnedwarehouse:
++        case GO_Type::Charburnerpile:
++        case GO_Type::Economymodehandler: return Layer::Other;
++        default: return Layer::Figure; // all Nof* types
++    }
++}
++
++Layer layerOf(FoW_Type type)
++{
++    switch(type)
++    {
++        case FoW_Type::Building:
++        case FoW_Type::Buildingsite: return Layer::Building;
++        case FoW_Type::Flag: return Layer::Flag;
++        case FoW_Type::Tree: return Layer::Tree;
++        case FoW_Type::Granite: return Layer::Nature;
++        default: return Layer::Other;
++    }
++}
++
++Layer layerOf(TerrainKind kind)
++{
++    switch(kind)
++    {
++        case TerrainKind::Water: return Layer::Water;
++        case TerrainKind::Lava: return Layer::Lava;
++        default: return Layer::Terrain;
++    }
++}
++
++ScopedLayer::ScopedLayer(Layer layer) : prev_(curLayer)
++{
++    curLayer = layer;
++}
++
++ScopedLayer::~ScopedLayer()
++{
++    curLayer = prev_;
++}
++
++void drawSurface(GLenum mode, GLint first, GLsizei count)
++{
++    if(active)
++        setup({layerValue(), 0, 0}, {GL_TRUE, GL_TRUE, GL_TRUE}, BODY_MIN_ALPHA);
++    glDrawArrays(mode, first, count);
++}
++
++void drawSprite(GLsizei numQuads, unsigned playerColor)
++{
++    if(!active)
++    {
++        glDrawArrays(GL_QUADS, 0, numQuads);
++        return;
++    }
++    drawBody(GL_QUADS, 0, 4);
++    if(numQuads > 4)
++    {
++        setup({0, playerValue(playerColor), 0}, {GL_FALSE, GL_TRUE, GL_FALSE}, BODY_MIN_ALPHA);
++        glDrawArrays(GL_QUADS, 4, numQuads - 4);
++    }
++}
++
++void drawShadow(GLenum mode, GLint first, GLsizei count)
++{
++    if(active)
++        setup({0, 0, 255}, {GL_FALSE, GL_FALSE, GL_TRUE}, 0.f);
++    glDrawArrays(mode, first, count);
++}
++
++} // namespace captureMask
+diff --git a/libs/s25main/CaptureMask.h b/libs/s25main/CaptureMask.h
+new file mode 100644
+index 000000000..29cd08692
+--- /dev/null
++++ b/libs/s25main/CaptureMask.h
+@@ -0,0 +1,70 @@
++// Copyright (C) 2005 - 2021 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <glad/glad.h>
++#include <cstdint>
++#include <vector>
++
++enum class GO_Type : uint16_t;
++enum class FoW_Type : uint8_t;
++enum class TerrainKind : uint8_t;
++
++/// Mask pass of the capture mode: the world is drawn a second time with flat ids instead of colors.
++/// Red = layer (see Layer), green = player (index + 1) on player color pixels, blue = 255 on shadow pixels.
++/// Outside of the mask pass all functions draw exactly as before.
++namespace captureMask {
++
++/// Layer ids in the red channel. External tools that read the masks depend on these values.
++enum class Layer : uint8_t
++{
++    None = 0, ///< nothing drawn (outside the map)
++    Terrain = 1,
++    Water = 2,
++    Lava = 3,
++    Road = 4,
++    Building = 5, ///< including building sites and ship building sites
++    Flag = 6,     ///< including the wares lying at the flag
++    Figure = 7,   ///< settlers, soldiers, animals, ships
++    Tree = 8,
++    Nature = 9, ///< granite, fields, static and environment objects
++    Border = 10,
++    Other = 11 ///< fire, signs, skeletons, catapult stones, charburner piles, ...
++};
++/// Green value of player color pixels whose color belongs to no player
++constexpr uint8_t UNKNOWN_PLAYER = 255;
++
++bool isActive();
++/// Starts the mask pass. playerColors[i] is the color of player i.
++void begin(std::vector<unsigned> playerColors);
++/// Ends the mask pass and restores the default GL state of the video driver
++void end();
++
++Layer layerOf(GO_Type got);
++Layer layerOf(FoW_Type type);
++Layer layerOf(TerrainKind kind);
++
++/// Sets the layer for everything drawn in its scope
++class ScopedLayer
++{
++public:
++    explicit ScopedLayer(Layer layer);
++    ~ScopedLayer();
++    ScopedLayer(const ScopedLayer&) = delete;
++    ScopedLayer& operator=(const ScopedLayer&) = delete;
++
++private:
++    Layer prev_;
++};
++
++/// Opaque surface (terrain, terrain edges, roads): replaces glDrawArrays
++void drawSurface(GLenum mode, GLint first, GLsizei count);
++/// Sprite of numQuads quads from the current vertex arrays. The first quad is the body, whose semi-transparent
++/// pixels are its shadow; a second quad is the player color layer (numQuads == 8). Replaces glDrawArrays.
++void drawSprite(GLsizei numQuads, unsigned playerColor = 0);
++/// Sprite that is entirely a shadow. Replaces glDrawArrays.
++void drawShadow(GLenum mode, GLint first, GLsizei count);
++
++} // namespace captureMask
+diff --git a/libs/s25main/TerrainRenderer.cpp b/libs/s25main/TerrainRenderer.cpp
+index c399d58a1..5b124e3a9 100644
+--- a/libs/s25main/TerrainRenderer.cpp
++++ b/libs/s25main/TerrainRenderer.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "TerrainRenderer.h"
++#include "CaptureMask.h"
+ #include "Loader.h"
+ #include "RttrForeachPt.h"
+ #include "Settings.h"
+@@ -781,6 +782,7 @@ void TerrainRenderer::draw(const Position& firstPt, const Position& lastPt, cons
+     }
+ 
+     lastOffset = Position(0, 0);
++    const WorldDescription& worldDesc = gwv.getWorld().getDescription();
+ 
+     glEnableClientState(GL_COLOR_ARRAY);
+ 
+@@ -827,6 +829,7 @@ void TerrainRenderer::draw(const Position& firstPt, const Position& lastPt, cons
+             animationFrame = 0;
+ 
+         VIDEODRIVER.bindTexture(terrainTextures[t].textures[animationFrame].getTextureNoCreate());
++        const captureMask::ScopedLayer maskLayer(captureMask::layerOf(worldDesc.get(t).kind));
+ 
+         for(const auto& texture : sorted_textures[t])
+         {
+@@ -838,8 +841,8 @@ void TerrainRenderer::draw(const Position& firstPt, const Position& lastPt, cons
+             }
+ 
+             RTTR_Assert(texture.tileOffset + texture.count <= size_.x * size_.y * 2u);
+-            glDrawArrays(GL_TRIANGLES, texture.tileOffset * 3,
+-                         texture.count * 3); // Arguments are in Elements. 1 triangle has 3 values
++            captureMask::drawSurface(GL_TRIANGLES, texture.tileOffset * 3,
++                                     texture.count * 3); // Arguments are in Elements. 1 triangle has 3 values
+         }
+     }
+     glPopMatrix();
+@@ -853,6 +856,14 @@ void TerrainRenderer::draw(const Position& firstPt, const Position& lastPt, cons
+         if(sorted_borders[i].empty())
+             continue;
+         VIDEODRIVER.bindTexture(edgeTextures[i]->getTextureNoCreate());
++        // An edge shows the terrain it belongs to
++        captureMask::Layer edgeLayer = captureMask::Layer::Terrain;
++        for(const auto t : sorted_textures.indices())
++        {
++            if(worldDesc.get(t).edgeType == i)
++                edgeLayer = captureMask::layerOf(worldDesc.get(t).kind);
++        }
++        const captureMask::ScopedLayer maskLayer(edgeLayer);
+ 
+         for(const auto& texture : sorted_borders[i])
+         {
+@@ -863,8 +874,8 @@ void TerrainRenderer::draw(const Position& firstPt, const Position& lastPt, cons
+                 lastOffset = texture.posOffset;
+             }
+             RTTR_Assert(texture.tileOffset + texture.count <= gl_vertices.size());
+-            glDrawArrays(GL_TRIANGLES, texture.tileOffset * 3,
+-                         texture.count * 3); // Arguments are in elements. 1 triangle has 3 values
++            captureMask::drawSurface(GL_TRIANGLES, texture.tileOffset * 3,
++                                     texture.count * 3); // Arguments are in elements. 1 triangle has 3 values
+         }
+     }
+     glPopMatrix();
+@@ -1042,7 +1053,8 @@ void TerrainRenderer::drawWays(const PreparedRoads& sorted_roads) const
+         }
+ 
+         VIDEODRIVER.bindTexture(texture.getTextureNoCreate());
+-        glDrawArrays(GL_QUADS, 0, itRoad.value().size() * 4);
++        const captureMask::ScopedLayer maskLayer(captureMask::Layer::Road);
++        captureMask::drawSurface(GL_QUADS, 0, itRoad.value().size() * 4);
+     }
+     // Note: No glDisableClientState as we did not enable it
+ }
+diff --git a/libs/s25main/figures/nofBuildingWorker.cpp b/libs/s25main/figures/nofBuildingWorker.cpp
+index f573e0dc9..56ab64b55 100644
+--- a/libs/s25main/figures/nofBuildingWorker.cpp
++++ b/libs/s25main/figures/nofBuildingWorker.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "nofBuildingWorker.h"
++#include "CaptureMask.h"
+ #include "EventManager.h"
+ #include "GamePlayer.h"
+ #include "Loader.h"
+@@ -12,6 +13,7 @@
+ #include "Ware.h"
+ #include "buildings/nobBaseWarehouse.h"
+ #include "buildings/nobUsual.h"
++#include "figures/nofWorkman.h"
+ #include "helpers/MaxEnumValue.h"
+ #include "world/GameWorld.h"
+ #include "nodeObjs/noFlag.h"
+@@ -76,6 +78,11 @@ void nofBuildingWorker::abrogateWorkplace()
+ 
+ void nofBuildingWorker::draw(DrawPoint drawPt)
+ {
++    // Workers inside the building draw its animations (mill sails, catapult, ...): they belong to the building
++    const bool drawsBuilding = (state == State::Work && dynamic_cast<const nofWorkman*>(this))
++                               || state == State::CatapultTargetBuilding || state == State::CatapultBackoff;
++    const captureMask::ScopedLayer maskLayer(drawsBuilding ? captureMask::Layer::Building :
++                                                             captureMask::layerOf(getGOT()));
+     switch(state)
+     {
+         case State::FigureWork:
+diff --git a/libs/s25main/ogl/glArchivItem_Bitmap.cpp b/libs/s25main/ogl/glArchivItem_Bitmap.cpp
+index 619cf6645..f8472a0db 100644
+--- a/libs/s25main/ogl/glArchivItem_Bitmap.cpp
++++ b/libs/s25main/ogl/glArchivItem_Bitmap.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "glArchivItem_Bitmap.h"
++#include "CaptureMask.h"
+ #include "Point.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "libsiedler2/PixelBufferBGRA.h"
+@@ -60,7 +61,10 @@ void glArchivItem_Bitmap::draw(Rect dstArea, Rect srcArea, unsigned color /*= CO
+     glTexCoordPointer(2, GL_FLOAT, 0, texCoords.data());
+     VIDEODRIVER.bindTexture(getTexture());
+     glColor4ub(getRed(color), getGreen(color), getBlue(color), getAlpha(color));
+-    glDrawArrays(GL_QUADS, 0, 4);
++    if(getBobType() == libsiedler2::BobType::BitmapShadow)
++        captureMask::drawShadow(GL_QUADS, 0, 4);
++    else
++        captureMask::drawSprite(4);
+ }
+ 
+ void glArchivItem_Bitmap::drawFull(const Rect& destArea, unsigned color)
+diff --git a/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp b/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
+index 4defaef41..f66e5b6f7 100644
+--- a/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
++++ b/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "glArchivItem_Bitmap_Player.h"
++#include "CaptureMask.h"
+ #include "Loader.h"
+ #include "Point.h"
+ #include "drivers/VideoDriverWrapper.h"
+@@ -111,7 +112,7 @@ void glArchivItem_Bitmap_Player::draw(Rect dstArea, Rect srcArea, unsigned color
+     glTexCoordPointer(2, GL_FLOAT, 0, texCoords.data());
+     glColorPointer(4, GL_UNSIGNED_BYTE, 0, colors.data());
+     VIDEODRIVER.bindTexture(getTexture());
+-    glDrawArrays(GL_QUADS, 0, 8);
++    captureMask::drawSprite(8, player_color);
+     glDisableClientState(GL_COLOR_ARRAY);
+ }
+ 
+diff --git a/libs/s25main/ogl/glSmartBitmap.cpp b/libs/s25main/ogl/glSmartBitmap.cpp
+index fb4867241..c5614a67f 100644
+--- a/libs/s25main/ogl/glSmartBitmap.cpp
++++ b/libs/s25main/ogl/glSmartBitmap.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "glSmartBitmap.h"
++#include "CaptureMask.h"
+ #include "Loader.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "helpers/mathFuncs.h"
+@@ -332,6 +333,6 @@ void glSmartBitmap::drawRect(Rect dstArea, Rect srcArea, unsigned color /*= 0xFF
+     glTexCoordPointer(2, GL_FLOAT, 0, curTexCoords.data());
+     glColorPointer(4, GL_UNSIGNED_BYTE, 0, colors.data());
+     VIDEODRIVER.bindTexture(texture);
+-    glDrawArrays(GL_QUADS, 0, numQuads);
++    captureMask::drawSprite(numQuads, player_color);
+     glDisableClientState(GL_COLOR_ARRAY);
+ }
+diff --git a/libs/s25main/world/GameWorldView.cpp b/libs/s25main/world/GameWorldView.cpp
+index d6f1fb610..bf14b8c94 100644
+--- a/libs/s25main/world/GameWorldView.cpp
++++ b/libs/s25main/world/GameWorldView.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "world/GameWorldView.h"
++#include "CaptureMask.h"
+ #include "CatapultStone.h"
+ #include "Cheats.h"
+ #include "FOWObjects.h"
+@@ -196,7 +197,10 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+ 
+             const Visibility visibility = gwv.getVisibility(curPt);
+ 
+-            drawBoundaryStone(curPt, curPos, visibility);
++            {
++                const captureMask::ScopedLayer maskLayer(captureMask::Layer::Border);
++                drawBoundaryStone(curPt, curPos, visibility);
++            }
+ 
+             if(visibility == Visibility::Visible)
+             {
+@@ -212,7 +216,10 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+             {
+                 const FOWObject* fowobj = gwv.getYoungestFOWObject(MapPoint(curPt));
+                 if(fowobj)
++                {
++                    const captureMask::ScopedLayer maskLayer(captureMask::layerOf(fowobj->getType()));
+                     fowobj->draw(curPos);
++                }
+             }
+ 
+             for(IDrawNodeCallback* callback : drawNodeCallbacks)
+@@ -221,7 +228,10 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+ 
+         // Draw objects that are between rows now
+         for(auto& betweenLine : objsBetweenRows)
++        {
++            const captureMask::ScopedLayer maskLayer(captureMask::layerOf(betweenLine.obj.getGOT()));
+             betweenLine.obj.draw(betweenLine.pos);
++        }
+     }
+ 
+     if(show_names || show_productivity)
+@@ -241,7 +251,10 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+     {
+         if(gwv.getVisibility(catapultStone->dest_building) == Visibility::Visible
+            || gwv.getVisibility(catapultStone->dest_map) == Visibility::Visible)
++        {
++            const captureMask::ScopedLayer maskLayer(captureMask::Layer::Other);
+             catapultStone->draw(offset);
++        }
+     }
+ 
+     if(effectiveZoomFactor_ != 1.f) //-V550
+@@ -489,7 +502,10 @@ void GameWorldView::drawFigures(const MapPoint& pt, const DrawPoint& curPos,
+         } else if(figure.getGOT() == GO_Type::Ship)
+             objsBetweenRows.push_back(ObjectBetweenLines(figure, curPos)); // TODO: Why special handling for ships?
+         else
++        {
++            const captureMask::ScopedLayer maskLayer(captureMask::layerOf(figure.getGOT()));
+             figure.draw(curPos); // Draw normally
++        }
+     }
+ }
+ 
+@@ -551,6 +567,7 @@ void GameWorldView::drawObject(const MapPoint& pt, const DrawPoint& curPos) cons
+     if(!obj)
+         return;
+ 
++    const captureMask::ScopedLayer maskLayer(captureMask::layerOf(obj->getGOT()));
+     obj->draw(curPos);
+ }
+ 

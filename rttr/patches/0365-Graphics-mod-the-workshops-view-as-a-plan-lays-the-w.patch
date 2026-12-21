@@ -1,0 +1,765 @@
+From 35a59867625e84b0588085d76861f06edb61113b Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 365/677] Graphics mod: the workshops view as a plan lays the
+ work areas of the own workshops of the chosen types and of the type under the
+ mouse in the window of the workshops on the map as copper bands with the
+ radii of the workers of the game (the band of a fishery fills the water
+ only), and lights the resources in them its workers use: grown trees for the
+ woodcutter, growing ones for the forester, granite, game and carcasses, the
+ grain fields of a farm, the vines of a vineyard, charcoal piles; only on the
+ own land the viewer sees (prototype)
+
+---
+ libs/s25main/graphicsMod/ObjectHook.cpp       |   8 +-
+ libs/s25main/graphicsMod/ObjectHook.h         |   2 +
+ libs/s25main/graphicsMod/WorldViewHook.cpp    |   2 +-
+ .../farview/FarViewEconomyPanel.cpp           |   7 +
+ .../graphicsMod/farview/FarViewEconomyPanel.h |   2 +
+ .../graphicsMod/farview/FarViewGame.cpp       |  17 +-
+ .../s25main/graphicsMod/farview/FarViewGame.h |  10 +-
+ .../graphicsMod/farview/FarViewOverlay.glsl   |  13 +-
+ .../graphicsMod/farview/FarViewRenderer.h     |   3 +-
+ .../graphicsMod/farview/FarViewWorkshops.cpp  | 180 +++++++++++++++++-
+ .../graphicsMod/farview/FarViewWorkshops.h    |  68 ++++++-
+ .../graphicsMod/languages/graphicsMod.pot     |  12 ++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  12 ++
+ .../maplook/MapLook.colour.frag.glsl          |   2 +-
+ libs/s25main/graphicsMod/maplook/MapLook.cpp  |   4 +-
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |   5 +-
+ .../integration/testFarViewWorkshops.cpp      | 117 ++++++++++++
+ 17 files changed, 435 insertions(+), 29 deletions(-)
+ create mode 100644 tests/s25Main/integration/testFarViewWorkshops.cpp
+
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 624cfceb2..c16e4d0ec 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -537,10 +537,12 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+     : list_(objectList::Kind::Node, &world, &obj, nullptr, pt, pos, 0.f,
+             objectList::isRecording() && drawsOtherInMask(obj)),
+       maskLayer_(captureMask::layerOf(obj)), wallLight_(frameContext(), world, pt, static_cast<float>(pos.y)),
+-      gbuffer_(world, pt, static_cast<float>(pos.y)), highlight_(frameContext(), obj), flagWares_(frameContext(), obj),
++      gbuffer_(world, pt, static_cast<float>(pos.y)), highlight_(frameContext(), obj, pt),
++      flagWares_(frameContext(), obj),
+       plumes_(objectList::isRecording() && canSmoke(obj) ? std::optional<unsigned>(smoke::getDrawCount()) :
+                                                            std::nullopt),
+-      isObjectDrawn_(!farView::hidesObject(frameContext(), captureMask::layerOf(obj)))
++      isObjectDrawn_(!farView::hidesObject(frameContext(), captureMask::layerOf(obj))
++                     || highlight_.isHighlighted())
+ {
+     // A tree shows the HD variant of its node in every state (swaying, growing, falling)
+     if(numTreeVariants > 1 && obj.getGOT() == GO_Type::Tree)
+@@ -628,7 +630,7 @@ NodeScope::~NodeScope()
+ FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawPoint& pos, const MapPoint pt)
+     : list_(objectList::Kind::Figure, &world, &figure, nullptr, pt, pos), maskLayer_(figureLayer(figure)),
+       gbuffer_(frameContext(), world, figure, pos, pt), carrier_(frameContext(), figure, pos),
+-      soldier_(frameContext(), figure, pos)
++      soldier_(frameContext(), figure, pos), highlight_(frameContext(), figure, pt)
+ {
+     if(castShadow::isActive())
+         ownShadow_.emplace(figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 6b6e8ab45..6eab24258 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -127,6 +127,8 @@ private:
+     gbuffer::FigureScope gbuffer_;
+     farView::CarrierScope carrier_;
+     farView::SoldierScope soldier_;
++    /// An animal lit in a work area of the workshops view
++    farView::HighlightScope highlight_;
+     std::optional<castShadow::OwnShadowScope> ownShadow_;
+     /// The sails of the mill of a working miller turn smoothly
+     std::optional<millSails::SailsScope> sails_;
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index 9c6edf5c6..4ce53232e 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -64,7 +64,7 @@ bool DrawScope::beginObjects()
+     const bool drawObjects = objectHook::beginObjects(view_);
+     farView::goods::beginFrame();
+     farView::militaryPlan::beginFrame();
+-    farView::workshops::beginFrame();
++    farView::workshops::beginFrame(frame::current(), view_);
+     // The views of the far view add the spots of the buildings round the drawn nodes (their glow reaches in)
+     if(drawObjects)
+         farView::observeSurroundings(frame::current(), view_.getWorld(), view_.getViewer().getTerrainRenderer(),
+diff --git a/libs/s25main/graphicsMod/farview/FarViewEconomyPanel.cpp b/libs/s25main/graphicsMod/farview/FarViewEconomyPanel.cpp
+index 878cdb296..62f4f49d7 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewEconomyPanel.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewEconomyPanel.cpp
+@@ -146,6 +146,13 @@ bool isShown()
+     return isEnabled() && sitesShown() && showsEconomyPlan();
+ }
+ 
++std::optional<BuildingType> getHovered(const GamePlayer& player)
++{
++    if(!isShown())
++        return std::nullopt;
++    return getHit(getLayout(VIDEODRIVER.getRenderSize(), getTypes(player)), VIDEODRIVER.getMousePos()).type;
++}
++
+ void draw(const GamePlayer& player)
+ {
+     if(!isShown())
+diff --git a/libs/s25main/graphicsMod/farview/FarViewEconomyPanel.h b/libs/s25main/graphicsMod/farview/FarViewEconomyPanel.h
+index 42a69578f..d2fa306be 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewEconomyPanel.h
++++ b/libs/s25main/graphicsMod/farview/FarViewEconomyPanel.h
+@@ -58,6 +58,8 @@ Figures getFigures(const GamePlayer& player, BuildingType type);
+ 
+ /// True while the window is shown: with the workshops view as a plan
+ bool isShown();
++/// The type under the mouse in the window with the types of player, none if it is not shown or the mouse is elsewhere
++std::optional<BuildingType> getHovered(const GamePlayer& player);
+ /// Draws the window with the buildings of player, if it is shown
+ void draw(const GamePlayer& player);
+ /// Chooses what a click hits; true if it is inside the window (the click is used up)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 80a9ea7fd..cb2b28fd3 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -251,17 +251,22 @@ bool isHighlightedBuilding(const unsigned viewerId, const noBase& object)
+     return blueprint::isHighlighted(viewerId, building.getPlayer(), blueprint::getGroup(), building.getBuildingType());
+ }
+ 
+-HighlightScope::HighlightScope(const frame::FrameContext& context, const noBase& object)
++HighlightScope::HighlightScope(const frame::FrameContext& context, const noBase& object, const MapPoint pt)
+ {
+     // (called for every object drawn: the cheap tests first)
+     if(!showsPlanLook() || !context.world.viewer || !mapLook::isGlowing(context))
+         return;
+-    isHighlighted_ = isHighlightedBuilding(context.world.viewer->getPlayerId(), object);
+-    if(!isHighlighted_)
++    if(isHighlightedBuilding(context.world.viewer->getPlayerId(), object))
++    {
++        isHighlighted_ = true;
++        // (the workshops view highlights workshops only, each pulsing by its productivity)
++        mapLook::setHighlight(
++          true, showsEconomyPlan() ? workshops::getPulseLevel(static_cast<const nobUsual&>(object)) : 0.f);
+         return;
+-    // (the workshops view highlights workshops only, each pulsing by its productivity)
+-    mapLook::setHighlight(true,
+-                          showsEconomyPlan() ? workshops::getPulseLevel(static_cast<const nobUsual&>(object)) : 0.f);
++    }
++    isHighlighted_ = showsEconomyPlan() && workshops::isLit(context, pt, object);
++    if(isHighlighted_)
++        mapLook::setHighlight(true);
+ }
+ 
+ HighlightScope::~HighlightScope()
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.h b/libs/s25main/graphicsMod/farview/FarViewGame.h
+index a5139229a..8b91a638b 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.h
+@@ -7,6 +7,7 @@
+ #include "DrawPoint.h"
+ #include "Point.h"
+ #include "graphicsMod/SpriteHook.h"
++#include "gameTypes/MapCoordinates.h"
+ #include <cstdint>
+ #include <optional>
+ 
+@@ -26,15 +27,18 @@ namespace graphicsMod::farView {
+ /// view shows a view that draws for it, the spots of that view go into the overlay of the far view (FarViewOverlay).
+ /// Reads the game state only, of the buildings of the viewer and nothing of other players (so nothing the fog of war
+ /// hides).
+-/// While it lives, what is drawn of an object is highlighted for the colour pass of the map look if the blueprint view
+-/// shows it so: an own building of the goods chosen in the view
++/// While it lives, what is drawn of an object at node pt (MapPoint::Invalid() for a figure that knows its own) is
++/// highlighted for the colour pass of the map look if the plan look shows it so: a building of the viewer the view
++/// highlights (isHighlightedBuilding), in the workshops view also a resource lit in a work area (workshops::isLit)
+ class HighlightScope
+ {
+ public:
+-    HighlightScope(const frame::FrameContext& context, const noBase& object);
++    HighlightScope(const frame::FrameContext& context, const noBase& object, MapPoint pt);
+     ~HighlightScope();
+     HighlightScope(const HighlightScope&) = delete;
+     HighlightScope& operator=(const HighlightScope&) = delete;
++    /// The object is highlighted: it is drawn even where the plan look leaves out the nature (hidesObject)
++    bool isHighlighted() const { return isHighlighted_; }
+ 
+ private:
+     bool isHighlighted_ = false;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+index 1a24b5719..75cf33875 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+@@ -87,9 +87,9 @@ vec4 fvOver(vec4 below, vec3 colour, float alpha)
+     return vec4(colour * alpha + below.rgb * (1.0 - alpha), alpha + below.a * (1.0 - alpha));
+ }
+ 
+-// The overlay at the pixel w of the map: ink (premultiplied colour, opacity) laid over the ground, add the light added
+-// onto it, mark the light of the marks added onto everything
+-void fvOverlay(vec2 w, out vec4 ink, out vec3 add, out vec3 mark)
++// The overlay at the pixel w of the map with the share of water there: ink (premultiplied colour, opacity) laid over the
++// ground, add the light added onto it, mark the light of the marks added onto everything
++void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+ {
+     ink = vec4(0.0);
+     add = vec3(0.0);
+@@ -102,7 +102,7 @@ void fvOverlay(vec2 w, out vec4 ink, out vec3 add, out vec3 mark)
+     vec2 nearGrad = vec2(0.0);
+     // Bands: the signed distance of the union of all to their edge in pixels of the map (positive inside), the colour and
+     // opacity of the one reaching farthest
+-    float bandSd = -1e9, bandFill = 0.0;
++    float bandSd = -1e9, bandFill = 0.0, bandOnWater = 0.0;
+     vec3 bandColour = vec3(0.0);
+     for(int i = 0; i < FV_MAX; i++)
+     {
+@@ -127,7 +127,7 @@ void fvOverlay(vec2 w, out vec4 ink, out vec3 add, out vec3 mark)
+         }
+         if(abs(d.x) > 80.0 * a.z || abs(d.y) > 40.0 * a.z)
+             continue;
+-        if(kind == 4)
++        if(kind == 4 || kind == 5)
+         {
+             float px;
+             float sd = (a.z - fvNodes(d, px)) * px;
+@@ -136,6 +136,7 @@ void fvOverlay(vec2 w, out vec4 ink, out vec3 add, out vec3 mark)
+                 bandSd = sd;
+                 bandFill = a.w;
+                 bandColour = b.rgb;
++                bandOnWater = kind == 5 ? 1.0 : 0.0;
+             }
+             continue;
+         }
+@@ -162,7 +163,7 @@ void fvOverlay(vec2 w, out vec4 ink, out vec3 add, out vec3 mark)
+     {
+         float inside = smoothstep(-screenPx, screenPx, bandSd);
+         float rimA = inside * (1.0 - smoothstep(FV_BAND_EDGE_PX * screenPx, (FV_BAND_EDGE_PX + 1.0) * screenPx, bandSd));
+-        ink = fvOver(ink, bandColour, bandFill * inside);
++        ink = fvOver(ink, bandColour, bandFill * inside * mix(1.0, water, bandOnWater));
+         ink = fvOver(ink, bandColour, FV_BAND_EDGE_ALPHA * rimA);
+     }
+     // (the derivatives are taken for every pixel, outside of the branches)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRenderer.h b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+index 59277609f..7fac0f00c 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRenderer.h
++++ b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+@@ -62,7 +62,8 @@ enum class SpotKind : unsigned
+     Lines, ///< lines of the strength round the building like contour lines, on the ground only (radius in nodes)
+     Aura,  ///< an aura of the reach with a bright edge, on the ground only (radius in nodes)
+     Mark,  ///< a small mark that shines over the building too (radius in world pixels)
+-    Band   ///< an even band of a reach with a fixed edge, on the ground only (radius in nodes as the game counts them)
++    Band,  ///< an even band of a reach with a fixed edge, on the ground only (radius in nodes as the game counts them)
++    WaterBand ///< a band as Band whose fill lies on the water only, its edge everywhere
+ };
+ 
+ /// A mark of a view on the map, drawn by the overlay of the far view (FarViewOverlay): centre in world pixels, radius
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp b/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp
+index 56c3a4046..dc28e39a4 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp
+@@ -3,11 +3,30 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/farview/FarViewWorkshops.h"
++#include "BuildingRegister.h"
++#include "GamePlayer.h"
+ #include "RTTR_Assert.h"
+ #include "buildings/nobUsual.h"
++#include "figures/nofFarmhand.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/farview/FarViewEconomy.h"
++#include "graphicsMod/farview/FarViewEconomyPanel.h"
++#include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/maplook/MapLook.h"
++#include "helpers/containerUtils.h"
++#include "world/GameWorldBase.h"
++#include "world/GameWorldView.h"
++#include "world/GameWorldViewer.h"
++#include "nodeObjs/noAnimal.h"
++#include "nodeObjs/noTree.h"
++#include "gameTypes/GO_Type.h"
++#include "gameData/BuildingConsts.h"
++#include "gameData/GameConsts.h"
++#include "gameData/JobConsts.h"
++#include "gameData/MapConsts.h"
+ #include <algorithm>
+ #include <cmath>
+ 
+@@ -36,8 +55,115 @@ namespace {
+         static PulseClock pulses;
+         return pulses;
+     }
++
++    std::vector<WorkArea>& frameAreas()
++    {
++        static std::vector<WorkArea> areas;
++        return areas;
++    }
++
++    /// The copper of the shimmer of the plan (MapLook.blueprint.glsl, COPPER): the edge and the fill of the work areas
++    constexpr unsigned AREA_COLOR = 0xFFC97B48;
++    /// The band of an area ends halfway between the farthest node in its radius and the first beyond
++    constexpr float AREA_EDGE_BEYOND_NODES = 0.5f;
++
++    /// Where the world view draws a node, of all the places of the node on the map that wraps round: the one nearest
++    /// to the middle of the drawn nodes (as GameWorldView::Draw places it, its offset subtracted)
++    DrawPoint getNearestPos(const GameWorldBase& world, const MapPoint pt, const DrawPoint& middle,
++                            const DrawPoint& offset)
++    {
++        const DrawPoint mapSize(world.getWidth() * TR_W, world.getHeight() * TR_H);
++        DrawPoint pos = DrawPoint(world.getNodePos(pt)) - offset;
++        pos.x += static_cast<int>(std::lround(static_cast<double>(middle.x - pos.x) / mapSize.x)) * mapSize.x;
++        pos.y += static_cast<int>(std::lround(static_cast<double>(middle.y - pos.y) / mapSize.y)) * mapSize.y;
++        return pos;
++    }
+ } // namespace
+ 
++std::optional<Resource> getResource(const BuildingType type)
++{
++    switch(type)
++    {
++        case BuildingType::Woodcutter: return Resource::Trees;
++        case BuildingType::Forester: return Resource::YoungTrees;
++        case BuildingType::Quarry: return Resource::Granite;
++        case BuildingType::Fishery: return Resource::Water;
++        case BuildingType::Hunter: return Resource::Game;
++        case BuildingType::Skinner: return Resource::Carcasses;
++        case BuildingType::Farm: return Resource::Grain;
++        case BuildingType::Vineyard: return Resource::Grapes;
++        case BuildingType::Charburner: return Resource::Charcoal;
++        default: return std::nullopt;
++    }
++}
++
++unsigned getWorkRadius(const GlobalGameSettings& ggs, const BuildingType type)
++{
++    RTTR_Assert(getResource(type));
++    // (the hunter and the skinner look for animals as far as that, nofHunter and nofSkinner)
++    if(type == BuildingType::Hunter || type == BuildingType::Skinner)
++        return ANIMAL_RADIUS;
++    const auto job = BLD_WORK_DESC[type].job;
++    RTTR_Assert(job);
++    return nofFarmhand::getWorkRadius(ggs, *job);
++}
++
++bool isResourceOf(const Resource resource, const noBase& object)
++{
++    const GO_Type got = object.getGOT();
++    switch(resource)
++    {
++        case Resource::Trees:
++        {
++            if(got != GO_Type::Tree)
++                return false;
++            const auto& tree = static_cast<const noTree&>(object);
++            return tree.isFullyGrown() && tree.producesWood();
++        }
++        case Resource::YoungTrees: return got == GO_Type::Tree && !static_cast<const noTree&>(object).isFullyGrown();
++        case Resource::Granite: return got == GO_Type::Granite;
++        case Resource::Water: return false;
++        case Resource::Game:
++        {
++            if(got != GO_Type::Animal)
++                return false;
++            const auto& animal = static_cast<const noAnimal&>(object);
++            return animal.canHunted() || animal.isHunted();
++        }
++        case Resource::Carcasses:
++        {
++            if(got != GO_Type::Animal)
++                return false;
++            const auto& animal = static_cast<const noAnimal&>(object);
++            return animal.canBeSkinned() || animal.isGettingSkinned();
++        }
++        case Resource::Grain: return got == GO_Type::Grainfield;
++        case Resource::Grapes: return got == GO_Type::Grapefield;
++        case Resource::Charcoal: return got == GO_Type::Charburnerpile;
++    }
++    return false;
++}
++
++bool isLitIn(const GameWorldBase& world, const unsigned viewerId, const std::vector<WorkArea>& areas, const MapPoint pt,
++             const noBase& object)
++{
++    // (an animal stands where it walks, whatever node the world view draws it at)
++    const MapPoint at = object.getGOT() == GO_Type::Animal ? static_cast<const noAnimal&>(object).getPos() : pt;
++    if(!at.isValid())
++        return false;
++    // Only on the own land: what stands on the land of others is no business of the viewer
++    if(!isOwnLand(viewerId, world.getNode(at).owner))
++        return false;
++    return std::any_of(areas.begin(), areas.end(), [&](const WorkArea& area) {
++        return isResourceOf(area.resource, object) && world.calcDistance(at, area.pt) <= area.radius;
++    });
++}
++
++float getAreaShare()
++{
++    return static_cast<float>(reg::value(reg::Key::far_view_workshop_area_percent)) / 100.f;
++}
++
+ PulseParams getPulseParams()
+ {
+     return PulseParams{static_cast<float>(reg::value(reg::Key::far_view_workshop_pulse_percent)) / 100.f,
+@@ -83,9 +209,61 @@ void PulseClock::forget(const double seconds)
+     }
+ }
+ 
+-void beginFrame()
++void beginFrame(const frame::FrameContext& context, const GameWorldView& view)
+ {
+     clock().forget(overlay::getSeconds());
++    // (the mask pass draws the objects again: it keeps the areas of the image)
++    if(context.isMaskPass())
++        return;
++    std::vector<WorkArea>& areas = frameAreas();
++    areas.clear();
++    const float share = getAreaShare();
++    if(share <= 0.f || !showsEconomyPlan() || !context.world.viewer || !mapLook::isGlowing(context))
++        return;
++    const GameWorldViewer& viewer = *context.world.viewer;
++    const GameWorldBase& world = viewer.getWorld();
++    const GamePlayer& player = viewer.getPlayer();
++    std::vector<BuildingType> types = getChosenWorkshops();
++    if(const auto hovered = economyPanel::getHovered(player); hovered && !helpers::contains(types, *hovered))
++        types.push_back(*hovered);
++    // The drawn nodes: their middle and half their extent where the world view draws them
++    const Position first = view.getFirstPt();
++    const Position last = view.getLastPt();
++    const DrawPoint middle = DrawPoint((first.x + last.x) * TR_W / 2, (first.y + last.y) * TR_H / 2) - view.getOffset();
++    const DrawPoint half((last.x - first.x + 2) * TR_W / 2, (last.y - first.y + 2) * TR_H / 2);
++    for(const BuildingType type : types)
++    {
++        const auto resource = getResource(type);
++        if(!resource)
++            continue;
++        const unsigned radius = getWorkRadius(world.getGGS(), type);
++        const float reach = static_cast<float>(radius) + AREA_EDGE_BEYOND_NODES;
++        for(const nobUsual* building : player.getBuildingRegister().getBuildings(type))
++        {
++            const DrawPoint pos = getNearestPos(world, building->getPos(), middle, view.getOffset());
++            // (an area wholly beyond the drawn nodes lights nothing there and takes no place in the overlay)
++            if(std::abs(pos.x - middle.x) > half.x + (reach * TR_W)
++               || std::abs(pos.y - middle.y) > half.y + (reach * TR_H))
++                continue;
++            areas.push_back(WorkArea{building->getPos(), radius, *resource});
++            overlay::add(Spot{static_cast<float>(pos.x), static_cast<float>(pos.y), reach, share, AREA_COLOR,
++                              *resource == Resource::Water ? SpotKind::WaterBand : SpotKind::Band});
++        }
++    }
++}
++
++const std::vector<WorkArea>& getAreas()
++{
++    return frameAreas();
++}
++
++bool isLit(const frame::FrameContext& context, const MapPoint pt, const noBase& object)
++{
++    // (called for every object drawn: the cheap tests first)
++    const std::vector<WorkArea>& areas = getAreas();
++    if(areas.empty() || !context.world.viewer)
++        return false;
++    return isLitIn(context.world.viewer->getWorld(), context.world.viewer->getPlayerId(), areas, pt, object);
+ }
+ 
+ float getPulseLevel(const nobUsual& building)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWorkshops.h b/libs/s25main/graphicsMod/farview/FarViewWorkshops.h
+index c6efcf48f..810d40f8b 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewWorkshops.h
++++ b/libs/s25main/graphicsMod/farview/FarViewWorkshops.h
+@@ -4,14 +4,66 @@
+ 
+ #pragma once
+ 
++#include "gameTypes/BuildingType.h"
++#include "gameTypes/MapCoordinates.h"
+ #include <map>
++#include <optional>
++#include <vector>
+ 
++class GameWorldBase;
++class GlobalGameSettings;
++class GameWorldView;
++class noBase;
+ class nobUsual;
++namespace graphicsMod::frame {
++struct FrameContext;
++}
+ 
+-/// The workshops view as a plan as a workshop: the highlighted workshops pulse by their productivity. Display only: it
+-/// reads the productivity of the own workshops the view highlights and nothing else.
++/// The workshops view as a plan as a workshop: the highlighted workshops pulse by their productivity, the work areas of
++/// the chosen types (or of the type under the mouse in the window of the workshops) lie on the map with the resources
++/// in them lit that their workers use. Display only: it reads the own workshops and what stands on the own land the
++/// viewer sees, nothing of other players.
+ namespace graphicsMod::farView::workshops {
+ 
++/// What the workers of a workshop use in its work area
++enum class Resource
++{
++    Trees,      ///< grown trees giving wood (woodcutter)
++    YoungTrees, ///< trees still growing (forester)
++    Granite,    ///< (quarry)
++    Water,      ///< the water the fisher fishes (the fish in it nobody sees)
++    Game,       ///< animals that can be hunted (hunter)
++    Carcasses,  ///< hunted animals lying dead (skinner)
++    Grain,      ///< grain fields (farm)
++    Grapes,     ///< vines (vineyard)
++    Charcoal    ///< charcoal piles (charburner)
++};
++/// What the workers of a type use, none for the types without a work area (those working in their building, a mine)
++std::optional<Resource> getResource(BuildingType type);
++/// The work area of a type with a resource in nodes as the game counts them: the radius of the farmhand (with the
++/// addons of the game) or the reach of a hunter and a skinner for animals. Needs the game (the addons).
++unsigned getWorkRadius(const GlobalGameSettings& ggs, BuildingType type);
++
++/// A work area of an own workshop: its node, its radius in nodes and what its workers use in it
++struct WorkArea
++{
++    MapPoint pt;
++    unsigned radius;
++    Resource resource;
++};
++/// The object is a resource of that kind as the workers use it (a grown tree for wood, a tree still growing for the
++/// forester, an animal alive or dead)
++bool isResourceOf(Resource resource, const noBase& object);
++/// The object drawn at node pt is lit for the viewer (a player number): a resource in one of the areas that use its
++/// kind, standing on the own land of the viewer. An animal counts where it stands (pt may be MapPoint::Invalid() for
++/// it).
++bool isLitIn(const GameWorldBase& world, unsigned viewerId, const std::vector<WorkArea>& areas, MapPoint pt,
++             const noBase& object);
++
++/// The value of the setting in its unit: "far_view_workshop_area_percent" as a share, the opacity of the fill of the
++/// work areas (0: no areas, no resources lit)
++float getAreaShare();
++
+ /// The values of the settings in their units
+ struct PulseParams
+ {
+@@ -50,8 +102,16 @@ private:
+     std::map<unsigned, Phase> phases_;
+ };
+ 
+-/// A new frame of the objects starts
+-void beginFrame();
++/// A new frame of the objects starts in view: the work areas of the own workshops of the chosen types and of the type
++/// under the mouse are collected, those reaching into the view laid on the overlay as bands (the band of a fisher fills
++/// the water only). Nothing in the mask pass or without the workshops view as a plan.
++void beginFrame(const frame::FrameContext& context, const GameWorldView& view);
++
++/// The work areas collected for this frame
++const std::vector<WorkArea>& getAreas();
++
++/// The object drawn at node pt is lit in the work areas of this frame (isLitIn)
++bool isLit(const frame::FrameContext& context, MapPoint pt, const noBase& object);
+ 
+ /// The level of the pulse of a highlighted workshop as it is drawn now: its productivity and the time of the views
+ /// (overlay::getSeconds), 0 without the pulse (setting 0)
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 0e227caa2..98161ce0a 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2698,3 +2698,15 @@ msgstr ""
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Period of the pulse (s)"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Work areas"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: opacity of the work areas of the chosen types in percent, with the resources in them lit that the workers use (0 neither)"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Work areas (percent)"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 750940b4e..4c2e08ec9 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2698,3 +2698,15 @@ msgstr "Puls (Prozent)"
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Period of the pulse (s)"
+ msgstr "Periode des Pulses (s)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Work areas"
++msgstr "Arbeitsbereiche"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: opacity of the work areas of the chosen types in percent, with the resources in them lit that the workers use (0 neither)"
++msgstr "Ansicht Betriebe als Plan: Deckkraft der Arbeitsbereiche der gewählten Typen in Prozent, darin leuchten die Ressourcen, die die Arbeiter nutzen (0 keins von beiden)"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Work areas (percent)"
++msgstr "Arbeitsbereiche (Prozent)"
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl b/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
+index 51f839ab1..8a29e3ef0 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
++++ b/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
+@@ -78,7 +78,7 @@ void main()
+         vec4 ink;
+         vec3 add;
+         vec3 mark;
+-        fvOverlay(planOrigin + gl_FragCoord.xy * planScale, ink, add, mark);
++        fvOverlay(planOrigin + gl_FragCoord.xy * planScale, planWater(rgb), ink, add, mark);
+         result = result * (1.0 - ink.a * ground) + (ink.rgb + add) * ground + mark;
+     }
+     gl_FragColor = vec4(clamp(result, 0.0, 1.0), 1.0);
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.cpp b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+index 69b9de9a8..42329b02a 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.cpp
++++ b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+@@ -1056,7 +1056,9 @@ void addSprite(const unsigned texture, const int numVertices, const float minAlp
+ {
+     State& s = state();
+     const captureMask::Layer layer = captureMask::getLayer();
+-    const bool onlyCover = !keepsColour(layer);
++    // (a highlighted object keeps its colour whatever it is: a tree or a field lit in a work area of the workshops
++    // view)
++    const bool onlyCover = !keepsColour(layer) && !s.isHighlighting;
+     if(!s.isCollectingSprites || numVertices <= 0 || (onlyCover && !(s.coverObjects && coversGround(layer)))
+        || frame::current().isMaskPass())
+         return;
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index c306ed4e8..23ce64722 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -172,9 +172,10 @@ const std::array<SliderPage, 10> sliderPages = {{
+   {gettext_noop("Far view workshops"),
+    graphicsMod::reg::Key::far_view_economy_plan,
+    {{graphicsMod::reg::Key::far_view_spot_radius, graphicsMod::reg::Key::far_view_opacity,
+-     graphicsMod::reg::Key::far_view_workshop_pulse_percent, graphicsMod::reg::Key::far_view_workshop_pulse_period_s}},
++     graphicsMod::reg::Key::far_view_workshop_pulse_percent, graphicsMod::reg::Key::far_view_workshop_pulse_period_s,
++     graphicsMod::reg::Key::far_view_workshop_area_percent}},
+    {{gettext_noop("Radius of the spots (nodes)"), gettext_noop("Opacity of the spots (tenths)"),
+-     gettext_noop("Pulse (percent)"), gettext_noop("Period of the pulse (s)")}}},
++     gettext_noop("Pulse (percent)"), gettext_noop("Period of the pulse (s)"), gettext_noop("Work areas (percent)")}}},
+ }};
+ 
+ /// The page and the class of the colour balance shown last, kept for the next time the window opens
+diff --git a/tests/s25Main/integration/testFarViewWorkshops.cpp b/tests/s25Main/integration/testFarViewWorkshops.cpp
+new file mode 100644
+index 000000000..b5effb14b
+--- /dev/null
++++ b/tests/s25Main/integration/testFarViewWorkshops.cpp
+@@ -0,0 +1,117 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GamePlayer.h"
++#include "figures/nofFarmhand.h"
++#include "graphicsMod/farview/FarViewWorkshops.h"
++#include "helpers/EnumRange.h"
++#include "worldFixtures/CreateEmptyWorld.h"
++#include "worldFixtures/WorldFixture.h"
++#include "nodeObjs/noGrainfield.h"
++#include "nodeObjs/noGranite.h"
++#include "nodeObjs/noTree.h"
++#include "gameTypes/GO_Type.h"
++#include "gameData/GameConsts.h"
++#include "gameData/JobConsts.h"
++#include <boost/test/unit_test.hpp>
++#include <vector>
++
++namespace workshops = graphicsMod::farView::workshops;
++using WorkResource = workshops::Resource;
++
++namespace {
++/// Two players far enough apart for the work areas round each headquarters
++using AreasFixture = WorldFixture<CreateEmptyWorld, 2, 40, 40>;
++
++constexpr unsigned char OAK = 0;
++constexpr unsigned char PINEAPPLE = 5;
++constexpr unsigned char GROWN = 3;
++constexpr unsigned char YOUNG = 1;
++constexpr unsigned VIEWER = 0;
++
++template<class T>
++T& place(GameWorld& world, const MapPoint pt, T* object)
++{
++    world.destroyNO(pt, false);
++    world.setNO(pt, object);
++    return *object;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(FarViewWorkshopsAreasSuite)
++
++BOOST_AUTO_TEST_CASE(TheWorkshopsWorkingOutsideUseTheirResources)
++{
++    BOOST_TEST((workshops::getResource(BuildingType::Woodcutter) == WorkResource::Trees));
++    BOOST_TEST((workshops::getResource(BuildingType::Forester) == WorkResource::YoungTrees));
++    BOOST_TEST((workshops::getResource(BuildingType::Quarry) == WorkResource::Granite));
++    BOOST_TEST((workshops::getResource(BuildingType::Fishery) == WorkResource::Water));
++    BOOST_TEST((workshops::getResource(BuildingType::Hunter) == WorkResource::Game));
++    BOOST_TEST((workshops::getResource(BuildingType::Farm) == WorkResource::Grain));
++    BOOST_TEST((workshops::getResource(BuildingType::Vineyard) == WorkResource::Grapes));
++    // Those working in their building, the mines included, have no work area
++    for(const BuildingType type : {BuildingType::Sawmill, BuildingType::Mill, BuildingType::Bakery,
++                                   BuildingType::GoldMine, BuildingType::Well, BuildingType::Barracks})
++        BOOST_TEST(!workshops::getResource(type));
++}
++
++BOOST_FIXTURE_TEST_CASE(TheAreasHaveTheRadiiOfTheWorkersOfTheGame, AreasFixture)
++{
++    const GlobalGameSettings& ggs = world.getGGS();
++    BOOST_TEST(workshops::getWorkRadius(ggs, BuildingType::Woodcutter)
++               == nofFarmhand::getWorkRadius(ggs, Job::Woodcutter));
++    BOOST_TEST(workshops::getWorkRadius(ggs, BuildingType::Quarry) == nofFarmhand::getWorkRadius(ggs, Job::Stonemason));
++    BOOST_TEST(workshops::getWorkRadius(ggs, BuildingType::Fishery) == nofFarmhand::getWorkRadius(ggs, Job::Fisher));
++    BOOST_TEST(workshops::getWorkRadius(ggs, BuildingType::Farm) == nofFarmhand::getWorkRadius(ggs, Job::Farmer));
++    BOOST_TEST(workshops::getWorkRadius(ggs, BuildingType::Hunter) == ANIMAL_RADIUS);
++    for(const BuildingType type : helpers::enumRange<BuildingType>())
++    {
++        if(workshops::getResource(type))
++            BOOST_TEST(workshops::getWorkRadius(ggs, type) > 0u);
++    }
++}
++
++BOOST_FIXTURE_TEST_CASE(OnlyTheResourcesOfAnAreaOnTheOwnLandAreLit, AreasFixture)
++{
++    const MapPoint hq = world.getPlayer(VIEWER).getHQPos();
++    const MapPoint woodcutter = world.makeMapPoint(hq + Position(4, 0));
++    const unsigned radius = workshops::getWorkRadius(world.getGGS(), BuildingType::Woodcutter);
++    const std::vector<workshops::WorkArea> areas = {{woodcutter, radius, WorkResource::Trees}};
++
++    const MapPoint near = world.makeMapPoint(woodcutter + Position(1, 1));
++    BOOST_TEST_REQUIRE(world.getNode(near).owner == VIEWER + 1u);
++    const noTree& oak = place(world, near, new noTree(near, OAK, GROWN));
++    BOOST_TEST(workshops::isLitIn(world, VIEWER, areas, near, oak));
++    // A tree still growing is the forester's, a pineapple gives no wood
++    const noTree& young = place(world, near, new noTree(near, OAK, YOUNG));
++    BOOST_TEST(!workshops::isLitIn(world, VIEWER, areas, near, young));
++    BOOST_TEST(workshops::isLitIn(world, VIEWER, {{woodcutter, radius, WorkResource::YoungTrees}}, near, young));
++    const noTree& pineapple = place(world, near, new noTree(near, PINEAPPLE, GROWN));
++    BOOST_TEST(!workshops::isLitIn(world, VIEWER, areas, near, pineapple));
++    // Granite and fields only in the areas of their kinds
++    const noGranite& granite = place(world, near, new noGranite(GraniteType::One, 5));
++    BOOST_TEST(!workshops::isLitIn(world, VIEWER, areas, near, granite));
++    BOOST_TEST(workshops::isLitIn(world, VIEWER, {{woodcutter, radius, WorkResource::Granite}}, near, granite));
++    const noGrainfield& field = place(world, near, new noGrainfield(near));
++    BOOST_TEST(workshops::isLitIn(world, VIEWER, {{woodcutter, 2, WorkResource::Grain}}, near, field));
++
++    // Beyond the radius nothing
++    MapPoint far = woodcutter;
++    for(unsigned i = 0; i <= radius; i++)
++        far = world.getNeighbour(far, Direction::East);
++    BOOST_TEST_REQUIRE(world.calcDistance(far, woodcutter) == radius + 1);
++    const noTree& beyond = place(world, far, new noTree(far, OAK, GROWN));
++    BOOST_TEST(!workshops::isLitIn(world, VIEWER, areas, far, beyond));
++
++    // Nothing on the land of others, even in an own area, and nothing for another viewer
++    const MapPoint other = world.makeMapPoint(world.getPlayer(1).getHQPos() + Position(1, 1));
++    BOOST_TEST_REQUIRE(world.getNode(other).owner == 2u);
++    const noTree& foreign = place(world, other, new noTree(other, OAK, GROWN));
++    BOOST_TEST(!workshops::isLitIn(world, VIEWER, {{other, radius, WorkResource::Trees}}, other, foreign));
++    BOOST_TEST(!workshops::isLitIn(world, 1, areas, near, field));
++    // No areas, nothing lit
++    BOOST_TEST(!workshops::isLitIn(world, VIEWER, {}, near, field));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

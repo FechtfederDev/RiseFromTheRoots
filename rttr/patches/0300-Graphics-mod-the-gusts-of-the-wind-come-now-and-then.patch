@@ -1,0 +1,297 @@
+From 81c26bddcb575e4f4f848d4af9641baff31d8a1e Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 300/677] Graphics mod: the gusts of the wind come now and
+ then, the forests rest in between (prototype)
+
+Time is cut into slots as long as wind_forest_gust_gap_s; one front of gusts starts in each slot at a
+random time, fades in and out smoothly, and between the fronts the forests are calm. The luck comes
+from the render time and a seed of its own, never from the game. A row on the F6 page sets the gap.
+---
+ libs/s25main/graphicsMod/wind/ForestWind.cpp | 69 ++++++++++++++-
+ libs/s25main/graphicsMod/wind/ForestWind.h   | 17 ++++
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp |  4 +-
+ tests/s25Main/simple/testForestWind.cpp      | 90 +++++++++++++++++++-
+ 4 files changed, 172 insertions(+), 8 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/wind/ForestWind.cpp b/libs/s25main/graphicsMod/wind/ForestWind.cpp
+index 44d74e8c2..6587180c6 100644
+--- a/libs/s25main/graphicsMod/wind/ForestWind.cpp
++++ b/libs/s25main/graphicsMod/wind/ForestWind.cpp
+@@ -6,11 +6,14 @@
+ #include "RTTR_Assert.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/clouds/CloudShadow.h"
++#include "graphicsMod/core/DevConfig.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "gameData/MapConsts.h"
+ #include <algorithm>
+ #include <array>
++#include <chrono>
+ #include <cmath>
++#include <cstdint>
+ 
+ namespace graphicsMod::forestWind {
+ 
+@@ -64,9 +67,50 @@ namespace {
+         return smoothstep(-0.15f, 0.55f, sum / weights);
+     }
+ 
++    /// Number 0 .. 1 of a slot (mixing of the bits, same on every machine)
++    float slotRandom(const std::int64_t slot, const unsigned seed)
++    {
++        std::uint64_t z = static_cast<std::uint64_t>(slot) * 0x9E3779B97F4A7C15ULL + seed;
++        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
++        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
++        z ^= z >> 31;
++        return static_cast<float>(z >> 40) / static_cast<float>(1u << 24);
++    }
++
+     float lerp(float a, float b, float t) { return a + (b - a) * t; }
+ } // namespace
+ 
++float getEnvelope(const double seconds, const float gapSeconds, const unsigned seed)
++{
++    if(gapSeconds <= 0.f)
++        return 1.f;
++    const double gap = gapSeconds;
++    const auto slot = static_cast<std::int64_t>(std::floor(seconds / gap));
++    // The fronts that may still run: those of this slot and of the slots before it as far as a front lasts
++    const auto back = static_cast<std::int64_t>(std::ceil(GUST_DURATION_S / gap));
++    float env = 0.f;
++    for(std::int64_t s = slot; s >= slot - back; s--)
++    {
++        const double start = (static_cast<double>(s) + 0.25 + 0.5 * slotRandom(s, seed)) * gap;
++        const double x = seconds - start;
++        if(x < 0. || x > GUST_DURATION_S)
++            continue;
++        env =
++          std::max(env, smoothstep(0.f, static_cast<float>(GUST_FADE_S), static_cast<float>(x))
++                          * smoothstep(0.f, static_cast<float>(GUST_FADE_S), static_cast<float>(GUST_DURATION_S - x)));
++    }
++    return env;
++}
++
++unsigned getSeed()
++{
++    if(devConfig::isReproducible())
++        return 0x5EED5EEDu;
++    static const unsigned seed = static_cast<unsigned>(
++      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
++    return seed;
++}
++
+ Params getParams()
+ {
+     Params p;
+@@ -75,6 +119,7 @@ Params getParams()
+     p.widthNodes = static_cast<float>(reg::value(reg::Key::wind_forest_width_nodes));
+     p.recoil = static_cast<float>(reg::value(reg::Key::wind_forest_recoil_percent)) / 100.f;
+     p.brighten = static_cast<float>(reg::value(reg::Key::wind_forest_brighten_percent)) / 100.f;
++    p.gapSeconds = static_cast<float>(reg::value(reg::Key::wind_forest_gust_gap_s));
+     return p;
+ }
+ 
+@@ -100,8 +145,28 @@ Sway getSway(const PointF& groundPos, const PointF& mapSize, const double second
+ {
+     RTTR_Assert(mapSize.x > 0.f && mapSize.y > 0.f);
+     Sway sway;
+-    sway.gust = getGust(groundPos, mapSize, seconds, params);
+-    const float before = getGust(groundPos, mapSize, seconds - RECOIL_LAG_S, params);
++    // (between the fronts: calm, and the field is not even computed; the envelope is the same for all trees of a frame)
++    static double lastSeconds[2] = {-1., -1.};
++    static float lastGap[2] = {-1.f, -1.f}, lastEnv[2] = {0.f, 0.f};
++    static unsigned lastSeed[2] = {0, 0};
++    const auto envelope = [&](const int i, const double t) {
++        const unsigned seed = getSeed();
++        if(lastSeconds[i] != t || lastGap[i] != params.gapSeconds || lastSeed[i] != seed)
++        {
++            lastSeconds[i] = t;
++            lastGap[i] = params.gapSeconds;
++            lastSeed[i] = seed;
++            lastEnv[i] = getEnvelope(t, params.gapSeconds, seed);
++        }
++        return lastEnv[i];
++    };
++    const float envNow = envelope(0, seconds);
++    const float envBefore = envelope(1, seconds - RECOIL_LAG_S);
++    if(envNow <= 0.f && envBefore <= 0.f)
++        return sway;
++    sway.gust = envNow > 0.f ? envNow * getGust(groundPos, mapSize, seconds, params) : 0.f;
++    const float before =
++      envBefore > 0.f ? envBefore * getGust(groundPos, mapSize, seconds - RECOIL_LAG_S, params) : 0.f;
+     sway.lean = sway.gust - params.recoil * before;
+     return sway;
+ }
+diff --git a/libs/s25main/graphicsMod/wind/ForestWind.h b/libs/s25main/graphicsMod/wind/ForestWind.h
+index 7173a399f..4adf8d8d5 100644
+--- a/libs/s25main/graphicsMod/wind/ForestWind.h
++++ b/libs/s25main/graphicsMod/wind/ForestWind.h
+@@ -21,6 +21,13 @@
+ /// over the border of the map without a seam, and no tree has a phase of its own: one sees a wave go through the
+ /// forest. Time as the clouds (cloudShadow::getSeconds: real time, with reproducible frames the time of the game).
+ ///
++/// The gusts come now and then, not all the time: in the time between them the forests are calm (no lean, no
++/// brightening). Time is cut into slots as long as the gap set (wind_forest_gust_gap_s); in each slot one front of
++/// gusts starts at a random time in its middle half, runs GUST_DURATION_S and fades in and out smoothly (GUST_FADE_S).
++/// The fronts follow each other between half and one and a half times the gap. The luck comes from the time and a seed
++/// of its own (never from the game: no state of the game, no random numbers of the game). Gap 0: the gusts blow all
++/// the time.
++///
+ /// Display only: the sprites of the trees keep their texture, only the corners of the quads of the body move (the mask
+ /// pass, shadows and the object list keep the sprite as the original draws it). Without the setting "wind_forest" (the
+ /// default 0) nothing changes.
+@@ -39,6 +46,8 @@ struct Params
+     float recoil = 0.3f;
+     /// Brightening of the leaves in the middle of a gust (0 .. 1: share of their colour added at the top)
+     float brighten = 0.5f;
++    /// Mean time between two fronts of gusts (seconds); 0: the gusts never rest
++    float gapSeconds = 120.f;
+ };
+ /// The settings now; unchanged defaults without register entries are the values above
+ Params getParams();
+@@ -50,6 +59,14 @@ constexpr double RECOIL_LAG_S = 0.8;
+ /// Strips a sprite is cut into across, and the exponent of the weight of the height of a strip
+ constexpr unsigned NUM_STRIPS = 4;
+ constexpr float HEIGHT_EXPONENT = 2.f;
++/// Time a front of gusts lasts including the fading in and out, and the time of each fade (seconds)
++constexpr double GUST_DURATION_S = 24.;
++constexpr double GUST_FADE_S = 6.;
++/// Strength of the fronts at a time (0 .. 1: calm .. full gusts); pure function of the time, the gap and the seed
++float getEnvelope(double seconds, float gapSeconds, unsigned seed);
++/// The seed of this run: fixed with reproducible frames, else from the clock at the first use
++unsigned getSeed();
++
+ /// Gusts weaker than this brighten nothing
+ constexpr float MIN_BRIGHT = 0.04f;
+ /// Tint of the added light (display colour: a little yellow, the underside of leaves)
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index e17f87243..cebd14b83 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -132,9 +132,9 @@ const std::array<SliderPage, 6> sliderPages = {{
+    graphicsMod::reg::Key::wind_forest,
+    {{graphicsMod::reg::Key::wind_forest_tilt_deg, graphicsMod::reg::Key::wind_forest_speed_nodes_s,
+      graphicsMod::reg::Key::wind_forest_width_nodes, graphicsMod::reg::Key::wind_forest_recoil_percent,
+-     graphicsMod::reg::Key::wind_forest_brighten_percent}},
++     graphicsMod::reg::Key::wind_forest_brighten_percent, graphicsMod::reg::Key::wind_forest_gust_gap_s}},
+    {{gettext_noop("Lean"), gettext_noop("Speed of the gusts"), gettext_noop("Width of a gust"),
+-     gettext_noop("Swing back"), gettext_noop("Lighter leaves")}}},
++     gettext_noop("Swing back"), gettext_noop("Lighter leaves"), gettext_noop("Gust gap")}}},
+   {gettext_noop("Far view military"),
+    graphicsMod::reg::Key::far_view,
+    {{graphicsMod::reg::Key::far_view_military_look, graphicsMod::reg::Key::far_view_aura_edge_px,
+diff --git a/tests/s25Main/simple/testForestWind.cpp b/tests/s25Main/simple/testForestWind.cpp
+index 5f616e4ec..ddd2d9dad 100644
+--- a/tests/s25Main/simple/testForestWind.cpp
++++ b/tests/s25Main/simple/testForestWind.cpp
+@@ -20,9 +20,10 @@ struct Defaults
+     ~Defaults() { reset(); }
+     static void reset()
+     {
+-        for(const reg::Key key : {reg::Key::wind_forest, reg::Key::wind_forest_tilt_deg,
+-                                  reg::Key::wind_forest_speed_nodes_s, reg::Key::wind_forest_width_nodes,
+-                                  reg::Key::wind_forest_recoil_percent, reg::Key::wind_forest_brighten_percent})
++        for(const reg::Key key :
++            {reg::Key::wind_forest, reg::Key::wind_forest_tilt_deg, reg::Key::wind_forest_speed_nodes_s,
++             reg::Key::wind_forest_width_nodes, reg::Key::wind_forest_recoil_percent,
++             reg::Key::wind_forest_brighten_percent, reg::Key::wind_forest_gust_gap_s})
+             reg::set(key, reg::entry(key).defaultValue);
+     }
+ };
+@@ -69,13 +70,94 @@ BOOST_AUTO_TEST_CASE(ValuesInTheirUnits)
+     BOOST_TEST(p.widthNodes == 9.f);
+     BOOST_TEST(p.recoil == 0.3f);
+     BOOST_TEST(p.brighten == 0.5f);
++    BOOST_TEST(p.gapSeconds == 120.f);
+     reg::set(reg::Key::wind_forest_tilt_deg, 12);
+     BOOST_TEST(fw::getParams().tiltDeg == 12.f);
++    reg::set(reg::Key::wind_forest_gust_gap_s, 300);
++    BOOST_TEST(fw::getParams().gapSeconds == 300.f);
++}
++
++BOOST_AUTO_TEST_CASE(GustsComeNowAndThen)
++{
++    constexpr unsigned seed = 1234;
++    // Gap 0: the gusts never rest
++    BOOST_TEST(fw::getEnvelope(17.3, 0.f, seed) == 1.f);
++    // Default gap: calm most of the time, a front now and then, fading in and out without a jump
++    const float gap = 120.f;
++    const double step = 0.25, total = 7200.;
++    unsigned visible = 0, calm = 0, fronts = 0, samples = 0;
++    float last = 0.f, maxJump = 0.f, maxEnv = 0.f;
++    double lastStart = -1., minSpacing = 1e9, maxSpacing = 0.;
++    for(double t = 0.; t < total; t += step, samples++)
++    {
++        const float e = fw::getEnvelope(t, gap, seed);
++        BOOST_REQUIRE(e >= 0.f && e <= 1.f);
++        maxJump = std::max(maxJump, std::abs(e - last));
++        maxEnv = std::max(maxEnv, e);
++        if(e > 0.5f)
++            visible++;
++        if(e == 0.f)
++            calm++;
++        if(e > 0.f && last == 0.f)
++        {
++            fronts++;
++            if(lastStart >= 0.)
++            {
++                minSpacing = std::min(minSpacing, t - lastStart);
++                maxSpacing = std::max(maxSpacing, t - lastStart);
++            }
++            lastStart = t;
++        }
++        last = e;
++    }
++    BOOST_TEST(maxEnv == 1.f);
++    // Smooth: no step between two frames of a quarter second
++    BOOST_TEST(maxJump < 0.1f);
++    // About one front per 2 minutes (60 in two hours), between one and three minutes apart
++    BOOST_TEST(fronts >= 50u);
++    BOOST_TEST(fronts <= 70u);
++    BOOST_TEST(minSpacing > 50.);
++    BOOST_TEST(maxSpacing < 190.);
++    // The share of the time with a gust to see (above half strength) is a fifth or less, the rest mostly calm
++    BOOST_TEST(static_cast<double>(visible) / samples < 0.2);
++    BOOST_TEST(static_cast<double>(visible) / samples > 0.08);
++    BOOST_TEST(static_cast<double>(calm) / samples > 0.7);
++    BOOST_TEST_MESSAGE("share with a visible gust (> 0.5): " << 100. * visible / samples << " % of the time, " << fronts
++                                                             << " fronts in 2 h");
++    // Same time, same seed: same luck; another seed: another luck
++    BOOST_TEST(fw::getEnvelope(95., gap, seed) == fw::getEnvelope(95., gap, seed));
++    bool differs = false;
++    for(double t = 0.; t < 600.; t += 1.)
++        differs |= fw::getEnvelope(t, gap, seed) != fw::getEnvelope(t, gap, seed + 1);
++    BOOST_TEST(differs);
++    // A short gap: fronts overlap without exceeding one
++    for(double t = 0.; t < 200.; t += 0.5)
++        BOOST_TEST(fw::getEnvelope(t, 5.f, seed) <= 1.f);
++}
++
++BOOST_AUTO_TEST_CASE(CalmBetweenTheFrontsHasNoSway)
++{
++    const PointF size = fw::getGroundSize(128, 128);
++    fw::Params params;
++    const unsigned seed = fw::getSeed();
++    // A time in the calm: the field is zero everywhere
++    double calmTime = 0.;
++    while(fw::getEnvelope(calmTime, params.gapSeconds, seed) > 0.f
++          || fw::getEnvelope(calmTime - fw::RECOIL_LAG_S, params.gapSeconds, seed) > 0.f)
++        calmTime += 1.;
++    for(int i = 0; i < 20; i++)
++    {
++        const fw::Sway s = fw::getSway(fw::getGroundPos(i * 5, i * 3), size, calmTime, params);
++        BOOST_TEST(s.gust == 0.f);
++        BOOST_TEST(s.lean == 0.f);
++    }
+ }
+ 
+ BOOST_AUTO_TEST_CASE(FieldRepeatsWithTheMapAndTravels)
+ {
+-    const fw::Params params = fw::getParams();
++    fw::Params params = fw::getParams();
++    // (the field itself, without the pauses)
++    params.gapSeconds = 0.f;
+     const PointF size = fw::getGroundSize(128, 128);
+     float maxGust = 0.f, minGust = 1.f;
+     for(int i = 0; i < 40; i++)

@@ -1,0 +1,364 @@
+From f94d350c9950b7b62a9a797090f34f458553e27c Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 524/677] Graphics mod: the GL driver and the frame times in
+ the log
+
+Before the first frame of the world in a GL context, the vendor, GPU and version of its driver; every 30 s of frames with the world drawn, when the new look is switched and when the world is no longer drawn, one line with the frames per second, median, 95th percentile and maximum of the frame time, the time drawing the world takes, the zoom and whether the new look is shown. Reports of drawing errors and of slow frames then say which driver drew them and how fast. The frame profiler of the core calls a frame listener at the end of every frame for it.
+---
+ libs/s25main/graphicsMod/FrameStats.cpp       | 165 ++++++++++++++++++
+ libs/s25main/graphicsMod/FrameStats.h         |  44 +++++
+ libs/s25main/graphicsMod/WorldViewHook.cpp    |   6 +
+ .../s25main/graphicsMod/core/FrameProfile.cpp |  11 ++
+ libs/s25main/graphicsMod/core/FrameProfile.h  |   3 +
+ tests/s25Main/simple/testFrameStats.cpp       |  51 ++++++
+ 6 files changed, 280 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/FrameStats.cpp
+ create mode 100644 libs/s25main/graphicsMod/FrameStats.h
+ create mode 100644 tests/s25Main/simple/testFrameStats.cpp
+
+diff --git a/libs/s25main/graphicsMod/FrameStats.cpp b/libs/s25main/graphicsMod/FrameStats.cpp
+new file mode 100644
+index 000000000..0174635ac
+--- /dev/null
++++ b/libs/s25main/graphicsMod/FrameStats.cpp
+@@ -0,0 +1,165 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "FrameStats.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/core/GlContext.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <boost/format.hpp>
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <string>
++
++namespace graphicsMod::frameStats {
++
++namespace {
++    /// Zoom factors closer than this are written as one
++    constexpr float SAME_ZOOM = 0.005f;
++
++    double nowMs()
++    {
++        using clock = std::chrono::steady_clock;
++        return std::chrono::duration<double, std::milli>(clock::now().time_since_epoch()).count();
++    }
++
++    struct State
++    {
++        Report report;
++        /// End of the frame before (ms of nowMs), < 0: none with the world drawn
++        double lastEnd = -1.;
++        /// Start of the view of the world drawn now (< 0: none) and the CPU time of the views of this frame
++        double worldBegin = -1.;
++        double worldMs = 0.;
++        bool worldDrawn = false;
++        /// endFrame and writeReport are called at the end of each frame and when the GL context is released
++        bool isListening = false;
++        /// The GL context whose driver is in the log (glContext::getId, 0: none)
++        unsigned driverContext = 0;
++    };
++    /// (an object of the namespace: it still exists when the GL context is released at the end of the program, before
++    /// the log)
++    State stats;
++    void writeReport(bool contextCurrent);
++    State& state()
++    {
++        if(!stats.isListening)
++        {
++            stats.isListening = true;
++            graphicsMod::frameProfile::setFrameListener(endFrame);
++            graphicsMod::glContext::addReleaser(writeReport);
++        }
++        return stats;
++    }
++
++    /// Vendor, GPU and version of the GL driver in the log, so that reports of drawing errors say which one drew
++    void writeDriver()
++    {
++        const auto glText = [](GLenum name) {
++            const auto* text = glGetString ? reinterpret_cast<const char*>(glGetString(name)) : nullptr;
++            return std::string(text ? text : "?");
++        };
++        LOG.write("OpenGL driver: %1% | %2% | %3% | GLSL %4%\n") % glText(GL_VENDOR) % glText(GL_RENDERER)
++          % glText(GL_VERSION) % glText(GL_SHADING_LANGUAGE_VERSION);
++    }
++
++    /// Writes the frames so far, if they cover at least minSeconds, and starts anew
++    void flush(State& s, double minSeconds)
++    {
++        if(s.report.seconds >= minSeconds && !s.report.frameMs.empty())
++            LOG.write("%1%\n") % formatReport(std::move(s.report));
++        s.report = Report();
++        s.lastEnd = -1.;
++    }
++    void writeReport(bool /*contextCurrent*/) { flush(state(), MIN_REPORT_SECONDS); }
++
++    /// Value at this share of the sorted values (nearest rank), values not empty
++    float percentile(std::vector<float>& values, double share)
++    {
++        const auto rank = static_cast<std::size_t>(std::ceil(share * static_cast<double>(values.size())));
++        const auto it = values.begin() + static_cast<std::ptrdiff_t>(std::max<std::size_t>(rank, 1) - 1);
++        std::nth_element(values.begin(), it, values.end());
++        return *it;
++    }
++} // namespace
++
++void beginWorld(const float zoom, const bool newLook)
++{
++    State& s = state();
++    if(s.driverContext != glContext::getId())
++    {
++        s.driverContext = glContext::getId();
++        writeDriver();
++    }
++    if(!s.report.frameMs.empty() && newLook != s.report.newLook)
++    {
++        flush(s, MIN_REPORT_SECONDS);
++        s.worldMs = 0.;
++    }
++    s.worldBegin = nowMs();
++    if(!s.worldDrawn && s.report.frameMs.empty())
++    {
++        s.report.zoomMin = s.report.zoomMax = zoom;
++        s.report.newLook = newLook;
++    }
++    s.report.zoomMin = std::min(s.report.zoomMin, zoom);
++    s.report.zoomMax = std::max(s.report.zoomMax, zoom);
++    s.worldDrawn = true;
++}
++
++void endWorld()
++{
++    State& s = state();
++    if(s.worldBegin < 0.)
++        return;
++    s.worldMs += nowMs() - s.worldBegin;
++    s.worldBegin = -1.;
++}
++
++void endFrame()
++{
++    State& s = state();
++    const double now = nowMs();
++    if(!s.worldDrawn)
++    {
++        flush(s, MIN_REPORT_SECONDS);
++        return;
++    }
++    if(s.lastEnd >= 0.)
++    {
++        s.report.frameMs.push_back(static_cast<float>(now - s.lastEnd));
++        s.report.worldMs.push_back(static_cast<float>(s.worldMs));
++        s.report.seconds += (now - s.lastEnd) / 1000.;
++    }
++    s.lastEnd = now;
++    s.worldMs = 0.;
++    s.worldDrawn = false;
++    if(s.report.seconds >= REPORT_SECONDS)
++    {
++        flush(s, REPORT_SECONDS);
++        s.lastEnd = now;
++    }
++}
++
++std::string formatReport(Report report)
++{
++    if(report.frameMs.empty() || report.seconds <= 0.)
++        return std::string();
++    const std::string zoom = report.zoomMax - report.zoomMin < SAME_ZOOM ?
++                               (boost::format("%.2f") % report.zoomMin).str() :
++                               (boost::format("%.2f-%.2f") % report.zoomMin % report.zoomMax).str();
++    const std::size_t frames = report.frameMs.size();
++    const float frameMax = *std::max_element(report.frameMs.begin(), report.frameMs.end());
++    return (boost::format(
++              "Frame times at zoom %1%, new look %2%, over %3$.0f s (%4% frames): %5$.1f fps, frame median "
++              "%6$.1f ms, 95%% %7$.1f ms, max %8$.1f ms; drawing the world median %9$.1f ms, 95%% %10$.1f ms")
++            % zoom % (report.newLook ? "on" : "off") % report.seconds % frames
++            % (static_cast<double>(frames) / report.seconds) % percentile(report.frameMs, 0.5)
++            % percentile(report.frameMs, 0.95) % frameMax % percentile(report.worldMs, 0.5)
++            % percentile(report.worldMs, 0.95))
++      .str();
++}
++
++} // namespace graphicsMod::frameStats
+diff --git a/libs/s25main/graphicsMod/FrameStats.h b/libs/s25main/graphicsMod/FrameStats.h
+new file mode 100644
+index 000000000..4e80b3431
+--- /dev/null
++++ b/libs/s25main/graphicsMod/FrameStats.h
+@@ -0,0 +1,44 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <string>
++#include <vector>
++
++/// Frame times of the game in the log, so that a player can tell how it runs on his computer: after every
++/// REPORT_SECONDS of frames with the world drawn, when the new look is switched, and when the world is no longer drawn,
++/// one line with the frames per second, median, 95th percentile and maximum of the frame time, the time drawing the
++/// world takes (on the CPU, waiting for the driver included; the rest of a frame is the game and waiting for the
++/// screen), the zoom and whether the new look is shown. Before the first frame of the world in a GL context the vendor,
++/// GPU and version of its driver. Reads clocks and the driver strings only, changes nothing that is drawn.
++namespace graphicsMod::frameStats {
++
++/// Seconds of frames per line in the log
++constexpr double REPORT_SECONDS = 30.;
++/// Fewest seconds of frames for a line when the world is no longer drawn (leaving the game, the end of the program)
++constexpr double MIN_REPORT_SECONDS = 5.;
++
++/// A view of the world starts drawing (not the second draw of the mask pass), at this zoom factor, with the new look
++/// shown or not
++void beginWorld(float zoom, bool newLook);
++/// That view is drawn
++void endWorld();
++/// The frame is on the screen (after the buffers were swapped; the frame listener of frameProfile from the first view
++/// of the world on)
++void endFrame();
++
++/// The frames of one line
++struct Report
++{
++    double seconds = 0.;
++    float zoomMin = 0.f, zoomMax = 0.f;
++    bool newLook = false;
++    /// Time from the end of a frame to the end of the next one, time drawing the world in it (ms)
++    std::vector<float> frameMs, worldMs;
++};
++/// The line written for these frames
++std::string formatReport(Report report);
++
++} // namespace graphicsMod::frameStats
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index e229d4db2..5afcc2880 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -6,6 +6,8 @@
+ #include "GamePlayer.h"
+ #include "Loader.h"
+ #include "RTTR_Assert.h"
++#include "graphicsMod/FrameStats.h"
++#include "graphicsMod/NewLook.h"
+ #include "graphicsMod/OverlayFont.h"
+ #include "graphicsMod/ViewVisibility.h"
+ #include "graphicsMod/farview/FarViewEconomyPanel.h"
+@@ -41,11 +43,15 @@ DrawScope::DrawScope(GameWorldView& view)
+     : view_(view), profileWorld_(frameProfile::World), profile_(std::in_place, frameProfile::LookBegin), look_(view)
+ {
+     profile_.reset();
++    if(!worldLook::isMaskPass())
++        frameStats::beginWorld(view.getZoomFactor(), newLook::isOn());
+ }
+ 
+ DrawScope::~DrawScope()
+ {
+     profile_.reset();
++    if(!worldLook::isMaskPass())
++        frameStats::endWorld();
+ }
+ 
+ bool DrawScope::isZoomAdvancing() const
+diff --git a/libs/s25main/graphicsMod/core/FrameProfile.cpp b/libs/s25main/graphicsMod/core/FrameProfile.cpp
+index 138567402..a28cb3b23 100644
+--- a/libs/s25main/graphicsMod/core/FrameProfile.cpp
++++ b/libs/s25main/graphicsMod/core/FrameProfile.cpp
+@@ -531,8 +531,19 @@ void endDraw()
+     s.swapStart = nowMs();
+ }
+ 
++namespace {
++    void (*frameListener)() = nullptr;
++} // namespace
++
++void setFrameListener(void (*listener)())
++{
++    frameListener = listener;
++}
++
+ void endFrame()
+ {
++    if(frameListener)
++        frameListener();
+     State& s = st();
+     if(!s.on)
+         return;
+diff --git a/libs/s25main/graphicsMod/core/FrameProfile.h b/libs/s25main/graphicsMod/core/FrameProfile.h
+index 0ed32fb83..f40a2b51c 100644
+--- a/libs/s25main/graphicsMod/core/FrameProfile.h
++++ b/libs/s25main/graphicsMod/core/FrameProfile.h
+@@ -109,6 +109,9 @@ void beginFrame();
+ void endDraw();
+ /// After the buffer swap
+ void endFrame();
++/// Called by endFrame at the end of every frame, also while the profiler is off (the frame statistics of the log,
++/// graphicsMod::frameStats, outside the core); nullptr: none
++void setFrameListener(void (*listener)());
+ 
+ /// Zoom level the profiler wants to hold now (the index into ZOOM_FACTORS), with or without a smooth transition. The
+ /// driver of the game applies the camera wishes to the world view once per main loop (the capture mode, also without
+diff --git a/tests/s25Main/simple/testFrameStats.cpp b/tests/s25Main/simple/testFrameStats.cpp
+new file mode 100644
+index 000000000..b20b83e41
+--- /dev/null
++++ b/tests/s25Main/simple/testFrameStats.cpp
+@@ -0,0 +1,51 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/FrameStats.h"
++#include <boost/test/unit_test.hpp>
++#include <string>
++
++namespace frameStats = graphicsMod::frameStats;
++
++namespace {
++/// Ten frames of 10, 20, ... 100 ms in 6 s, the world drawn in half of each
++frameStats::Report makeReport(float zoomMin, float zoomMax)
++{
++    frameStats::Report report;
++    report.seconds = 6.;
++    report.zoomMin = zoomMin;
++    report.zoomMax = zoomMax;
++    report.newLook = true;
++    // (in another order than sorted: the percentiles sort)
++    for(const float ms : {30.f, 100.f, 10.f, 70.f, 50.f, 20.f, 90.f, 40.f, 80.f, 60.f})
++    {
++        report.frameMs.push_back(ms);
++        report.worldMs.push_back(ms / 2.f);
++    }
++    return report;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(FrameStats)
++
++BOOST_AUTO_TEST_CASE(LineWithPercentilesAndZoom)
++{
++    BOOST_TEST(
++      frameStats::formatReport(makeReport(1.f, 1.f))
++      == "Frame times at zoom 1.00, new look on, over 6 s (10 frames): 1.7 fps, frame median 50.0 ms, 95% 100.0 "
++         "ms, max 100.0 ms; drawing the world median 25.0 ms, 95% 50.0 ms");
++}
++
++BOOST_AUTO_TEST_CASE(ZoomRange)
++{
++    const std::string line = frameStats::formatReport(makeReport(0.5f, 1.f));
++    BOOST_TEST(line.substr(0, 30) == "Frame times at zoom 0.50-1.00,");
++}
++
++BOOST_AUTO_TEST_CASE(NoFramesNoLine)
++{
++    BOOST_TEST(frameStats::formatReport(frameStats::Report()).empty());
++}
++
++BOOST_AUTO_TEST_SUITE_END()

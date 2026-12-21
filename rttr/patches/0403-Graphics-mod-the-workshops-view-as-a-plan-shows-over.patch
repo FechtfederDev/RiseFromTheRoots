@@ -1,0 +1,896 @@
+From ff77386ab568ce80c309745a30cde8fe65bc9d2d Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 403/677] Graphics mod: the workshops view as a plan shows over
+ a workshop working below the setting far_view_workshop_cause_below_percent
+ why it works little, as far as the game knows it: a good missing that the
+ worker waits for, no worker, no free land or no resources round it for the
+ worker; only own workshops (prototype)
+
+---
+ libs/s25main/graphicsMod/WorldViewHook.cpp    |   4 +
+ .../graphicsMod/farview/FarViewGame.cpp       |   9 +
+ .../farview/FarViewWorkshopCauses.cpp         | 340 ++++++++++++++++++
+ .../farview/FarViewWorkshopCauses.h           | 100 ++++++
+ .../graphicsMod/farview/FarViewWorkshops.cpp  |   9 +
+ .../graphicsMod/farview/FarViewWorkshops.h    |   3 +
+ .../graphicsMod/languages/graphicsMod.pot     |  24 ++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  24 ++
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |   6 +-
+ .../integration/testFarViewWorkshopCauses.cpp |  92 +++++
+ .../simple/testFarViewWorkshopCauses.cpp      | 125 +++++++
+ 11 files changed, 734 insertions(+), 2 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewWorkshopCauses.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewWorkshopCauses.h
+ create mode 100644 tests/s25Main/integration/testFarViewWorkshopCauses.cpp
+ create mode 100644 tests/s25Main/simple/testFarViewWorkshopCauses.cpp
+
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index bc81f71f6..d2bd189a5 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -13,6 +13,7 @@
+ #include "graphicsMod/farview/FarViewMapTable.h"
+ #include "graphicsMod/farview/FarViewMilitaryPlan.h"
+ #include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/farview/FarViewWorkshopCauses.h"
+ #include "graphicsMod/farview/FarViewWorkshops.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/maplook/MapLook.h"
+@@ -66,6 +67,7 @@ bool DrawScope::beginObjects()
+     farView::goods::beginFrame();
+     farView::militaryPlan::beginFrame();
+     farView::workshops::beginFrame(frame::current(), view_);
++    farView::workshopCauses::beginFrame();
+     farView::observeGround(view_.getWorld(), view_.getViewer().getTerrainRenderer(), view_.getFirstPt(),
+                            view_.getLastPt());
+     // The views of the far view add the spots of the buildings round the drawn nodes (their glow reaches in)
+@@ -89,6 +91,8 @@ void DrawScope::endObjects()
+     mapLook::endObjects();
+     // The symbols of the troops of the military view over the map (after the sprites of the map look are collected)
+     farView::militaryPlan::drawTroops(frame::current());
++    // The causes of a low productivity over the workshops of the workshops view
++    farView::workshopCauses::draw(frame::current());
+     profile_.emplace(frameProfile::Gui);
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index d282b83fc..233fb28c5 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -26,6 +26,7 @@
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
+ #include "graphicsMod/farview/FarViewRenderer.h"
++#include "graphicsMod/farview/FarViewWorkshopCauses.h"
+ #include "graphicsMod/farview/FarViewWorkshops.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/maplook/MapLook.h"
+@@ -559,6 +560,14 @@ void observeObject(const frame::FrameContext& context, const GameWorldBase& worl
+     // Only what the viewer owns: the strength and the productivity of others are no business of the viewer
+     if(!isOwnLand(context.world.viewer->getPlayerId(), owner + 1u))
+         return;
++    if(object.getGOT() == GO_Type::NobUsual && showsEconomyPlan())
++    {
++        const auto& building = static_cast<const nobUsual&>(object);
++        if(isHighlightedWorkshop(building.getBuildingType()))
++            workshopCauses::add(world, context.world.viewer->getPlayerId(), building,
++                                PointF(static_cast<float>(pos.x),
++                                       static_cast<float>(pos.y) - militaryPlan::getTopHeight(building.getSize())));
++    }
+     facts.x = static_cast<float>(pos.x);
+     facts.y = static_cast<float>(pos.y);
+     facts.color = world.getPlayer(owner).color;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWorkshopCauses.cpp b/libs/s25main/graphicsMod/farview/FarViewWorkshopCauses.cpp
+new file mode 100644
+index 000000000..ff3d4fc1e
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewWorkshopCauses.cpp
+@@ -0,0 +1,340 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewWorkshopCauses.h"
++#include "EventManager.h"
++#include "Loader.h"
++#include "RTTR_Assert.h"
++#include "buildings/nobUsual.h"
++#include "figures/nofBuildingWorker.h"
++#include "figures/nofFarmhand.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/farview/FarViewWorkshops.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/maplook/MapLook.h"
++#include "graphicsMod/ui/UiPainter.h"
++#include "graphicsMod/ui/UiTokens.h"
++#include "ogl/ITexture.h"
++#include "world/GameWorldBase.h"
++#include "gameTypes/MineResourceBehavior.h"
++#include "gameTypes/Resource.h"
++#include "gameData/BuildingConsts.h"
++#include "gameData/BuildingProperties.h"
++#include "gameData/GameConsts.h"
++#include "gameData/JobConsts.h"
++#include "s25util/colors.h"
++#include <algorithm>
++#include <cmath>
++#include <unordered_map>
++
++namespace graphicsMod::farView::workshopCauses {
++
++namespace {
++    /// Game frames a cause read stays shown before it is read again (as often as the chains of the goods are sought)
++    constexpr unsigned REREAD_GF = 20;
++    /// Most workshops whose causes are kept between readings; more and all are read again
++    constexpr size_t MAX_KEPT = 4096;
++    /// Free space between two symbols and between the row and the top of the building, in pixels of the interface
++    constexpr float GAP_PX = 2.f;
++    constexpr float LIFT_PX = 6.f;
++    /// Width of the ring of a symbol and of its stroke for a lack, as shares of its width
++    constexpr float RING_SHARE = 0.08f;
++    constexpr float STROKE_SHARE = 0.1f;
++    /// Share of the width of a symbol its picture takes
++    constexpr float PICTURE_SHARE = 0.72f;
++    /// The colour of the stroke across a symbol: what lacks, in the red of rust
++    constexpr uiTokens::Rgba LACK(0xb4, 0x4a, 0x32, 0xff);
++
++    struct Kept
++    {
++        unsigned gf;
++        std::vector<Symbol> symbols;
++    };
++    std::unordered_map<unsigned, Kept>& kept()
++    {
++        static std::unordered_map<unsigned, Kept> instance;
++        return instance;
++    }
++
++    struct Row
++    {
++        PointF top;
++        std::vector<Symbol> symbols;
++        std::optional<Job> job;
++    };
++    std::vector<Row>& frameRows()
++    {
++        static std::vector<Row> rows;
++        return rows;
++    }
++
++    /// The land round a farmhand gives him something to do: a point of his work radius good for his work, as the
++    /// game asks when he looks for one (without the way to it, which the game does not keep)
++    bool hasWorkPoint(const GameWorldBase& world, const nofFarmhand& worker, const MapPoint pos, const Job job)
++    {
++        const auto isGood = [&worker](const MapPoint pt) {
++            return worker.getPointQuality(pt, true) != nofFarmhand::PointQuality::NotPossible;
++        };
++        return !world.getMatchingPointsInRadius<1>(pos, nofFarmhand::getWorkRadius(world.getGGS(), job), isGood, false)
++                  .empty();
++    }
++
++    /// A node the miner or the well digger may dig at: the nodes and the test nofWorkman::findPointWithResource uses
++    bool hasResourceUnder(const GameWorldBase& world, const MapPoint pos, const ResourceType type)
++    {
++        const auto hasResource = [&world, type](const MapPoint pt) { return world.getNode(pt).resources.has(type); };
++        return !world.getMatchingPointsInRadius<1>(pos, MINER_RADIUS, hasResource, true).empty();
++    }
++
++    /// Where the game tells whether the land gives the worker something to do: for a farmhand looking for work, for a
++    /// miner or a well digger waiting (they wait for goods when they find nothing to dig)
++    std::optional<bool> getHasWork(const GameWorldBase& world, const nobUsual& building,
++                                   const nofBuildingWorker& worker)
++    {
++        const BuildingType type = building.getBuildingType();
++        const auto state = worker.getState();
++        if(state == nofBuildingWorker::State::Waiting1)
++        {
++            const auto* farmhand = dynamic_cast<const nofFarmhand*>(&worker);
++            const helpers::OptionalEnum<Job> job = BLD_WORK_DESC[type].job;
++            if(!farmhand || !job || getNeed(type) == Need::Nothing)
++                return std::nullopt;
++            return hasWorkPoint(world, *farmhand, building.getPos(), *job);
++        }
++        if(state != nofBuildingWorker::State::WaitingForWaresOrProductionStopped)
++            return std::nullopt;
++        if(type == BuildingType::Well)
++            return hasResourceUnder(world, building.getPos(), ResourceType::Water);
++        if(BuildingProperties::isMine(type))
++        {
++            if(getMineResourceBehavior(world.getGGS(), type) == MineResourceBehavior::WorkEverywhere)
++                return true;
++            return hasResourceUnder(world, building.getPos(), getMineResourceType(type));
++        }
++        return std::nullopt;
++    }
++
++    std::vector<GoodType> getMissingGoods(const nobUsual& building)
++    {
++        const BldWorkDescription& desc = BLD_WORK_DESC[building.getBuildingType()];
++        std::vector<GoodType> missing;
++        unsigned numHeld = 0;
++        for(unsigned i = 0; i < desc.waresNeeded.size(); i++)
++        {
++            if(building.getNumWares(i) == 0)
++                missing.push_back(desc.waresNeeded[i]);
++            else
++                numHeld++;
++        }
++        // (one taking any of its goods lacks none while it holds one)
++        if(!desc.useOneWareEach && numHeld > 0)
++            missing.clear();
++        return missing;
++    }
++
++    /// A picture of the game as large as fits size centred on centre, in its colours times color
++    void drawPicture(ITexture* texture, const PointF& centre, const float size, const unsigned color)
++    {
++        if(!texture)
++            return;
++        const Extent extent = texture->getSize();
++        if(extent.x == 0 || extent.y == 0)
++            return;
++        const float scale = size / static_cast<float>(std::max(extent.x, extent.y));
++        const Extent drawn(static_cast<unsigned>(std::lround(static_cast<float>(extent.x) * scale)),
++                           static_cast<unsigned>(std::lround(static_cast<float>(extent.y) * scale)));
++        const DrawPoint origin(static_cast<int>(std::lround(centre.x - (static_cast<float>(drawn.x) / 2.f))),
++                               static_cast<int>(std::lround(centre.y - (static_cast<float>(drawn.y) / 2.f))));
++        texture->draw(Rect(origin, drawn), Rect(Position(0, 0), extent), color);
++    }
++
++    /// A patch of land engraved: a rhombus of a node with two furrows across it
++    void drawLand(const PointF& centre, const float size, const float width)
++    {
++        const float hx = size / 2.f, hy = size / 3.f;
++        const uiTokens::Rgba color = uiTokens::ORNAMENT;
++        uiPainter::line(centre.x - hx, centre.y, centre.x, centre.y - hy, width, color);
++        uiPainter::line(centre.x, centre.y - hy, centre.x + hx, centre.y, width, color);
++        uiPainter::line(centre.x + hx, centre.y, centre.x, centre.y + hy, width, color);
++        uiPainter::line(centre.x, centre.y + hy, centre.x - hx, centre.y, width, color);
++        for(const float share : {-0.33f, 0.33f})
++            uiPainter::line(centre.x - (hx / 2.f) + (share * hx), centre.y - (hy / 2.f) - (share * hy),
++                            centre.x + (hx / 2.f) + (share * hx), centre.y + (hy / 2.f) - (share * hy), width, color);
++    }
++
++    void drawSymbol(const Symbol& symbol, const std::optional<Job>& job, const PointF& centre, const float width)
++    {
++        const float half = width / 2.f;
++        const uiPainter::RectF disc(centre.x - half, centre.y - half, centre.x + half, centre.y + half);
++        uiPainter::fillRoundRect(disc, half, uiTokens::INK);
++        uiPainter::strokeRoundRect(disc, half, width * RING_SHARE, uiTokens::ORNAMENT);
++        const float picture = width * PICTURE_SHARE;
++        constexpr uiTokens::Rgba ornament = uiTokens::ORNAMENT;
++        constexpr unsigned bronze = makeColor(ornament.a, ornament.r, ornament.g, ornament.b);
++        switch(symbol.cause)
++        {
++            case Cause::MissingGood:
++                if(symbol.good)
++                    drawPicture(LOADER.getWareTex(*symbol.good), centre, picture, 0xFFFFFFFFu);
++                break;
++            case Cause::NoWorker:
++                if(job)
++                    drawPicture(LOADER.getJobTex(*job), centre, picture, bronze);
++                break;
++            case Cause::NoLand: drawLand(centre, picture, width * RING_SHARE); break;
++            case Cause::NoResources:
++                if(symbol.good)
++                    drawPicture(LOADER.getWareTex(*symbol.good), centre, picture, bronze);
++                break;
++        }
++        const float reach = half * std::sqrt(0.5f);
++        uiPainter::line(centre.x - reach, centre.y + reach, centre.x + reach, centre.y - reach, width * STROKE_SHARE,
++                        LACK);
++    }
++} // namespace
++
++Need getNeed(const BuildingType type)
++{
++    switch(type)
++    {
++        case BuildingType::Forester:
++        case BuildingType::Farm:
++        case BuildingType::Charburner:
++        case BuildingType::Vineyard: return Need::Land;
++        case BuildingType::Woodcutter:
++        case BuildingType::Quarry:
++        case BuildingType::Fishery:
++        case BuildingType::CoalMine:
++        case BuildingType::IronMine:
++        case BuildingType::GoldMine:
++        case BuildingType::GraniteMine:
++        case BuildingType::Well: return Need::Resources;
++        default: return Need::Nothing;
++    }
++}
++
++std::optional<GoodType> getResourceGood(const BuildingType type)
++{
++    switch(type)
++    {
++        case BuildingType::Woodcutter: return GoodType::Wood;
++        case BuildingType::Quarry:
++        case BuildingType::GraniteMine: return GoodType::Stones;
++        case BuildingType::Fishery: return GoodType::Fish;
++        case BuildingType::CoalMine: return GoodType::Coal;
++        case BuildingType::IronMine: return GoodType::IronOre;
++        case BuildingType::GoldMine: return GoodType::Gold;
++        case BuildingType::Well: return GoodType::Water;
++        default: return std::nullopt;
++    }
++}
++
++std::vector<Symbol> getSymbols(const Facts& facts, const unsigned belowPercent)
++{
++    if(facts.productivity >= belowPercent || facts.isProductionStopped)
++        return {};
++    if(!facts.hasWorker)
++        return {Symbol{Cause::NoWorker, std::nullopt}};
++    if(!facts.isWorkerHome)
++        return {};
++    if(facts.hasWork && !*facts.hasWork)
++    {
++        if(getNeed(facts.type) == Need::Land)
++            return {Symbol{Cause::NoLand, std::nullopt}};
++        return {Symbol{Cause::NoResources, getResourceGood(facts.type)}};
++    }
++    std::vector<Symbol> symbols;
++    if(facts.isWaitingForGoods)
++    {
++        for(const GoodType good : facts.missingGoods)
++            symbols.push_back(Symbol{Cause::MissingGood, good});
++    }
++    return symbols;
++}
++
++Facts getFacts(const GameWorldBase& world, const nobUsual& building)
++{
++    Facts facts;
++    facts.type = building.getBuildingType();
++    facts.productivity = building.getProductivity();
++    facts.isProductionStopped = building.isProductionDisabled();
++    const nofBuildingWorker* worker = building.getWorker();
++    facts.hasWorker = worker != nullptr;
++    facts.isWorkerHome = building.hasWorker();
++    if(!worker || !facts.isWorkerHome)
++        return facts;
++    facts.isWaitingForGoods = worker->getState() == nofBuildingWorker::State::WaitingForWaresOrProductionStopped;
++    if(facts.isWaitingForGoods)
++        facts.missingGoods = getMissingGoods(building);
++    facts.hasWork = getHasWork(world, building, *worker);
++    return facts;
++}
++
++unsigned getBelowPercent()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::far_view_workshop_cause_below_percent));
++}
++
++void beginFrame()
++{
++    frameRows().clear();
++}
++
++void add(const GameWorldBase& world, const unsigned viewerId, const nobUsual& building, const PointF& top)
++{
++    const unsigned belowPercent = getBelowPercent();
++    // (what others own is no business of the viewer)
++    if(belowPercent == 0 || building.getPlayer() != viewerId || building.getProductivity() >= belowPercent)
++        return;
++    const unsigned gf = world.getEvMgr().getCurrentGF();
++    auto& cache = kept();
++    auto it = cache.find(building.getObjId());
++    if(it == cache.end() || gf < it->second.gf || gf - it->second.gf >= REREAD_GF)
++    {
++        if(cache.size() >= MAX_KEPT)
++            cache.clear();
++        it = cache.insert_or_assign(building.getObjId(), Kept{gf, getSymbols(getFacts(world, building), belowPercent)})
++               .first;
++    }
++    if(it->second.symbols.empty())
++        return;
++    const helpers::OptionalEnum<Job> job = BLD_WORK_DESC[building.getBuildingType()].job;
++    frameRows().push_back(Row{top, it->second.symbols, job ? std::optional<Job>(*job) : std::nullopt});
++}
++
++unsigned getNumShown()
++{
++    return static_cast<unsigned>(frameRows().size());
++}
++
++std::vector<PointF> getPlaces(const PointF& top, const unsigned count, const float width, const float step)
++{
++    std::vector<PointF> places;
++    if(count == 0)
++        return places;
++    const float rowWidth = width + step * static_cast<float>(count - 1);
++    float x = top.x - (rowWidth / 2.f) + (width / 2.f);
++    for(unsigned i = 0; i < count; i++, x += step)
++        places.emplace_back(x, top.y);
++    return places;
++}
++
++void draw(const frame::FrameContext& context)
++{
++    if(!showsEconomyPlan() || frameRows().empty() || !mapLook::isGlowing(context))
++        return;
++    const float perPixel = workshops::getWorldPxPerInterfacePx(context);
++    const float width = static_cast<float>(reg::value(reg::Key::far_view_workshop_cause_px)) * perPixel;
++    const float step = width + GAP_PX * perPixel;
++    for(const Row& row : frameRows())
++    {
++        const PointF top(row.top.x, row.top.y - (LIFT_PX * perPixel) - (width / 2.f));
++        const std::vector<PointF> places = getPlaces(top, static_cast<unsigned>(row.symbols.size()), width, step);
++        for(unsigned i = 0; i < places.size(); i++)
++            drawSymbol(row.symbols[i], row.job, places[i], width);
++    }
++}
++
++} // namespace graphicsMod::farView::workshopCauses
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWorkshopCauses.h b/libs/s25main/graphicsMod/farview/FarViewWorkshopCauses.h
+new file mode 100644
+index 000000000..3a738e0d5
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewWorkshopCauses.h
+@@ -0,0 +1,100 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "gameTypes/GoodTypes.h"
++#include <optional>
++#include <vector>
++
++class GameWorldBase;
++class nobUsual;
++enum class BuildingType : unsigned char;
++namespace graphicsMod::frame {
++struct FrameContext;
++}
++
++/// Why a workshop of the workshops view as a plan works little, as a symbol over it, and only as far as the game knows
++/// it: a good missing that it waits for, no worker for it, or a worker finding nothing to do on the land round it.
++/// Where the game cannot tell (a hunter finding no game, a worker who walks far) no symbol guesses.
++namespace graphicsMod::farView::workshopCauses {
++
++enum class Cause
++{
++    /// The worker waits for a good the workshop has none of
++    MissingGood,
++    /// No worker is in the workshop nor on his way to it
++    NoWorker,
++    /// The worker finds no free place on the land round it (to plant, sow or build a pile)
++    NoLand,
++    /// The worker finds nothing on the land round it or under it (trees, granite, fish, ore, water)
++    NoResources
++};
++
++struct Symbol
++{
++    Cause cause;
++    /// The good missing, or the good of the resources found none of; none for the others
++    std::optional<GoodType> good;
++    bool operator==(const Symbol& other) const { return cause == other.cause && good == other.good; }
++};
++
++/// What a worker of a type of workshop takes from the land round it
++enum class Need
++{
++    Nothing,
++    Land,
++    Resources
++};
++Need getNeed(BuildingType type);
++/// The good that stands for the resources a workshop takes from the land, none if it takes none
++std::optional<GoodType> getResourceGood(BuildingType type);
++
++/// What is read of a workshop to know why it works little
++struct Facts
++{
++    BuildingType type;
++    unsigned productivity = 0;
++    bool isProductionStopped = false;
++    /// A worker is in the workshop or on his way to it
++    bool hasWorker = false;
++    bool isWorkerHome = false;
++    /// The worker waits for goods (or found nothing under a mine or a well)
++    bool isWaitingForGoods = false;
++    /// The goods the workshop needs and has none of (of one taking any of its goods all of them if it has none)
++    std::vector<GoodType> missingGoods;
++    /// Whether the land round it gives the worker something to do, where the game tells; empty where it cannot
++    std::optional<bool> hasWork;
++};
++
++/// The symbols for what is read of a workshop: none at a productivity of belowPercent or more, or with its production
++/// stopped by the player; the causes the game knows in the order the worker meets them
++std::vector<Symbol> getSymbols(const Facts& facts, unsigned belowPercent);
++
++/// What is read of a workshop, only through the getters of the game: of the building, of its worker (what he waits
++/// for, whether a point round it is good for his work, nofFarmhand::getPointQuality) and of the resources under the
++/// nodes the game looks at for a mine or a well
++Facts getFacts(const GameWorldBase& world, const nobUsual& building);
++
++/// The productivity in percent below which a workshop shows its causes (register far_view_workshop_cause_below_percent,
++/// 0 never)
++unsigned getBelowPercent();
++
++/// The frame starts: no symbols yet
++void beginFrame();
++/// A highlighted workshop drawn now, the top of its body at top in pixels of the world: its causes are shown only if
++/// the viewer owns it
++void add(const GameWorldBase& world, unsigned viewerId, const nobUsual& building, const PointF& top);
++/// The workshops with symbols added this frame
++unsigned getNumShown();
++/// The symbols added this frame in a row over their workshops, after the map look, in the coordinates of the world
++/// view (their size is that of the register in pixels of the interface whatever the zoom; near they grow with the
++/// world)
++void draw(const frame::FrameContext& context);
++
++/// The middles of count symbols each width wide and step apart in a row centred over top, in pixels of the world
++std::vector<PointF> getPlaces(const PointF& top, unsigned count, float width, float step);
++
++} // namespace graphicsMod::farView::workshopCauses
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp b/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp
+index f28e1b379..f428faf4e 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp
+@@ -7,6 +7,7 @@
+ #include "GamePlayer.h"
+ #include "RTTR_Assert.h"
+ #include "buildings/nobUsual.h"
++#include "drivers/VideoDriverWrapper.h"
+ #include "figures/nofFarmhand.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/MathHelpers.h"
+@@ -33,6 +34,8 @@
+ namespace graphicsMod::farView::workshops {
+ 
+ namespace {
++    /// Near the marks grow with the world: never less than one pixel of the world for one of the interface
++    constexpr float MIN_WORLD_PX = 1.f;
+     /// Below this share of the productivity the pulse runs no slower: a workshop working a tenth pulses ten times
+     /// slower than one working fully, and so faintly that it seems to stand still
+     constexpr double SLOWEST_TEMPO_SHARE = 0.1;
+@@ -153,6 +156,12 @@ bool isLitIn(const GameWorldBase& world, const unsigned viewerId, const std::vec
+     });
+ }
+ 
++float getWorldPxPerInterfacePx(const frame::FrameContext& context)
++{
++    RTTR_Assert(context.world.zoom > 0.f);
++    return VIDEODRIVER.getGuiScale().scaleFactor() * std::max(1.f / context.world.zoom, MIN_WORLD_PX);
++}
++
+ float getAreaShare()
+ {
+     return static_cast<float>(reg::value(reg::Key::far_view_workshop_area_percent)) / 100.f;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWorkshops.h b/libs/s25main/graphicsMod/farview/FarViewWorkshops.h
+index 810d40f8b..f3c613fb5 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewWorkshops.h
++++ b/libs/s25main/graphicsMod/farview/FarViewWorkshops.h
+@@ -63,6 +63,9 @@ bool isLitIn(const GameWorldBase& world, unsigned viewerId, const std::vector<Wo
+ /// The value of the setting in its unit: "far_view_workshop_area_percent" as a share, the opacity of the fill of the
+ /// work areas (0: no areas, no resources lit)
+ float getAreaShare();
++/// Pixels of the world drawn for one pixel of the interface over the map: far the marks keep their size on the screen,
++/// near they grow with the world
++float getWorldPxPerInterfacePx(const frame::FrameContext& context);
+ 
+ /// The values of the settings in their units
+ struct PulseParams
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index f4cd9d8f3..a57b759e9 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2862,3 +2862,27 @@ msgstr ""
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Catapults as a rim (0 band, 1 rim)"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Causes of a low productivity"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: below this productivity in percent a workshop shows over it why it works little, as far as the game knows: a good missing, no worker, no land or no resources round it (0 never)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Size of the symbols of the causes"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: width of a symbol of a cause of a low productivity in pixels of the interface"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Causes below (percent)"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Size of the causes (px)"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index a6d1381e0..a5a929ec4 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2862,3 +2862,27 @@ msgstr "Militär als Plan: die Reichweite eines Katapults als kräftiger Rand mi
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Catapults as a rim (0 band, 1 rim)"
+ msgstr "Katapulte als Rand (0 Fläche, 1 Rand)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Causes of a low productivity"
++msgstr "Ursachen niedriger Produktivität"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: below this productivity in percent a workshop shows over it why it works little, as far as the game knows: a good missing, no worker, no land or no resources round it (0 never)"
++msgstr "Betriebe als Plan: unter dieser Produktivität in Prozent zeigt ein Betrieb über sich, warum er wenig arbeitet, soweit das Spiel es weiß: eine fehlende Ware, kein Arbeiter, kein Land oder keine Rohstoffe in der Umgebung (0 nie)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Size of the symbols of the causes"
++msgstr "Größe der Ursachensymbole"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: width of a symbol of a cause of a low productivity in pixels of the interface"
++msgstr "Betriebe als Plan: Breite eines Symbols für die Ursache niedriger Produktivität in Pixeln der Oberfläche"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Causes below (percent)"
++msgstr "Ursachen unter (Prozent)"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Size of the causes (px)"
++msgstr "Größe der Ursachen (px)"
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index e4ea9d77d..59d9dea5b 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -185,11 +185,13 @@ const std::array<SliderPage, 11> sliderPages = {{
+    {{graphicsMod::reg::Key::far_view_spot_radius, graphicsMod::reg::Key::far_view_opacity,
+      graphicsMod::reg::Key::far_view_workshop_pulse_percent, graphicsMod::reg::Key::far_view_workshop_pulse_period_s,
+      graphicsMod::reg::Key::far_view_workshop_area_percent, graphicsMod::reg::Key::far_view_workshop_look,
+-     graphicsMod::reg::Key::far_view_workshop_plinth_ornament, graphicsMod::reg::Key::far_view_workshop_plinth_px}},
++     graphicsMod::reg::Key::far_view_workshop_plinth_ornament, graphicsMod::reg::Key::far_view_workshop_plinth_px,
++     graphicsMod::reg::Key::far_view_workshop_cause_below_percent, graphicsMod::reg::Key::far_view_workshop_cause_px}},
+    {{gettext_noop("Radius of the spots (nodes)"), gettext_noop("Opacity of the spots (tenths)"),
+      gettext_noop("Pulse (percent)"), gettext_noop("Period of the pulse (s)"), gettext_noop("Work areas (percent)"),
+      gettext_noop("Look of the productivity (0 to 3)"), gettext_noop("Ornament of the plate (0 gears, 1 ears)"),
+-     gettext_noop("Width of the plate (px)")}}},
++     gettext_noop("Width of the plate (px)"), gettext_noop("Causes below (percent)"),
++     gettext_noop("Size of the causes (px)")}}},
+ }};
+ 
+ /// The page and the class of the colour balance shown last, kept for the next time the window opens
+diff --git a/tests/s25Main/integration/testFarViewWorkshopCauses.cpp b/tests/s25Main/integration/testFarViewWorkshopCauses.cpp
+new file mode 100644
+index 000000000..2ea381a35
+--- /dev/null
++++ b/tests/s25Main/integration/testFarViewWorkshopCauses.cpp
+@@ -0,0 +1,92 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GamePlayer.h"
++#include "buildings/nobUsual.h"
++#include "factories/BuildingFactory.h"
++#include "graphicsMod/farview/FarViewWorkshopCauses.h"
++#include "worldFixtures/CreateEmptyWorld.h"
++#include "worldFixtures/WorldFixture.h"
++#include <boost/test/unit_test.hpp>
++#include <vector>
++
++namespace causes = graphicsMod::farView::workshopCauses;
++using causes::Cause;
++using causes::Symbol;
++
++namespace {
++/// Two players, the workshops five nodes east of the headquarters of the first
++using CausesFixture = WorldFixture<CreateEmptyWorld, 2, 40, 40>;
++
++constexpr unsigned VIEWER = 0;
++constexpr unsigned BELOW = 50;
++/// Game frames for a worker to walk from the headquarters and look round once
++constexpr unsigned WALK_GF = (7 * 20) + 60;
++constexpr unsigned LOOK_GF = 400;
++
++nobUsual& buildConnected(CausesFixture& fixture, const BuildingType type)
++{
++    fixture.addStartResources();
++    GameWorld& world = fixture.world;
++    const MapPoint pt = world.getPlayer(VIEWER).getHQPos() + MapPoint(5, 0);
++    auto* building = dynamic_cast<nobUsual*>(BuildingFactory::createBuilding(world, type, pt, VIEWER, Nation::Romans));
++    BOOST_TEST_REQUIRE(building);
++    world.BuildRoad(VIEWER, false, world.getNeighbour(pt, Direction::SouthEast),
++                    std::vector<Direction>(5, Direction::West));
++    return *building;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(FarViewWorkshopCausesWorldSuite)
++
++BOOST_FIXTURE_TEST_CASE(AWorkshopNoWorkerCanReachShowsNoWorker, CausesFixture)
++{
++    // Without a road no worker comes
++    const MapPoint pt = world.getPlayer(VIEWER).getHQPos() + MapPoint(5, 0);
++    auto* sawmill = dynamic_cast<nobUsual*>(
++      BuildingFactory::createBuilding(world, BuildingType::Sawmill, pt, VIEWER, Nation::Romans));
++    BOOST_TEST_REQUIRE(sawmill);
++    RTTR_SKIP_GFS(WALK_GF);
++    const causes::Facts facts = causes::getFacts(world, *sawmill);
++    BOOST_TEST(!facts.hasWorker);
++    BOOST_TEST((causes::getSymbols(facts, BELOW) == std::vector<Symbol>{{Cause::NoWorker, std::nullopt}}));
++}
++
++BOOST_FIXTURE_TEST_CASE(AWoodcutterWithoutTreesShowsNoResources, CausesFixture)
++{
++    nobUsual& woodcutter = buildConnected(*this, BuildingType::Woodcutter);
++    RTTR_EXEC_TILL(WALK_GF, woodcutter.hasWorker());
++    RTTR_SKIP_GFS(LOOK_GF);
++    const causes::Facts facts = causes::getFacts(world, woodcutter);
++    BOOST_TEST_REQUIRE(facts.hasWork.has_value());
++    BOOST_TEST(!*facts.hasWork);
++    BOOST_TEST((causes::getSymbols(facts, BELOW) == std::vector<Symbol>{{Cause::NoResources, GoodType::Wood}}));
++}
++
++BOOST_FIXTURE_TEST_CASE(AFarmWithFreeLandShowsNoCause, CausesFixture)
++{
++    nobUsual& farm = buildConnected(*this, BuildingType::Farm);
++    RTTR_EXEC_TILL(WALK_GF, farm.hasWorker());
++    const causes::Facts facts = causes::getFacts(world, farm);
++    BOOST_TEST(facts.hasWorker);
++    // Waiting to look or walking to his field: the land gives him work, the game knows no cause
++    BOOST_TEST(facts.hasWork.value_or(true));
++    BOOST_TEST(causes::getSymbols(facts, BELOW).empty());
++}
++
++BOOST_FIXTURE_TEST_CASE(TheCausesOfTheWorkshopsOfOthersStayHidden, CausesFixture)
++{
++    const MapPoint pt = world.getPlayer(1).getHQPos() + MapPoint(5, 0);
++    auto* sawmill =
++      dynamic_cast<nobUsual*>(BuildingFactory::createBuilding(world, BuildingType::Sawmill, pt, 1, Nation::Romans));
++    BOOST_TEST_REQUIRE(sawmill);
++    causes::beginFrame();
++    causes::add(world, VIEWER, *sawmill, PointF(0.f, 0.f));
++    BOOST_TEST(causes::getNumShown() == 0u);
++    causes::add(world, 1, *sawmill, PointF(0.f, 0.f));
++    BOOST_TEST(causes::getNumShown() == 1u);
++    causes::beginFrame();
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testFarViewWorkshopCauses.cpp b/tests/s25Main/simple/testFarViewWorkshopCauses.cpp
+new file mode 100644
+index 000000000..db63252f8
+--- /dev/null
++++ b/tests/s25Main/simple/testFarViewWorkshopCauses.cpp
+@@ -0,0 +1,125 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/farview/FarViewWorkshopCauses.h"
++#include "gameTypes/BuildingType.h"
++#include <boost/test/unit_test.hpp>
++#include <vector>
++
++namespace causes = graphicsMod::farView::workshopCauses;
++namespace reg = graphicsMod::reg;
++using causes::Cause;
++using causes::Symbol;
++
++namespace {
++constexpr unsigned BELOW = 50;
++
++/// A worker at home and waiting, with nothing read yet
++causes::Facts makeFacts(const BuildingType type)
++{
++    causes::Facts facts;
++    facts.type = type;
++    facts.productivity = 0;
++    facts.hasWorker = true;
++    facts.isWorkerHome = true;
++    return facts;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(FarViewWorkshopCausesSuite)
++
++BOOST_AUTO_TEST_CASE(ThePlayerSetsBelowWhichProductivityTheCausesShow)
++{
++    BOOST_TEST(causes::getBelowPercent() == BELOW);
++    reg::set(reg::Key::far_view_workshop_cause_below_percent, 0);
++    BOOST_TEST(causes::getBelowPercent() == 0u);
++    reg::set(reg::Key::far_view_workshop_cause_below_percent,
++             reg::entry(reg::Key::far_view_workshop_cause_below_percent).defaultValue);
++}
++
++BOOST_AUTO_TEST_CASE(AWorkshopWorkingWellOrStoppedShowsNoCause)
++{
++    causes::Facts facts = makeFacts(BuildingType::Sawmill);
++    facts.hasWorker = false;
++    facts.productivity = BELOW;
++    BOOST_TEST(causes::getSymbols(facts, BELOW).empty());
++    facts.productivity = 0;
++    facts.isProductionStopped = true;
++    BOOST_TEST(causes::getSymbols(facts, BELOW).empty());
++    facts.isProductionStopped = false;
++    BOOST_TEST(causes::getSymbols(facts, 0).empty());
++}
++
++BOOST_AUTO_TEST_CASE(AWorkshopWithoutAWorkerShowsItButNotWhileHeWalksToIt)
++{
++    causes::Facts facts = makeFacts(BuildingType::Sawmill);
++    facts.hasWorker = false;
++    facts.isWorkerHome = false;
++    BOOST_TEST((causes::getSymbols(facts, BELOW) == std::vector<Symbol>{{Cause::NoWorker, std::nullopt}}));
++    facts.hasWorker = true;
++    BOOST_TEST(causes::getSymbols(facts, BELOW).empty());
++}
++
++BOOST_AUTO_TEST_CASE(AWorkerWaitingShowsEachGoodMissing)
++{
++    causes::Facts facts = makeFacts(BuildingType::Metalworks);
++    facts.missingGoods = {GoodType::Iron, GoodType::Boards};
++    // Only while he waits for them: else the goods are on their way and he works
++    BOOST_TEST(causes::getSymbols(facts, BELOW).empty());
++    facts.isWaitingForGoods = true;
++    BOOST_TEST((causes::getSymbols(facts, BELOW)
++                == std::vector<Symbol>{{Cause::MissingGood, GoodType::Iron}, {Cause::MissingGood, GoodType::Boards}}));
++}
++
++BOOST_AUTO_TEST_CASE(AWorkerFindingNothingShowsNoLandOrNoResources)
++{
++    causes::Facts farm = makeFacts(BuildingType::Farm);
++    farm.hasWork = false;
++    BOOST_TEST((causes::getSymbols(farm, BELOW) == std::vector<Symbol>{{Cause::NoLand, std::nullopt}}));
++    causes::Facts mine = makeFacts(BuildingType::CoalMine);
++    mine.isWaitingForGoods = true;
++    mine.missingGoods = {GoodType::Fish};
++    mine.hasWork = false;
++    // (nothing to dig comes before the food)
++    BOOST_TEST((causes::getSymbols(mine, BELOW) == std::vector<Symbol>{{Cause::NoResources, GoodType::Coal}}));
++    mine.hasWork = true;
++    BOOST_TEST((causes::getSymbols(mine, BELOW) == std::vector<Symbol>{{Cause::MissingGood, GoodType::Fish}}));
++}
++
++BOOST_AUTO_TEST_CASE(WhereTheGameCannotTellNoSymbolGuesses)
++{
++    // A hunter finding no game: the game keeps no reason
++    causes::Facts hunter = makeFacts(BuildingType::Hunter);
++    BOOST_TEST((causes::getNeed(BuildingType::Hunter) == causes::Need::Nothing));
++    BOOST_TEST(causes::getSymbols(hunter, BELOW).empty());
++    BOOST_TEST(!causes::getResourceGood(BuildingType::Hunter).has_value());
++}
++
++BOOST_AUTO_TEST_CASE(TheNeedsOfTheWorkersAreTheLandOrItsResources)
++{
++    for(const BuildingType type :
++        {BuildingType::Forester, BuildingType::Farm, BuildingType::Charburner, BuildingType::Vineyard})
++        BOOST_TEST((causes::getNeed(type) == causes::Need::Land));
++    for(const BuildingType type : {BuildingType::Woodcutter, BuildingType::Quarry, BuildingType::Fishery,
++                                   BuildingType::GoldMine, BuildingType::Well})
++    {
++        BOOST_TEST((causes::getNeed(type) == causes::Need::Resources));
++        BOOST_TEST(causes::getResourceGood(type).has_value());
++    }
++    BOOST_TEST((causes::getNeed(BuildingType::Sawmill) == causes::Need::Nothing));
++}
++
++BOOST_AUTO_TEST_CASE(TheSymbolsStandInARowCentredOverTheBuilding)
++{
++    const std::vector<PointF> places = causes::getPlaces(PointF(100.f, 50.f), 3, 20.f, 22.f);
++    BOOST_TEST_REQUIRE(places.size() == 3u);
++    BOOST_TEST(places[0].x == 78.f);
++    BOOST_TEST(places[1].x == 100.f);
++    BOOST_TEST(places[2].x == 122.f);
++    BOOST_TEST(places[1].y == 50.f);
++    BOOST_TEST(causes::getPlaces(PointF(0.f, 0.f), 0, 20.f, 22.f).empty());
++}
++
++BOOST_AUTO_TEST_SUITE_END()

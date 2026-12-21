@@ -1,0 +1,294 @@
+From 729dfeedeedb97799fbaff9cdd08bc2f79ce3378 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 322/677] Graphics mod: in the goods and roads view as a plan
+ the wares of the chosen goods at the flags and the carriers carrying them
+ keep their colour and glow (prototype)
+
+---
+ libs/s25main/graphicsMod/ObjectHook.cpp       |  4 +-
+ libs/s25main/graphicsMod/ObjectHook.h         |  2 +
+ .../graphicsMod/farview/FarViewGame.cpp       | 80 +++++++++++++++++++
+ .../s25main/graphicsMod/farview/FarViewGame.h | 37 +++++++++
+ .../graphicsMod/farview/FarViewGoods.cpp      | 21 +++++
+ .../graphicsMod/farview/FarViewGoods.h        |  6 ++
+ 6 files changed, 148 insertions(+), 2 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 45dfc610b..96f523fde 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -537,7 +537,7 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+     : list_(objectList::Kind::Node, &world, &obj, nullptr, pt, pos, 0.f,
+             objectList::isRecording() && drawsOtherInMask(obj)),
+       maskLayer_(captureMask::layerOf(obj)), wallLight_(frameContext(), world, pt, static_cast<float>(pos.y)),
+-      gbuffer_(world, pt, static_cast<float>(pos.y)), highlight_(frameContext(), obj),
++      gbuffer_(world, pt, static_cast<float>(pos.y)), highlight_(frameContext(), obj), flagWares_(frameContext(), obj),
+       plumes_(objectList::isRecording() && canSmoke(obj) ? std::optional<unsigned>(smoke::getDrawCount()) :
+                                                            std::nullopt),
+       isObjectDrawn_(!farView::hidesObject(frameContext(), captureMask::layerOf(obj)))
+@@ -627,7 +627,7 @@ NodeScope::~NodeScope()
+ 
+ FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawPoint& pos, const MapPoint pt)
+     : list_(objectList::Kind::Figure, &world, &figure, nullptr, pt, pos), maskLayer_(figureLayer(figure)),
+-      gbuffer_(frameContext(), world, figure, pos, pt)
++      gbuffer_(frameContext(), world, figure, pos, pt), carrier_(frameContext(), figure, pos)
+ {
+     if(castShadow::isActive())
+         ownShadow_.emplace(figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 36a73e1d4..788ce5277 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -89,6 +89,7 @@ private:
+     wallLight::NodeScope wallLight_;
+     gbuffer::NodeScope gbuffer_;
+     farView::HighlightScope highlight_;
++    farView::FlagWaresScope flagWares_;
+     std::optional<castShadow::Caster> caster_;
+     std::optional<castShadow::Receiver> receiver_;
+     std::optional<castShadow::BodyScope> body_;
+@@ -124,6 +125,7 @@ private:
+     objectList::Scope list_;
+     captureMask::ScopedLayer maskLayer_;
+     gbuffer::FigureScope gbuffer_;
++    farView::CarrierScope carrier_;
+     std::optional<castShadow::OwnShadowScope> ownShadow_;
+     /// The sails of the mill of a working miller turn smoothly
+     std::optional<millSails::SailsScope> sails_;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 484a853b5..47e865208 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -5,11 +5,14 @@
+ #include "graphicsMod/farview/FarViewGame.h"
+ #include "CaptureMask.h"
+ #include "GamePlayer.h"
++#include "Loader.h"
+ #include "TerrainRenderer.h"
++#include "Ware.h"
+ #include "buildings/noBaseBuilding.h"
+ #include "buildings/nobBaseWarehouse.h"
+ #include "buildings/nobMilitary.h"
+ #include "buildings/nobUsual.h"
++#include "figures/nofCarrier.h"
+ #include "figures/nofPassiveSoldier.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewBlueprint.h"
+@@ -19,6 +22,8 @@
+ #include "graphicsMod/farview/FarViewRenderer.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/maplook/MapLook.h"
++#include "helpers/EnumRange.h"
++#include "ogl/glArchivItem_Bitmap.h"
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldViewer.h"
+ #include "nodeObjs/noBase.h"
+@@ -27,6 +32,7 @@
+ #include "gameData/MapConsts.h"
+ #include <algorithm>
+ #include <cmath>
++#include <vector>
+ 
+ namespace graphicsMod::farView {
+ 
+@@ -171,6 +177,80 @@ HighlightScope::~HighlightScope()
+         mapLook::setHighlight(false);
+ }
+ 
++namespace {
++    /// The bitmaps of the stacks of the chosen goods as the flags draw them (the shields of all nations for a shield)
++    const std::vector<const glArchivItem_Bitmap*>& getChosenStacks()
++    {
++        static std::vector<GoodType> goodsOfStacks;
++        static std::vector<const glArchivItem_Bitmap*> stacks;
++        std::vector<GoodType> chosen = goods::getGoods();
++        if(chosen != goodsOfStacks)
++        {
++            goodsOfStacks = std::move(chosen);
++            stacks.clear();
++            for(const GoodType good : helpers::EnumRange<GoodType>{})
++            {
++                if(!goods::isChosen(good))
++                    continue;
++                if(const auto* bmp = dynamic_cast<const glArchivItem_Bitmap*>(LOADER.getWareStackTex(good)))
++                    stacks.push_back(bmp);
++            }
++        }
++        return stacks;
++    }
++} // namespace
++
++FlagWaresScope::FlagWaresScope(const frame::FrameContext& context, const noBase& object)
++{
++    // (called for every object drawn: the cheap tests first)
++    if(object.getGOT() != GO_Type::Flag || !showsGoodsPlan() || !context.world.viewer || !mapLook::isGlowing(context))
++        return;
++    const auto& flag = static_cast<const noFlag&>(object);
++    if(flag.getNumWares() == 0 || !isOwnLand(context.world.viewer->getPlayerId(), flag.getPlayer() + 1u))
++        return;
++    light_.emplace();
++    scope_.emplace(*light_);
++}
++
++FlagWaresScope::~FlagWaresScope()
++{
++    if(!light_)
++        return;
++    scope_.reset();
++    mapLook::setHighlight(false);
++}
++
++bool FlagWaresScope::Light::replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned /*color*/)
++{
++    const bool isLit = std::ranges::find(getChosenStacks(), &bmp) != getChosenStacks().end();
++    mapLook::setHighlight(isLit);
++    if(isLit)
++        overlay::add(goods::getWareSpot(static_cast<float>(origin.x), static_cast<float>(origin.y), false));
++    return false;
++}
++
++CarrierScope::CarrierScope(const frame::FrameContext& context, const noBase& figure, const DrawPoint& pos)
++{
++    // (called for every figure drawn: the cheap tests first)
++    if(figure.getGOT() != GO_Type::NofCarrier || !showsGoodsPlan() || !context.world.viewer
++       || !mapLook::isGlowing(context))
++        return;
++    const auto& carrier = static_cast<const nofCarrier&>(figure);
++    const Ware* ware = carrier.getCarriedWare();
++    isLit_ = goods::isLit(context.world.viewer->getPlayerId(), carrier.getPlayer(),
++                          ware ? std::optional<GoodType>(ware->type) : std::nullopt);
++    if(!isLit_)
++        return;
++    mapLook::setHighlight(true);
++    overlay::add(goods::getWareSpot(static_cast<float>(pos.x), static_cast<float>(pos.y), true));
++}
++
++CarrierScope::~CarrierScope()
++{
++    if(isLit_)
++        mapLook::setHighlight(false);
++}
++
+ bool hidesObject(const frame::FrameContext& context, const captureMask::Layer layer)
+ {
+     return (layer == captureMask::Layer::Tree || layer == captureMask::Layer::Nature) && showsPlanLook()
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.h b/libs/s25main/graphicsMod/farview/FarViewGame.h
+index 97e2b63cf..8e7d50841 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.h
+@@ -6,7 +6,9 @@
+ 
+ #include "DrawPoint.h"
+ #include "Point.h"
++#include "graphicsMod/SpriteHook.h"
+ #include <cstdint>
++#include <optional>
+ 
+ class GameWorldBase;
+ namespace captureMask {
+@@ -38,6 +40,41 @@ private:
+     bool isHighlighted_ = false;
+ };
+ 
++/// GameWorldView draws a flag: in the goods and roads view as a plan the wares of the chosen goods lying at a flag on
++/// the own land of the viewer keep their colour and glow (goods::isLit), the other wares and the flag do not
++class FlagWaresScope
++{
++public:
++    FlagWaresScope(const frame::FrameContext& context, const noBase& object);
++    ~FlagWaresScope();
++    FlagWaresScope(const FlagWaresScope&) = delete;
++    FlagWaresScope& operator=(const FlagWaresScope&) = delete;
++
++private:
++    /// Highlights the bitmaps of the wares of the chosen goods as the flag draws them, one by one
++    class Light final : public spriteHook::Replacement
++    {
++    public:
++        bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned color) override;
++    };
++    std::optional<Light> light_;
++    std::optional<spriteHook::ReplaceScope> scope_;
++};
++
++/// GameWorldView draws a figure at pos: in the goods and roads view as a plan a carrier (a donkey, a boat) carrying a
++/// ware that is lit (goods::isLit) keeps its colour and glows. While it lives, what is drawn is highlighted.
++class CarrierScope
++{
++public:
++    CarrierScope(const frame::FrameContext& context, const noBase& figure, const DrawPoint& pos);
++    ~CarrierScope();
++    CarrierScope(const CarrierScope&) = delete;
++    CarrierScope& operator=(const CarrierScope&) = delete;
++
++private:
++    bool isLit_ = false;
++};
++
+ /// The plan look of the far view leaves out the nature of the map drawn in layer (trees, granite, static and
+ /// environment objects such as ruins and grass): its slate blue map shows only what the economy built and moves
+ bool hidesObject(const frame::FrameContext& context, captureMask::Layer layer);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+index b5fb18221..9c90ce374 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+@@ -14,6 +14,7 @@
+ #include "graphicsMod/chronicle/ChronicleEffects.h"
+ #include "graphicsMod/farview/FarViewBlueprint.h"
+ #include "graphicsMod/farview/FarViewMilitary.h"
++#include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/maplook/MapLook.h"
+@@ -52,6 +53,15 @@ namespace {
+     constexpr unsigned CONSUMER_COLOR = 0xFF58D0B0;
+     constexpr unsigned STORE_COLOR = 0xFFF4F0E4;
+ 
++    /// The glow under a lit ware: a little wider than the ware (nodes), as strong as the light of a producer at this
++    /// share, in the warm white of a light that reads on the slate blue and on the gold of the roads
++    constexpr float WARE_RADIUS_NODES = 0.7f;
++    constexpr float WARE_SHARE = 0.9f;
++    constexpr unsigned WARE_COLOR = 0xFFFFF0C8;
++    /// Height of a ware above its foot (pixels of the world): lying at a flag, carried on the head or the back
++    constexpr float LYING_WARE_UP = 3.f;
++    constexpr float CARRIED_WARE_UP = 14.f;
++
+     /// Share of the light and the gold of each link of suppliers beyond the first
+     constexpr float FARTHER_LINK_SHARE = 0.5f;
+ 
+@@ -467,6 +477,17 @@ std::vector<Spot> GoodsRenderer::getSpots(const BuildingFacts& building) const
+                  getRoleColor(building.role)}};
+ }
+ 
++bool isLit(const unsigned viewerId, const unsigned ownerId, const std::optional<GoodType> good)
++{
++    return good && isOwnLand(viewerId, ownerId + 1u) && isChosen(*good);
++}
++
++Spot getWareSpot(const float x, const float y, const bool isCarried)
++{
++    const float up = isCarried ? CARRIED_WARE_UP : LYING_WARE_UP;
++    return Spot{x, y - up, WARE_RADIUS_NODES * NODE_WIDTH, getParams().tint * WARE_SHARE, WARE_COLOR};
++}
++
+ void beginFrame()
+ {
+     frameState().flags.clear();
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.h b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+index 6cb1f6dd5..953539e30 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+@@ -151,6 +151,12 @@ std::vector<ChainMember> getChainMembers(const GamePlayer& player, GoodType good
+ /// green of patina, the stores ivory
+ unsigned getRoleColor(ChainRole role);
+ 
++/// A ware of good owned by the player ownerId (none: no ware) is lit for the viewer: it is of a chosen good and lies or
++/// is carried on the own land of the viewer. It keeps its colour on the slate blue and glows.
++bool isLit(unsigned viewerId, unsigned ownerId, std::optional<GoodType> good);
++/// The glow under a lit ware whose foot is drawn at x, y, of a carrier (carrying) or of a ware lying at a flag
++Spot getWareSpot(float x, float y, bool isCarried);
++
+ /// The light of the roles on the ground round the buildings of the chain
+ class GoodsRenderer : public Renderer
+ {

@@ -1,0 +1,685 @@
+From ee66138a5b0295d23d41c4afb61c1cc258673c16 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 088/677] Texture packs: entries of the archive replace map
+ graphics one by one in the running game
+
+Entries are swapped and never destroyed, pointers held by windows stay valid.
+The caches are filled again after a change. A damaged archive makes the pack fail.
+---
+ libs/s25main/Loader.cpp                      |  23 +-
+ libs/s25main/Loader.h                        |  11 +
+ libs/s25main/texturePacks/ObjectOverride.cpp | 105 ++++++++
+ libs/s25main/texturePacks/ObjectOverride.h   |  50 ++++
+ libs/s25main/texturePacks/TexturePacks.cpp   |  50 +++-
+ libs/s25main/texturePacks/TexturePacks.h     |   8 +-
+ tests/s25Main/UI/testObjectOverride.cpp      | 252 +++++++++++++++++++
+ 7 files changed, 488 insertions(+), 11 deletions(-)
+ create mode 100644 libs/s25main/texturePacks/ObjectOverride.cpp
+ create mode 100644 libs/s25main/texturePacks/ObjectOverride.h
+ create mode 100644 tests/s25Main/UI/testObjectOverride.cpp
+
+diff --git a/libs/s25main/Loader.cpp b/libs/s25main/Loader.cpp
+index a89c39bd5..964e2584b 100644
+--- a/libs/s25main/Loader.cpp
++++ b/libs/s25main/Loader.cpp
+@@ -32,6 +32,7 @@
+ #include "resources/ArchiveLoader.h"
+ #include "resources/ArchiveLocator.h"
+ #include "resources/ResolvedFile.h"
++#include "texturePacks/ObjectOverride.h"
+ #include "gameTypes/Direction.h"
+ #include "gameTypes/DirectionToImgDir.h"
+ #include "gameData/JobConsts.h"
+@@ -78,7 +79,7 @@ static T convertChecked(libsiedler2::ArchivItem* item)
+ Loader::Loader(Log& logger, const RttrConfig& config)
+     : logger_(logger), config_(config), archiveLocator_(std::make_unique<ArchiveLocator>(logger)),
+       archiveLoader_(std::make_unique<ArchiveLoader>(logger)), isWinterGFX_(false), nation_gfx(), nationIcons_(),
+-      map_gfx(nullptr), stp(nullptr)
++      map_gfx(nullptr), stp(nullptr), mapOverride_(std::make_unique<texturePacks::ObjectOverride>())
+ {}
+ 
+ Loader::~Loader() = default;
+@@ -509,6 +510,10 @@ NationResourcesSource getNationResourcesSource(const Nation nation, bool isWinte
+ bool Loader::loadFilesAtGame(const std::string& mapGfxPath, bool isWinterGFX, const std::vector<Nation>& nations,
+                              const std::vector<AddonId>& enabledAddons)
+ {
++    // The archive may be used again as it is loaded, or be replaced
++    mapOverride_->restore();
++    areCachesFilled_ = false;
++
+     initResourceFolders(nations, enabledAddons);
+ 
+     namespace res = s25::resources;
+@@ -584,8 +589,24 @@ bool Loader::loadResources(const std::vector<ResourceId>& resources)
+     return true;
+ }
+ 
++bool Loader::showMapEntries(libsiedler2::Archiv* entries)
++{
++    if(!map_gfx || !mapOverride_->apply(*map_gfx, entries))
++        return false;
++    if(areCachesFilled_)
++        fillCaches();
++    return true;
++}
++
++bool Loader::isMapFile(const ResourceId& file) const
++{
++    const auto it = files_.find(file);
++    return it != files_.end() && map_gfx == &it->second.archive;
++}
++
+ void Loader::fillCaches()
+ {
++    areCachesFilled_ = true;
+     stp = std::make_unique<glTexturePacker>();
+ 
+     // Animals
+diff --git a/libs/s25main/Loader.h b/libs/s25main/Loader.h
+index 96e5c1619..52839916d 100644
+--- a/libs/s25main/Loader.h
++++ b/libs/s25main/Loader.h
+@@ -38,6 +38,9 @@ class Log;
+ class MusicItem;
+ class RttrConfig;
+ class SoundEffectItem;
++namespace texturePacks {
++class ObjectOverride;
++}
+ enum class AddonId;
+ 
+ namespace libsiedler2 {
+@@ -98,6 +101,12 @@ public:
+               const libsiedler2::ArchivItem_Palette* palette = nullptr);
+ 
+     void fillCaches();
++    /// Texture packs: show the entries of the archive instead of the ones of the map graphics, nullptr for the original
++    /// ones. Returns true if that changed something, the caches are then filled again.
++    bool showMapEntries(libsiedler2::Archiv* entries);
++    texturePacks::ObjectOverride& getMapOverride() { return *mapOverride_; }
++    /// True if the map graphics in use come from this file
++    bool isMapFile(const ResourceId& file) const;
+     static std::unique_ptr<glArchivItem_Bitmap> extractTexture(const glArchivItem_Bitmap& srcImg, const Rect& rect);
+     static std::unique_ptr<libsiedler2::Archiv>
+     extractAnimatedTexture(const glArchivItem_Bitmap& srcImg, const Rect& rect, uint8_t startIndex, uint8_t colorCount);
+@@ -234,6 +243,8 @@ private:
+     helpers::EnumArray<libsiedler2::Archiv*, Nation> nationIcons_;
+     libsiedler2::Archiv* map_gfx;
+     std::unique_ptr<glTexturePacker> stp;
++    std::unique_ptr<texturePacks::ObjectOverride> mapOverride_;
++    bool areCachesFilled_ = false;
+ };
+ 
+ ///////////////////////////////////////////////////////////////////////////////
+diff --git a/libs/s25main/texturePacks/ObjectOverride.cpp b/libs/s25main/texturePacks/ObjectOverride.cpp
+new file mode 100644
+index 000000000..aae6f4264
+--- /dev/null
++++ b/libs/s25main/texturePacks/ObjectOverride.cpp
+@@ -0,0 +1,105 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "ObjectOverride.h"
++#include "libsiedler2/Archiv.h"
++#include "libsiedler2/ArchivItem_BitmapBase.h"
++#include "libsiedler2/ArchivItem_Bitmap_Player.h"
++#include "libsiedler2/ErrorCodes.h"
++#include "libsiedler2/libsiedler2.h"
++#include "s25util/Log.h"
++#include <boost/filesystem/operations.hpp>
++#include <exception>
++#include <stdexcept>
++
++namespace bfs = boost::filesystem;
++using libsiedler2::Archiv;
++using libsiedler2::ArchivItem;
++
++namespace texturePacks {
++namespace {
++    bool isBitmap(const ArchivItem& item) { return dynamic_cast<const libsiedler2::ArchivItem_BitmapBase*>(&item); }
++    bool isPlayerBitmap(const ArchivItem& item)
++    {
++        return dynamic_cast<const libsiedler2::ArchivItem_Bitmap_Player*>(&item);
++    }
++
++    bool canReplace(const ArchivItem* original, const ArchivItem& entry)
++    {
++        return isBitmap(entry)
++               && (!original || (isBitmap(*original) && isPlayerBitmap(*original) == isPlayerBitmap(entry)));
++    }
++
++    void swapEntry(Archiv& first, Archiv& second, const size_t index)
++    {
++        auto entry = first.release(index);
++        first.set(index, second.release(index));
++        second.set(index, std::move(entry));
++    }
++
++    Archiv readArchive(const bfs::path& file, const libsiedler2::ArchivItem_Palette* palette)
++    {
++        Archiv archive;
++        if(const int ec = libsiedler2::load(file, archive, palette))
++            throw std::runtime_error(libsiedler2::getErrorString(ec));
++        for(const auto& entry : archive)
++        {
++            if(entry && isBitmap(*entry))
++                return archive;
++        }
++        throw std::runtime_error("no image in the file");
++    }
++} // namespace
++
++ObjectOverride::ObjectOverride() = default;
++ObjectOverride::~ObjectOverride() = default;
++
++Archiv* ObjectOverride::read(const bfs::path& file, const libsiedler2::ArchivItem_Palette* palette)
++{
++    try
++    {
++        FileKey key(file, bfs::last_write_time(file));
++        const auto it = archives_.find(key);
++        if(it != archives_.end())
++            return &it->second;
++        return &archives_.emplace(std::move(key), readArchive(file, palette)).first->second;
++    } catch(const std::exception& e)
++    {
++        LOG.write("Texture pack file %1%: %2%\n") % file % e.what();
++        return nullptr;
++    }
++}
++
++bool ObjectOverride::apply(Archiv& target, Archiv* entries)
++{
++    if(entries == entries_ && (!entries || &target == target_))
++        return false;
++    restore();
++    if(!entries)
++        return true;
++    target_ = &target;
++    entries_ = entries;
++    if(target.size() < entries->size())
++        target.allocInc(entries->size() - target.size());
++    for(size_t i = 0; i < entries->size(); i++)
++    {
++        const ArchivItem* const entry = entries->get(i);
++        if(entry && canReplace(target.get(i), *entry))
++        {
++            swapEntry(target, *entries, i);
++            shown_.push_back(i);
++        }
++    }
++    return true;
++}
++
++void ObjectOverride::restore()
++{
++    for(const size_t index : shown_)
++        swapEntry(*target_, *entries_, index);
++    shown_.clear();
++    target_ = entries_ = nullptr;
++}
++
++} // namespace texturePacks
+diff --git a/libs/s25main/texturePacks/ObjectOverride.h b/libs/s25main/texturePacks/ObjectOverride.h
+new file mode 100644
+index 000000000..5391d23ee
+--- /dev/null
++++ b/libs/s25main/texturePacks/ObjectOverride.h
+@@ -0,0 +1,50 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <boost/filesystem/path.hpp>
++#include <cstddef>
++#include <ctime>
++#include <map>
++#include <utility>
++#include <vector>
++
++namespace libsiedler2 {
++class Archiv;
++class ArchivItem_Palette;
++} // namespace libsiedler2
++
++namespace texturePacks {
++
++/// Shows the entries of an archive in place of the entries with the same index of another one and takes them back.
++/// Entries are swapped and never destroyed, so pointers to an image of either archive stay valid (windows keep such
++/// pointers while they are open). An entry the target has none for is added, an entry the target has a bitmap of
++/// another kind for is left out: the game asks for player bitmaps by their kind.
++class ObjectOverride
++{
++public:
++    ObjectOverride();
++    ~ObjectOverride();
++
++    /// Read an archive in the format of the map files. It stays in memory until this object is destroyed, reading the
++    /// unchanged file again returns the same archive. nullptr (with a log line) if it has no usable entry.
++    libsiedler2::Archiv* read(const boost::filesystem::path& file, const libsiedler2::ArchivItem_Palette* palette);
++    /// Show the entries of the archive in the target instead of what is shown now, nullptr for none of them. Returns
++    /// false if that is what is shown already.
++    bool apply(libsiedler2::Archiv& target, libsiedler2::Archiv* entries);
++    /// Take everything back. Needs the target of the last apply to be still there.
++    void restore();
++    /// Number of entries shown now
++    size_t getNumShown() const { return shown_.size(); }
++
++private:
++    using FileKey = std::pair<boost::filesystem::path, std::time_t>;
++    std::map<FileKey, libsiedler2::Archiv> archives_;
++    libsiedler2::Archiv* target_ = nullptr;
++    libsiedler2::Archiv* entries_ = nullptr;
++    std::vector<size_t> shown_;
++};
++
++} // namespace texturePacks
+diff --git a/libs/s25main/texturePacks/TexturePacks.cpp b/libs/s25main/texturePacks/TexturePacks.cpp
+index 833a0d1a3..c67ac9825 100644
+--- a/libs/s25main/texturePacks/TexturePacks.cpp
++++ b/libs/s25main/texturePacks/TexturePacks.cpp
+@@ -3,6 +3,8 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "TexturePacks.h"
++#include "Loader.h"
++#include "ObjectOverride.h"
+ #include "RttrConfig.h"
+ #include "files.h"
+ #include "helpers/containerUtils.h"
+@@ -46,6 +48,8 @@ namespace {
+ 
+     std::optional<Pack> activePack;
+     std::array<std::unique_ptr<glArchivItem_Bitmap>, NUM_LANDSCAPES> activeAtlases;
++    /// Archives of the active pack by landscape, owned by the object override of the loader
++    std::array<libsiedler2::Archiv*, NUM_LANDSCAPES> activeObjects{};
+ 
+     Pack readFolder(const bfs::path& dir)
+     {
+@@ -158,21 +162,28 @@ namespace {
+         return image;
+     }
+ 
+-    void checkReadable(const bfs::path& file)
++    struct PackFiles
+     {
+-        boost::nowide::ifstream stream(file, std::ios::binary);
+-        if(!stream || stream.peek() == boost::nowide::ifstream::traits_type::eof())
++        std::array<std::unique_ptr<glArchivItem_Bitmap>, NUM_LANDSCAPES> atlases;
++        std::array<libsiedler2::Archiv*, NUM_LANDSCAPES> objects{};
++    };
++
++    libsiedler2::Archiv& readObjects(const bfs::path& file)
++    {
++        libsiedler2::Archiv* archive = LOADER.getMapOverride().read(file, LOADER.getPaletteN("pal5"));
++        if(!archive)
+             throw std::runtime_error("cannot be read");
++        return *archive;
+     }
+ 
+-    std::array<std::unique_ptr<glArchivItem_Bitmap>, NUM_LANDSCAPES> readFiles(const Pack& pack)
++    PackFiles readFiles(const Pack& pack)
+     {
+         if(pack.isHd)
+             throw std::runtime_error("this is an HD package");
+         const auto isSet = [](const bfs::path& file) { return !file.empty(); };
+         if(!helpers::containsIf(pack.atlases, isSet) && !helpers::containsIf(pack.objects, isSet))
+             throw std::runtime_error("no files of a texture pack");
+-        std::array<std::unique_ptr<glArchivItem_Bitmap>, NUM_LANDSCAPES> atlases;
++        PackFiles files;
+         const bfs::path* file = nullptr;
+         try
+         {
+@@ -180,16 +191,16 @@ namespace {
+             {
+                 file = &pack.atlases[i];
+                 if(!file->empty())
+-                    atlases[i] = readAtlas(*file);
++                    files.atlases[i] = readAtlas(*file);
+                 file = &pack.objects[i];
+                 if(!file->empty())
+-                    checkReadable(*file);
++                    files.objects[i] = &readObjects(*file);
+             }
+         } catch(const std::exception& e)
+         {
+             throw std::runtime_error(file->filename().string() + ": " + e.what());
+         }
+-        return atlases;
++        return files;
+     }
+ } // namespace
+ 
+@@ -235,7 +246,9 @@ bool activate(const Pack& pack)
+ {
+     try
+     {
+-        activeAtlases = readFiles(pack);
++        PackFiles files = readFiles(pack);
++        activeAtlases = std::move(files.atlases);
++        activeObjects = files.objects;
+         activePack = pack;
+         return true;
+     } catch(const std::exception& e)
+@@ -250,6 +263,7 @@ void deactivate()
+     activePack.reset();
+     for(auto& atlas : activeAtlases)
+         atlas.reset();
++    activeObjects.fill(nullptr);
+ }
+ 
+ const Pack* getActive()
+@@ -257,6 +271,24 @@ const Pack* getActive()
+     return activePack ? &*activePack : nullptr;
+ }
+ 
++bool syncObjects()
++{
++    static const std::array<ResourceId, NUM_LANDSCAPES> OBJECT_IDS{ResourceId("map_0_z"), ResourceId("map_1_z"),
++                                                                   ResourceId("map_2_z")};
++    libsiedler2::Archiv* entries = nullptr;
++    for(unsigned i = 0; i < NUM_LANDSCAPES; i++)
++    {
++        if(activeObjects[i] && LOADER.isMapFile(OBJECT_IDS[i]))
++            entries = activeObjects[i];
++    }
++    return LOADER.showMapEntries(entries);
++}
++
++void hideObjects()
++{
++    LOADER.showMapEntries(nullptr);
++}
++
+ glArchivItem_Bitmap& getAtlas(const ResourceId& atlas, glArchivItem_Bitmap& original)
+ {
+     static const std::array<ResourceId, NUM_LANDSCAPES> ATLAS_IDS{ResourceId("tex5"), ResourceId("tex6"),
+diff --git a/libs/s25main/texturePacks/TexturePacks.h b/libs/s25main/texturePacks/TexturePacks.h
+index 7ac835d7b..f3527a464 100644
+--- a/libs/s25main/texturePacks/TexturePacks.h
++++ b/libs/s25main/texturePacks/TexturePacks.h
+@@ -14,7 +14,8 @@ class glArchivItem_Bitmap;
+ class ResourceId;
+ 
+ /// Texture packs: a folder textures/<name> with files in the format of the original game for some of the landscapes.
+-/// While a pack is active the terrain is cut from its atlases. The palette animations of water and lava stay those of
++/// While a pack is active the terrain is cut from its atlases and the entries of its archive replace those of the map
++/// graphics one by one, what it does not have stays original. The palette animations of water and lava stay those of
+ /// the original file and run over the colors of the pack. A landscape the pack has no file for stays original. A pack
+ /// that cannot be read never becomes active. Display only: nothing here touches game state, savegames, replays or
+ /// network.
+@@ -66,6 +67,11 @@ bool activate(const Pack& pack);
+ void deactivate();
+ /// The active pack, nullptr: the original files
+ const Pack* getActive();
++/// Bring the map graphics of the loader in line with the active pack and the landscape of the game. Call in the GL
++/// context. Returns true if they changed.
++bool syncObjects();
++/// Bring back the map graphics of the original files until the next call of syncObjects. Call in the GL context.
++void hideObjects();
+ 
+ /// Image to cut the textures of this atlas from: the one of the active pack if it has one, else the original
+ glArchivItem_Bitmap& getAtlas(const ResourceId& atlas, glArchivItem_Bitmap& original);
+diff --git a/tests/s25Main/UI/testObjectOverride.cpp b/tests/s25Main/UI/testObjectOverride.cpp
+new file mode 100644
+index 000000000..90dc6c541
+--- /dev/null
++++ b/tests/s25Main/UI/testObjectOverride.cpp
+@@ -0,0 +1,252 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Loader.h"
++#include "ogl/glArchivItem_Bitmap_Player.h"
++#include "ogl/glArchivItem_Bitmap_Raw.h"
++#include "texturePacks/ObjectOverride.h"
++#include "texturePacks/TexturePacks.h"
++#include "uiHelper/uiHelpers.hpp"
++#include "libsiedler2/Archiv.h"
++#include "libsiedler2/ArchivItem_Palette.h"
++#include "libsiedler2/PixelBufferBGRA.h"
++#include "libsiedler2/libsiedler2.h"
++#include "rttr/test/LogAccessor.hpp"
++#include "rttr/test/TmpFolder.hpp"
++#include <boost/filesystem/operations.hpp>
++#include <boost/nowide/fstream.hpp>
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <iterator>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace bfs = boost::filesystem;
++using libsiedler2::Archiv;
++using libsiedler2::ArchivItem;
++using texturePacks::ObjectOverride;
++
++namespace {
++/// An index the dummy map graphics of the loader have an image for
++constexpr unsigned MAP_INDEX = 20;
++/// An LST file starts with a magic number and the number of its entries
++constexpr std::ptrdiff_t LST_MAGIC_SIZE = 2;
++constexpr std::ptrdiff_t LST_HEADER_SIZE = LST_MAGIC_SIZE + 4;
++
++std::unique_ptr<glArchivItem_Bitmap_Raw> makeBitmap(const unsigned size = 2)
++{
++    auto bmp = std::make_unique<glArchivItem_Bitmap_Raw>();
++    libsiedler2::PixelBufferBGRA buffer(size, size);
++    BOOST_TEST_REQUIRE(bmp->create(buffer) == 0);
++    return bmp;
++}
++
++Archiv makeArchive(const size_t numEntries)
++{
++    Archiv archive;
++    archive.alloc(numEntries);
++    return archive;
++}
++
++struct OverrideFixture : uiHelper::Fixture
++{
++    rttr::test::TmpFolder dir;
++    rttr::test::LogAccessor logAcc;
++    ObjectOverride objects;
++
++    OverrideFixture() { LOADER.loadDummyMapFiles(); }
++    ~OverrideFixture()
++    {
++        texturePacks::deactivate();
++        texturePacks::syncObjects();
++    }
++
++    static std::vector<char> writeArchive(const bfs::path& file, const unsigned index)
++    {
++        bfs::create_directories(file.parent_path());
++        Archiv archive = makeArchive(index + 1);
++        archive.set(index, makeBitmap());
++        BOOST_TEST_REQUIRE(libsiedler2::write(file, archive, LOADER.getPaletteN("pal5")) == 0);
++        boost::nowide::ifstream stream(file, std::ios::binary);
++        return std::vector<char>((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
++    }
++    static void writeBytes(const bfs::path& file, const std::vector<char>& bytes)
++    {
++        boost::nowide::ofstream stream(file, std::ios::binary);
++        stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
++    }
++    Archiv* read(const bfs::path& file) { return objects.read(file, LOADER.getPaletteN("pal5")); }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(ObjectOverrides, OverrideFixture)
++
++BOOST_AUTO_TEST_CASE(EntriesReplacePerIndexAndComeBackUnchanged)
++{
++    Archiv target = makeArchive(3);
++    target.set(0, makeBitmap());
++    target.set(1, makeBitmap());
++    Archiv entries = makeArchive(4);
++    entries.set(1, makeBitmap());
++    entries.set(3, makeBitmap());
++    const ArchivItem* const kept = target[0];
++    const ArchivItem* const replaced = target[1];
++    const ArchivItem* const newEntry1 = entries[1];
++    const ArchivItem* const newEntry3 = entries[3];
++
++    BOOST_TEST(objects.apply(target, &entries));
++    BOOST_TEST(objects.getNumShown() == 2u);
++    BOOST_TEST(target[0] == kept);
++    BOOST_TEST(target[1] == newEntry1);
++    BOOST_TEST(!target[2]);
++    // More than the original has
++    BOOST_TEST_REQUIRE(target.size() == 4u);
++    BOOST_TEST(target[3] == newEntry3);
++
++    // Nothing new to do
++    BOOST_TEST(!objects.apply(target, &entries));
++
++    BOOST_TEST(objects.apply(target, nullptr));
++    BOOST_TEST(objects.getNumShown() == 0u);
++    BOOST_TEST(target[0] == kept);
++    BOOST_TEST(target[1] == replaced);
++    BOOST_TEST(!target[3]);
++    BOOST_TEST(entries[1] == newEntry1);
++    BOOST_TEST(entries[3] == newEntry3);
++    BOOST_TEST(!objects.apply(target, nullptr));
++
++    // And again, the images are the same objects as before
++    BOOST_TEST(objects.apply(target, &entries));
++    BOOST_TEST(target[1] == newEntry1);
++    objects.restore();
++    BOOST_TEST(target[1] == replaced);
++}
++
++BOOST_AUTO_TEST_CASE(OtherArchiveTakesThePlaceOfTheFirst)
++{
++    Archiv target = makeArchive(1);
++    target.set(0, makeBitmap());
++    const ArchivItem* const original = target[0];
++    Archiv first = makeArchive(1);
++    first.set(0, makeBitmap());
++    Archiv second = makeArchive(1);
++    second.set(0, makeBitmap());
++    const ArchivItem* const secondEntry = second[0];
++
++    BOOST_TEST(objects.apply(target, &first));
++    BOOST_TEST(objects.apply(target, &second));
++    BOOST_TEST(target[0] == secondEntry);
++    BOOST_TEST(first[0] != original);
++    objects.restore();
++    BOOST_TEST(target[0] == original);
++}
++
++BOOST_AUTO_TEST_CASE(EntryOfAnotherKindIsLeftOut)
++{
++    Archiv target = makeArchive(2);
++    target.set(0, std::make_unique<glArchivItem_Bitmap_Player>());
++    target.set(1, makeBitmap());
++    Archiv entries = makeArchive(3);
++    entries.set(0, makeBitmap());
++    entries.set(1, std::make_unique<glArchivItem_Bitmap_Player>());
++    entries.set(2, std::make_unique<libsiedler2::ArchivItem_Palette>());
++    const ArchivItem* const player = target[0];
++    const ArchivItem* const plain = target[1];
++
++    BOOST_TEST(objects.apply(target, &entries));
++    BOOST_TEST(objects.getNumShown() == 0u);
++    BOOST_TEST(target[0] == player);
++    BOOST_TEST(target[1] == plain);
++    BOOST_TEST(!target[2]);
++}
++
++BOOST_AUTO_TEST_CASE(FileIsReadOnceAndAgainWhenChanged)
++{
++    const bfs::path file = dir / "MAP_0_Z.LST";
++    writeArchive(file, MAP_INDEX);
++    Archiv* const archive = read(file);
++    BOOST_TEST_REQUIRE(archive);
++    BOOST_TEST_REQUIRE(archive->get(MAP_INDEX));
++    BOOST_TEST(read(file) == archive);
++
++    const ArchivItem* const entry = archive->get(MAP_INDEX);
++    bfs::last_write_time(file, bfs::last_write_time(file) + 10);
++    Archiv* const changed = read(file);
++    BOOST_TEST(changed != archive);
++    // Windows can still hold images of the old one
++    BOOST_TEST(archive->get(MAP_INDEX) == entry);
++}
++
++BOOST_AUTO_TEST_CASE(DamagedFilesAreNotUsed)
++{
++    const bfs::path file = dir / "MAP_0_Z.LST";
++    const std::vector<char> good = writeArchive(file, MAP_INDEX);
++
++    BOOST_TEST(!read(dir / "missing.lst"));
++    std::vector<char> empty;
++    std::vector<char> randomData(4096);
++    uint32_t state = 12345;
++    for(char& byte : randomData)
++    {
++        state = state * 1103515245u + 12345u;
++        byte = static_cast<char>(state >> 16);
++    }
++    std::vector<char> randomBody(good.begin(), good.begin() + LST_HEADER_SIZE);
++    randomBody.insert(randomBody.end(), randomData.begin(), randomData.end());
++    std::vector<char> cutOff(good.begin(), good.end() - static_cast<std::ptrdiff_t>(good.size() / 8));
++    std::vector<char> noEntries(good.begin(), good.begin() + LST_HEADER_SIZE);
++    std::fill(noEntries.begin() + LST_MAGIC_SIZE, noEntries.end(), 0);
++
++    unsigned numFile = 0;
++    for(const std::vector<char>* bytes : {&empty, &randomData, &randomBody, &cutOff, &noEntries})
++    {
++        const bfs::path damaged = dir / ("damaged" + std::to_string(numFile++) + ".lst");
++        writeBytes(damaged, *bytes);
++        BOOST_TEST_CONTEXT(damaged) { BOOST_TEST(!read(damaged)); }
++    }
++    logAcc.clearLog();
++}
++
++BOOST_AUTO_TEST_CASE(PackReplacesTheMapEntriesOfItsLandscapeOnly)
++{
++    const ArchivItem* const original = LOADER.getMapImage(MAP_INDEX);
++    BOOST_TEST_REQUIRE(LOADER.isMapFile(ResourceId("map_0_z")));
++    BOOST_TEST(!LOADER.isMapFile(ResourceId("map_1_z")));
++
++    writeArchive(dir / "packs/other/MAP_1_Z.LST", MAP_INDEX);
++    writeArchive(dir / "packs/this/MAP_0_Z(Name).LST", MAP_INDEX);
++    const auto packs = texturePacks::findPacks({dir / "packs"});
++    BOOST_TEST_REQUIRE(packs.size() == 2u);
++
++    BOOST_TEST_REQUIRE(texturePacks::activate(packs[0]));
++    BOOST_TEST(!texturePacks::syncObjects());
++    BOOST_TEST(LOADER.getMapImage(MAP_INDEX) == original);
++
++    BOOST_TEST_REQUIRE(texturePacks::activate(packs[1]));
++    BOOST_TEST(texturePacks::syncObjects());
++    BOOST_TEST(!texturePacks::syncObjects());
++    BOOST_TEST(LOADER.getMapImage(MAP_INDEX) != original);
++    BOOST_TEST(LOADER.getMapOverride().getNumShown() == 1u);
++
++    texturePacks::deactivate();
++    BOOST_TEST(texturePacks::syncObjects());
++    BOOST_TEST(LOADER.getMapImage(MAP_INDEX) == original);
++}
++
++BOOST_AUTO_TEST_CASE(PackWithDamagedObjectsKeepsTheOriginal)
++{
++    const ArchivItem* const original = LOADER.getMapImage(MAP_INDEX);
++    bfs::create_directories(dir / "packs/damaged");
++    writeBytes(dir / "packs/damaged/MAP_0_Z.LST", {1, 2, 3, 4, 5});
++    BOOST_TEST(!texturePacks::activate(texturePacks::findPacks({dir / "packs"})[0]));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("MAP_0_Z.LST", false);
++    BOOST_TEST(!texturePacks::getActive());
++    BOOST_TEST(!texturePacks::syncObjects());
++    BOOST_TEST(LOADER.getMapImage(MAP_INDEX) == original);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

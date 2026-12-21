@@ -1,0 +1,571 @@
+From e38e1f4446c821feb82c7cc9600c3129f3b69c02 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 138/677] Graphics mod: chronicles in turn over the whole
+ screen, no temple
+
+The main menu cycle is the chronicle alone; the next file of the chronicles folder follows, drawn over the whole screen behind the buttons (dimmed there) or beside them. With ui_menu_chronicle_full 2 the camera follows the growth of the border and only zooms out.
+---
+ data/RTTR/chronicles/README.md                |   1 +
+ .../graphicsMod/chronicle/ChronicleMenu.cpp   | 185 +++++++++++++++---
+ .../graphicsMod/chronicle/ChronicleMenu.h     |  21 +-
+ .../graphicsMod/languages/graphicsMod.pot     |   2 +-
+ libs/s25main/graphicsMod/languages/rttr-de.po |   4 +-
+ libs/s25main/graphicsMod/main/switches.inc    |   2 +-
+ tests/s25Main/UI/testChronicleMenu.cpp        |  58 ++++++
+ tests/s25Main/simple/testChronicle.cpp        |  36 +++-
+ 8 files changed, 259 insertions(+), 50 deletions(-)
+
+diff --git a/data/RTTR/chronicles/README.md b/data/RTTR/chronicles/README.md
+index 3a2df365b..5a523875c 100644
+--- a/data/RTTR/chronicles/README.md
++++ b/data/RTTR/chronicles/README.md
+@@ -6,6 +6,7 @@ intervals. The files are written from a replay by the capture mode (`--control`,
+ graphics.
+ 
+ - `romans.chronicle`: Romans on the map Hochebene (`MAPS/NEW/Hochebene.swd`, GPL-3.0-or-later), 20 minutes.
++- `vikings.chronicle`: Vikings on the map Starmie (`MAPS/NEW/sfstar.swd`, same licence), 13 minutes.
+ 
+ Format, one record per line, coordinates are map nodes, times are game frames:
+ 
+diff --git a/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp b/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp
+index 0c9b3c696..17d9f1907 100644
+--- a/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp
++++ b/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp
+@@ -39,22 +39,38 @@ namespace {
+     using uiPainter::Segment;
+ 
+     // Course of a cycle in seconds
+-    constexpr float TEMPLE_DELAY = 0.15f;
+-    constexpr float TEMPLE_TRACE = 2.4f;
+-    constexpr float TEMPLE_HOLD = 2.f;
+-    constexpr float TEMPLE_FADE = 1.f;
+     constexpr float CHRONICLE_FADE_IN = 0.5f;
+     constexpr float CHRONICLE_DURATION = 60.f;
+     constexpr float CHRONICLE_HOLD = 4.f;
+     constexpr float CHRONICLE_FADE = 2.5f;
+ 
+-    /// Room of the temple and the chronicle in parts of the desktop: right of the buttons at the left edge, which end
++    /// Room of the chronicle in parts of the desktop: right of the buttons at the left edge, which end
+     /// at 240 of 800 (220 wide), from below the frame at the top to above the frieze of the status line; the title
+     /// stays left of it
+     constexpr float ROOM_LEFT = 0.34f;
+     constexpr float ROOM_RIGHT = 0.975f;
+     constexpr float ROOM_TOP = 0.05f;
+     constexpr float ROOM_BOTTOM = 0.92f;
++    /// Room of the full screen layouts: the whole desktop below the title and above the frieze of the status line
++    constexpr float FULL_LEFT = 0.02f;
++    constexpr float FULL_RIGHT = 0.98f;
++    constexpr float FULL_TOP = 0.15f;
++    constexpr float FULL_BOTTOM = 0.93f;
++    /// In the full screen layouts the HQ, where the chronicle starts, stays at this part of the width of the room
++    /// (about two thirds of the desktop). The drawing may run past the right edge by this factor of the room that is
++    /// left
++    constexpr float HQ_ROOM_X = 0.68f;
++    constexpr float RIGHT_CLIP = 1.5f;
++    /// Behind the column of buttons the drawing is dimmed (parts of the desktop width): fully up to the first, back to
++    /// full strength at the second
++    constexpr float DIM_UNTIL = 0.30f;
++    constexpr float DIM_BACK = 0.42f;
++    constexpr float DIM_STRENGTH = 0.3f;
++    /// The growing zoom looks ahead this part of the course of the chronicle and starts at most this many times
++    /// larger than the final fit
++    constexpr float ZOOM_LOOKAHEAD = 0.12f;
++    constexpr float ZOOM_START_MAX = 3.f;
++    constexpr unsigned ZOOM_SAMPLES = 24;
+     /// Free nodes around the largest extent of the border
+     constexpr float MARGIN_NODES = 2.f;
+ 
+@@ -146,23 +162,32 @@ namespace {
+         }
+     };
+ 
+-    Fit getFit(const Chronicle& c, const RectF& room)
++    /// Extent in pixels of the world of the borders sampled up to a game frame (the HQ if there is none yet)
++    RectF getExtent(const Chronicle& c, float gf)
+     {
+         RectF world(1e9f, 1e9f, -1e9f, -1e9f);
+         for(const chronicle::Sample& s : c.borders)
++        {
++            if(static_cast<float>(s.gf) > gf)
++                break;
+             for(const MapPoint pt : s.points)
+             {
+                 const PointF p = chronicle::getWorldPos(pt);
+                 world = RectF(std::min(world.left, p.x), std::min(world.top, p.y), std::max(world.right, p.x),
+                               std::max(world.bottom, p.y));
+             }
++        }
+         if(world.left > world.right)
+         {
+             const PointF hq = chronicle::getWorldPos(c.hq);
+             world = RectF(hq.x, hq.y, hq.x, hq.y);
+         }
+-        world = RectF(world.left - (MARGIN_NODES * TR_W), world.top - (MARGIN_NODES * TR_H * 2.f),
+-                      world.right + (MARGIN_NODES * TR_W), world.bottom + (MARGIN_NODES * TR_H));
++        return RectF(world.left - (MARGIN_NODES * TR_W), world.top - (MARGIN_NODES * TR_H * 2.f),
++                     world.right + (MARGIN_NODES * TR_W), world.bottom + (MARGIN_NODES * TR_H));
++    }
++
++    Fit makeFit(const RectF& world, const RectF& room)
++    {
+         Fit fit;
+         fit.world = world;
+         fit.size = std::min(room.getWidth() / world.getWidth(), room.getHeight() / world.getHeight());
+@@ -171,6 +196,95 @@ namespace {
+         return fit;
+     }
+ 
++    /// 0 the room beside the buttons, 1 the full screen, 2 the full screen with the camera following the growth
++    int getLayout()
++    {
++        static const reg::Entry* const entry = reg::find("ui_menu_chronicle_full");
++        return entry ? reg::value(reg::keyOf(*entry)) : 0;
++    }
++
++    /// The layouts 1 and 2 put the HQ at a fixed place: horizontally at HQ_ROOM_X of the room, vertically where the
++    /// whole chronicle centred in the room has it
++    PointF getAnchor(const Chronicle& c, const RectF& room)
++    {
++        const Fit centred = makeFit(getExtent(c, static_cast<float>(c.endGf)), room);
++        return PointF(room.left + (room.getWidth() * HQ_ROOM_X), centred(chronicle::getWorldPos(c.hq)).y);
++    }
++
++    /// Fits the world into the room with the HQ at the anchor; the right edge may be cut off
++    Fit makeAnchoredFit(const Chronicle& c, const RectF& world, const RectF& room)
++    {
++        const PointF hq = chronicle::getWorldPos(c.hq);
++        const PointF anchor = getAnchor(c, room);
++        const auto ratio = [](float avail, float need) { return need > 0.f ? avail / need : 1e9f; };
++        Fit fit;
++        fit.world = world;
++        fit.size =
++          std::min({ratio(anchor.x - room.left, hq.x - world.left),
++                    ratio(room.right - anchor.x, world.right - hq.x) * RIGHT_CLIP,
++                    ratio(anchor.y - room.top, hq.y - world.top), ratio(room.bottom - anchor.y, world.bottom - hq.y)});
++        fit.left = anchor.x - ((hq.x - world.left) * fit.size);
++        fit.top = anchor.y - ((hq.y - world.top) * fit.size);
++        return fit;
++    }
++
++    Fit makeLayoutFit(const Chronicle& c, const RectF& world, const RectF& room)
++    {
++        return getLayout() != 0 ? makeAnchoredFit(c, world, room) : makeFit(world, room);
++    }
++
++    /// The whole chronicle fits
++    Fit getFit(const Chronicle& c, const RectF& room)
++    {
++        return makeLayoutFit(c, getExtent(c, static_cast<float>(c.endGf)), room);
++    }
++
++    /// The camera follows the growing border: the extent is averaged over the next stretch of the course, so the scale
++    /// only ever shrinks, changes smoothly and the drawing still fits (the average of later, larger extents is larger
++    /// than the extent now)
++    Fit getGrowingFit(const Chronicle& c, float gf, const RectF& room)
++    {
++        const float end = static_cast<float>(c.endGf);
++        const float look = ZOOM_LOOKAHEAD * end;
++        const Fit last = getFit(c, room);
++        RectF sum(0.f, 0.f, 0.f, 0.f);
++        for(unsigned i = 0; i < ZOOM_SAMPLES; ++i)
++        {
++            const float t = std::min(end, gf + (look * static_cast<float>(i) / static_cast<float>(ZOOM_SAMPLES - 1)));
++            const RectF e = getExtent(c, t);
++            sum = RectF(sum.left + e.left, sum.top + e.top, sum.right + e.right, sum.bottom + e.bottom);
++        }
++        const float n = static_cast<float>(ZOOM_SAMPLES);
++        const RectF world(sum.left / n, sum.top / n, sum.right / n, sum.bottom / n);
++        Fit fit = makeLayoutFit(c, world, room);
++        // Not further in than a limit, around the same centre (the HQ in the full screen layouts)
++        const float maxSize = last.size * ZOOM_START_MAX;
++        if(fit.size > maxSize)
++        {
++            if(getLayout() != 0)
++            {
++                const PointF hq = chronicle::getWorldPos(c.hq);
++                const PointF anchor = getAnchor(c, room);
++                fit.size = maxSize;
++                fit.left = anchor.x - ((hq.x - world.left) * fit.size);
++                fit.top = anchor.y - ((hq.y - world.top) * fit.size);
++            } else
++            {
++                fit.size = maxSize;
++                fit.left = (room.left + room.right - (world.getWidth() * fit.size)) / 2.f;
++                fit.top = (room.top + room.bottom - (world.getHeight() * fit.size)) / 2.f;
++            }
++        }
++        return fit;
++    }
++
++    /// Index of the chronicle shown in still and reproducible frames
++    unsigned getScene()
++    {
++        static const reg::Entry* const entry = reg::find("ui_menu_chronicle_nr");
++        return entry ? static_cast<unsigned>(reg::value(reg::keyOf(*entry))) : 0u;
++    }
++
+     /// Part of a polyline from its start, as long as the part of its length
+     void addPolyline(std::vector<Segment>& out, const std::vector<PointF>& pts, float part, bool isClosed, float width,
+                      tok::Rgba color)
+@@ -238,12 +352,12 @@ namespace {
+     }
+ 
+     std::vector<Segment> makeSegments(const Chronicle& c, const Outlines& outlines, float gf, const RectF& room,
+-                                      float alpha, float scale)
++                                      float alpha, float scale, bool isGrowing = false)
+     {
+         std::vector<Segment> out;
+         if(alpha <= 0.f)
+             return out;
+-        const Fit fit = getFit(c, room);
++        const Fit fit = isGrowing ? getGrowingFit(c, gf, room) : getFit(c, room);
+         const float pixel = std::max(1.f, std::round(tok::LINE_WIDTH * scale)) / scale;
+         const float course = std::max(1.f, static_cast<float>(c.endGf));
+         // Part of the course since a game frame (0 before it)
+@@ -324,21 +438,13 @@ namespace {
+ 
+ float getCycleSeconds()
+ {
+-    return TEMPLE_DELAY + TEMPLE_TRACE + TEMPLE_HOLD + TEMPLE_FADE + CHRONICLE_DURATION + CHRONICLE_HOLD
+-           + CHRONICLE_FADE;
++    return CHRONICLE_DURATION + CHRONICLE_HOLD + CHRONICLE_FADE;
+ }
+ 
+ Phase getPhase(float seconds)
+ {
+     Phase p;
+-    float t = std::fmod(std::max(0.f, seconds), getCycleSeconds());
+-    if(t < TEMPLE_DELAY + TEMPLE_TRACE + TEMPLE_HOLD + TEMPLE_FADE)
+-    {
+-        p.templeProgress = math::smoothstep(0.f, 1.f, (t - TEMPLE_DELAY) / TEMPLE_TRACE);
+-        p.templeAlpha = 1.f - clamp01((t - TEMPLE_DELAY - TEMPLE_TRACE - TEMPLE_HOLD) / TEMPLE_FADE);
+-        return p;
+-    }
+-    t -= TEMPLE_DELAY + TEMPLE_TRACE + TEMPLE_HOLD + TEMPLE_FADE;
++    const float t = std::fmod(std::max(0.f, seconds), getCycleSeconds());
+     p.chronicleProgress = clamp01(t / CHRONICLE_DURATION);
+     p.chronicleAlpha =
+       clamp01(t / CHRONICLE_FADE_IN) * (1.f - clamp01((t - CHRONICLE_DURATION - CHRONICLE_HOLD) / CHRONICLE_FADE));
+@@ -362,8 +468,11 @@ int getButtonColumnLeft(int originalLeft)
+ 
+ RectF getRoom(const RectF& desktop)
+ {
+-    return RectF(desktop.left + (desktop.getWidth() * ROOM_LEFT), desktop.top + (desktop.getHeight() * ROOM_TOP),
+-                 desktop.left + (desktop.getWidth() * ROOM_RIGHT), desktop.top + (desktop.getHeight() * ROOM_BOTTOM));
++    const bool isFull = getLayout() != 0;
++    const float left = isFull ? FULL_LEFT : ROOM_LEFT, right = isFull ? FULL_RIGHT : ROOM_RIGHT;
++    const float top = isFull ? FULL_TOP : ROOM_TOP, bottom = isFull ? FULL_BOTTOM : ROOM_BOTTOM;
++    return RectF(desktop.left + (desktop.getWidth() * left), desktop.top + (desktop.getHeight() * top),
++                 desktop.left + (desktop.getWidth() * right), desktop.top + (desktop.getHeight() * bottom));
+ }
+ 
+ std::vector<Segment> getSegments(const Chronicle& chronicle, float gf, const RectF& room, float alpha, float scale)
+@@ -371,6 +480,11 @@ std::vector<Segment> getSegments(const Chronicle& chronicle, float gf, const Rec
+     return makeSegments(chronicle, Outlines{}, gf, room, alpha, scale);
+ }
+ 
++float getZoom(const chronicle::Chronicle& chronicle, float gf, const RectF& room, bool isGrowing)
++{
++    return (isGrowing ? getGrowingFit(chronicle, gf, room) : getFit(chronicle, room)).size;
++}
++
+ bool draw(const RectF& desktop, float alpha)
+ {
+     if(!isShown())
+@@ -390,7 +504,7 @@ bool draw(const RectF& desktop, float alpha)
+         if(!s.start)
+             s.start = now;
+         seconds = std::chrono::duration<float>(now - *s.start).count();
+-        // A new chronicle for each cycle
++        // The next chronicle for each cycle
+         const auto cycle = static_cast<unsigned>(seconds / getCycleSeconds());
+         if(cycle != s.cycle)
+         {
+@@ -398,16 +512,31 @@ bool draw(const RectF& desktop, float alpha)
+             s.current = (s.current + 1) % s.chronicles.size();
+         }
+     }
++    // A fixed chronicle for still and reproducible frames
++    if(still > 0 || devConfig::isReproducible())
++        s.current = getScene() % static_cast<unsigned>(s.chronicles.size());
+ 
+     const Phase phase = getPhase(seconds);
+-    const RectF room = getRoom(desktop);
+-    if(phase.templeAlpha > 0.f)
+-        uiMenus::drawPlan(room, phase.templeProgress, phase.templeAlpha * alpha);
+     if(phase.chronicleAlpha > 0.f)
+     {
+         const Chronicle& c = s.chronicles[s.current];
+-        uiPainter::lines(makeSegments(c, s.outlines[s.current], phase.chronicleProgress * static_cast<float>(c.endGf),
+-                                      room, phase.chronicleAlpha * alpha, uiPainter::getScale()));
++        const int layout = getLayout();
++        std::vector<Segment> segments =
++          makeSegments(c, s.outlines[s.current], phase.chronicleProgress * static_cast<float>(c.endGf),
++                       getRoom(desktop), phase.chronicleAlpha * alpha, uiPainter::getScale(), layout == 2);
++        if(layout != 0)
++        {
++            // Dimmed behind the column of buttons, whose own background carries the text
++            const float from = desktop.left + (desktop.getWidth() * DIM_UNTIL);
++            const float to = desktop.left + (desktop.getWidth() * DIM_BACK);
++            for(Segment& seg : segments)
++            {
++                const float x = (seg.a.x + seg.b.x) / 2.f;
++                const float f = DIM_STRENGTH + ((1.f - DIM_STRENGTH) * math::smoothstep(from, to, x));
++                seg.color.a = static_cast<uint8_t>(std::lround(static_cast<float>(seg.color.a) * f));
++            }
++        }
++        uiPainter::lines(segments);
+     }
+     return true;
+ }
+diff --git a/libs/s25main/graphicsMod/chronicle/ChronicleMenu.h b/libs/s25main/graphicsMod/chronicle/ChronicleMenu.h
+index 5f0bdd427..4b1fafea4 100644
+--- a/libs/s25main/graphicsMod/chronicle/ChronicleMenu.h
++++ b/libs/s25main/graphicsMod/chronicle/ChronicleMenu.h
+@@ -8,11 +8,12 @@
+ #include "graphicsMod/ui/UiPainter.h"
+ #include <vector>
+ 
+-/// The title page of the main menu as a chronicle (switch ui_menu_chronicle): after the plan of the temple has been
+-/// traced, the settlement of a recorded game grows in its place in a minute, drawn like the plan (buildings as
+-/// outlines, roads, the border dotted, carriers as points), fades and the cycle begins anew.
+-/// While it is shown, the column of buttons of the main menu stands at the left edge and the temple and the chronicle
+-/// take the room right of it.
++/// The title page of the main menu as a chronicle (switch ui_menu_chronicle): the settlement of a recorded game grows
++/// in a minute, drawn like a plan (buildings as outlines, roads, the border dotted, carriers as points), fades and the
++/// next chronicle follows, one after the other through all files of the chronicles folder.
++/// While it is shown, the column of buttons of the main menu stands at the left edge. The chronicle takes the room
++/// right of it (ui_menu_chronicle_full 0) or the whole screen behind the buttons (1; 2: the camera follows the growth
++/// of the border and only zooms out).
+ namespace graphicsMod::chronicleMenu {
+ 
+ /// Left edge of the column of buttons while the chronicle is shown, in the units of the layout of RttR (800 x 600):
+@@ -24,17 +25,15 @@ bool isShown();
+ /// Left edge of the column of buttons of the main menu: BUTTON_COLUMN_LEFT while the chronicle is shown, otherwise
+ /// the original one
+ int getButtonColumnLeft(int originalLeft);
+-/// Room of the temple and the chronicle on the desktop, right of the column of buttons at the left edge
++/// Room of the chronicle on the desktop: right of the column of buttons at the left edge, or the whole screen
+ uiPainter::RectF getRoom(const uiPainter::RectF& desktop);
+ 
+-/// Length of one cycle: the temple traced and held, the chronicle drawn and held, both faded
++/// Length of one cycle: the chronicle drawn and held, then faded
+ float getCycleSeconds();
+ 
+ /// What one cycle shows at a time in it (seconds since its start)
+ struct Phase
+ {
+-    /// Part of the temple traced (0..1) and its opacity
+-    float templeProgress = 0.f, templeAlpha = 0.f;
+     /// Game frame of the chronicle (as a part 0..1 of its course) and its opacity
+     float chronicleProgress = 0.f, chronicleAlpha = 0.f;
+ };
+@@ -44,6 +43,10 @@ Phase getPhase(float seconds);
+ std::vector<uiPainter::Segment> getSegments(const chronicle::Chronicle& chronicle, float gf,
+                                             const uiPainter::RectF& room, float alpha, float scale);
+ 
++/// Scale (screen pixels per pixel of the world) of the chronicle at a game frame: the same all the time, or following
++/// the growth of the border
++float getZoom(const chronicle::Chronicle& chronicle, float gf, const uiPainter::RectF& room, bool isGrowing);
++
+ /// Draws the title page as a chronicle into its room on the desktop; false if it is not shown (the plan is drawn as
+ /// before)
+ bool draw(const uiPainter::RectF& desktop, float alpha);
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 724152cd3..1fc6de181 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -490,7 +490,7 @@ msgid "Settlement chronicle"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Main menu: a recorded settlement grows after the temple (0 off, 1 on)"
++msgid "Main menu: recorded settlements grow one after the other (0 off, 1 on)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 4bebaf07e..e32cbb9d1 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -490,8 +490,8 @@ msgid "Settlement chronicle"
+ msgstr "Siedlungs-Chronik"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Main menu: a recorded settlement grows after the temple (0 off, 1 on)"
+-msgstr "Hauptmenü: nach dem Tempel wächst eine aufgezeichnete Siedlung (0 aus, 1 an)"
++msgid "Main menu: recorded settlements grow one after the other (0 off, 1 on)"
++msgstr "Hauptmenü: aufgezeichnete Siedlungen wachsen nacheinander (0 aus, 1 an)"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+ msgid "Settlement chronicle still"
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index 5044a70bf..5b077d170 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -20,7 +20,7 @@ GM_SWITCH(ui_theme, Main, true, true, 0, 1, 0x03, 0, 1, Stages, Accepted, "2026-
+           gettext_noop("New interface (0 off, 1 Roman plan)"))
+ GM_SWITCH(ui_menu_chronicle, Main, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-11-08",
+           gettext_noop("Top level"), "", gettext_noop("Settlement chronicle"), "ui_theme",
+-          gettext_noop("Main menu: a recorded settlement grows after the temple (0 off, 1 on)"))
++          gettext_noop("Main menu: recorded settlements grow one after the other (0 off, 1 on)"))
+ GM_SWITCH(ui_menu_chronicle_at, Main, false, false, 0, 100, 0, 0, 0, Internal, Prototype, "2026-11-08",
+           gettext_noop("Top level"), "", gettext_noop("Settlement chronicle still"), "ui_menu_chronicle",
+           gettext_noop("Main menu chronicle: still at this part of its cycle (per cent, 0 runs)"))
+diff --git a/tests/s25Main/UI/testChronicleMenu.cpp b/tests/s25Main/UI/testChronicleMenu.cpp
+index d3c1fc912..41227f1b2 100644
+--- a/tests/s25Main/UI/testChronicleMenu.cpp
++++ b/tests/s25Main/UI/testChronicleMenu.cpp
+@@ -36,6 +36,13 @@ struct ChronicleFixture : uiHelper::Fixture
+             BOOST_TEST_REQUIRE(entry);
+             reg::set(reg::keyOf(*entry), isChosen ? 1 : entry->defaultValue);
+         }
++        setLayout(1);
++    }
++    static void setLayout(int layout)
++    {
++        const reg::Entry* entry = reg::find("ui_menu_chronicle_full");
++        BOOST_TEST_REQUIRE(entry);
++        reg::set(reg::keyOf(*entry), layout);
+     }
+ };
+ 
+@@ -65,6 +72,7 @@ BOOST_AUTO_TEST_CASE(ButtonsMoveToTheLeftEdgeBesideTheChronicle)
+     dskMainMenu desktop;
+     const std::vector<DrawPoint> original = getButtonPositions(desktop);
+     choose(true);
++    setLayout(0);
+     BOOST_TEST_REQUIRE(menu::isShown());
+     desktop.msgPaintBefore();
+ 
+@@ -90,6 +98,8 @@ BOOST_AUTO_TEST_CASE(ButtonsMoveToTheLeftEdgeBesideTheChronicle)
+ BOOST_AUTO_TEST_CASE(RoomOfTheChronicleIsLargerAndOnTheDesktop)
+ {
+     // A screen of 4K at 250 %, of 1080p and of the Steam Deck
++    choose(true);
++    setLayout(0);
+     for(const RectF desktop :
+         {RectF(0.f, 0.f, 1536.f, 864.f), RectF(0.f, 0.f, 1920.f, 1080.f), RectF(0.f, 0.f, 1280.f, 800.f)})
+     {
+@@ -105,4 +115,52 @@ BOOST_AUTO_TEST_CASE(RoomOfTheChronicleIsLargerAndOnTheDesktop)
+     }
+ }
+ 
++BOOST_AUTO_TEST_CASE(FullScreenRoomLeavesTheTitleAndTheFrieze)
++{
++    choose(true);
++    for(const int layout : {1, 2})
++    {
++        setLayout(layout);
++        const RectF desktop(0.f, 0.f, 1280.f, 800.f);
++        const RectF room = menu::getRoom(desktop);
++        BOOST_TEST(room.getWidth() > 0.9f * desktop.getWidth());
++        BOOST_TEST(room.top > 0.1f * desktop.getHeight());
++        BOOST_TEST(room.bottom < desktop.bottom);
++        BOOST_TEST(room.left >= desktop.left);
++        BOOST_TEST(room.right <= desktop.right);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(GrowingZoomOnlyZoomsOutAndSmoothly)
++{
++    // A border growing in three steps, the HQ near its first extent
++    graphicsMod::chronicle::Chronicle c;
++    c.endGf = 10000;
++    c.hq = MapPoint(50, 50);
++    for(unsigned i = 0; i < 6; ++i)
++    {
++        graphicsMod::chronicle::Sample sample;
++        sample.gf = i * 2000;
++        const unsigned r = 5 + (i * 5);
++        for(unsigned d = 0; d <= r; ++d)
++        {
++            sample.points.push_back(MapPoint(50 - r + d, 50 - d));
++            sample.points.push_back(MapPoint(50 + r - d, 50 + d));
++        }
++        c.borders.push_back(sample);
++    }
++    const RectF room(0.f, 0.f, 1000.f, 600.f);
++    float previous = menu::getZoom(c, 0.f, room, true);
++    const float last = menu::getZoom(c, 10000.f, room, false);
++    BOOST_TEST(previous > last);
++    for(unsigned gf = 10; gf <= 10000; gf += 10)
++    {
++        const float zoom = menu::getZoom(c, static_cast<float>(gf), room, true);
++        BOOST_TEST(zoom <= previous + 1e-6f);
++        BOOST_TEST(previous - zoom < 0.04f * previous);
++        previous = zoom;
++    }
++    BOOST_TEST(previous == last, boost::test_tools::tolerance(1e-4f));
++}
++
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testChronicle.cpp b/tests/s25Main/simple/testChronicle.cpp
+index 09427253d..98b91a26a 100644
+--- a/tests/s25Main/simple/testChronicle.cpp
++++ b/tests/s25Main/simple/testChronicle.cpp
+@@ -152,16 +152,12 @@ BOOST_AUTO_TEST_CASE(OutlineOfAHouse)
+     BOOST_TEST(chr::traceOutline(chr::Mask{}, 1.5f).empty());
+ }
+ 
+-BOOST_AUTO_TEST_CASE(CycleShowsTheTempleThenTheChronicle)
++BOOST_AUTO_TEST_CASE(CycleShowsTheChronicleAlone)
+ {
+     const menu::Phase start = menu::getPhase(0.f);
+-    BOOST_TEST(start.templeProgress == 0.f);
++    BOOST_TEST(start.chronicleProgress == 0.f);
+     BOOST_TEST(start.chronicleAlpha == 0.f);
+-    const menu::Phase traced = menu::getPhase(3.f);
+-    BOOST_TEST(traced.templeProgress == 1.f);
+-    BOOST_TEST(traced.templeAlpha == 1.f);
+-    const menu::Phase middle = menu::getPhase(36.f);
+-    BOOST_TEST(middle.templeAlpha == 0.f);
++    const menu::Phase middle = menu::getPhase(30.f);
+     BOOST_TEST(middle.chronicleProgress > 0.4f);
+     BOOST_TEST(middle.chronicleProgress < 0.6f);
+     BOOST_TEST(middle.chronicleAlpha == 1.f);
+@@ -169,7 +165,7 @@ BOOST_AUTO_TEST_CASE(CycleShowsTheTempleThenTheChronicle)
+     BOOST_TEST(end.chronicleProgress == 1.f);
+     BOOST_TEST(end.chronicleAlpha < 0.05f);
+     // and again
+-    BOOST_TEST(menu::getPhase(menu::getCycleSeconds()).templeProgress == 0.f);
++    BOOST_TEST(menu::getPhase(menu::getCycleSeconds()).chronicleProgress == 0.f);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(SegmentsGrowAndStayInTheRoom)
+@@ -183,11 +179,33 @@ BOOST_AUTO_TEST_CASE(SegmentsGrowAndStayInTheRoom)
+     for(const auto& s : later)
+     {
+         BOOST_TEST(s.a.x >= room.left - 1.f);
+-        BOOST_TEST(s.a.x <= room.right + 1.f);
++        // The full screen layouts may cut off the right edge, the HQ stays at two thirds of the room
++        BOOST_TEST(s.a.x <= room.right + 150.f);
+         BOOST_TEST(s.b.y >= room.top - 20.f);
+         BOOST_TEST(s.b.y <= room.bottom + 1.f);
+     }
+     BOOST_TEST(menu::getSegments(c, 60.f, room, 0.f, 1.f).empty());
+ }
+ 
++BOOST_AUTO_TEST_CASE(HqStaysAtTwoThirdsWhileTheCameraZoomsOut)
++{
++    const chr::Chronicle c = parseSmall();
++    const graphicsMod::uiPainter::RectF room(100.f, 50.f, 400.f, 250.f);
++    const float x = room.left + (0.68f * room.getWidth());
++    for(const float gf : {10.f, 60.f})
++    {
++        const auto segments = menu::getSegments(c, gf, room, 1.f, 1.f);
++        BOOST_TEST_REQUIRE(!segments.empty());
++        // Something drawn at the HQ lies on both sides of the line
++        bool isLeft = false, isRight = false;
++        for(const auto& s : segments)
++        {
++            isLeft = isLeft || s.a.x < x;
++            isRight = isRight || s.a.x > x;
++        }
++        BOOST_TEST(isLeft);
++        BOOST_TEST(isRight);
++    }
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

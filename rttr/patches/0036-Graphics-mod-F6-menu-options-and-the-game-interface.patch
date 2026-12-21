@@ -1,0 +1,884 @@
+From 8c56760b2712112d43e73cef689d106ca5f409e7 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 036/677] Graphics mod: F6 menu, options and the game interface
+
+---
+ libs/s25client/s25client.cpp                 |  55 ++++
+ libs/s25main/Settings.cpp                    |   3 +
+ libs/s25main/desktops/dskGameInterface.cpp   |  26 ++
+ libs/s25main/desktops/dskOptions.cpp         |  51 ++++
+ libs/s25main/gameData/const_gui_ids.h        |   1 +
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp | 286 +++++++++++++++++++
+ libs/s25main/ingameWindows/iwGraphicsMod.h   |  32 +++
+ libs/s25main/ingameWindows/iwSettings.cpp    |  49 +++-
+ tests/s25Main/UI/testGraphicsModMenu.cpp     | 164 +++++++++++
+ 9 files changed, 664 insertions(+), 3 deletions(-)
+ create mode 100644 libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ create mode 100644 libs/s25main/ingameWindows/iwGraphicsMod.h
+ create mode 100644 tests/s25Main/UI/testGraphicsModMenu.cpp
+
+diff --git a/libs/s25client/s25client.cpp b/libs/s25client/s25client.cpp
+index b6a640c4b..e14cc5ac7 100644
+--- a/libs/s25client/s25client.cpp
++++ b/libs/s25client/s25client.cpp
+@@ -16,6 +16,15 @@
+ #include "drivers/AudioDriverWrapper.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "files.h"
++#include "graphicsMod/GraphicsModMenu.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/GraphicsModSwitches.h"
++#include "graphicsMod/NewLook.h"
++#include "graphicsMod/OverlayFont.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/WallLight.h"
++#include "graphicsMod/WorldLook.h"
++#include "hd/HdAssets.h"
+ #include "helpers/format.hpp"
+ #include "mygettext/mygettext.h"
+ #include "ogl/glAllocator.h"
+@@ -455,6 +464,42 @@ int runProgram(po::variables_map& options)
+         if(options.count("control") && !capture::start(options["control"].as<std::string>()))
+             return 1;
+ 
++        // HD graphics: --hd or the package from the settings of the graphics mod. The soft player color is part of the
++        // textures made from it.
++        const std::string hdPackage =
++          options.count("hd") ? options["hd"].as<std::string>() : SETTINGS.getGraphicsMod().hdPackage;
++        hdAssets::setPlayerSmooth(
++          static_cast<unsigned>(SETTINGS.getGraphicsMod().get(graphicsMod::reg::Key::hd_player_smooth)));
++        if(!hdPackage.empty() && !hdAssets::load(hdPackage))
++            return 1;
++
++        // Font of the texts over the buildings: --overlay-font or the folder from the settings; without a usable
++        // folder the original font stays (only an explicit option that cannot be loaded is an error)
++        if(options.count("overlay-font"))
++        {
++            if(!graphicsMod::overlayFont::load(options["overlay-font"].as<std::string>()))
++                return 1;
++        } else if(!SETTINGS.getGraphicsMod().overlayFont.empty())
++            graphicsMod::overlayFont::load(SETTINGS.getGraphicsMod().overlayFont);
++
++        // World look: --look or the package from the settings of the graphics mod. Without a usable package the
++        // world is drawn as before; only an explicit --look that cannot be loaded is an error.
++        if(options.count("look"))
++        {
++            if(!graphicsMod::worldLook::load(options["look"].as<std::string>()))
++                return 1;
++        } else if(!SETTINGS.getGraphicsMod().lookPackage.empty())
++            graphicsMod::worldLook::load(SETTINGS.getGraphicsMod().lookPackage);
++
++        // Every switch of the graphics mod from the settings, each with the function of its line in the table
++        // (graphicsMod::switches), then the main switch of the new look. --shaders: the shaders of the world also
++        // without a look package.
++        graphicsMod::switches::applyAtStart(SETTINGS.getGraphicsMod());
++        graphicsMod::newLook::applyAtStart(SETTINGS.getGraphicsMod());
++        if(options.count("shaders"))
++            graphicsMod::worldLook::setShadersWithoutPackage(true);
++        graphicsMod::wallLight::setK(SETTINGS.getGraphicsMod().wallLightK);
++
+         if(options.count("map"))
+         {
+             std::vector<std::string> aiPlayers;
+@@ -515,7 +560,12 @@ int main(int argc, char** argv)
+         ("ai", po::value<std::vector<std::string>>(),"AI player(s) to add")
+         ("autostart", "Start the given map as single player game without lobby interaction")
+         ("control", po::value<std::string>(), "Capture mode: deterministic game controlled via this Unix socket")
++        ("hd", po::value<std::string>(), "HD graphics from this package folder (hd.json), toggled with F6")
++        ("look", po::value<std::string>(), "Shade the game world with this look package (look.json)")
++        ("overlay-font", po::value<std::string>(), "Free font for the texts over the buildings (font folder)")
++        ("shaders", "Shaders of the world (water, terrain, coast, lava) also without a look package, F7 switches them")
+         ("version", "Show version information and exit")
++        ("list-switches", "Print the switches of the graphics mod as JSON and exit")
+         ("convert-sounds", "Convert sounds and exit")
+         ;
+     // clang-format on
+@@ -545,6 +595,11 @@ int main(int argc, char** argv)
+         bnw::cout << getProgramDescription() << std::endl;
+         return 0;
+     }
++    if(options.count("list-switches"))
++    {
++        graphicsMod::menu::writeJson(bnw::cout, GraphicsModSettings::getOtherDefaults());
++        return 0;
++    }
+ 
+     int result;
+     try
+diff --git a/libs/s25main/Settings.cpp b/libs/s25main/Settings.cpp
+index 89cfd46af..147def961 100644
+--- a/libs/s25main/Settings.cpp
++++ b/libs/s25main/Settings.cpp
+@@ -11,6 +11,7 @@
+ #include "drivers/VideoDriverWrapper.h"
+ #include "enum_cast.hpp"
+ #include "files.h"
++#include "graphicsMod/GraphicsModMenu.h"
+ #include "graphicsMod/GraphicsModSettings.h"
+ #include "helpers/MaxEnumValue.h"
+ #include "helpers/strUtils.h"
+@@ -370,6 +371,8 @@ void Settings::load()
+         // Optional section of the graphics mod
+         graphicsMod_->load(
+           dynamic_cast<const libsiedler2::ArchivItem_Ini*>(settings.find(GraphicsModSettings::SECTION_NAME)));
++        // Single keys of an old file get the values of their item of the menu
++        graphicsMod::menu::toItems(*graphicsMod_);
+ 
+         loadIngame();
+         // }
+diff --git a/libs/s25main/desktops/dskGameInterface.cpp b/libs/s25main/desktops/dskGameInterface.cpp
+index c8c439f6b..7d76ed054 100644
+--- a/libs/s25main/desktops/dskGameInterface.cpp
++++ b/libs/s25main/desktops/dskGameInterface.cpp
+@@ -24,6 +24,9 @@
+ #include "controls/ctrlText.h"
+ #include "driver/MouseCoords.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/ModKeys.h"
++#include "graphicsMod/NewLook.h"
++#include "graphicsMod/SwitchNotice.h"
+ #include "helpers/format.hpp"
+ #include "helpers/strUtils.h"
+ #include "helpers/toString.h"
+@@ -39,6 +42,7 @@
+ #include "ingameWindows/iwDistribution.h"
+ #include "ingameWindows/iwEconomicProgress.h"
+ #include "ingameWindows/iwEndgame.h"
++#include "ingameWindows/iwGraphicsMod.h"
+ #include "ingameWindows/iwHQ.h"
+ #include "ingameWindows/iwHarborBuilding.h"
+ #include "ingameWindows/iwInventory.h"
+@@ -200,6 +204,7 @@ dskGameInterface::~dskGameInterface()
+         deletePtr(border);
+     GAMECLIENT.removeInterface(this);
+     LOBBYCLIENT.removeListener(this);
++    graphicsMod::switchNotice::clear();
+ }
+ 
+ void dskGameInterface::setActive(bool activate)
+@@ -491,6 +496,9 @@ void dskGameInterface::msgPaintAfter()
+                          COLOR_YELLOW);
+         iconPos -= DrawPoint(magnifierImg->getWidth() + 4, 0);
+     }
++
++    // Last, above the windows: short notice after a key of the graphics mod
++    graphicsMod::switchNotice::draw();
+ }
+ 
+ bool dskGameInterface::contextClick(const MouseCoords& mc)
+@@ -802,6 +810,24 @@ bool dskGameInterface::msgRightUp(const MouseCoords& /*mc*/) //-V524
+ 
+ bool dskGameInterface::msgKeyDown(const KeyEvent& ke)
+ {
++    // Developer menu of the graphics mod (setting dev_menu): the HD key opens and closes it instead
++    if(graphicsMod::modKeys::opensMenu(ke, SETTINGS.getGraphicsMod(), graphicsMod::newLook::isAvailable()))
++    {
++        WINDOWMANAGER.toggleWindow(std::make_unique<iwGraphicsMod>());
++        cheatCommandTracker_.onKeyEvent(KeyEvent(KeyType::Invalid));
++        return true;
++    }
++    // Keys of the graphics mod (graphicsMod::modKeys, keys from its settings), only while it has something to switch
++    // for the key. They are none of the keys handled below, but may be F6/F7 of the cheat mode, so they come first.
++    const std::string modNotice = graphicsMod::modKeys::onKey(ke, SETTINGS.getGraphicsMod());
++    if(!modNotice.empty())
++    {
++        graphicsMod::switchNotice::show(modNotice);
++        // Like any other special key it ends a cheat code being typed
++        cheatCommandTracker_.onKeyEvent(KeyEvent(KeyType::Invalid));
++        return true;
++    }
++
+     cheatCommandTracker_.onKeyEvent(ke);
+ 
+     switch(ke.kt)
+diff --git a/libs/s25main/desktops/dskOptions.cpp b/libs/s25main/desktops/dskOptions.cpp
+index cd197bf34..240c9986c 100644
+--- a/libs/s25main/desktops/dskOptions.cpp
++++ b/libs/s25main/desktops/dskOptions.cpp
+@@ -19,6 +19,9 @@
+ #include "drivers/AudioDriverWrapper.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "dskMainMenu.h"
++#include "graphicsMod/ColourWorld.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/NewLook.h"
+ #include "helpers/containerUtils.h"
+ #include "helpers/format.hpp"
+ #include "helpers/mathFuncs.h"
+@@ -88,6 +91,8 @@ enum
+     ID_txtVideoDriver,
+     ID_cbVideoDriver,
+     ID_grpOptTextures,
++    ID_grpNewLook,
++    ID_grpColourWorld,
+     ID_txtGuiScale,
+     ID_cbGuiScale,
+     ID_txtAudioDriver,
+@@ -382,6 +387,44 @@ dskOptions::dskOptions() : Desktop(LOADER.getImageN("setup013", 0))
+     addOnOffOption(*groupGraphics, curPos, ID_grpOptTextures, _("Optimized Textures:"), SETTINGS.video.sharedTextures);
+     curPos.y += rowHeight;
+ 
++    curPos.y += sectionSpacing;
++    // Main switch of the new look (graphics mod). Without anything to show (no HD package) the game is the
++    // original: the buttons are disabled.
++    {
++        auto& grpNewLook = addOnOffOption(*groupGraphics, curPos, ID_grpNewLook, graphicsMod::newLook::getTitle(true),
++                                          graphicsMod::newLook::isAvailable() && graphicsMod::newLook::isOn());
++        if(!graphicsMod::newLook::isAvailable())
++        {
++            grpNewLook.getCtrl<ctrlButton>(ID_btOn)->setEnabled(false);
++            grpNewLook.getCtrl<ctrlButton>(ID_btOff)->setEnabled(false);
++        }
++    }
++    curPos.y += rowHeight;
++
++    // Colour world of the new look (graphics mod), right under the main switch: one button per value (the ID is
++    // the value). Disabled without a look package with its moods.
++    {
++        namespace cw = graphicsMod::colourWorld;
++        const bool available = cw::isAvailable();
++        groupGraphics->addText(ID_txtsStart + ID_grpColourWorld, curPos, cw::getTitle(true), COLOR_YELLOW, FontStyle{},
++                               NormalFont);
++        auto* grpColourWorld = groupGraphics->addOptionGroup(ID_grpColourWorld, GroupSelectType::Check);
++        constexpr auto spacing = 10;
++        const Extent btSize((ctrlSizeLarge.x - spacing * (cw::NUM_VALUES - 1)) / cw::NUM_VALUES, ctrlSize.y);
++        DrawPoint btPos = curPos + ctrlOffset;
++        for(const cw::Value value : {cw::Value::Original, cw::Value::European, cw::Value::Autumn})
++        {
++            auto* bt = grpColourWorld->addTextButton(static_cast<unsigned>(value), btPos, btSize, TextureColor::Grey,
++                                                     cw::getName(value), NormalFont, cw::getTooltip(available));
++            bt->setEnabled(available);
++            btPos.x += static_cast<int>(btSize.x) + spacing;
++        }
++        // A mood without an entry (developer setting) selects no button
++        if(const auto current = cw::getCurrent())
++            grpColourWorld->setSelection(static_cast<unsigned>(*current));
++    }
++    curPos.y += rowHeight;
++
+     curPos.y += sectionSpacing;
+     groupGraphics->addText(ID_txtGuiScale, curPos, _("GUI Scale:"), COLOR_YELLOW, FontStyle{}, NormalFont);
+     groupGraphics->addComboBox(ID_cbGuiScale, curPos + ctrlOffset, ctrlSize, TextureColor::Grey, NormalFont, 100);
+@@ -618,6 +661,14 @@ void dskOptions::msgGroupOptionGroupChange(const unsigned /*group_id*/, const un
+         break;
+         case ID_grpVBO: SETTINGS.video.vbo = enabled; break;
+         case ID_grpOptTextures: SETTINGS.video.sharedTextures = enabled; break;
++        case ID_grpNewLook:
++            graphicsMod::newLook::setOn(enabled);
++            SETTINGS.getGraphicsMod().set(graphicsMod::reg::Key::new_look, enabled);
++            break;
++        case ID_grpColourWorld:
++            graphicsMod::colourWorld::set(static_cast<graphicsMod::colourWorld::Value>(selection),
++                                          SETTINGS.getGraphicsMod());
++            break;
+         case ID_grpEffects: SETTINGS.sound.effectsEnabled = enabled; break;
+         case ID_grpBirdSounds: SETTINGS.sound.birdsEnabled = enabled; break;
+         case ID_grpMusic:
+diff --git a/libs/s25main/gameData/const_gui_ids.h b/libs/s25main/gameData/const_gui_ids.h
+index 32a23e9fc..68ac159bc 100644
+--- a/libs/s25main/gameData/const_gui_ids.h
++++ b/libs/s25main/gameData/const_gui_ids.h
+@@ -25,6 +25,7 @@ enum GUI_ID : unsigned
+     CGI_DISTRIBUTION,
+     CGI_ECONOMICPROGRESS,
+     CGI_ENDGAME,
++    CGI_GRAPHICS_MOD, /// Developer menu of the graphics mod (iwGraphicsMod)
+     CGI_HELP,
+     CGI_INPUTWINDOW,
+     CGI_INVENTORY,
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+new file mode 100644
+index 000000000..8fda2cc5f
+--- /dev/null
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -0,0 +1,286 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "iwGraphicsMod.h"
++#include "Loader.h"
++#include "Settings.h"
++#include "controls/ctrlButton.h"
++#include "controls/ctrlGroup.h"
++#include "controls/ctrlOptionGroup.h"
++#include "controls/ctrlText.h"
++#include "graphicsMod/GraphicsModMenu.h"
++#include "graphicsMod/GraphicsModSwitches.h"
++#include "helpers/toString.h"
++#include "gameData/const_gui_ids.h"
++#include "s25util/colors.h"
++#include <algorithm>
++#include <mygettext/mygettext.h>
++#include <vector>
++
++namespace menu = graphicsMod::menu;
++namespace switches = graphicsMod::switches;
++
++namespace {
++enum
++{
++    ID_grpGroups = 1,
++    ID_btDefaults,
++    ID_txtHint,
++    ID_grpCategory = 10, // + group
++    ID_txtRow = 100,     // + index of the item
++    ID_grpRow = 1000,    // + index of the item
++    ID_btRowValue0 = 0,  // + value: the buttons of a row
++    ID_btGroup0 = 0      // + group: the buttons of the groups
++};
++
++constexpr unsigned rowHeight = 25;
++constexpr unsigned ctrlHeight = 22;
++constexpr int left = 15;
++constexpr int top = 30;
++constexpr Extent groupButtonSize(125, ctrlHeight);
++constexpr int contentX = left + groupButtonSize.x + 12;
++constexpr int stagesX = contentX + 235;
++constexpr unsigned levelButtonWidth = 28;
++constexpr unsigned onOffButtonWidth = 46;
++constexpr unsigned buttonSpacing = 2;
++constexpr int right = left;
++/// Group shown above the others (Neue Optik, Farbwelt)
++constexpr unsigned topGroup = 0;
++
++unsigned getGroupOf(const menu::Item& item)
++{
++    return menu::getGroupIndex(item.group);
++}
++
++/// Rows per group
++std::vector<unsigned> countRows()
++{
++    std::vector<unsigned> rows(menu::getGroups().size(), 0u);
++    for(const menu::Item& item : menu::getItems())
++        ++rows[getGroupOf(item)];
++    return rows;
++}
++
++Extent getWindowSize()
++{
++    const auto rows = countRows();
++    unsigned maxRows = 0, numGroups = 0;
++    for(unsigned g = topGroup + 1; g < rows.size(); g++)
++    {
++        maxRows = std::max(maxRows, rows[g]);
++        if(rows[g] > 0)
++            numGroups++;
++    }
++    const unsigned contentTop = top + rows[topGroup] * rowHeight + 10;
++    const unsigned bottom = contentTop + std::max(maxRows, numGroups) * rowHeight + 8;
++    // Room for the item with the most stages (at least 5)
++    unsigned maxStages = 5;
++    for(const menu::Item& item : menu::getItems())
++        maxStages = std::max(maxStages, static_cast<unsigned>(menu::getStages(item).size()));
++    const unsigned width = stagesX + maxStages * (levelButtonWidth + buttonSpacing) + right;
++    return Extent(width, bottom + ctrlHeight + 12);
++}
++
++std::string getStageName(const menu::Item& item, unsigned value)
++{
++    if(item.kind == menu::Kind::OnOff || (value == 0 && item.kind == menu::Kind::Stages && !item.leads.empty()))
++        return value ? _("On") : _("Off");
++    return helpers::toString(value);
++}
++
++std::string getStageTooltip(const menu::Item& item, unsigned value)
++{
++    std::string tooltip = menu::getLabel(item) + ": " + getStageName(item, value);
++    // The keys of the settings file it sets (and the docs, the scenes and the control channel use)
++    const int stageKeyValue = graphicsMod::reg::entry(item.stageKey).onValue;
++    bool saved = false;
++    for(const auto& row : menu::getRowValues(item, value, stageKeyValue))
++    {
++        const graphicsMod::reg::Entry& e = graphicsMod::reg::entry(row.first);
++        tooltip += std::string("\n") + e.key + "=" + helpers::toString(row.second);
++        saved = saved || e.saved;
++    }
++    if(!saved)
++        tooltip += std::string("\n") + _("Like the key, not saved");
++    return tooltip;
++}
++
++/// Value of the item with the defaults of the register
++unsigned getDefault(const menu::Item& item)
++{
++    return menu::getValue(item, [](graphicsMod::reg::Key key) { return graphicsMod::reg::entry(key).defaultValue; });
++}
++
++ctrlOptionGroup* getRowGroup(Window& wnd, unsigned index)
++{
++    const menu::Item& item = menu::getItems()[index];
++    if(getGroupOf(item) == topGroup)
++        return wnd.getCtrl<ctrlOptionGroup>(ID_grpRow + index);
++    return wnd.getCtrl<ctrlGroup>(ID_grpCategory + getGroupOf(item))->getCtrl<ctrlOptionGroup>(ID_grpRow + index);
++}
++
++ctrlText* getRowText(Window& wnd, unsigned index)
++{
++    const menu::Item& item = menu::getItems()[index];
++    if(getGroupOf(item) == topGroup)
++        return wnd.getCtrl<ctrlText>(ID_txtRow + index);
++    return wnd.getCtrl<ctrlGroup>(ID_grpCategory + getGroupOf(item))->getCtrl<ctrlText>(ID_txtRow + index);
++}
++
++/// Checks the button of the stage
++void showStage(ctrlOptionGroup& stages, const unsigned value)
++{
++    // The control channel and the scenes may set a stage the menu does not show: then no button is checked
++    auto* button = stages.getCtrl<ctrlButton>(ID_btRowValue0 + value);
++    if(!button)
++    {
++        for(ctrlButton* other : stages.getCtrls<ctrlButton>())
++            other->setChecked(false);
++    } else if(!button->getCheck())
++        stages.setSelection(ID_btRowValue0 + value);
++}
++} // namespace
++
++iwGraphicsMod::iwGraphicsMod()
++    : IngameWindow(CGI_GRAPHICS_MOD, IngameWindow::posLastOrCenter, getWindowSize(), _("Graphics mod (development)"),
++                   LOADER.getImageN("resource", 41)),
++      shownGroup_(0)
++{
++    const auto& items = menu::getItems();
++    const auto& groupNames = menu::getGroups();
++    const auto rows = countRows();
++
++    // Items of the top group above the others
++    DrawPoint pos(left, top);
++    for(unsigned i = 0; i < items.size(); i++)
++    {
++        if(getGroupOf(items[i]) != topGroup)
++            continue;
++        addRow(*this, i, pos);
++        pos.y += rowHeight;
++    }
++    const int contentTop = pos.y + 10;
++
++    // Groups on the left, their items on the right (one group shown)
++    ctrlOptionGroup* groups = addOptionGroup(ID_grpGroups, GroupSelectType::Check);
++    std::vector<DrawPoint> rowPos(groupNames.size());
++    DrawPoint groupPos(left, contentTop);
++    for(unsigned g = topGroup + 1; g < groupNames.size(); g++)
++    {
++        rowPos[g] = DrawPoint(contentX, contentTop);
++        if(rows[g] == 0)
++            continue;
++        groups->addTextButton(ID_btGroup0 + g, groupPos, groupButtonSize, TextureColor::Green2,
++                              menu::getGroupName(groupNames[g]), NormalFont);
++        addGroup(ID_grpCategory + g)->setVisible(false);
++        if(shownGroup_ == 0)
++            shownGroup_ = g;
++        groupPos.y += rowHeight;
++    }
++    for(unsigned i = 0; i < items.size(); i++)
++    {
++        const unsigned g = getGroupOf(items[i]);
++        if(g == topGroup)
++            continue;
++        addRow(*getCtrl<ctrlGroup>(ID_grpCategory + g), i, rowPos[g]);
++        rowPos[g].y += rowHeight;
++    }
++
++    const int bottom = getSize().y - ctrlHeight - 12;
++    addTextButton(ID_btDefaults, DrawPoint(left, bottom), groupButtonSize, TextureColor::Red1, _("Defaults"),
++                  NormalFont, _("All saved switches to their default"));
++    addText(ID_txtHint, DrawPoint(contentX, bottom + 4), _("Acts at once, saved in [graphics_mod]"), COLOR_GREY,
++            FontStyle{}, NormalFont);
++
++    if(shownGroup_ != 0)
++    {
++        groups->setSelection(ID_btGroup0 + shownGroup_);
++        showGroup(shownGroup_);
++    }
++    updateRows();
++}
++
++void iwGraphicsMod::addRow(Window& parent, unsigned index, const DrawPoint& pos)
++{
++    const menu::Item& item = menu::getItems()[index];
++    parent.addText(ID_txtRow + index, pos + DrawPoint(0, 4), menu::getLabel(item),
++                   menu::isAvailable(item) ? COLOR_YELLOW : COLOR_GREY, FontStyle{}, NormalFont);
++    ctrlOptionGroup* stages = parent.addOptionGroup(ID_grpRow + index, GroupSelectType::Check);
++    const bool onOff = item.kind == menu::Kind::OnOff;
++    DrawPoint btPos(stagesX, pos.y);
++    const unsigned defaultValue = getDefault(item);
++    // The stages of the item, labelled with their value (the stage key in the settings, scenes and docs)
++    for(const unsigned value : menu::getStages(item))
++    {
++        const unsigned width = onOff || getStageName(item, value).size() > 2 ? onOffButtonWidth : levelButtonWidth;
++        // The default stage is green, so it is visible without a tooltip (touch screens)
++        stages->addTextButton(ID_btRowValue0 + value, btPos, Extent(width, ctrlHeight),
++                              value == defaultValue ? TextureColor::Green1 : TextureColor::Grey,
++                              getStageName(item, value), NormalFont, getStageTooltip(item, value));
++        btPos.x += width + buttonSpacing;
++    }
++    showStage(*stages, menu::getCurrent(item));
++}
++
++void iwGraphicsMod::msgOptionGroupChange(const unsigned ctrl_id, const unsigned selection)
++{
++    if(ctrl_id == ID_grpGroups)
++        showGroup(selection - ID_btGroup0);
++    else if(ctrl_id >= ID_grpRow && ctrl_id < ID_grpRow + menu::getItems().size())
++        setItem(ctrl_id - ID_grpRow, selection - ID_btRowValue0);
++}
++
++void iwGraphicsMod::msgGroupOptionGroupChange(unsigned /*group_id*/, const unsigned ctrl_id, const unsigned selection)
++{
++    if(ctrl_id >= ID_grpRow && ctrl_id < ID_grpRow + menu::getItems().size())
++        setItem(ctrl_id - ID_grpRow, selection - ID_btRowValue0);
++}
++
++void iwGraphicsMod::msgButtonClick(const unsigned ctrl_id)
++{
++    if(ctrl_id != ID_btDefaults)
++        return;
++    switches::restoreDefaults(SETTINGS.getGraphicsMod());
++    SETTINGS.save();
++    updateRows();
++}
++
++void iwGraphicsMod::msgPaintBefore()
++{
++    IngameWindow::msgPaintBefore();
++    updateRows();
++}
++
++void iwGraphicsMod::setItem(const unsigned index, const unsigned value)
++{
++    const menu::Item& item = menu::getItems()[index];
++    menu::set(item, SETTINGS.getGraphicsMod(), value);
++    if(std::any_of(item.keys.begin(), item.keys.end(),
++                   [](graphicsMod::reg::Key key) { return graphicsMod::reg::entry(key).saved; }))
++        SETTINGS.save();
++    updateRows();
++}
++
++void iwGraphicsMod::showGroup(const unsigned group)
++{
++    shownGroup_ = group;
++    for(unsigned g = topGroup + 1; g < menu::getGroups().size(); g++)
++    {
++        if(auto* grp = getCtrl<ctrlGroup>(ID_grpCategory + g))
++            grp->setVisible(g == group);
++    }
++}
++
++void iwGraphicsMod::updateRows()
++{
++    const auto& items = menu::getItems();
++    for(unsigned i = 0; i < items.size(); i++)
++    {
++        const unsigned g = getGroupOf(items[i]);
++        if(g != topGroup && g != shownGroup_)
++            continue;
++        showStage(*getRowGroup(*this, i), menu::getCurrent(items[i]));
++        getRowText(*this, i)->setTextColor(menu::isAvailable(items[i]) ? COLOR_YELLOW : COLOR_GREY);
++    }
++}
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.h b/libs/s25main/ingameWindows/iwGraphicsMod.h
+new file mode 100644
+index 000000000..26ab995f8
+--- /dev/null
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.h
+@@ -0,0 +1,32 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "IngameWindow.h"
++
++/// Developer menu of the graphics mod (setting dev_menu, opened by the HD key): the items of graphicsMod::menu (one
++/// per building block or group of them) with their stages, by group, the top group (new look, colour world)
++/// above. A change acts at once in the running game (as the control channel does) and is saved in the settings file.
++/// Display only: nothing here touches game state, savegames, replays or network, and the game runs on while the window
++/// is open.
++class iwGraphicsMod : public IngameWindow
++{
++public:
++    iwGraphicsMod();
++
++private:
++    void msgOptionGroupChange(unsigned ctrl_id, unsigned selection) override;
++    void msgGroupOptionGroupChange(unsigned group_id, unsigned ctrl_id, unsigned selection) override;
++    void msgButtonClick(unsigned ctrl_id) override;
++    void msgPaintBefore() override;
++
++    void addRow(Window& parent, unsigned index, const DrawPoint& pos);
++    void setItem(unsigned index, unsigned value);
++    void showGroup(unsigned group);
++    /// Selection of every row from the value in the running game (keys and control channel change it too)
++    void updateRows();
++
++    unsigned shownGroup_;
++};
+diff --git a/libs/s25main/ingameWindows/iwSettings.cpp b/libs/s25main/ingameWindows/iwSettings.cpp
+index 268673e34..6d80f78ee 100644
+--- a/libs/s25main/ingameWindows/iwSettings.cpp
++++ b/libs/s25main/ingameWindows/iwSettings.cpp
+@@ -12,6 +12,9 @@
+ #include "driver/VideoInterface.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "enum_cast.hpp"
++#include "graphicsMod/ColourWorld.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/NewLook.h"
+ #include "helpers/containerUtils.h"
+ #include "helpers/format.hpp"
+ #include "iwMsgbox.h"
+@@ -34,13 +37,16 @@ enum
+     ID_cbMapScrollMode,
+     ID_cbSmartCursor,
+     ID_cbStatisticScale,
++    ID_cbNewLook,
++    ID_txtColourWorld,
++    ID_cbColourWorld,
+     ID_btApply,
+     ID_btAbort,
+ };
+ } // namespace
+ 
+ iwSettings::iwSettings()
+-    : IngameWindow(CGI_SETTINGS, IngameWindow::posLastOrCenter, Extent(370, 254), _("Settings"),
++    : IngameWindow(CGI_SETTINGS, IngameWindow::posLastOrCenter, Extent(370, 316), _("Settings"),
+                    LOADER.getImageN("resource", 41), false)
+ {
+     // Controls are in 2 columns, the left might be the label for the control on the right
+@@ -103,6 +109,30 @@ iwSettings::iwSettings()
+     cbMapScrollMode->addItem(_("Grab and drag (Map moves with your cursor when scrolling/panning.)"));
+     cbMapScrollMode->setSelection(static_cast<int>(SETTINGS.interface.mapScrollMode));
+ 
++    curPos.y += ctrlSize.y + 10;
++    // Main switch of the new look (graphics mod): acts at once, without Apply, like the all key. Without
++    // anything to show (no HD package) the game is the original and the entry is read only.
++    const bool newLookAvailable = graphicsMod::newLook::isAvailable();
++    addCheckBox(ID_cbNewLook, curPos, cbSize, TextureColor::Grey, graphicsMod::newLook::getTitle(false), NormalFont,
++                !newLookAvailable)
++      ->setChecked(newLookAvailable && graphicsMod::newLook::isOn())
++      ->setTooltip(graphicsMod::newLook::getTooltip(newLookAvailable));
++    // Colour world of the new look (graphics mod): acts at once like the main switch. Read only without a look
++    // package with its moods. A mood without an entry (developer setting) selects nothing. Above the check boxes, so
++    // that its list stays inside the window.
++    curPos.y += cbSize.y + 3;
++    {
++        namespace cw = graphicsMod::colourWorld;
++        const bool available = cw::isAvailable();
++        addText(ID_txtColourWorld, curPos, cw::getTitle(true), COLOR_YELLOW, FontStyle{}, NormalFont);
++        ctrlComboBox* cbColourWorld = addComboBox(ID_cbColourWorld, curPos + rightColOffset, ctrlSize,
++                                                  TextureColor::Grey, NormalFont, 100, !available);
++        for(const cw::Value value : {cw::Value::Original, cw::Value::European, cw::Value::Autumn})
++            cbColourWorld->addItem(cw::getName(value));
++        if(const auto current = cw::getCurrent())
++            cbColourWorld->setSelection(static_cast<unsigned>(*current));
++    }
++
+     curPos.y += ctrlSize.y + 10;
+     addCheckBox(ID_cbSmartCursor, curPos, cbSize, TextureColor::Grey, _("Smart Cursor"), NormalFont, false)
+       ->setChecked(SETTINGS.global.smartCursor)
+@@ -166,16 +196,29 @@ void iwSettings::msgButtonClick(unsigned ctrl_id)
+     }
+ }
+ 
+-void iwSettings::msgComboSelectItem(const unsigned ctrl_id, const unsigned /*selection*/)
++void iwSettings::msgComboSelectItem(const unsigned ctrl_id, const unsigned selection)
+ {
++    if(ctrl_id == ID_cbColourWorld)
++    {
++        // Acts at once, without Apply (graphics mod)
++        graphicsMod::colourWorld::set(static_cast<graphicsMod::colourWorld::Value>(selection),
++                                      SETTINGS.getGraphicsMod());
++        return;
++    }
+     // Handle on apply and just disable closing the window without the buttons (apply/discard)
+     closeBehavior_ = CloseBehavior::Custom;
+     if(ctrl_id == ID_cbDisplayMode)
+         updateResolutionGroups();
+ }
+ 
+-void iwSettings::msgCheckboxChange(const unsigned /*ctrl_id*/, const bool /*checked*/)
++void iwSettings::msgCheckboxChange(const unsigned ctrl_id, const bool checked)
+ {
++    if(ctrl_id == ID_cbNewLook)
++    {
++        graphicsMod::newLook::setOn(checked);
++        SETTINGS.getGraphicsMod().set(graphicsMod::reg::Key::new_look, checked);
++        return;
++    }
+     // Handle on apply and just disable closing the window without the buttons (apply/discard)
+     closeBehavior_ = CloseBehavior::Custom;
+ }
+diff --git a/tests/s25Main/UI/testGraphicsModMenu.cpp b/tests/s25Main/UI/testGraphicsModMenu.cpp
+new file mode 100644
+index 000000000..70f5d7662
+--- /dev/null
++++ b/tests/s25Main/UI/testGraphicsModMenu.cpp
+@@ -0,0 +1,164 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Settings.h"
++#include "controls/ctrlButton.h"
++#include "controls/ctrlGroup.h"
++#include "controls/ctrlOptionGroup.h"
++#include "controls/ctrlTextButton.h"
++#include "graphicsMod/GraphicsModMenu.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/GraphicsModSwitches.h"
++#include "graphicsMod/TerrainLavaGround.h"
++#include "ingameWindows/iwGraphicsMod.h"
++#include "uiHelper/uiHelpers.hpp"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <map>
++#include <string>
++#include <utility>
++#include <vector>
++
++using K = graphicsMod::reg::Key;
++
++namespace menu = graphicsMod::menu;
++namespace switches = graphicsMod::switches;
++
++namespace {
++/// Option groups of the rows of the menu by their id (rows of the groups are inside a ctrlGroup)
++void collectRows(const Window& wnd, std::map<unsigned, const ctrlOptionGroup*>& rows, unsigned& numShownCategories)
++{
++    for(const ctrlOptionGroup* grp : wnd.getCtrls<ctrlOptionGroup>())
++        rows[grp->getID()] = grp;
++    for(const ctrlGroup* grp : wnd.getCtrls<ctrlGroup>())
++    {
++        if(dynamic_cast<const ctrlOptionGroup*>(grp))
++            continue;
++        if(grp->isVisible())
++            numShownCategories++;
++        collectRows(*grp, rows, numShownCategories);
++    }
++}
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(GraphicsModMenu, uiHelper::Fixture)
++
++// The menu is made from the items of graphicsMod::menu: every item has a row with one button per stage, set to the
++// value of the item in the running game
++BOOST_AUTO_TEST_CASE(EveryItemHasARow)
++{
++    const iwGraphicsMod wnd;
++    std::map<unsigned, const ctrlOptionGroup*> rows;
++    unsigned numShownCategories = 0;
++    collectRows(wnd, rows, numShownCategories);
++    BOOST_TEST(numShownCategories == 1u);
++    const auto& items = menu::getItems();
++    BOOST_TEST(rows.size() == items.size() + 1u); // and the buttons of the groups
++    for(unsigned i = 0; i < items.size(); i++)
++    {
++        const menu::Item& item = items[i];
++        const auto it = rows.find(1000 + i);
++        BOOST_TEST_REQUIRE((it != rows.end()), item.name << " has no row");
++        const auto stages = menu::getStages(item);
++        BOOST_TEST(it->second->getCtrls<ctrlButton>().size() == stages.size(), item.name);
++        for(const unsigned value : stages)
++        {
++            const auto* button = it->second->getCtrl<ctrlTextButton>(value);
++            BOOST_TEST_REQUIRE(button, item.name << " has no button " << value);
++            if(item.kind != menu::Kind::OnOff && value != 0)
++                BOOST_TEST(button->getText() == std::to_string(value), item.name);
++        }
++        const unsigned current = menu::getCurrent(item);
++        if(std::find(stages.begin(), stages.end(), current) != stages.end())
++            BOOST_TEST(it->second->getSelection() == current, item.name);
++    }
++}
++
++// The control channel may set a stage the menu does not show (the color of the water 1): the row has no button
++// checked, a stage of the menu checks its button again
++BOOST_AUTO_TEST_CASE(StageNotInTheMenu)
++{
++    const switches::Switch& sw = *switches::find("water_style");
++    const unsigned before = switches::getCurrent(sw, GraphicsModSettings());
++    const auto& items = menu::getItems();
++    const unsigned index = static_cast<unsigned>(menu::findItem(K::water_style) - items.data());
++    switches::applyToGame(sw, 1);
++    {
++        const iwGraphicsMod wnd;
++        std::map<unsigned, const ctrlOptionGroup*> rows;
++        unsigned numShownCategories = 0;
++        collectRows(wnd, rows, numShownCategories);
++        for(const ctrlButton* button : rows.at(1000 + index)->getCtrls<ctrlButton>())
++            BOOST_TEST(!button->getCheck());
++    }
++    switches::applyToGame(sw, 2);
++    iwGraphicsMod wnd;
++    Window& base = wnd;
++    std::map<unsigned, const ctrlOptionGroup*> rows;
++    unsigned numShownCategories = 0;
++    collectRows(wnd, rows, numShownCategories);
++    const ctrlOptionGroup* row = rows.at(1000 + index);
++    BOOST_TEST(row->getCtrl<ctrlButton>(2)->getCheck());
++    base.msgOptionGroupChange(1, menu::getGroupIndex(items[index].group));
++    switches::applyToGame(sw, 1);
++    base.msgPaintBefore();
++    for(const ctrlButton* button : row->getCtrls<ctrlButton>())
++        BOOST_TEST(!button->getCheck());
++    switches::applyToGame(sw, 2);
++    base.msgPaintBefore();
++    BOOST_TEST(row->getSelection() == 2u);
++    switches::applyToGame(sw, before);
++}
++
++// An item chosen in the menu acts at once on the running game and is kept in the settings: the cobble ground at the
++// lava off and on again without loading the game, the shadows off and darker
++BOOST_AUTO_TEST_CASE(ItemActsAtOnce)
++{
++    const GraphicsModSettings settingsBefore = SETTINGS.getGraphicsMod();
++    std::vector<std::pair<K, unsigned>> before;
++    for(const K key :
++        {K::terrain_lava_ground, K::cast_shadow, K::object_shadow, K::terrain_shadow, K::cast_shadow_strength})
++        before.emplace_back(key, *switches::getByKey(graphicsMod::reg::entry(key).key));
++    iwGraphicsMod wnd;
++    Window& base = wnd;
++    std::map<unsigned, const ctrlOptionGroup*> rows;
++    unsigned numShownCategories = 0;
++    collectRows(wnd, rows, numShownCategories);
++    const auto& items = menu::getItems();
++
++    const unsigned lava = static_cast<unsigned>(menu::findItem(K::terrain_lava_ground) - items.data());
++    const unsigned group = menu::getGroupIndex(items[lava].group);
++    base.msgOptionGroupChange(1, group);
++    for(const unsigned value : {0u, 1u, 0u})
++    {
++        // The click on a button of the row (the row lies in the group of its item)
++        base.msgGroupOptionGroupChange(10 + group, 1000 + lava, value);
++        BOOST_TEST(graphicsMod::terrainLavaGround::getLevel() == value * 2u);
++        BOOST_TEST(SETTINGS.getGraphicsMod().get(K::terrain_lava_ground) == static_cast<int>(value * 2u));
++        base.msgPaintBefore();
++        BOOST_TEST(rows.at(1000 + lava)->getSelection() == value);
++    }
++
++    const unsigned shadows = static_cast<unsigned>(menu::findItem(K::cast_shadow) - items.data());
++    const unsigned light = menu::getGroupIndex(items[shadows].group);
++    base.msgOptionGroupChange(1, light);
++    base.msgGroupOptionGroupChange(10 + light, 1000 + shadows, 0);
++    BOOST_TEST(SETTINGS.getGraphicsMod().get(K::cast_shadow) == 0);
++    BOOST_TEST(SETTINGS.getGraphicsMod().get(K::object_shadow) == 0);
++    BOOST_TEST(SETTINGS.getGraphicsMod().get(K::terrain_shadow) == 0);
++    base.msgGroupOptionGroupChange(10 + light, 1000 + shadows, 4);
++    BOOST_TEST(SETTINGS.getGraphicsMod().get(K::cast_shadow) == 3);
++    BOOST_TEST(SETTINGS.getGraphicsMod().get(K::object_shadow) == 3);
++    BOOST_TEST(SETTINGS.getGraphicsMod().get(K::terrain_shadow) == 2);
++    BOOST_TEST(SETTINGS.getGraphicsMod().get(K::cast_shadow_strength) == 4);
++    BOOST_TEST(*switches::getByKey("cast_shadow_strength") == 4u);
++    base.msgPaintBefore();
++    BOOST_TEST(rows.at(1000 + shadows)->getSelection() == 4u);
++
++    SETTINGS.getGraphicsMod() = settingsBefore;
++    for(const auto& it : before)
++        switches::applyToGame(*switches::find(graphicsMod::reg::entry(it.first).key), it.second);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

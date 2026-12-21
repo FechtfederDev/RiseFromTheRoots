@@ -1,0 +1,118 @@
+From c13fd99e6aba84323d8e5e7db040fbbe28a3e34d Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 631/677] Graphics mod: granite in the fog of war looks as when
+ it is visible
+
+In the fog of war, granite fell back to the first HD variant and cast no
+shadow, so a stone changed its shape and lost its shadow when it went out
+of sight (report of a tester). FowScope now gives granite the variant of
+its node and the rock shadow, as NodeScope does while it is visible, and
+gives every object in the fog the wall light and the G-buffer of its node:
+the fog only darkens it. The object list records the world for objects in
+the fog to redraw them in the mask pass.
+
+Display only: game state, savegames, replays and network are unchanged.
+---
+ libs/s25main/graphicsMod/ObjectHook.cpp | 17 +++++++++++------
+ libs/s25main/graphicsMod/ObjectHook.h   |  8 +++++++-
+ libs/s25main/world/GameWorldView.cpp    |  2 +-
+ 3 files changed, 19 insertions(+), 8 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 2d3860b49..65b979b69 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -478,10 +478,10 @@ namespace {
+                     // after what the batch of the mask pass collected so far
+                     captureMask::flushBatch();
+                     objectList::unbindData();
+-                    RTTR_Assert(e.scope == Kind::Fow ? e.fow != nullptr : e.world && e.object);
++                    RTTR_Assert(e.world && (e.scope == Kind::Fow ? e.fow != nullptr : e.object != nullptr));
+                     if(e.scope == Kind::Fow)
+                     {
+-                        const FowScope scope(*e.fow, e.pt, e.pos);
++                        const FowScope scope(*e.world, *e.fow, e.pt, e.pos);
+                         e.fow->draw(e.pos);
+                     } else if(e.scope == Kind::Node)
+                     {
+@@ -527,8 +527,8 @@ namespace {
+                 }
+                 case Kind::Fow:
+                 {
+-                    RTTR_Assert(e.fow != nullptr);
+-                    const FowScope scope(*e.fow, e.pt, e.pos);
++                    RTTR_Assert(e.world && e.fow);
++                    const FowScope scope(*e.world, *e.fow, e.pt, e.pos);
+                     i = drawList(list, i);
+                     break;
+                 }
+@@ -935,12 +935,16 @@ FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawP
+     }
+ }
+ 
+-FowScope::FowScope(const FOWObject& obj, const MapPoint pt, const DrawPoint& pos)
+-    : list_(objectList::Kind::Fow, nullptr, nullptr, &obj, pt, pos), maskLayer_(captureMask::layerOf(obj.getType())),
++FowScope::FowScope(const GameWorldBase& world, const FOWObject& obj, const MapPoint pt, const DrawPoint& pos)
++    : list_(objectList::Kind::Fow, &world, nullptr, &obj, pt, pos), maskLayer_(captureMask::layerOf(obj.getType())),
++      wallLight_(frameContext(), world, pt, static_cast<float>(pos.y)), gbuffer_(world, pt, static_cast<float>(pos.y)),
+       isObjectDrawn_(!farView::hidesObject(frameContext(), captureMask::layerOf(obj.getType())))
+ {
+     if(numTreeVariants > 1 && obj.getType() == FoW_Type::Tree)
+         variant_.emplace(hdAssets::chooseVariant(pt, numTreeVariants));
++    // Granite keeps the variant of its node in the fog, as NodeScope gives it while it is visible
++    else if(decoVariants && obj.getType() == FoW_Type::Granite)
++        decoVariant_.emplace(pt);
+     if(!castShadows().isActive())
+         return;
+     switch(obj.getType())
+@@ -951,6 +955,7 @@ FowScope::FowScope(const FOWObject& obj, const MapPoint pt, const DrawPoint& pos
+             caster_.emplace(castShadows(), pos, castShadow::Foot::Body);
+             break;
+         case FoW_Type::Tree: caster_.emplace(castShadows(), pos); break;
++        case FoW_Type::Granite: rock_.emplace(castShadows()); break;
+         default: break;
+     }
+ }
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 34a16ac0f..b54811f48 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -205,7 +205,7 @@ private:
+ class FowScope
+ {
+ public:
+-    FowScope(const FOWObject& obj, MapPoint pt, const DrawPoint& pos);
++    FowScope(const GameWorldBase& world, const FOWObject& obj, MapPoint pt, const DrawPoint& pos);
+     FowScope(const FowScope&) = delete;
+     FowScope& operator=(const FowScope&) = delete;
+     /// GameWorldView draws the object (as NodeScope::isObjectDrawn)
+@@ -214,9 +214,15 @@ public:
+ private:
+     objectList::Scope list_;
+     captureMask::ScopedLayer maskLayer_;
++    /// Light of the walls and G-buffer as for a visible object: the fog only darkens it
++    wallLight::NodeScope wallLight_;
++    gbuffer::NodeScope gbuffer_;
+     std::optional<castShadow::Caster> caster_;
++    std::optional<castShadow::RockScope> rock_;
+     /// HD variant of a tree (the same as when it is visible)
+     std::optional<hdAssets::VariantScope> variant_;
++    /// HD variant of granite (the same as when it is visible)
++    std::optional<hdAssets::NodeVariantScope> decoVariant_;
+     bool isObjectDrawn_;
+ };
+ 
+diff --git a/libs/s25main/world/GameWorldView.cpp b/libs/s25main/world/GameWorldView.cpp
+index a5bf613a9..d6a0d2ad4 100644
+--- a/libs/s25main/world/GameWorldView.cpp
++++ b/libs/s25main/world/GameWorldView.cpp
+@@ -229,7 +229,7 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+                 const FOWObject* fowobj = gwv.getYoungestFOWObject(MapPoint(curPt));
+                 if(fowobj)
+                 {
+-                    const graphicsMod::worldViewHook::FowScope objectScope(*fowobj, curPt, curPos);
++                    const graphicsMod::worldViewHook::FowScope objectScope(getWorld(), *fowobj, curPt, curPos);
+                     if(objectScope.isObjectDrawn())
+                         fowobj->draw(curPos);
+                 }

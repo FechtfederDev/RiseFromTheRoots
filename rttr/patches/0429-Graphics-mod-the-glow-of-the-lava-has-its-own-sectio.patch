@@ -1,0 +1,274 @@
+From cd7df0fbce779bc6d844352fedc1791247f10ab9 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 429/677] Graphics mod: the glow of the lava has its own
+ section in the frame profile, the swings of its flicker and its tint are
+ named once for the code and the shader, tests for the light over strength and
+ reach and for the border of the map
+
+---
+ libs/s25main/graphicsMod/WorldLook.cpp        |  2 +-
+ .../s25main/graphicsMod/core/FrameProfile.cpp |  4 +-
+ libs/s25main/graphicsMod/core/FrameProfile.h  |  1 +
+ .../s25main/graphicsMod/lavaglow/LavaGlow.cpp | 20 +++++---
+ .../graphicsMod/lavaglow/LavaGlow.frag.glsl   | 15 ++++--
+ libs/s25main/graphicsMod/lavaglow/LavaGlow.h  | 14 +++++-
+ tests/s25Main/simple/testLavaGlow.cpp         | 46 +++++++++++++++++--
+ 7 files changed, 84 insertions(+), 18 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index 753ff86b8..5462167c7 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -707,7 +707,7 @@ void DrawScope::finish()
+         // Glow of the lava on its surroundings (before the colour balance: it is a light, not a material)
+         if(graphicsMod::lavaGlow::isWanted())
+         {
+-            const graphicsMod::frameProfile::Scope profileLavaGlow(graphicsMod::frameProfile::ObjectShadow);
++            const graphicsMod::frameProfile::Scope profileLavaGlow(graphicsMod::frameProfile::LavaGlow);
+             const auto size = s.chain->getSize();
+             graphicsMod::lavaGlow::apply(getCloudView(view_, size[1]), size[0], size[1]);
+         }
+diff --git a/libs/s25main/graphicsMod/core/FrameProfile.cpp b/libs/s25main/graphicsMod/core/FrameProfile.cpp
+index 7641006d6..8bc195e9b 100644
+--- a/libs/s25main/graphicsMod/core/FrameProfile.cpp
++++ b/libs/s25main/graphicsMod/core/FrameProfile.cpp
+@@ -34,8 +34,8 @@ namespace {
+       "pass1",       "pass2",      "pass3",      "pass4",      "pass5",      "pass6",   "pass7",    "gui",
+       "shadow",      "other",      "m_t_prep",   "m_t_draw",   "m_overlays", "m_deco",  "m_plants", "m_edges",
+       "m_roads",     "m_objects",  "m_shadow",   "m_sprites",  "m_soft",     "m_light", "o_shadow", "m_gb_flush",
+-      "m_gb_margin", "w_refl",     "tl_water",   "tl_ground",  "tl_snow",    "tl_lava", "tl_deco",  "tl_plants",
+-      "tl_grass",    "tl_roads",   "tl_shadow",  "tl_begin",   "tl_nodes"};
++      "m_gb_margin", "w_refl",     "l_glow",     "tl_water",   "tl_ground",  "tl_snow", "tl_lava",  "tl_deco",
++      "tl_plants",   "tl_grass",   "tl_roads",   "tl_shadow",  "tl_begin",   "tl_nodes"};
+ 
+     /// The section recorded for a section opened inside the mask pass, -1: none
+     int maskSection(int section)
+diff --git a/libs/s25main/graphicsMod/core/FrameProfile.h b/libs/s25main/graphicsMod/core/FrameProfile.h
+index 885fddf2f..cb9064dc0 100644
+--- a/libs/s25main/graphicsMod/core/FrameProfile.h
++++ b/libs/s25main/graphicsMod/core/FrameProfile.h
+@@ -65,6 +65,7 @@ enum Section
+     MaskGBufferFlush,  ///< bodies recorded in the main pass drawn into the G-buffer (gbuffer::flushBodies)
+     MaskGBufferMargin, ///< margin pass: heights and bodies of the strips left of and above the view
+     WaterReflection,   ///< reflections in the water: copy of the world and the pass (after the object shadows)
++    LavaGlow,          ///< glow of the lava on its surroundings (after the passes of the look)
+     /// Inside t_prep, CPU only and outside the mask pass (addCpu, the terrain hook): per layer of the terrain its start
+     /// of the frame (with a build) and its share of the visible nodes
+     TerrainLayerWater,
+diff --git a/libs/s25main/graphicsMod/lavaglow/LavaGlow.cpp b/libs/s25main/graphicsMod/lavaglow/LavaGlow.cpp
+index 797928b15..665694f03 100644
+--- a/libs/s25main/graphicsMod/lavaglow/LavaGlow.cpp
++++ b/libs/s25main/graphicsMod/lavaglow/LavaGlow.cpp
+@@ -24,14 +24,13 @@ namespace graphicsMod::lavaGlow {
+ 
+ namespace {
+     constexpr double TAU = 6.283185307179586;
+-    constexpr double SECOND_SWING = 1.7;
+ 
+     struct Gl
+     {
+         bool tried = false;
+         gl::Program program;
+         GLint field = -1, worldCenter = -1, screenCenter = -1, worldPerScreen = -1, fieldMap = -1, mapInvSize = -1,
+-              cells = -1, glow = -1, time = -1, groundScale = -1, maxReach = -1;
++              cells = -1, glow = -1, time = -1, groundScale = -1, maxReach = -1, tint = -1;
+     };
+     struct Field
+     {
+@@ -97,6 +96,7 @@ namespace {
+         g.time = loc("time");
+         g.groundScale = loc("groundScale");
+         g.maxReach = loc("maxReach");
++        g.tint = loc("tint");
+         return true;
+     }
+ 
+@@ -150,11 +150,18 @@ float getGlow(float distanceNodes, float reachNodes)
+ float getFlicker(double seconds, float phase, float depth, float periodSec)
+ {
+     const double a = 0.5 + 0.5 * std::sin(TAU * (getTurns(seconds, periodSec) + phase));
+-    const double b = 0.5 + 0.5 * std::sin(TAU * (getTurns(seconds, periodSec * SECOND_SWING) + 1.9 * phase + 0.3));
+-    const double level = 0.65 * a + 0.35 * b;
++    const float turnsSecond = getTurns(seconds, periodSec * SECOND_SWING_PERIODS);
++    const double b =
++      0.5 + 0.5 * std::sin(TAU * (turnsSecond + SECOND_SWING_PHASE_SCALE * phase + SECOND_SWING_PHASE_OFFSET));
++    const double level = FIRST_SWING_WEIGHT * a + SECOND_SWING_WEIGHT * b;
+     return static_cast<float>(1.0 - depth * (1.0 - level));
+ }
+ 
++float getPeakGain(const Params& params)
++{
++    return params.strength * MAX_GLOW;
++}
++
+ float getDistanceOfByte(uint8_t value)
+ {
+     return (1.f - static_cast<float>(value) / 255.f) * MAX_REACH_NODES;
+@@ -214,9 +221,10 @@ void apply(const cloudShadow::View& view, unsigned width, unsigned height)
+     glUniform2f(g.mapInvSize, 1.f / view.mapSize.x, 1.f / view.mapSize.y);
+     glUniform2f(g.cells, static_cast<float>(cloudShadow::getCells(view.mapSize.x, PHASE_CELL_PX)),
+                 static_cast<float>(cloudShadow::getCells(view.mapSize.y * frame::GROUND_Y_SCALE, PHASE_CELL_PX)));
+-    glUniform3f(g.glow, p.reachNodes, p.strength * MAX_GLOW, p.flickerDepth);
++    glUniform3f(g.glow, p.reachNodes, getPeakGain(p), p.flickerDepth);
++    glUniform3f(g.tint, TINT[0], TINT[1], TINT[2]);
+     glUniform2f(g.time, getTurns(seconds, p.flickerPeriodSec),
+-                getTurns(seconds, static_cast<double>(p.flickerPeriodSec) * SECOND_SWING));
++                getTurns(seconds, static_cast<double>(p.flickerPeriodSec) * SECOND_SWING_PERIODS));
+     glUniform1f(g.groundScale, frame::GROUND_Y_SCALE);
+     glUniform1f(g.maxReach, MAX_REACH_NODES);
+     glBegin(GL_QUADS);
+diff --git a/libs/s25main/graphicsMod/lavaglow/LavaGlow.frag.glsl b/libs/s25main/graphicsMod/lavaglow/LavaGlow.frag.glsl
+index c3f14868b..a0766c20d 100644
+--- a/libs/s25main/graphicsMod/lavaglow/LavaGlow.frag.glsl
++++ b/libs/s25main/graphicsMod/lavaglow/LavaGlow.frag.glsl
+@@ -13,11 +13,16 @@ uniform vec4 fieldMap;     // 1 / node width, 1 / node row height on the ground,
+ uniform vec2 mapInvSize;   // 1 / size of the map in world pixels
+ uniform vec2 cells;        // cells of the pattern of the phases along the map (the pattern repeats with it)
+ uniform vec3 glow;         // reach in nodes, light at the lava, flicker depth
+-uniform vec2 time;         // turns of the two swings: seconds / period and seconds / (1.7 period), without whole turns
++uniform vec2 time;         // turns of the two swings (periods period and SECOND_SWING_PERIODS x period), whole turns off
+ uniform float groundScale; // ground y = world y * groundScale
+ uniform float maxReach;
+-const vec3 TINT = vec3(1.0, 0.36, 0.07);
++uniform vec3 tint;         // colour of the light
+ const float TAU = 6.2831853;
++// The swings of the flicker as lavaGlow::getFlicker
++const float FIRST_SWING_WEIGHT = 0.65;
++const float SECOND_SWING_WEIGHT = 0.35;
++const float SECOND_SWING_PHASE_SCALE = 1.9;
++const float SECOND_SWING_PHASE_OFFSET = 0.3;
+ 
+ float closeness(vec2 g)
+ {
+@@ -53,8 +58,8 @@ void main()
+     }
+     float phase = phaseNoise(world * mapInvSize * cells, cells);
+     float a = 0.5 + 0.5 * sin(TAU * (time.x + phase));
+-    float b = 0.5 + 0.5 * sin(TAU * (time.y + 1.9 * phase + 0.3));
+-    float level = 0.65 * a + 0.35 * b;
++    float b = 0.5 + 0.5 * sin(TAU * (time.y + SECOND_SWING_PHASE_SCALE * phase + SECOND_SWING_PHASE_OFFSET));
++    float level = FIRST_SWING_WEIGHT * a + SECOND_SWING_WEIGHT * b;
+     float factor = 1.0 - glow.z * (1.0 - level);
+-    gl_FragColor = vec4(TINT * (glow.y * near * factor), 1.0);
++    gl_FragColor = vec4(tint * (glow.y * near * factor), 1.0);
+ }
+diff --git a/libs/s25main/graphicsMod/lavaglow/LavaGlow.h b/libs/s25main/graphicsMod/lavaglow/LavaGlow.h
+index c30c1d751..ea375c103 100644
+--- a/libs/s25main/graphicsMod/lavaglow/LavaGlow.h
++++ b/libs/s25main/graphicsMod/lavaglow/LavaGlow.h
+@@ -38,6 +38,15 @@ constexpr float TINT[3] = {1.f, 0.36f, 0.07f};
+ /// Size of a cell of the pattern of the phases on the ground (world pixels): neighbouring places differ in phase over
+ /// about this length
+ constexpr float PHASE_CELL_PX = 320.f;
++/// Weights of the two swings in the level of the flicker: the first swing leads, the second one breaks its regularity
++constexpr double FIRST_SWING_WEIGHT = 0.65;
++constexpr double SECOND_SWING_WEIGHT = 0.35;
++/// Length of the second swing in periods of the first: no small whole ratio, so the two drift against each other
++constexpr double SECOND_SWING_PERIODS = 1.7;
++/// Phase of the second swing in turns: the phase of the place times the scale plus the offset, so the two swings of a
++/// place rarely peak together
++constexpr double SECOND_SWING_PHASE_SCALE = 1.9;
++constexpr double SECOND_SWING_PHASE_OFFSET = 0.3;
+ 
+ /// The values of the settings in their units
+ struct Params
+@@ -56,9 +65,12 @@ Params getParams();
+ float getGlow(float distanceNodes, float reachNodes);
+ 
+ /// Share of the peak the light has at a time: 1 - depth * (1 - level), level in 0 to 1 from two swings (periods
+-/// periodSec and 1.7 times it) with the phase of the place (0 to 1). The shader computes the same.
++/// periodSec and SECOND_SWING_PERIODS times it) with the phase of the place (0 to 1). The shader computes the same.
+ float getFlicker(double seconds, float phase, float depth, float periodSec);
+ 
++/// Gain of the colour at the peak of the flicker right at the lava for the settings (the light is TINT times it)
++float getPeakGain(const Params& params);
++
+ /// Field of the distance to the lava of the map drawn now (width x height nodes as terrainLavaGround::makeNearField
+ /// with reach MAX_REACH_NODES); empty (0 x 0): no lava. Uploaded on first use after a change.
+ void setField(unsigned width, unsigned height, std::vector<uint8_t> field);
+diff --git a/tests/s25Main/simple/testLavaGlow.cpp b/tests/s25Main/simple/testLavaGlow.cpp
+index 7e770ff92..5a4850c9d 100644
+--- a/tests/s25Main/simple/testLavaGlow.cpp
++++ b/tests/s25Main/simple/testLavaGlow.cpp
+@@ -89,6 +89,33 @@ BOOST_AUTO_TEST_CASE(GlowFallsWithTheDistance)
+     BOOST_TEST(lg::getGlow(1.f, 0.f) == 0.f);
+ }
+ 
++BOOST_AUTO_TEST_CASE(LightFollowsStrengthAndReach)
++{
++    // Default strength 55 %: the peak gain at the lava is that share of the largest gain
++    BOOST_TEST(lg::getPeakGain(lg::getParams()) == 0.55f * lg::MAX_GLOW);
++    reg::set(reg::Key::lava_glow_strength_percent, 0);
++    BOOST_TEST(lg::getPeakGain(lg::getParams()) == 0.f);
++    reg::set(reg::Key::lava_glow_strength_percent, 100);
++    const lg::Params full = lg::getParams();
++    BOOST_TEST(lg::getPeakGain(full) == lg::MAX_GLOW);
++    // The light of a place is the peak gain times the closeness: half the strength halves it everywhere, and a place
++    // at the reach stays dark at any strength
++    reg::set(reg::Key::lava_glow_strength_percent, 50);
++    const lg::Params half = lg::getParams();
++    for(const float d : {0.f, 2.f, 5.f})
++    {
++        BOOST_TEST(lg::getPeakGain(half) * lg::getGlow(d, half.reachNodes)
++                     == 0.5f * lg::getPeakGain(full) * lg::getGlow(d, full.reachNodes),
++                   boost::test_tools::tolerance(1e-5f));
++    }
++    BOOST_TEST(lg::getPeakGain(full) * lg::getGlow(full.reachNodes, full.reachNodes) == 0.f);
++    // No colour channel is lifted more than the red one (the colours of the players stay readable)
++    for(const float c : lg::TINT)
++        BOOST_TEST(c <= lg::TINT[0]);
++    // The level of the flicker stays in 0 to 1
++    BOOST_TEST(lg::FIRST_SWING_WEIGHT + lg::SECOND_SWING_WEIGHT == 1., boost::test_tools::tolerance(1e-12));
++}
++
+ BOOST_AUTO_TEST_CASE(FlickerIsCalmBoundedAndPeriodic)
+ {
+     const float depth = 0.35f, period = 6.f;
+@@ -114,9 +141,10 @@ BOOST_AUTO_TEST_CASE(FlickerIsCalmBoundedAndPeriodic)
+     // Depth 0: constant
+     BOOST_TEST(lg::getFlicker(12.34, 0.7f, 0.f, period) == 1.f);
+     // Neighbouring places differ in phase, the same place repeats when both swings have run whole turns (17 x 6 s
+-    // = 10 x 10.2 s: the second swing runs 1.7 times as long)
++    // = 10 x 10.2 s: the second swing runs SECOND_SWING_PERIODS = 1.7 times as long)
+     BOOST_TEST(std::abs(lg::getFlicker(3., 0.1f, depth, period) - lg::getFlicker(3., 0.6f, depth, period)) > 0.01f);
+-    BOOST_TEST(lg::getFlicker(3., 0.4f, depth, period) == lg::getFlicker(3. + 10. * period * 1.7, 0.4f, depth, period),
++    BOOST_TEST(lg::getFlicker(3., 0.4f, depth, period)
++                 == lg::getFlicker(3. + 10. * period * lg::SECOND_SWING_PERIODS, 0.4f, depth, period),
+                boost::test_tools::tolerance(1e-4));
+ }
+ 
+@@ -132,6 +160,12 @@ BOOST_AUTO_TEST_CASE(FieldHoldsTheDistanceOverTheLongReach)
+     // (a neighbour of the odd row is one step away)
+     BOOST_TEST(lg::getDistanceOfByte(field[8 * w + 9]) == 1.f, boost::test_tools::tolerance(0.01f));
+     BOOST_TEST(lg::getDistanceOfByte(field[8 * w + 12]) == 4.f, boost::test_tools::tolerance(0.01f));
++    // The map wraps around: lava at the left border glows on the right border, no seam at the edge of the map
++    std::vector<bool> border(w * h, false);
++    border[8 * w] = true;
++    const auto wrapped = graphicsMod::terrainLavaGround::makeNearField(w, h, border, lg::MAX_REACH_NODES);
++    BOOST_TEST(lg::getDistanceOfByte(wrapped[8 * w + w - 1]) == 1.f, boost::test_tools::tolerance(0.01f));
++    BOOST_TEST(lg::getDistanceOfByte(wrapped[8 * w + w - 3]) == 3.f, boost::test_tools::tolerance(0.01f));
+     // The cobble ground keeps its reach of three nodes
+     BOOST_TEST(graphicsMod::terrainLavaGround::makeNearField(w, h, lava)[8 * w + 9] == 170);
+ }
+@@ -144,13 +178,19 @@ BOOST_AUTO_TEST_CASE(ShaderTakesTheValuesOfTheCode)
+     BOOST_TEST(glslTest::getLinkErrors(vs, fs).empty(), boost::test_tools::per_element());
+     const std::set<std::string> uniforms = {"field",    "worldCenter", "screenCenter", "worldPerScreen",
+                                             "fieldMap", "mapInvSize",  "cells",        "glow",
+-                                            "time",     "groundScale", "maxReach"};
++                                            "time",     "groundScale", "maxReach",     "tint"};
+     BOOST_TEST(fs.getUniformNames() == uniforms, boost::test_tools::per_element());
+     BOOST_TEST(fs.uniforms.at("field").type == "sampler2D");
+     BOOST_TEST(fs.uniforms.at("glow").type == "vec3");
+     BOOST_TEST(fs.uniforms.at("time").type == "vec2");
+     BOOST_TEST(fs.uniforms.at("fieldMap").type == "vec4");
++    BOOST_TEST(fs.uniforms.at("tint").type == "vec3");
+     BOOST_TEST(fs.uses("gl_FragCoord"));
++    // The swings of the flicker are those of getFlicker
++    BOOST_TEST(fs.constants.at("FIRST_SWING_WEIGHT") == lg::FIRST_SWING_WEIGHT);
++    BOOST_TEST(fs.constants.at("SECOND_SWING_WEIGHT") == lg::SECOND_SWING_WEIGHT);
++    BOOST_TEST(fs.constants.at("SECOND_SWING_PHASE_SCALE") == lg::SECOND_SWING_PHASE_SCALE);
++    BOOST_TEST(fs.constants.at("SECOND_SWING_PHASE_OFFSET") == lg::SECOND_SWING_PHASE_OFFSET);
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()

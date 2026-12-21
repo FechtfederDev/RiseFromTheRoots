@@ -1,0 +1,458 @@
+From b6c501d6d9f482fe6929a9179da6538244828ffd Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 162/677] Graphics mod: the asset viewer counts the smoke and
+ fire drawn by shaders as RttF (prototype)
+
+---
+ libs/s25main/desktops/dskAssetViewer.cpp      | 18 +++-
+ .../graphicsMod/assetViewer/AssetIndex.cpp    | 16 ++--
+ .../graphicsMod/assetViewer/AssetIndex.h      | 22 +++--
+ .../graphicsMod/assetViewer/ShaderEffects.cpp | 44 ++++++++++
+ .../graphicsMod/assetViewer/ShaderEffects.h   | 17 ++++
+ .../graphicsMod/languages/graphicsMod.pot     |  8 ++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  8 ++
+ tests/s25Main/UI/testReturnToFuture.cpp       | 27 ++++++
+ tests/s25Main/simple/testAssetIndex.cpp       | 83 +++++++++++++++++++
+ 9 files changed, 227 insertions(+), 16 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/assetViewer/ShaderEffects.cpp
+ create mode 100644 libs/s25main/graphicsMod/assetViewer/ShaderEffects.h
+
+diff --git a/libs/s25main/desktops/dskAssetViewer.cpp b/libs/s25main/desktops/dskAssetViewer.cpp
+index ba093d9ae..2fb570198 100644
+--- a/libs/s25main/desktops/dskAssetViewer.cpp
++++ b/libs/s25main/desktops/dskAssetViewer.cpp
+@@ -14,6 +14,7 @@
+ #include "controls/ctrlTextDeepening.h"
+ #include "driver/KeyEvent.h"
+ #include "dskReturnToFuture.h"
++#include "graphicsMod/assetViewer/ShaderEffects.h"
+ #include "graphicsMod/ui/UiTheme.h"
+ #include "hd/HdPackages.h"
+ #include "helpers/EnumRange.h"
+@@ -131,16 +132,17 @@ const char* getStatusName(av::Status status)
+         case av::Status::Converted: return gettext_noop("converted");
+         case av::Status::ConvertedCrafted: return gettext_noop("converted - RttF");
+         case av::Status::Crafted: return gettext_noop("missing - RttF");
++        case av::Status::Shader: return gettext_noop("RttF (shader)");
+         case av::Status::Partly: return gettext_noop("partly");
+         case av::Status::Missing: return gettext_noop("missing");
+     }
+     return "";
+ }
+ 
+-/// The game shows a crafted graphic for the image
++/// The game shows a crafted graphic or a shader of the mod for the image
+ bool isCraftedShown(av::Status status)
+ {
+-    return status == av::Status::ConvertedCrafted || status == av::Status::Crafted;
++    return status == av::Status::ConvertedCrafted || status == av::Status::Crafted || status == av::Status::Shader;
+ }
+ 
+ /// Color of the mark of a version the chosen set does not have
+@@ -718,7 +720,7 @@ void dskAssetViewer::showSet()
+         {
+             const av::PackageImages* crafted =
+               craftedIdx_ && sets_[*craftedIdx_].images ? &*sets_[*craftedIdx_].images : nullptr;
+-            view_.emplace(*set->images, set->package->isCrafted, crafted);
++            view_.emplace(*set->images, set->package->isCrafted, crafted, av::isDrawnByShader);
+         }
+     }
+     std::string text = set ? describe(set->info) : "";
+@@ -777,6 +779,7 @@ void dskAssetViewer::showImage()
+     versionTitle->setTextColor(COLOR_YELLOW);
+     auto* versionField = getCtrl<ctrlTextDeepening>(ID_dpVersion);
+     versionField->setText("");
++    versionField->setTextColor(MISSING_COLOR);
+     auto* info = getCtrl<ctrlMultiline>(ID_mlInfo);
+     info->clear();
+     original_ = nullptr;
+@@ -810,9 +813,10 @@ void dskAssetViewer::showImage()
+     const av::PackageView::Shown shown = view_->getImage(id);
+     isPackageImageShown_ = isPackageImageShown_ && shown.packageImage;
+     const bool isCrafted = isCraftedShown(shown.status) && !isPackageImageShown_;
++    const bool isShader = shown.status == av::Status::Shader && !isPackageImageShown_;
+     info->addString(helpers::format(_("Status: %1%"), _(getStatusName(shown.status))),
+                     isCrafted ? CRAFTED_COLOR : COLOR_YELLOW);
+-    if(!shown.image)
++    if(!shown.image && !isShader)
+     {
+         isVersionMissing_ = true;
+         versionField->setText(_("not converted"));
+@@ -828,6 +832,12 @@ void dskAssetViewer::showImage()
+         info->addString(_("The set has its own version, the game shows that of RttF: < and > show both."),
+                         COLOR_YELLOW);
+     }
++    if(isShader)
++    {
++        versionField->setText(_("Shown by a shader of RttF"));
++        versionField->setTextColor(CRAFTED_COLOR);
++        return;
++    }
+     const av::PackageImage& image = isPackageImageShown_ ? *shown.packageImage : *shown.image;
+     hdPicture_ = av::loadHdPicture(image);
+     const std::pair<const char*, const std::string*> texts[] = {{gettext_noop("Model: %1%"), &image.model},
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp b/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
+index 50481e23f..272ac1aac 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
++++ b/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
+@@ -191,8 +191,10 @@ std::optional<PackageImages> readPackageImages(const bfs::path& packageDir)
+     }
+ }
+ 
+-PackageView::PackageView(const PackageImages& package, bool isCrafted, const PackageImages* crafted)
+-    : package_(package), isCrafted_(isCrafted), crafted_(isCrafted ? nullptr : crafted)
++PackageView::PackageView(const PackageImages& package, bool isCrafted, const PackageImages* crafted,
++                         IsDrawnByShader isDrawnByShader)
++    : package_(package), isCrafted_(isCrafted), crafted_(isCrafted ? nullptr : crafted),
++      isDrawnByShader_(std::move(isDrawnByShader))
+ {
+     if(crafted_)
+     {
+@@ -211,6 +213,8 @@ PackageView::Shown PackageView::getImage(const ImageId& id) const
+ {
+     const auto itPackage = package_.find(id);
+     const PackageImage* image = itPackage == package_.end() ? nullptr : &itPackage->second;
++    if(isDrawnByShader_ && isDrawnByShader_(id))
++        return Shown{Status::Shader, nullptr, image};
+     if(isCrafted_)
+         return image ? Shown{Status::ConvertedCrafted, image, nullptr} : Shown{Status::Missing, nullptr, nullptr};
+     if(crafted_)
+@@ -250,11 +254,13 @@ std::vector<Coverage> getCoverage(const Catalog& catalog, const PackageView& vie
+         Coverage coverage;
+         for(const ImageId& id : imagesOfCategory[category.id])
+         {
+-            const Status status = view.getImage(id).status;
++            const PackageView::Shown shown = view.getImage(id);
+             coverage.numImages++;
+-            if(status == Status::Converted || status == Status::ConvertedCrafted)
++            if(shown.status == Status::Converted || shown.status == Status::ConvertedCrafted
++               || (shown.status == Status::Shader && shown.packageImage))
+                 coverage.numConverted++;
+-            if(status == Status::ConvertedCrafted || status == Status::Crafted)
++            if(shown.status == Status::ConvertedCrafted || shown.status == Status::Crafted
++               || shown.status == Status::Shader)
+                 coverage.numCrafted++;
+         }
+         result.push_back(coverage);
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetIndex.h b/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
+index 6ee7bdf76..23142f755 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
++++ b/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
+@@ -108,28 +108,35 @@ enum class Status
+     ConvertedCrafted,
+     /// The set does not have it, the game shows the crafted graphic
+     Crafted,
++    /// The game draws it with a shader of the mod, whether the set has it or not
++    Shader,
+     /// The images of the group do not share their status
+     Partly,
+     /// The game shows the original
+     Missing
+ };
+ 
+-/// The graphics the game shows with a package: those of the crafted package come first. A building (with its shadow,
+-/// construction site and door) with a crafted graphic takes none of its graphics from the package, as in the game.
++/// Whether the game draws the image with a shader instead of a graphic
++using IsDrawnByShader = std::function<bool(const ImageId&)>;
++
++/// The graphics the game shows with a package: images drawn by a shader come first, then those of the crafted package.
++/// A building (with its shadow, construction site and door) with a crafted graphic takes none of its graphics from the
++/// package, as in the game.
+ class PackageView
+ {
+ public:
+     /// isCrafted: the package is the one of the crafted graphics; crafted: that package, shown with this one (nullptr
+-    /// if there is none or this is it)
+-    PackageView(const PackageImages& package, bool isCrafted, const PackageImages* crafted);
++    /// if there is none or this is it); isDrawnByShader: the images the game draws with a shader (none if empty)
++    PackageView(const PackageImages& package, bool isCrafted, const PackageImages* crafted,
++                IsDrawnByShader isDrawnByShader = {});
+ 
+     struct Shown
+     {
+         /// Not Partly
+         Status status;
+-        /// The graphic the game shows, nullptr if missing
++        /// The graphic the game shows, nullptr if missing or drawn by a shader
+         const PackageImage* image;
+-        /// The graphic of the package if the game shows a crafted one instead, else nullptr
++        /// The graphic of the package if the game shows a crafted one or a shader instead, else nullptr
+         const PackageImage* packageImage;
+     };
+     Shown getImage(const ImageId& id) const;
+@@ -143,6 +150,7 @@ private:
+     const PackageImages& package_;
+     bool isCrafted_;
+     const PackageImages* crafted_;
++    IsDrawnByShader isDrawnByShader_;
+     /// Units with a crafted graphic
+     std::set<ImageId> craftedUnits_;
+ };
+@@ -153,7 +161,7 @@ struct Coverage
+     unsigned numImages = 0;
+     /// Images the set has (also those the game shows crafted instead)
+     unsigned numConverted = 0;
+-    /// Images the crafted graphics have
++    /// Images the game shows from the crafted graphics or draws with a shader
+     unsigned numCrafted = 0;
+ };
+ /// The coverage of each category of the catalog by the view, in the order of the categories
+diff --git a/libs/s25main/graphicsMod/assetViewer/ShaderEffects.cpp b/libs/s25main/graphicsMod/assetViewer/ShaderEffects.cpp
+new file mode 100644
+index 000000000..e2fa24381
+--- /dev/null
++++ b/libs/s25main/graphicsMod/assetViewer/ShaderEffects.cpp
+@@ -0,0 +1,44 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/assetViewer/ShaderEffects.h"
++#include "graphicsMod/Fire.h"
++#include "graphicsMod/Smoke.h"
++#include "s25util/strAlgos.h"
++#include <boost/algorithm/string/predicate.hpp>
++#include <boost/filesystem/path.hpp>
++
++namespace graphicsMod::assetViewer {
++
++namespace {
++    /// The map archive of a landscape: map_<landscape>_z
++    bool isMapArchive(const std::string& archive)
++    {
++        const std::string stem = s25util::toLower(boost::filesystem::path(archive).stem().string());
++        return boost::algorithm::starts_with(stem, "map_") && boost::algorithm::ends_with(stem, "_z");
++    }
++
++    bool isIn(const unsigned index, const unsigned first, const unsigned count)
++    {
++        return index >= first && index < first + count;
++    }
++} // namespace
++
++bool isDrawnByShader(const ImageId& id)
++{
++    if(!isMapArchive(id.first))
++        return false;
++    // The frames of the smoke types 1 to NUM_SMOKE_TYPES, those of type 0 are not used by the buildings
++    if(smoke::getLevel() > 0
++       && isIn(id.second, smoke::SMOKE_SPRITE + smoke::SMOKE_FRAMES, smoke::NUM_SMOKE_TYPES * smoke::SMOKE_FRAMES))
++        return true;
++    const unsigned fireLevel = fire::getLevel();
++    if(fireLevel == 0 || fire::getStyle(fireLevel) == fire::Style::Sprites)
++        return false;
++    // The small and the big fire
++    constexpr unsigned numFireFrames = 2 * fire::MASK_FRAMES;
++    return isIn(id.second, fire::FIRE_SPRITE, numFireFrames) || isIn(id.second, fire::FIRE_SMOKE_SPRITE, numFireFrames);
++}
++
++} // namespace graphicsMod::assetViewer
+diff --git a/libs/s25main/graphicsMod/assetViewer/ShaderEffects.h b/libs/s25main/graphicsMod/assetViewer/ShaderEffects.h
+new file mode 100644
+index 000000000..0c892db4d
+--- /dev/null
++++ b/libs/s25main/graphicsMod/assetViewer/ShaderEffects.h
+@@ -0,0 +1,17 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/assetViewer/AssetIndex.h"
++
++namespace graphicsMod::assetViewer {
++
++/// True if the game draws the image of the original with a shader of the mod instead of a graphic while its switch is
++/// on: the smoke of the working buildings (graphicsMod::smoke, every smoke type) and the burning heap of a burnt
++/// building with its dark smoke (graphicsMod::fire, not at the level that draws the sprites). The images are those of
++/// the map archives of the landscapes (map_x_z). Other effects, like the fire of the mines, stay graphics.
++bool isDrawnByShader(const ImageId& id);
++
++} // namespace graphicsMod::assetViewer
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 6db9682e4..f49d5032c 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -1137,6 +1137,14 @@ msgstr ""
+ msgid "missing - RttF"
+ msgstr ""
+ 
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "RttF (shader)"
++msgstr ""
++
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Shown by a shader of RttF"
++msgstr ""
++
+ #: libs/s25main/desktops/dskAssetViewer.cpp
+ msgid "The set has its own version, the game shows that of RttF: < and > show both."
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 15dac4dab..c46e52da8 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -1137,6 +1137,14 @@ msgstr "umgewandelt – RttF"
+ msgid "missing - RttF"
+ msgstr "fehlt – RttF"
+ 
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "RttF (shader)"
++msgstr "RttF (Shader)"
++
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Shown by a shader of RttF"
++msgstr "Ein Shader von RttF zeichnet es"
++
+ #: libs/s25main/desktops/dskAssetViewer.cpp
+ msgid "The set has its own version, the game shows that of RttF: < and > show both."
+ msgstr "Das Set hat eine eigene Fassung, das Spiel zeigt die von RttF: < und > zeigen beide."
+diff --git a/tests/s25Main/UI/testReturnToFuture.cpp b/tests/s25Main/UI/testReturnToFuture.cpp
+index 2e6a0139f..d88b4930c 100644
+--- a/tests/s25Main/UI/testReturnToFuture.cpp
++++ b/tests/s25Main/UI/testReturnToFuture.cpp
+@@ -15,6 +15,7 @@
+ #include "desktops/dskReturnToFuture.h"
+ #include "driver/KeyEvent.h"
+ #include "graphicsMod/Register.h"
++#include "graphicsMod/Smoke.h"
+ #include "graphicsMod/assetViewer/AssetIndex.h"
+ #include "graphicsMod/assetViewer/SetPreview.h"
+ #include "graphicsMod/ui/UiTheme.h"
+@@ -674,6 +675,32 @@ BOOST_AUTO_TEST_CASE(MissingCrossesOutTheVersion)
+     logAcc.clearLog();
+ }
+ 
++BOOST_AUTO_TEST_CASE(SmokeDrawnByAShaderShowsRttFWithoutCrossingOut)
++{
++    boost::nowide::ofstream((dir / av::CATALOG_FILE).string()) << R"({"version": 1,
++        "kategorien": [{"id": "effekt", "titel": "Effects"}],
++        "archive": ["<RTTR_GAME>/DATA/MAP_0_Z.LST"],
++        "gruppen": [{"id": "effekt/gruen/Rauch/1", "kategorie": "effekt", "volk": "", "bilder": [[0, 700]]}]})";
++    BOOST_TEST_REQUIRE(isLoaded);
++    const unsigned smokeLevel = graphicsMod::smoke::getLevel();
++    graphicsMod::smoke::setLevel(graphicsMod::smoke::MAX_LEVEL);
++    dskAssetViewer desktop;
++    const ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
++    BOOST_TEST((getColumn(table, 2) == std::vector<std::string>{"RttF (shader)"}));
++    const ctrlMultiline& info = getInfo(desktop);
++    BOOST_TEST_REQUIRE(info.getNumLines() >= 2u);
++    BOOST_TEST(info.getLine(1) == "Status: RttF (shader)");
++    const ctrlText* title = findText(desktop, "RttF");
++    BOOST_TEST_REQUIRE(title);
++    BOOST_TEST(title->getTextColor() != COLOR_YELLOW);
++    const auto fields = getTexts<ctrlTextDeepening>(desktop);
++    BOOST_TEST(hasText(fields, "Shown by a shader of RttF"));
++    BOOST_TEST(!hasText(fields, "not converted"));
++    BOOST_TEST(findText(desktop, "Effects 0/1 (+1 RttF)"));
++    graphicsMod::smoke::setLevel(smokeLevel);
++    logAcc.clearLog();
++}
++
+ BOOST_AUTO_TEST_CASE(CoverageCountsTheImagesOfEachCategoryForTheChosenSet)
+ {
+     BOOST_TEST_REQUIRE(isLoaded);
+diff --git a/tests/s25Main/simple/testAssetIndex.cpp b/tests/s25Main/simple/testAssetIndex.cpp
+index e1ed96e4c..2a6711d0d 100644
+--- a/tests/s25Main/simple/testAssetIndex.cpp
++++ b/tests/s25Main/simple/testAssetIndex.cpp
+@@ -2,7 +2,10 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "graphicsMod/Fire.h"
++#include "graphicsMod/Smoke.h"
+ #include "graphicsMod/assetViewer/AssetIndex.h"
++#include "graphicsMod/assetViewer/ShaderEffects.h"
+ #include "rttr/test/LogAccessor.hpp"
+ #include "rttr/test/TmpFolder.hpp"
+ #include <boost/filesystem/path.hpp>
+@@ -262,6 +265,86 @@ BOOST_AUTO_TEST_CASE(CoverageCountsEachImageOfACategoryOnce)
+     BOOST_TEST(coverage[2].numImages == 0u);
+ }
+ 
++BOOST_AUTO_TEST_CASE(ShaderComesBeforeEveryGraphicAndCountsAsCrafted)
++{
++    const av::ImageId shaderInSet(ARCHIVE_A, 1u), shaderCrafted(ARCHIVE_A, 2u), shaderOnly(ARCHIVE_A, 3u),
++      graphic(ARCHIVE_A, 4u);
++    const av::PackageImages package = makeImages({shaderInSet, graphic});
++    const av::PackageImages crafted = makeImages({shaderCrafted});
++    const auto isDrawnByShader = [&](const av::ImageId& id) {
++        return id == shaderInSet || id == shaderCrafted || id == shaderOnly;
++    };
++    const av::PackageView view(package, false, &crafted, isDrawnByShader);
++    // The game draws them with the shader, the graphic of the set stays to be shown beside it
++    const av::PackageView::Shown inSet = view.getImage(shaderInSet);
++    BOOST_TEST((inSet.status == av::Status::Shader));
++    BOOST_TEST(!inSet.image);
++    BOOST_TEST(inSet.packageImage == &package.at(shaderInSet));
++    BOOST_TEST((view.getImage(shaderCrafted).status == av::Status::Shader));
++    BOOST_TEST(!view.getImage(shaderCrafted).packageImage);
++    BOOST_TEST((view.getImage(shaderOnly).status == av::Status::Shader));
++    BOOST_TEST((view.getImage(graphic).status == av::Status::Converted));
++    BOOST_TEST(
++      (av::PackageView(crafted, true, &crafted, isDrawnByShader).getImage(shaderCrafted).status == av::Status::Shader));
++    // Without a test every image is a graphic
++    BOOST_TEST((av::PackageView(package, false, &crafted).getImage(shaderOnly).status == av::Status::Missing));
++
++    av::Catalog catalog;
++    catalog.categories = {{"effekt", "Effects"}};
++    catalog.groups = {{"effekt/1", "effekt", "", {shaderInSet, shaderCrafted, shaderOnly, graphic}}};
++    const std::vector<av::Coverage> coverage = av::getCoverage(catalog, view);
++    BOOST_TEST_REQUIRE(coverage.size() == 1u);
++    BOOST_TEST(coverage[0].numImages == 4u);
++    // The set has the graphic and one drawn by the shader, the shader draws three
++    BOOST_TEST(coverage[0].numConverted == 2u);
++    BOOST_TEST(coverage[0].numCrafted == 3u);
++}
++
++namespace {
++/// Keeps the levels of the smoke and the fire and sets them back after the test
++struct EffectLevels
++{
++    const unsigned smokeLevel = graphicsMod::smoke::getLevel(), fireLevel = graphicsMod::fire::getLevel();
++    ~EffectLevels()
++    {
++        graphicsMod::smoke::setLevel(smokeLevel);
++        graphicsMod::fire::setLevel(fireLevel);
++    }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_CASE(SmokeAndFireOfTheLandscapesAreDrawnByShadersWhileTheirSwitchIsOn, EffectLevels)
++{
++    namespace smoke = graphicsMod::smoke;
++    namespace fire = graphicsMod::fire;
++    const std::string greenland = "<RTTR_GAME>/DATA/MAP_0_Z.LST", winter = "<RTTR_GAME>/DATA/MAP_2_Z.LST";
++    const av::ImageId firstSmoke(greenland, smoke::SMOKE_SPRITE + smoke::SMOKE_FRAMES),
++      lastSmoke(winter, smoke::SMOKE_SPRITE + (smoke::NUM_SMOKE_TYPES + 1) * smoke::SMOKE_FRAMES - 1),
++      smokeOfNoBuilding(greenland, smoke::SMOKE_SPRITE), afterSmoke(greenland, lastSmoke.second + 1),
++      firstFire(greenland, fire::FIRE_SPRITE),
++      lastFireSmoke(winter, fire::FIRE_SMOKE_SPRITE + 2 * fire::MASK_FRAMES - 1),
++      afterFire(greenland, fire::FIRE_SPRITE + 2 * fire::MASK_FRAMES),
++      otherArchive(ARCHIVE_A, smoke::SMOKE_SPRITE + smoke::SMOKE_FRAMES);
++
++    smoke::setLevel(2);
++    fire::setLevel(2);
++    BOOST_TEST(av::isDrawnByShader(firstSmoke));
++    BOOST_TEST(av::isDrawnByShader(lastSmoke));
++    BOOST_TEST(!av::isDrawnByShader(smokeOfNoBuilding));
++    BOOST_TEST(!av::isDrawnByShader(afterSmoke));
++    BOOST_TEST(av::isDrawnByShader(firstFire));
++    BOOST_TEST(av::isDrawnByShader(lastFireSmoke));
++    BOOST_TEST(!av::isDrawnByShader(afterFire));
++    BOOST_TEST(!av::isDrawnByShader(otherArchive));
++
++    // Switched off, or the fire as the sprites of the original
++    smoke::setLevel(0);
++    fire::setLevel(fire::MAX_LEVEL);
++    BOOST_TEST(!av::isDrawnByShader(firstSmoke));
++    BOOST_TEST(!av::isDrawnByShader(firstFire));
++    BOOST_TEST(!av::isDrawnByShader(lastFireSmoke));
++}
++
+ BOOST_AUTO_TEST_CASE(GroupsAreFilteredByCategoryAndPeople)
+ {
+     rttr::test::TmpFolder dir;

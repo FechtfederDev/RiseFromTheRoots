@@ -1,0 +1,273 @@
+From 2a1046447de4536f4470c68a5fe8810584ac317a Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 437/677] Graphics mod: the soft roads keep their quads in a
+ buffer object while the roads stay the same, built and uploaded again only
+ when they change (development switch ROAD_CACHE)
+
+---
+ libs/s25main/graphicsMod/SoftRoads.cpp      | 127 ++++++++++++++++----
+ libs/s25main/graphicsMod/core/DevConfig.cpp |   1 +
+ libs/s25main/graphicsMod/core/DevConfig.h   |   3 +
+ tests/s25Main/simple/testDevConfig.cpp      |   5 +
+ 4 files changed, 113 insertions(+), 23 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/SoftRoads.cpp b/libs/s25main/graphicsMod/SoftRoads.cpp
+index ddb37b535..fea1fb984 100644
+--- a/libs/s25main/graphicsMod/SoftRoads.cpp
++++ b/libs/s25main/graphicsMod/SoftRoads.cpp
+@@ -5,6 +5,7 @@
+ #include "SoftRoads.h"
+ #include "CaptureMask.h"
+ #include "Register.h"
++#include "graphicsMod/core/DevConfig.h"
+ #include "graphicsMod/core/Fallback.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
+@@ -19,6 +20,8 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
++#include <cstddef>
++#include <cstdio>
+ #include <numeric>
+ #include <stdexcept>
+ #include <utility>
+@@ -74,12 +77,44 @@ namespace {
+               wild = -1, holes = -1;
+     };
+ 
++    /// The quads of the last frame drawn and what they were built from: built and uploaded again only when that
++    /// changed (devConfig ROAD_CACHE)
++    struct Kept
++    {
++        std::vector<Segment> segments;
++        std::vector<Vec2> fixedNodes;
++        size_t numGroups = 0;
++        float maxDeviation = 0.f, halfExtent = 0.f;
++        /// The pieces of known groups by group, the quads in their order
++        std::vector<Segment> sorted;
++        Quads built;
++        bool isValid = false;
++        gl::Buffer buffer;
++        bool isUploaded = false;
++        unsigned differences = 0;
++
++        bool isFor(const std::vector<Segment>& otherSegments, const std::vector<Vec2>& otherFixed,
++                   size_t otherNumGroups, float otherMaxDeviation, float otherHalfExtent) const
++        {
++            const auto sameBits = [](const auto& a, const auto& b) {
++                return a.size() == b.size() && math::isSameBits(a.data(), b.data(), a.size());
++            };
++            return isValid && numGroups == otherNumGroups && math::isSameBits(&maxDeviation, &otherMaxDeviation, 1)
++                   && math::isSameBits(&halfExtent, &otherHalfExtent, 1) && sameBits(segments, otherSegments)
++                   && sameBits(fixedNodes, otherFixed);
++        }
++    };
++    // (compared bit for bit: no padding)
++    static_assert(sizeof(Segment) == 7 * sizeof(float), "Segment is compared as bytes");
++    static_assert(sizeof(Vec2) == 2 * sizeof(float), "Vec2 is compared as bytes");
++
+     struct State
+     {
+         std::string error;
+         Program prog;
+         Stats stats;
+         double cpuMs = 0.;
++        Kept kept;
+     };
+     void releaseGl(bool /*contextCurrent*/);
+     State& state()
+@@ -94,6 +129,7 @@ namespace {
+     {
+         State& s = state();
+         s.prog = Program{};
++        s.kept = Kept{};
+     }
+ 
+     /// Program for the current GL context, created on first use. nullptr if the driver lacks something.
+@@ -410,27 +446,54 @@ void draw(const graphicsMod::frame::FrameContext& context, const std::vector<Seg
+     const float pxPerWorld = std::abs(projection[0] * modelview[0]) * viewport[2] * 0.5f;
+     if(!(pxPerWorld > 0.f))
+         return;
+-    // Pieces by group (stable: the same order every frame), quads built for all together so bends between groups
+-    // (e.g. a road going onto a mountain) are rounded too
+-    std::vector<unsigned> order(segments.size());
+-    std::iota(order.begin(), order.end(), 0u);
+-    std::stable_sort(order.begin(), order.end(),
+-                     [&](unsigned a, unsigned b) { return segments[a].group < segments[b].group; });
+-    std::vector<Segment> sorted;
+-    sorted.reserve(segments.size());
+-    for(const unsigned i : order)
+-    {
+-        if(segments[i].group < groups.size())
+-            sorted.push_back(segments[i]);
+-    }
+     const float fp = 1.f / pxPerWorld;
+     // (reach of the band: widest edge, wandering to the side, soft edge)
+     const float wild = getWildFactor(getWild());
+     const float halfExtent =
+       HALF_WIDTH * (1.12f + 0.2f * wild) + 0.6f + 1.3f * wild + std::max(0.75f, 0.9f * fp) + 0.5f;
+-    Quads built = buildQuads(sorted, fixedNodes, getMaxDeviation(getRound()), halfExtent);
+-    s.stats = built.stats;
+-    const std::vector<Vertex>& quads = built.vertices;
++    const float maxDeviation = getMaxDeviation(getRound());
++    const devConfig::Mode cache = devConfig::get().roadCache;
++    Kept& kept = s.kept;
++    const bool isKept =
++      cache != devConfig::Mode::Off && kept.isFor(segments, fixedNodes, groups.size(), maxDeviation, halfExtent);
++    if(!isKept || cache == devConfig::Mode::Check)
++    {
++        // Pieces by group (stable: the same order every frame), quads built for all together so bends between groups
++        // (e.g. a road going onto a mountain) are rounded too
++        std::vector<unsigned> order(segments.size());
++        std::iota(order.begin(), order.end(), 0u);
++        std::stable_sort(order.begin(), order.end(),
++                         [&](unsigned a, unsigned b) { return segments[a].group < segments[b].group; });
++        std::vector<Segment> sorted;
++        sorted.reserve(segments.size());
++        for(const unsigned i : order)
++        {
++            if(segments[i].group < groups.size())
++                sorted.push_back(segments[i]);
++        }
++        Quads built = buildQuads(sorted, fixedNodes, maxDeviation, halfExtent);
++        if(isKept)
++        {
++            const std::vector<Vertex>& a = built.vertices;
++            const std::vector<Vertex>& b = kept.built.vertices;
++            if(a.size() != b.size() || !math::isSameBits(a.data(), b.data(), a.size()))
++                std::fprintf(stderr, "softRoads: kept quads differ (%u)\n", ++kept.differences);
++        } else
++        {
++            kept.segments = segments;
++            kept.fixedNodes = fixedNodes;
++            kept.numGroups = groups.size();
++            kept.maxDeviation = maxDeviation;
++            kept.halfExtent = halfExtent;
++            kept.sorted = std::move(sorted);
++            kept.built = std::move(built);
++            kept.isValid = true;
++            kept.isUploaded = false;
++        }
++    }
++    const std::vector<Segment>& sorted = kept.sorted;
++    s.stats = kept.built.stats;
++    const std::vector<Vertex>& quads = kept.built.vertices;
+     if(quads.empty())
+         return;
+ 
+@@ -459,14 +522,32 @@ void draw(const graphicsMod::frame::FrameContext& context, const std::vector<Seg
+ 
+     GLint prevBuffer = 0;
+     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
+-    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    // Quads kept from the last frame come from a buffer object, uploaded once while they stay the same; new ones (a
++    // moving view) are sent as client arrays, so the buffer is not allocated again in every frame
++    const bool fromBuffer = isKept && glGenBuffers && glBufferData;
++    if(fromBuffer && !kept.buffer.isValid())
++    {
++        kept.buffer.create();
++        kept.isUploaded = false;
++    }
++    glBindBuffer(GL_ARRAY_BUFFER, fromBuffer ? kept.buffer.get() : 0);
++    if(fromBuffer && !kept.isUploaded)
++    {
++        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(quads.size() * sizeof(Vertex)), quads.data(),
++                     GL_STATIC_DRAW);
++        kept.isUploaded = true;
++    }
++    const auto at = [&](size_t offset) -> const void* {
++        return fromBuffer ? reinterpret_cast<const void*>(offset) :
++                            reinterpret_cast<const char*>(quads.data()) + offset;
++    };
+     constexpr GLsizei stride = sizeof(Vertex);
+-    const Vertex& v0 = quads.front();
+-    glVertexPointer(2, GL_FLOAT, stride, &v0.x);
+-    glColorPointer(3, GL_FLOAT, stride, &v0.r);
+-    glTexCoordPointer(4, GL_FLOAT, stride, v0.nodes.data());
+-    const std::array<std::pair<GLenum, const float*>, 3> units = {
+-      {{GL_TEXTURE1, v0.end0.data()}, {GL_TEXTURE2, v0.end1.data()}, {GL_TEXTURE3, v0.split.data()}}};
++    glVertexPointer(2, GL_FLOAT, stride, at(offsetof(Vertex, x)));
++    glColorPointer(3, GL_FLOAT, stride, at(offsetof(Vertex, r)));
++    glTexCoordPointer(4, GL_FLOAT, stride, at(offsetof(Vertex, nodes)));
++    const std::array<std::pair<GLenum, const void*>, 3> units = {{{GL_TEXTURE1, at(offsetof(Vertex, end0))},
++                                                                  {GL_TEXTURE2, at(offsetof(Vertex, end1))},
++                                                                  {GL_TEXTURE3, at(offsetof(Vertex, split))}}};
+     for(const auto& unit : units)
+     {
+         glClientActiveTexture(unit.first);
+diff --git a/libs/s25main/graphicsMod/core/DevConfig.cpp b/libs/s25main/graphicsMod/core/DevConfig.cpp
+index 68e30a52e..a59817704 100644
+--- a/libs/s25main/graphicsMod/core/DevConfig.cpp
++++ b/libs/s25main/graphicsMod/core/DevConfig.cpp
+@@ -158,6 +158,7 @@ Config read(const std::function<const char*(const std::string&)>& getVariable)
+     config.streamArrays = env.isNotZero("STREAM_ARRAYS");
+     config.nodeCache = env.mode("NODE_CACHE");
+     config.clumpCache = env.mode("CLUMP_CACHE");
++    config.roadCache = env.mode("ROAD_CACHE");
+     config.mudNoise = env.isNotZero("MUD_NOISE");
+     return config;
+ }
+diff --git a/libs/s25main/graphicsMod/core/DevConfig.h b/libs/s25main/graphicsMod/core/DevConfig.h
+index 3d185e128..2cdbb6ec2 100644
+--- a/libs/s25main/graphicsMod/core/DevConfig.h
++++ b/libs/s25main/graphicsMod/core/DevConfig.h
+@@ -55,6 +55,8 @@
+ ///   CLUMP_CACHE=0|check    0: the tall grass fits its clumps at the objects (terrain/ClumpScales) and bends them in
+ ///                          the wind clump by clump in every frame; check: also fits the kept ones again and reports
+ ///                          each difference on stderr
++///   ROAD_CACHE=0|check     0: the soft roads build their quads and send them to the driver in every frame
++///                          (graphicsMod/SoftRoads); check: also builds them again and reports a difference on stderr
+ ///   MUD_NOISE=0            The streaks of the mud hash their noise for every tap instead of the baked texture
+ /// and without the prefix:
+ ///   RTTR_GLSL_DIR=<folder> Source folder of the .glsl files that glsl_reload reads (default: the one of the build)
+@@ -109,6 +111,7 @@ struct Config
+     bool streamArrays = true;
+     Mode nodeCache = Mode::On;
+     Mode clumpCache = Mode::On;
++    Mode roadCache = Mode::On;
+     bool mudNoise = true;
+ };
+ 
+diff --git a/tests/s25Main/simple/testDevConfig.cpp b/tests/s25Main/simple/testDevConfig.cpp
+index 4a98abb92..1a4643777 100644
+--- a/tests/s25Main/simple/testDevConfig.cpp
++++ b/tests/s25Main/simple/testDevConfig.cpp
+@@ -52,6 +52,7 @@ BOOST_FIXTURE_TEST_CASE(WithoutVariablesEverythingHasItsDefault, Environment)
+     BOOST_TEST(config.streamArrays);
+     BOOST_TEST((config.nodeCache == devConfig::Mode::On));
+     BOOST_TEST((config.clumpCache == devConfig::Mode::On));
++    BOOST_TEST((config.roadCache == devConfig::Mode::On));
+     BOOST_TEST(config.mudNoise);
+ }
+ 
+@@ -134,24 +135,28 @@ BOOST_FIXTURE_TEST_CASE(DiagnosisSwitchesTakeOffAndCheck, Environment)
+     set("STREAM_ARRAYS", "0");
+     set("NODE_CACHE", "check");
+     set("CLUMP_CACHE", "0");
++    set("ROAD_CACHE", "check");
+     set("MUD_NOISE", "0");
+     devConfig::Config config = read();
+     BOOST_TEST((config.glState == devConfig::Mode::Off));
+     BOOST_TEST(!config.streamArrays);
+     BOOST_TEST((config.nodeCache == devConfig::Mode::Check));
+     BOOST_TEST((config.clumpCache == devConfig::Mode::Off));
++    BOOST_TEST((config.roadCache == devConfig::Mode::Check));
+     BOOST_TEST(!config.mudNoise);
+ 
+     set("GLSTATE", "check");
+     set("STREAM_ARRAYS", "1");
+     set("NODE_CACHE", "0");
+     set("CLUMP_CACHE", "check");
++    set("ROAD_CACHE", "0");
+     set("MUD_NOISE", "");
+     config = read();
+     BOOST_TEST((config.glState == devConfig::Mode::Check));
+     BOOST_TEST(config.streamArrays);
+     BOOST_TEST((config.nodeCache == devConfig::Mode::Off));
+     BOOST_TEST((config.clumpCache == devConfig::Mode::Check));
++    BOOST_TEST((config.roadCache == devConfig::Mode::Off));
+     BOOST_TEST(config.mudNoise);
+ }
+ 

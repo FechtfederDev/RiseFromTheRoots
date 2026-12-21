@@ -1,0 +1,264 @@
+From 02d0c938e688ea52b416f7afcbd20f2191e3ab35 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 128/677] Graphics mod: mill sails turn smoothly with HD
+ in-between images (prototype)
+
+The original shows one of eight images per quarter turn of the sails of a
+mill for each step of the work animation of the miller. With the setting
+mill_sails_smooth (0 off = default, 1 as fast as the original, 2 slower,
+3 half the speed) the sails follow the time of the work instead and show
+the in-between images an HD package gives as variants of the eight images.
+They start from and stop at the image of the sails standing still, so
+nothing jumps when the miller goes out or comes back.
+
+The scope of a working miller gets the images of the sails of its own
+nation and looks at no others: the graphics of the nations that do not
+play in a game are not loaded.
+
+Display only: the position comes from the interpolated time of the work
+event, nothing goes into the game state, savegames, replays or the
+network. Without the setting, without HD or without in-between images the
+sails are drawn as in the original.
+
+The module is hooked in by the next commit.
+---
+ .../graphicsMod/millsails/MillSails.cpp       | 116 ++++++++++++++++++
+ .../s25main/graphicsMod/millsails/MillSails.h |  90 ++++++++++++++
+ libs/s25main/graphicsMod/sprites/switches.inc |   3 +
+ 3 files changed, 209 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/millsails/MillSails.cpp
+ create mode 100644 libs/s25main/graphicsMod/millsails/MillSails.h
+
+diff --git a/libs/s25main/graphicsMod/millsails/MillSails.cpp b/libs/s25main/graphicsMod/millsails/MillSails.cpp
+new file mode 100644
+index 000000000..d75899c60
+--- /dev/null
++++ b/libs/s25main/graphicsMod/millsails/MillSails.cpp
+@@ -0,0 +1,116 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/millsails/MillSails.h"
++#include "Loader.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "hd/HdAssets.h"
++#include "ogl/glArchivItem_Bitmap.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <optional>
++
++namespace graphicsMod::millSails {
++namespace {
++    /// Images of the turning sails in the nation archives (nofMiller::drawWorking): FIRST_SAIL_IMAGE + SAIL_IMAGE_STEP
++    /// * frame, each followed by its shadow. The last one is also that of the sails standing still.
++    constexpr unsigned FIRST_SAIL_IMAGE = 250 + (5 * 42);
++    constexpr unsigned SAIL_IMAGE_STEP = 5;
++    /// The original turns the sails from this step of the work animation to LAST_TURNING_STEP (one image per step),
++    /// starting with frame 0 and ending with the last one (standing still), 14 quarter turns in all
++    constexpr float FIRST_TURNING_STEP = 4.f;
++    constexpr float LAST_TURNING_STEP = 115.f;
++    /// Quarter turns of the sails during the work per stage (whole turns, so they stop at the image they started from):
++    /// as in the original, about 70 % and half its speed
++    constexpr std::array<unsigned, MAX_STAGE + 1> QUARTER_TURNS = {0, 14, 10, 7};
++
++    unsigned sailImage(const unsigned frame) { return FIRST_SAIL_IMAGE + (SAIL_IMAGE_STEP * frame); }
++} // namespace
++
++unsigned getStage()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::mill_sails_smooth));
++}
++
++SailPosition getPosition(const float workStep, const unsigned stage)
++{
++    RTTR_Assert(stage >= 1 && stage <= MAX_STAGE);
++    // The sails go from the image before frame 0 (that of the sails standing still) to the last frame of the last turn
++    const auto lastImage = static_cast<float>((NUM_SAIL_FRAMES * QUARTER_TURNS[stage]) - 1);
++    const float progress = (workStep - FIRST_TURNING_STEP) / (LAST_TURNING_STEP - FIRST_TURNING_STEP);
++    const float image = std::clamp(-1.f + (progress * (lastImage + 1.f)), -1.f, lastImage);
++    const float whole = std::floor(image);
++    return SailPosition{.frame = math::wrapIndex(static_cast<int>(whole), NUM_SAIL_FRAMES), .fraction = image - whole};
++}
++
++SailImages SailImages::of(const Nation nation)
++{
++    SailImages result;
++    for(unsigned frame = 0; frame < NUM_SAIL_FRAMES; frame++)
++    {
++        result.sails[frame] = LOADER.getNationImage(nation, sailImage(frame));
++        result.shadows[frame] = LOADER.getNationImage(nation, sailImage(frame) + 1);
++    }
++    return result;
++}
++
++std::optional<SailImages::Image> SailImages::find(const glArchivItem_Bitmap& bmp) const
++{
++    for(unsigned frame = 0; frame < NUM_SAIL_FRAMES; frame++)
++    {
++        if(sails[frame] == &bmp)
++            return Image{.frame = frame, .isShadow = false};
++        if(shadows[frame] == &bmp)
++            return Image{.frame = frame, .isShadow = true};
++    }
++    return std::nullopt;
++}
++
++glArchivItem_Bitmap* SailImages::get(const Image& image) const
++{
++    return (image.isShadow ? shadows : sails)[image.frame];
++}
++
++SailsScope::SailsScope(const SailImages& images, const float workStep)
++    : images_(images), workStep_(workStep), scope_(*this)
++{}
++
++bool SailsScope::replace(const glArchivItem_Bitmap& bmp, const Position& origin, const unsigned color)
++{
++    if(isDrawing_)
++        return false;
++    const std::optional<SailImages::Image> drawn = images_.find(bmp);
++    if(!drawn)
++        return false;
++    const unsigned stage = getStage();
++    if(stage == 0 || !hdAssets::isActive() || !hdAssets::areVariantsShown())
++        return false;
++    const SailPosition pos = getPosition(workStep_, std::min(stage, MAX_STAGE));
++    // Without in-between images the sails turn as in the original
++    const glArchivItem_Bitmap* const current = images_.sails[pos.frame];
++    const unsigned numInBetween = current ? hdAssets::getNumVariants(*current) : 0;
++    if(numInBetween < 2)
++        return false;
++    // The nearest in-between image of the quarter turn, and the image it belongs to (the one it is nearest to)
++    const auto inBetween =
++      static_cast<int>(std::lround((static_cast<float>(pos.frame) + pos.fraction) * static_cast<float>(numInBetween)));
++    const int nearest = (inBetween + static_cast<int>(numInBetween / 2)) / static_cast<int>(numInBetween);
++    const unsigned frame = math::wrapIndex(nearest, NUM_SAIL_FRAMES);
++    const unsigned variant = math::wrapIndex(inBetween - (nearest * static_cast<int>(numInBetween)), numInBetween);
++    glArchivItem_Bitmap* const image = images_.get(SailImages::Image{.frame = frame, .isShadow = drawn->isShadow});
++    if(!image)
++        return false;
++    isDrawing_ = true;
++    {
++        const hdAssets::VariantScope variantScope(variant);
++        image->drawFull(origin, color);
++    }
++    isDrawing_ = false;
++    return true;
++}
++
++} // namespace graphicsMod::millSails
+diff --git a/libs/s25main/graphicsMod/millsails/MillSails.h b/libs/s25main/graphicsMod/millsails/MillSails.h
+new file mode 100644
+index 000000000..3b08d42fe
+--- /dev/null
++++ b/libs/s25main/graphicsMod/millsails/MillSails.h
+@@ -0,0 +1,90 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/SpriteHook.h"
++#include "gameTypes/Nation.h"
++#include <array>
++#include <optional>
++
++class glArchivItem_Bitmap;
++
++/// The sails of a mill turning while the miller works, drawn smoothly from HD in-between images (graphics mod). The
++/// original shows one of eight images per quarter turn of the sails for each step of the work animation of the miller.
++/// With the setting "mill_sails_smooth" above 0 the sails follow the time of the work instead and show the in-between
++/// images an HD package gives as variants of these images, as fast as in the original or slower. Variant j of n of an
++/// image shows the sails turned by j / n of the way from one image to the next, wrapped into -1/2 .. 1/2 (the variants
++/// above n / 2 turn back towards the previous image), so the in-between images stay within the area of their image.
++/// Display only; without the setting, without HD or without in-between images the sails are drawn as in the original.
++namespace graphicsMod::millSails {
++
++/// Steps of the work animation of the miller (nofMiller::drawWorking)
++constexpr unsigned WORK_STEPS = 120;
++/// Images of the turning sails, a quarter turn
++constexpr unsigned NUM_SAIL_FRAMES = 8;
++/// Highest stage of the setting
++constexpr unsigned MAX_STAGE = 3;
++
++/// Stage of the setting, 0: as the original
++unsigned getStage();
++
++/// Position of the sails: the image of the turn (0 .. NUM_SAIL_FRAMES - 1) and how far they are on the way to the next
++/// image (0 .. < 1)
++struct SailPosition
++{
++    unsigned frame;
++    float fraction;
++};
++
++/// Position of the sails at the step of the work animation (fractional, 0 .. WORK_STEPS) for a stage 1 .. MAX_STAGE:
++/// stage 1 turns as fast as the original, the higher stages slower. Before and after the steps in which the original
++/// turns them, the sails stand at the image of the sails standing still, and they start from and stop at it without a
++/// jump.
++SailPosition getPosition(float workStep, unsigned stage);
++
++/// The images of the turning sails of the mills of one nation (nofMiller::drawWorking)
++struct SailImages
++{
++    /// One of the images: the sails at a frame of the quarter turn or their shadow
++    struct Image
++    {
++        unsigned frame;
++        bool isShadow;
++    };
++
++    /// The image of the sails at each frame, nullptr if missing
++    std::array<glArchivItem_Bitmap*, NUM_SAIL_FRAMES> sails{};
++    /// Its shadow
++    std::array<glArchivItem_Bitmap*, NUM_SAIL_FRAMES> shadows{};
++
++    /// Those of a nation whose building graphics are loaded (the nation of a player of the running game)
++    static SailImages of(Nation nation);
++    /// The image bmp is, nullopt if it is none of these
++    std::optional<Image> find(const glArchivItem_Bitmap& bmp) const;
++    /// The image, nullptr if missing
++    glArchivItem_Bitmap* get(const Image& image) const;
++};
++
++/// While an instance exists (a working miller is drawn at the step workStep of its work animation), the images of the
++/// turning sails of its mill and their shadows are drawn at the position of that step instead
++/// (spriteHook::ReplaceScope). Only the given images are looked at: those of the other nations may not be loaded.
++class SailsScope final : public spriteHook::Replacement
++{
++public:
++    SailsScope(const SailImages& images, float workStep);
++    SailsScope(const SailsScope&) = delete;
++    SailsScope& operator=(const SailsScope&) = delete;
++
++    bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned color) override;
++
++private:
++    SailImages images_;
++    float workStep_;
++    /// The replacing image is being drawn (it is not replaced again)
++    bool isDrawing_ = false;
++    spriteHook::ReplaceScope scope_;
++};
++
++} // namespace graphicsMod::millSails
+diff --git a/libs/s25main/graphicsMod/sprites/switches.inc b/libs/s25main/graphicsMod/sprites/switches.inc
+index 48eec074f..b81c9893a 100644
+--- a/libs/s25main/graphicsMod/sprites/switches.inc
++++ b/libs/s25main/graphicsMod/sprites/switches.inc
+@@ -16,6 +16,9 @@ GM_SWITCH(hd_ui, Hd, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
+ GM_SWITCH(hd_variants, Hd, false, true, 0, 1, 0x03, 1, 1, Stages, Prototype, "2026-10-31", gettext_noop("Sprites"),
+           gettext_noop("HD"), gettext_noop("HD variants"), "hd",
+           gettext_noop("HD variants by position (0 variant 0 everywhere)"))
++GM_SWITCH(mill_sails_smooth, Hd, false, true, 0, 3, 0x0f, 0, 3, Stages, Prototype, "2026-11-09",
++          gettext_noop("Sprites"), gettext_noop("HD"), gettext_noop("Smooth mill sails"), "hd_variants",
++          gettext_noop("Mill sails with HD in-between images (0 original, 1 same speed, 2 slower, 3 half speed)"))
+ GM_SWITCH(hd_player_smooth, Hd, false, false, 0, 2, 0, 2, 2, Internal, Accepted, "2026-10-24",
+           gettext_noop("Sprites"), gettext_noop("Figures"), gettext_noop("Soft player color"), "",
+           gettext_noop("Soft player color"))

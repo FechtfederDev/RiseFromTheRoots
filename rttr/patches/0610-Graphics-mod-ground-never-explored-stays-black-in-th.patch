@@ -1,0 +1,187 @@
+From e78fec7cc04914e81ace7d712ada703912d3bf65 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 610/677] Graphics mod: ground never explored stays black in
+ the fog of war
+
+The colour of the rock lifted the darkest tones by its contrast, so the
+rock of unexplored mountains showed grey through the black. The terrain
+surface shader now scales its colour by the share explored, taken from
+the shading of the renderer (0 at a node never seen): exactly 1 in every
+triangle whose corners were all seen, so that ground draws as before.
+
+The mask pass leaves out the triangles never explored, so the passes
+reading the mask (the light of the world look) learn nothing of the
+ground there; they drew the outlines of its coasts and mountains.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/graphicsMod/TerrainHook.cpp      | 51 ++++++++++++++++++-
+ libs/s25main/graphicsMod/TerrainHook.h        | 12 ++++-
+ .../terrain/TerrainSurface.frag.glsl          |  6 +++
+ 3 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/TerrainHook.cpp b/libs/s25main/graphicsMod/TerrainHook.cpp
+index 9b8d91862..926600894 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.cpp
++++ b/libs/s25main/graphicsMod/TerrainHook.cpp
+@@ -20,6 +20,31 @@
+ 
+ namespace graphicsMod {
+ 
++namespace {
++    /// Vertices per triangle and floats per vertex in the shading of the renderer (TerrainRenderer::gl_colors: r, g, b)
++    constexpr GLint VERTICES_PER_TRIANGLE = 3;
++    constexpr size_t SHADING_FLOATS = 3;
++
++    /// The triangles in [first, first + count) (vertices) to the batch, without those the player never explored: the
++    /// renderer shades all three corners of such a triangle 0 (TerrainRenderer::updateVertexColor)
++    void addExplored(captureMask::SurfaceBatch& batch, const float* shading, const GLint first, const GLsizei count)
++    {
++        RTTR_Assert(count % VERTICES_PER_TRIANGLE == 0);
++        GLint run = first;
++        for(GLint v = first; v < first + count; v += VERTICES_PER_TRIANGLE)
++        {
++            const float* corners = shading + static_cast<size_t>(v) * SHADING_FLOATS;
++            if(corners[0] > 0.f || corners[SHADING_FLOATS] > 0.f || corners[2 * SHADING_FLOATS] > 0.f)
++                continue;
++            if(v > run)
++                batch.add(run, v - run);
++            run = v + VERTICES_PER_TRIANGLE;
++        }
++        if(first + count > run)
++            batch.add(run, first + count - run);
++    }
++} // namespace
++
+ TerrainHook::TerrainHook(const TerrainRenderer& renderer, const WorldDescription& desc, unsigned numTriangles,
+                          float textureColorDivisor)
+     : renderer_(renderer), map_(new Map(renderer, desc, textureColorDivisor,
+@@ -322,6 +347,11 @@ Visibility TerrainHook::getVisibility(const GameWorldViewer& gwv, const MapPoint
+     return viewVisibility::get(gwv, pt);
+ }
+ 
++const float* TerrainHook::getMaskShading(const TerrainHook* hook)
++{
++    return hook && captureMask::isActive() ? hook->map_->view.live.colors : nullptr;
++}
++
+ TerrainHook::FrameScope::FrameScope(TerrainHook* hook, const GameWorldViewer& gwv, const Position& firstPt,
+                                     const Position& lastPt, TerrainRenderer::PreparedRoads& roads)
+     : hook_(hook), gwv_(gwv), firstPt_(firstPt), lastPt_(lastPt), roads_(roads),
+@@ -407,7 +437,7 @@ void TerrainHook::FrameScope::drawOverRoads(const WorldDescription& desc)
+ 
+ TerrainHook::TerrainScope::TerrainScope(const TerrainRenderer& renderer, const TerrainHook* hook,
+                                         const WorldDescription& desc, DescIdx<TerrainDesc> t)
+-    : maskLayer_(captureMask::layerOf(desc.get(t).kind))
++    : maskLayer_(captureMask::layerOf(desc.get(t).kind)), maskShading_(getMaskShading(hook))
+ {
+     RTTR_Assert(t.value < getNumTerrains(renderer));
+     if(!hook)
+@@ -433,7 +463,8 @@ TerrainHook::EdgeScope::EdgeScope(const TerrainRenderer& renderer, const Terrain
+                   layer = captureMask::layerOf(desc.get(t).kind);
+           }
+           return layer;
+-      }())
++      }()),
++      maskShading_(getMaskShading(hook))
+ {
+     if(!hook)
+         return;
+@@ -445,6 +476,22 @@ TerrainHook::EdgeScope::EdgeScope(const TerrainRenderer& renderer, const Terrain
+         hook->water_->openEdgeScope(water_, MapIdx<MapEdgeType>(edge.value));
+ }
+ 
++void TerrainHook::TerrainScope::drawTriangles(const GLint first, const GLsizei count)
++{
++    if(maskShading_)
++        addExplored(batch_, maskShading_, first, count);
++    else
++        batch_.add(first, count);
++}
++
++void TerrainHook::EdgeScope::drawTriangles(const GLint first, const GLsizei count)
++{
++    if(maskShading_)
++        addExplored(batch_, maskShading_, first, count);
++    else
++        batch_.add(first, count);
++}
++
+ TerrainHook::WaysScope::WaysScope(const TerrainHook* hook)
+     : maskLayer_(captureMask::Layer::Road), hook_(hook), lines_(hook && hook->water_ && hook->water_->getWaterShore()
+                                                                 && waterSurface::isWaterwayLineShown(frame::current())),
+diff --git a/libs/s25main/graphicsMod/TerrainHook.h b/libs/s25main/graphicsMod/TerrainHook.h
+index 7582ace6d..23d7e3efd 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.h
++++ b/libs/s25main/graphicsMod/TerrainHook.h
+@@ -71,6 +71,10 @@ public:
+ 
+     /// What the viewer sees of the node in the frame drawn now (graphicsMod::viewVisibility, cached per frame)
+     static Visibility getVisibility(const GameWorldViewer& gwv, MapPoint pt);
++    /// In the mask pass: the shading of the corners of the triangles (MapView::Live::colors), so that the triangles the
++    /// player never explored stay out of the mask and no pass learns of the ground there. nullptr otherwise or without
++    /// a hook: all triangles are drawn
++    static const float* getMaskShading(const TerrainHook* hook);
+ 
+     /// TerrainRenderer::Draw from its start to its end; hook may be null. It begins the frame of the layers, times
+     /// the parts of the terrain for the frame profiler and passes the visible nodes and the edges they replace. The
+@@ -118,7 +122,8 @@ public:
+         TerrainScope(const TerrainRenderer& renderer, const TerrainHook* hook, const WorldDescription& desc,
+                      DescIdx<TerrainDesc> t);
+ 
+-        void drawTriangles(GLint first, GLsizei count) { batch_.add(first, count); }
++        /// In the mask pass without the triangles the player never explored (getMaskShading)
++        void drawTriangles(GLint first, GLsizei count);
+         /// Before the matrix changes
+         void flush() { batch_.flush(); }
+ 
+@@ -129,6 +134,7 @@ public:
+         std::optional<terrainDetail::CalmScope> calm_;
+         std::optional<terrainMountain::AttributeScope> mount_;
+         std::optional<lavaSurface::DrawScope> lava_;
++        const float* maskShading_;
+         captureMask::SurfaceBatch batch_{GL_TRIANGLES};
+     };
+ 
+@@ -139,7 +145,8 @@ public:
+         EdgeScope(const TerrainRenderer& renderer, const TerrainHook* hook, const WorldDescription& desc,
+                   DescIdx<EdgeDesc> edge);
+ 
+-        void drawTriangles(GLint first, GLsizei count) { batch_.add(first, count); }
++        /// In the mask pass without the triangles the player never explored (getMaskShading)
++        void drawTriangles(GLint first, GLsizei count);
+         /// Before the matrix changes
+         void flush() { batch_.flush(); }
+ 
+@@ -147,6 +154,7 @@ public:
+         captureMask::ScopedLayer maskLayer_;
+         std::optional<terrainSurface::DrawScope> terrain_;
+         std::optional<waterSurface::DrawScope> water_;
++        const float* maskShading_;
+         captureMask::SurfaceBatch batch_{GL_TRIANGLES};
+     };
+ 
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+index 6a472309a..bfcd6ab8c 100644
+--- a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+@@ -60,6 +60,9 @@ const vec2 ICE_RIM_SUN = vec2(-0.2, 0.7);
+ const float ICE_RIM_EDGE_PX = 1.5;
+ const float ICE_RIM_MIN_SLOPE = 0.012;
+ const float ICE_RIM_END = 0.85;
++// Shading of the terrain renderer (TerrainRenderer::updateVertexColor): 0 at a node the player never saw, at least
++// 0.38 at every other node and half of it in the fog of war; a little less for the rounding of the interpolation
++const float EXPLORED_SHADE = 0.18;
+ 
+ void main()
+ {
+@@ -247,5 +250,8 @@ void main()
+     if(hasMountainColour())
+         color = mountainColour(color);
+     color *= 1.0 - iceRim;
++    // Ground the player never explored stays black: the looks above add light of their own (the contrast of the rock
++    // lifts its darkest tones), which would show the shapes of the land there
++    color *= min(vColor.g * uShadeScale / EXPLORED_SHADE, 1.0);
+     gl_FragColor = vec4(color, alpha);
+ }

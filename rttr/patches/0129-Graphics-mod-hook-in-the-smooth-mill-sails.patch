@@ -1,0 +1,484 @@
+From c9b9059a95daf1d311d890686d775508e2a65118 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 129/677] Graphics mod: hook in the smooth mill sails
+
+The figure scope of the object hook sets the scope of the mill sails
+around a working miller at the interpolated step of its work animation,
+with the images of the sails of the miller's nation. For that the sprite
+replacement gets the color the bitmap is drawn with (the shadow of the
+sails is drawn in the shadow color), noMovable a reading getter for its
+current event, and the HD assets the number of variants of a single
+bitmap.
+
+Tests: the position of the sails at the steps of the work (standing
+still outside the turning steps, steady turn without jumps, whole quarter
+turns, stage 1 as fast as the original, higher stages slower); the sails
+of a nation know only their own images, and a scope leaves the images of
+other nations alone without any nation graphics loaded.
+---
+ libs/s25main/CMakeLists.txt                   |   1 +
+ libs/s25main/graphicsMod/ObjectHook.cpp       |  14 +-
+ libs/s25main/graphicsMod/ObjectHook.h         |   3 +
+ libs/s25main/graphicsMod/SpriteHook.cpp       |   4 +-
+ libs/s25main/graphicsMod/SpriteHook.h         |   6 +-
+ .../graphicsMod/languages/graphicsMod.pot     |   8 +
+ libs/s25main/graphicsMod/languages/rttr-de.po |   8 +
+ libs/s25main/hd/HdAssets.cpp                  |   5 +
+ libs/s25main/hd/HdAssets.h                    |   2 +
+ libs/s25main/nodeObjs/noMovable.h             |   3 +
+ libs/s25main/ogl/glArchivItem_Bitmap.cpp      |   2 +-
+ tests/s25Main/simple/testMillSails.cpp        | 187 ++++++++++++++++++
+ .../s25Main/simple/testSpriteHookReplace.cpp  |  16 +-
+ 13 files changed, 244 insertions(+), 15 deletions(-)
+ create mode 100644 tests/s25Main/simple/testMillSails.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index e968c720b..a9a6a782e 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -79,6 +79,7 @@ AddDirectory(graphicsMod/chronicle)
+ AddDirectory(graphicsMod/clouds)
+ AddDirectory(graphicsMod/frame)
+ AddDirectory(graphicsMod/maplook)
++AddDirectory(graphicsMod/millsails)
+ AddDirectory(graphicsMod/roadglow)
+ AddDirectory(graphicsMod/roadtraffic)
+ AddDirectory(graphicsMod/terrain)
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 9f0a11859..82edd98d9 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -51,6 +51,8 @@ namespace {
+ 
+     /// Steps of the animation of a fire per step of the original, for the fraction of its frame (fire::draw)
+     constexpr unsigned FIRE_FRAME_STEPS = 16;
++    /// Fractions of a step of the work animation of the miller for the turn of the sails (millSails)
++    constexpr unsigned MILL_STEP_FRACTIONS = 64;
+ 
+     /// Nodes the strips of the G-buffer margin reach beyond the sprites: one for the remainder of the division, one
+     /// for the shift of the nodes (odd rows by half a node, walking figures by up to a node)
+@@ -98,7 +100,7 @@ namespace {
+             fire_ = nullptr;
+         }
+ 
+-        bool replace(const glArchivItem_Bitmap& bmp, const Position& origin) override
++        bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned /*color*/) override
+         {
+             const ITexture* texture = &bmp;
+             if(!fire_)
+@@ -601,6 +603,16 @@ FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawP
+ {
+     if(castShadow::isActive())
+         ownShadow_.emplace(figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
++    if(figure.getGOT() != GO_Type::NofMiller || millSails::getStage() == 0 || !hdAssets::isActive())
++        return;
++    const auto& miller = *checkedCast<const nofBuildingWorker*>(&figure);
++    if(miller.getState() == nofBuildingWorker::State::Work && miller.getCurrentEvent())
++    {
++        const unsigned step =
++          GAMECLIENT.interpolate(millSails::WORK_STEPS * MILL_STEP_FRACTIONS, miller.getCurrentEvent());
++        sails_.emplace(millSails::SailImages::of(world.getPlayer(miller.getPlayer()).nation),
++                       static_cast<float>(step) / static_cast<float>(MILL_STEP_FRACTIONS));
++    }
+ }
+ 
+ FowScope::FowScope(const FOWObject& obj, const MapPoint pt, const DrawPoint& pos)
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index fe1b11c8f..9887683b8 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -11,6 +11,7 @@
+ #include "graphicsMod/ObjectList.h"
+ #include "graphicsMod/SpriteHook.h"
+ #include "graphicsMod/WallLight.h"
++#include "graphicsMod/millsails/MillSails.h"
+ #include "hd/HdAssets.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include <optional>
+@@ -106,6 +107,8 @@ private:
+     captureMask::ScopedLayer maskLayer_;
+     gbuffer::FigureScope gbuffer_;
+     std::optional<castShadow::OwnShadowScope> ownShadow_;
++    /// The sails of the mill of a working miller turn smoothly
++    std::optional<millSails::SailsScope> sails_;
+ };
+ 
+ /// GameWorldView::Draw: the object in the fog of war at node pt, drawn at pos
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index ea523fd5f..07c683be8 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -63,9 +63,9 @@ ReplaceScope::~ReplaceScope()
+     currentReplacement = prev_;
+ }
+ 
+-bool replace(const glArchivItem_Bitmap& bmp, const Position& origin)
++bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, const unsigned color)
+ {
+-    return currentReplacement && currentReplacement->replace(bmp, origin);
++    return currentReplacement && currentReplacement->replace(bmp, origin, color);
+ }
+ 
+ Texture getTexture(glArchivItem_BitmapBase& bmp)
+diff --git a/libs/s25main/graphicsMod/SpriteHook.h b/libs/s25main/graphicsMod/SpriteHook.h
+index a024bf352..e5660a29d 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.h
++++ b/libs/s25main/graphicsMod/SpriteHook.h
+@@ -49,8 +49,8 @@ private:
+ class Replacement
+ {
+ public:
+-    /// True if the effect was drawn instead of bmp, whose origin is drawn at origin: the bitmap is left out
+-    virtual bool replace(const glArchivItem_Bitmap& bmp, const Position& origin) = 0;
++    /// True if the effect was drawn instead of bmp, whose origin is drawn at origin in color: the bitmap is left out
++    virtual bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned color) = 0;
+ 
+ protected:
+     ~Replacement() = default;
+@@ -68,7 +68,7 @@ private:
+     Replacement* prev_;
+ };
+ /// glArchivItem_Bitmap::Draw, before anything else: true if an effect was drawn instead of bmp (see Replacement)
+-bool replace(const glArchivItem_Bitmap& bmp, const Position& origin);
++bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned color);
+ /// Extends the areas of a single bitmap (size) drawn with this texture by its margin at the edges of the bitmap and
+ /// moves the source area into the texture. Without margin nothing changes.
+ void extendToMargin(const Texture& texture, const Extent& size, Rect& dstArea, Rect& srcArea);
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index f1f94fb0b..de747c356 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -291,6 +291,14 @@ msgstr ""
+ msgid "HD variants by position (0 variant 0 everywhere)"
+ msgstr ""
+ 
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Smooth mill sails"
++msgstr ""
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Mill sails with HD in-between images (0 original, 1 same speed, 2 slower, 3 half speed)"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/terrain/switches.inc
+ msgid "Holes in the middle"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index e1358d1d2..ae09c9a65 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -291,6 +291,14 @@ msgstr "HD-Varianten"
+ msgid "HD variants by position (0 variant 0 everywhere)"
+ msgstr "HD-Varianten je Position (0 überall Variante 0)"
+ 
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Smooth mill sails"
++msgstr "Weiche Mühlenflügel"
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Mill sails with HD in-between images (0 original, 1 same speed, 2 slower, 3 half speed)"
++msgstr "Mühlenflügel mit HD-Zwischenbildern (0 Original, 1 gleich schnell, 2 langsamer, 3 halb so schnell)"
++
+ #: libs/s25main/graphicsMod/terrain/switches.inc
+ msgid "Holes in the middle"
+ msgstr "Löcher in der Wegmitte"
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 7a1decd9e..54f6b66ba 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -1524,6 +1524,11 @@ unsigned getNumVariants(const glSmartBitmap& bmp)
+     return numVariants(bmp, state().currentArea);
+ }
+ 
++unsigned getNumVariants(const libsiedler2::ArchivItem_BitmapBase& bmp)
++{
++    return numVariants(bmp, state().currentArea);
++}
++
+ unsigned chooseVariant(const MapPoint pt, const unsigned numVariants)
+ {
+     RTTR_Assert(numVariants > 0);
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 184848a31..5ed27f5d0 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -59,6 +59,8 @@ constexpr unsigned MAX_VARIANT = 15;
+ /// Number of variants of the sprite in the current area: 1 + the highest variant of an entry bound to one of its
+ /// layers (1 if it has none)
+ unsigned getNumVariants(const glSmartBitmap& bmp);
++/// The same for a single bitmap drawn directly (glArchivItem_Bitmap)
++unsigned getNumVariants(const libsiedler2::ArchivItem_BitmapBase& bmp);
+ /// Variant of the object at the node pt if numVariants (> 0) are there: fixed by the position and well spread, so
+ /// neighbours differ without a pattern
+ unsigned chooseVariant(MapPoint pt, unsigned numVariants);
+diff --git a/libs/s25main/nodeObjs/noMovable.h b/libs/s25main/nodeObjs/noMovable.h
+index 2be9c4a21..f71fed2a0 100644
+--- a/libs/s25main/nodeObjs/noMovable.h
++++ b/libs/s25main/nodeObjs/noMovable.h
+@@ -44,6 +44,9 @@ public:
+ 
+     void serialize(SerializedGameData& sgd) const override;
+ 
++    /// The event of the current walk or work step, nullptr if there is none
++    const GameEvent* getCurrentEvent() const { return current_ev; }
++
+     /// Sets the position. Usually not required as all position changes are done by the walk functions
+     void setPos(const MapPoint& pos) { this->pos = pos; }
+ 
+diff --git a/libs/s25main/ogl/glArchivItem_Bitmap.cpp b/libs/s25main/ogl/glArchivItem_Bitmap.cpp
+index 6d7bf367f..38a9825db 100644
+--- a/libs/s25main/ogl/glArchivItem_Bitmap.cpp
++++ b/libs/s25main/ogl/glArchivItem_Bitmap.cpp
+@@ -43,7 +43,7 @@ void glArchivItem_Bitmap::draw(Rect dstArea, Rect srcArea, unsigned color /*= CO
+ 
+     // Graphics mod: an effect drawn instead of the sprite (smoke, fire)
+     const Position origin = dstArea.getOrigin() - srcArea.getOrigin();
+-    if(graphicsMod::spriteHook::replace(*this, origin))
++    if(graphicsMod::spriteHook::replace(*this, origin, color))
+         return;
+ 
+     std::array<Point<GLfloat>, 4> texCoords, vertices;
+diff --git a/tests/s25Main/simple/testMillSails.cpp b/tests/s25Main/simple/testMillSails.cpp
+new file mode 100644
+index 000000000..80589131c
+--- /dev/null
++++ b/tests/s25Main/simple/testMillSails.cpp
+@@ -0,0 +1,187 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/millsails/MillSails.h"
++#include "ogl/glArchivItem_Bitmap_Raw.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <cmath>
++
++namespace millSails = graphicsMod::millSails;
++using millSails::SailPosition;
++
++namespace {
++/// Image of the sails standing still (the last image of a quarter turn)
++constexpr unsigned STANDING_FRAME = millSails::NUM_SAIL_FRAMES - 1;
++/// Steps of the work animation in which the original turns the sails (frame (step + 4) % 8)
++constexpr unsigned FIRST_TURNING_STEP = 4;
++constexpr unsigned LAST_TURNING_STEP = 115;
++/// Fraction of a step to sample the turn with
++constexpr float SAMPLE = 1.f / 16.f;
++
++/// Position of the sails within a quarter turn in images (0 .. NUM_SAIL_FRAMES)
++float imageOf(const SailPosition& pos)
++{
++    return static_cast<float>(pos.frame) + pos.fraction;
++}
++
++/// Images the sails turned from the image `from` to the image `to` of a quarter turn (the shorter way)
++float turned(const float from, const float to)
++{
++    constexpr auto frames = static_cast<float>(millSails::NUM_SAIL_FRAMES);
++    float result = to - from;
++    if(result < -frames / 2)
++        result += frames;
++    else if(result > frames / 2)
++        result -= frames;
++    return result;
++}
++
++/// Images the sails turn during the whole work at the stage, with the largest turn between two samples
++struct Turn
++{
++    float images = 0.f;
++    float largestStep = 0.f;
++    float smallestStep = 1e9f;
++};
++Turn measureTurn(const unsigned stage)
++{
++    Turn result;
++    float last = imageOf(millSails::getPosition(0.f, stage));
++    for(float step = SAMPLE; step <= static_cast<float>(millSails::WORK_STEPS); step += SAMPLE)
++    {
++        const float now = imageOf(millSails::getPosition(step, stage));
++        const float delta = turned(last, now);
++        result.images += delta;
++        result.largestStep = std::max(result.largestStep, delta);
++        result.smallestStep = std::min(result.smallestStep, delta);
++        last = now;
++    }
++    return result;
++}
++
++/// Bitmaps standing in for the images of the turning sails of one nation
++struct NationSails
++{
++    std::array<glArchivItem_Bitmap_Raw, millSails::NUM_SAIL_FRAMES> sails, shadows;
++
++    millSails::SailImages images()
++    {
++        millSails::SailImages result;
++        for(unsigned frame = 0; frame < millSails::NUM_SAIL_FRAMES; frame++)
++        {
++            result.sails[frame] = &sails[frame];
++            result.shadows[frame] = &shadows[frame];
++        }
++        return result;
++    }
++};
++
++/// The smooth sails at their highest stage during a test, as the original before and after
++struct HighestStage
++{
++    HighestStage() { graphicsMod::reg::set(graphicsMod::reg::Key::mill_sails_smooth, millSails::MAX_STAGE); }
++    ~HighestStage() { graphicsMod::reg::set(graphicsMod::reg::Key::mill_sails_smooth, 0); }
++};
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(MillSailsSuite)
++
++BOOST_AUTO_TEST_CASE(SailsStandStillOutsideTheTurningSteps)
++{
++    for(unsigned stage = 1; stage <= millSails::MAX_STAGE; stage++)
++    {
++        for(const float step : {0.f, 2.f, static_cast<float>(FIRST_TURNING_STEP), static_cast<float>(LAST_TURNING_STEP),
++                                118.f, static_cast<float>(millSails::WORK_STEPS)})
++        {
++            const SailPosition pos = millSails::getPosition(step, stage);
++            BOOST_TEST(pos.frame == STANDING_FRAME);
++            BOOST_TEST(pos.fraction == 0.f);
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(SailsTurnSteadilyWithoutJumps)
++{
++    for(unsigned stage = 1; stage <= millSails::MAX_STAGE; stage++)
++    {
++        const Turn turn = measureTurn(stage);
++        BOOST_TEST(turn.smallestStep >= 0.f);
++        BOOST_TEST(turn.largestStep < 0.1f);
++        // Whole quarter turns: they stop at the image they started from
++        const float quarterTurns = turn.images / static_cast<float>(millSails::NUM_SAIL_FRAMES);
++        BOOST_TEST(std::abs(quarterTurns - std::round(quarterTurns)) < 0.01f);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(FirstStageTurnsAsFastAsTheOriginal)
++{
++    // The original shows one image per step: frame (step + 4) % 8
++    for(unsigned step = FIRST_TURNING_STEP; step < LAST_TURNING_STEP; step++)
++    {
++        const SailPosition pos = millSails::getPosition(static_cast<float>(step) + 0.5f, 1);
++        const float image = imageOf(pos);
++        const float original = static_cast<float>((step + 4) % millSails::NUM_SAIL_FRAMES) + 0.5f;
++        float diff = std::abs(image - original);
++        diff = std::min(diff, millSails::NUM_SAIL_FRAMES - diff);
++        BOOST_TEST(diff <= 1.f);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(HigherStagesTurnSlower)
++{
++    float previous = measureTurn(1).images;
++    for(unsigned stage = 2; stage <= millSails::MAX_STAGE; stage++)
++    {
++        const float images = measureTurn(stage).images;
++        BOOST_TEST(images < previous);
++        previous = images;
++    }
++}
++
++BOOST_AUTO_TEST_CASE(SailImagesKnowOnlyTheirOwnNation)
++{
++    NationSails own, other;
++    millSails::SailImages images = own.images();
++    for(unsigned frame = 0; frame < millSails::NUM_SAIL_FRAMES; frame++)
++    {
++        const auto sail = images.find(own.sails[frame]);
++        BOOST_TEST_REQUIRE(sail.has_value());
++        BOOST_TEST(sail->frame == frame);
++        BOOST_TEST(!sail->isShadow);
++        const auto shadow = images.find(own.shadows[frame]);
++        BOOST_TEST_REQUIRE(shadow.has_value());
++        BOOST_TEST(shadow->frame == frame);
++        BOOST_TEST(shadow->isShadow);
++        BOOST_TEST(images.get(*shadow) == &own.shadows[frame]);
++        BOOST_TEST(!images.find(other.sails[frame]));
++        BOOST_TEST(!images.find(other.shadows[frame]));
++    }
++    // Missing images are never found
++    images.sails[0] = nullptr;
++    BOOST_TEST(!images.find(own.sails[0]));
++    BOOST_TEST(images.get({0, false}) == nullptr);
++}
++
++BOOST_AUTO_TEST_CASE(ScopeLeavesTheImagesOfOtherNationsAlone)
++{
++    // Only the images of the miller's nation are given: no nation archive is loaded here, as for the nations that do
++    // not play in a game
++    namespace sh = graphicsMod::spriteHook;
++    const HighestStage stage;
++    NationSails own, other;
++    const glArchivItem_Bitmap_Raw unrelated;
++    const millSails::SailsScope scope(own.images(), 60.f);
++    for(unsigned frame = 0; frame < millSails::NUM_SAIL_FRAMES; frame++)
++    {
++        BOOST_TEST(!sh::replace(other.sails[frame], Position(0, 0), COLOR_WHITE));
++        BOOST_TEST(!sh::replace(other.shadows[frame], Position(0, 0), COLOR_SHADOW));
++    }
++    BOOST_TEST(!sh::replace(unrelated, Position(0, 0), COLOR_WHITE));
++    // Without HD its own sails are drawn as in the original
++    BOOST_TEST(!sh::replace(own.sails[3], Position(0, 0), COLOR_WHITE));
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testSpriteHookReplace.cpp b/tests/s25Main/simple/testSpriteHookReplace.cpp
+index 44dc4c731..119948b7e 100644
+--- a/tests/s25Main/simple/testSpriteHookReplace.cpp
++++ b/tests/s25Main/simple/testSpriteHookReplace.cpp
+@@ -14,7 +14,7 @@ class RecordingReplacement final : public graphicsMod::spriteHook::Replacement
+ public:
+     explicit RecordingReplacement(const glArchivItem_Bitmap& replaced) : replaced_(replaced) {}
+ 
+-    bool replace(const glArchivItem_Bitmap& bmp, const Position& origin) override
++    bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned /*color*/) override
+     {
+         numAsked++;
+         lastOrigin = origin;
+@@ -36,17 +36,17 @@ BOOST_AUTO_TEST_CASE(OnlyAnOpenScopeReplacesItsBitmaps)
+     namespace sh = graphicsMod::spriteHook;
+     const glArchivItem_Bitmap_Raw smoke, other;
+     const Position origin(12, -7);
+-    BOOST_TEST(!sh::replace(smoke, origin));
++    BOOST_TEST(!sh::replace(smoke, origin, COLOR_WHITE));
+ 
+     RecordingReplacement replacement(smoke);
+     {
+         const sh::ReplaceScope scope(replacement);
+-        BOOST_TEST(sh::replace(smoke, origin));
+-        BOOST_TEST(!sh::replace(other, origin));
++        BOOST_TEST(sh::replace(smoke, origin, COLOR_WHITE));
++        BOOST_TEST(!sh::replace(other, origin, COLOR_WHITE));
+         BOOST_TEST(replacement.numAsked == 2u);
+         BOOST_TEST(replacement.lastOrigin == origin);
+     }
+-    BOOST_TEST(!sh::replace(smoke, origin));
++    BOOST_TEST(!sh::replace(smoke, origin, COLOR_WHITE));
+     BOOST_TEST(replacement.numAsked == 2u);
+ }
+ 
+@@ -59,11 +59,11 @@ BOOST_AUTO_TEST_CASE(InnerScopeHidesTheOuterOneUntilItEnds)
+     const sh::ReplaceScope outerScope(outer);
+     {
+         const sh::ReplaceScope innerScope(inner);
+-        BOOST_TEST(!sh::replace(outerBmp, origin));
+-        BOOST_TEST(sh::replace(innerBmp, origin));
++        BOOST_TEST(!sh::replace(outerBmp, origin, COLOR_WHITE));
++        BOOST_TEST(sh::replace(innerBmp, origin, COLOR_WHITE));
+         BOOST_TEST(outer.numAsked == 0u);
+     }
+-    BOOST_TEST(sh::replace(outerBmp, origin));
++    BOOST_TEST(sh::replace(outerBmp, origin, COLOR_WHITE));
+     BOOST_TEST(outer.numAsked == 1u);
+ }
+ 

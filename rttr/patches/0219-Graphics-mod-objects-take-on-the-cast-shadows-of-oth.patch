@@ -1,0 +1,1333 @@
+From a26623a997adbb8c088a7aa275ab833c9962f4a7 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 219/677] Graphics mod: objects take on the cast shadows of
+ other objects (prototype)
+
+---
+ libs/s25main/graphicsMod/CastShadow.cpp       | 491 +++++++++++++++++-
+ libs/s25main/graphicsMod/CastShadow.h         |  29 +-
+ libs/s25main/graphicsMod/EffectBatch.cpp      |  41 +-
+ libs/s25main/graphicsMod/EffectBatch.h        |  11 +
+ libs/s25main/graphicsMod/GBuffer.cpp          |   5 +-
+ libs/s25main/graphicsMod/ObjectHook.cpp       |   3 +
+ libs/s25main/graphicsMod/WallLight.cpp        |  17 +-
+ libs/s25main/graphicsMod/WallLight.h          |   7 +-
+ libs/s25main/graphicsMod/WorldLook.cpp        |   4 +-
+ libs/s25main/graphicsMod/core/GlFramebuffer.h |   1 +
+ .../light/CastShadow.composite.frag.glsl      |  12 +-
+ .../light/CastShadow.height.frag.glsl         |  21 +
+ .../light/CastShadow.height.vert.glsl         |  14 +
+ .../light/CastShadow.receive.frag.glsl        |  39 ++
+ .../light/CastShadow.receive.vert.glsl        |  19 +
+ .../light/WallLight.filter.frag.glsl          |   8 +-
+ tests/s25Main/simple/testCastShadow.cpp       |  76 ++-
+ tests/s25Main/simple/testWallLight.cpp        |  15 +-
+ 18 files changed, 767 insertions(+), 46 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/light/CastShadow.height.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/light/CastShadow.height.vert.glsl
+ create mode 100644 libs/s25main/graphicsMod/light/CastShadow.receive.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/light/CastShadow.receive.vert.glsl
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index 265c77f71..6ba159dea 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -6,6 +6,7 @@
+ #include "CaptureMask.h"
+ #include "RTTR_Assert.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/EffectBatch.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/Fallback.h"
+ #include "graphicsMod/core/GlContext.h"
+@@ -59,6 +60,15 @@ namespace {
+     /// Level of the setting "cast_shadow_ground" from which a body stands on its parts that are not ground
+     constexpr int GROUND_FOOT_LINE_LEVEL = 2;
+ 
++    /// Length of the shadow (world pixels) per step of the height buffer (getReceiveRamp): 8 bits reach 510 pixels,
++    /// the shadow of a tall building at four times the length
++    constexpr float HEIGHT_UNIT = 2.f;
++    /// Texels of the height buffer around the place a point casts onto whose own silhouette may be higher (the
++    /// maximum within a texel and the linear sampling)
++    constexpr float HEIGHT_SPREAD_TEXELS = 2.f;
++    /// Smallest vertical component of the sun the spread is computed with (a sun from the side shears along the rows)
++    constexpr float MIN_SUN_Y = 0.05f;
++
+     /// Foot line of a body (Foot::Body) in rows above the origin of its bitmap, at the columns 0, BODY_STRIP, ...,
+     /// width: the lower edge of the columns, at least the median over all columns (the front edge of a yard stands
+     /// below the walls behind it), rising to the right at most BODY_FOOT_SLOPE. A wing further back casts from its own
+@@ -100,6 +110,24 @@ namespace {
+         PointF groundScale;
+         /// Collected under an OwnShadowScope: kept at its end only if its object drew a shadow bitmap on its foot
+         bool needsOwnShadow = false;
++        /// Alpha test of the sprite as drawn into the frame (getReceiveRamp)
++        GLfloat alphaMin = 0.f;
++    };
++
++    /// A vertex of a visible sprite in the receive pass (getReceiveRamp): where it is drawn, where the sun ray through
++    /// it meets the ground, its height above its foot and the length of its shadow per pixel of height
++    struct ReceiveVertex
++    {
++        GLfloat x, y, u, v;
++        GLfloat landsX, landsY, height, length;
++    };
++
++    /// Visible sprites drawn together in the receive pass, in the order they were drawn into the frame
++    struct ReceiveRun
++    {
++        GLuint texture;
++        GLfloat alphaMin;
++        unsigned count;
+     };
+ 
+     /// Silhouettes drawn together: same texture, same kind (pads have another alpha test)
+@@ -165,6 +193,19 @@ namespace {
+         gl::Texture buildingSharp, buildingBlurA, buildingBlurB;
+         gl::Framebuffer buildingSharpFbo, buildingBlurAFbo, buildingBlurBFbo;
+         int buildingWidth = 0, buildingHeight = 0;
++        /// The shadow on the objects (getReceiveRamp): programs built and buffers made on first use
++        bool receiveTried = false;
++        gl::Program heightProgram, receiveProgram;
++        GLint heightTex = -1, heightGround = -1, heightGroundOn = -1, heightAlphaMin = -1;
++        GLint rcvTex = -1, rcvAlphaMin = -1, rcvHeight = -1, rcvHeightScale = -1, rcvDarknessScale = -1, rcvMargin = -1,
++              rcvRamp = -1;
++        GLint compReceivedOn = -1, compReceived = -1;
++        /// casterHeight: per place the highest caster whose shadow ends there (r its length, g its darkness), kept by
++        /// the depth casterDepth; heightBlurB: the same blurred at half size
++        gl::Texture casterHeight, receivedShadow, heightBlurA, heightBlurB;
++        gl::Framebuffer casterHeightFbo, receivedShadowFbo, heightBlurAFbo, heightBlurBFbo;
++        gl::Renderbuffer casterDepth;
++        int receiveWidth = 0, receiveHeight = 0;
+     };
+ 
+     struct State
+@@ -203,6 +244,17 @@ namespace {
+         std::vector<uint64_t> sortKeys;
+         /// Length of the shadows of the sprites drawn now relative to Params::length (a rock under a RockScope)
+         float lengthScale = 1.f;
++        /// The objects take on the shadows of the others in this frame (getReceiveRamp): every visible sprite in the
++        /// order drawn, the vertices of the receive pass
++        bool receiving = false;
++        std::vector<Quad> seen;
++        std::vector<ReceiveVertex> receiveVertices;
++        std::vector<ReceiveRun> receiveRuns;
++        /// getReceivedTexture holds the shadow on the objects of this frame
++        bool hasReceived = false;
++        /// Its alpha takes on the effects of this frame (getEffectCover), cleared when the objects began
++        bool hasCover = false;
++        GLint coverPrevFbo = 0;
+         Gl gl;
+         Stats stats;
+     };
+@@ -223,18 +275,23 @@ namespace {
+         s.receiverPos.clear();
+         s.receiverTexCoords.clear();
+         s.receiverColors.clear();
++        s.seen.clear();
+     }
+ 
+     void deleteTargets(Gl& gl)
+     {
+-        for(gl::Framebuffer* fbo : {&gl.sharpFbo, &gl.blurAFbo, &gl.blurBFbo, &gl.groundFbo, &gl.buildingSharpFbo,
+-                                    &gl.buildingBlurAFbo, &gl.buildingBlurBFbo})
++        for(gl::Framebuffer* fbo :
++            {&gl.sharpFbo, &gl.blurAFbo, &gl.blurBFbo, &gl.groundFbo, &gl.buildingSharpFbo, &gl.buildingBlurAFbo,
++             &gl.buildingBlurBFbo, &gl.casterHeightFbo, &gl.receivedShadowFbo, &gl.heightBlurAFbo, &gl.heightBlurBFbo})
+             fbo->reset();
+-        for(gl::Texture* texture : {&gl.ground, &gl.frame, &gl.sharp, &gl.blurA, &gl.blurB, &gl.buildingSharp,
+-                                    &gl.buildingBlurA, &gl.buildingBlurB})
++        for(gl::Texture* texture :
++            {&gl.ground, &gl.frame, &gl.sharp, &gl.blurA, &gl.blurB, &gl.buildingSharp, &gl.buildingBlurA,
++             &gl.buildingBlurB, &gl.casterHeight, &gl.receivedShadow, &gl.heightBlurA, &gl.heightBlurB})
+             texture->reset();
++        gl.casterDepth.reset();
+         gl.width = gl.height = 0;
+         gl.buildingWidth = gl.buildingHeight = 0;
++        gl.receiveWidth = gl.receiveHeight = 0;
+     }
+ 
+     /// The GL context goes away: delete the objects (if it is still current) and create them again on the next use
+@@ -243,6 +300,7 @@ namespace {
+         State& s = state();
+         s.gl = Gl{};
+         s.active = false;
++        s.hasReceived = false;
+         s.quads.clear();
+         clearReceivers(s);
+     }
+@@ -264,6 +322,14 @@ namespace {
+     const graphicsMod::glsl::Source RECEIVER_VERTEX_SHADER("light/CastShadow.receiver.vert.glsl");
+     const graphicsMod::glsl::Source RECEIVER_SHADER("light/CastShadow.receiver.frag.glsl");
+ 
++    // The silhouettes into the height buffer: the length of the shadow of each of their points, the maximum of all
++    const graphicsMod::glsl::Source HEIGHT_VERTEX_SHADER("light/CastShadow.height.vert.glsl");
++    const graphicsMod::glsl::Source HEIGHT_SHADER("light/CastShadow.height.frag.glsl");
++
++    // The visible sprites in the order drawn: per pixel the shadow of the other objects on it
++    const graphicsMod::glsl::Source RECEIVE_VERTEX_SHADER("light/CastShadow.receive.vert.glsl");
++    const graphicsMod::glsl::Source RECEIVE_SHADER("light/CastShadow.receive.frag.glsl");
++
+     gl::Program link(const char* fragment, const char* name)
+     {
+         return graphicsMod::glProgram::build(VERTEX_SHADER, fragment, "cast shadow shader (vertex)",
+@@ -327,6 +393,8 @@ namespace {
+                 gl.compBuildingOn = glGetUniformLocation(gl.compositeProgram.get(), "uBuildingOn");
+                 gl.compBuildingSharp = glGetUniformLocation(gl.compositeProgram.get(), "uBuildingSharp");
+                 gl.compBuildingSoft = glGetUniformLocation(gl.compositeProgram.get(), "uBuildingSoft");
++                gl.compReceivedOn = glGetUniformLocation(gl.compositeProgram.get(), "uReceivedOn");
++                gl.compReceived = glGetUniformLocation(gl.compositeProgram.get(), "uReceived");
+             }
+             if(gl.width != width || gl.height != height)
+             {
+@@ -388,8 +456,98 @@ namespace {
+         return gl.buildingWidth == gl.width && gl.buildingHeight == gl.height;
+     }
+ 
++    /// Programs and buffers of the shadow on the objects (getReceiveRamp) in the size of the others (ensureGl). False
++    /// if they cannot be made (then only the ground takes the shadows).
++    bool ensureReceive(Gl& gl)
++    {
++        if(!gl.receiveTried)
++        {
++            gl.receiveTried = true;
++            try
++            {
++                gl.heightProgram = graphicsMod::glProgram::build(
++                  HEIGHT_VERTEX_SHADER, HEIGHT_SHADER, "cast shadow shader (height vertex)",
++                  "cast shadow shader (height)", "cast shadow shader (link height)");
++                GLuint program = gl.heightProgram.get();
++                gl.heightTex = glGetUniformLocation(program, "uTex");
++                gl.heightGround = glGetUniformLocation(program, "uGround");
++                gl.heightGroundOn = glGetUniformLocation(program, "uGroundOn");
++                gl.heightAlphaMin = glGetUniformLocation(program, "uAlphaMin");
++                gl.receiveProgram = graphicsMod::glProgram::build(
++                  RECEIVE_VERTEX_SHADER, RECEIVE_SHADER, "cast shadow shader (receive vertex)",
++                  "cast shadow shader (receive)", "cast shadow shader (link receive)");
++                program = gl.receiveProgram.get();
++                gl.rcvTex = glGetUniformLocation(program, "uTex");
++                gl.rcvAlphaMin = glGetUniformLocation(program, "uAlphaMin");
++                gl.rcvHeight = glGetUniformLocation(program, "uHeight");
++                gl.rcvHeightScale = glGetUniformLocation(program, "uHeightScale");
++                gl.rcvMargin = glGetUniformLocation(program, "uMargin");
++                gl.rcvRamp = glGetUniformLocation(program, "uRamp");
++                gl.rcvDarknessScale = glGetUniformLocation(program, "uDarknessScale");
++            } catch(const std::exception& e)
++            {
++                gl.heightProgram.reset();
++                gl.receiveProgram.reset();
++                LOG.write("Cast shadows: the objects take on no shadows of others: %1%\n") % e.what();
++            }
++        }
++        if(!gl.heightProgram.isValid() || !gl.receiveProgram.isValid())
++            return false;
++        if(gl.receiveWidth == gl.width && gl.receiveHeight == gl.height)
++            return true;
++        GLint prevFbo = 0;
++        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++        try
++        {
++            gl.casterHeight = makeTexture(gl.width, gl.height, GL_LINEAR);
++            gl.receivedShadow = makeTexture(gl.width, gl.height, GL_NEAREST);
++            gl.heightBlurA = makeTexture((gl.width + 1) / 2, (gl.height + 1) / 2, GL_LINEAR);
++            gl.heightBlurB = makeTexture((gl.width + 1) / 2, (gl.height + 1) / 2, GL_LINEAR);
++            gl.receivedShadowFbo = makeFramebuffer(gl.fb, gl.receivedShadow.get());
++            gl.heightBlurAFbo = makeFramebuffer(gl.fb, gl.heightBlurA.get());
++            gl.heightBlurBFbo = makeFramebuffer(gl.fb, gl.heightBlurB.get());
++            gl.casterHeightFbo = makeFramebuffer(gl.fb, gl.casterHeight.get());
++            if(!gl.casterDepth.isValid())
++                gl.casterDepth.create(gl.fb);
++            gl.fb.bindRenderbuffer(glFramebuffer::RENDERBUFFER, gl.casterDepth.get());
++            gl.fb.renderbufferStorage(glFramebuffer::RENDERBUFFER, GL_DEPTH_COMPONENT24, gl.width, gl.height);
++            gl.fb.bindRenderbuffer(glFramebuffer::RENDERBUFFER, 0);
++            gl.fb.framebufferRenderbuffer(glFramebuffer::FRAMEBUFFER, glFramebuffer::DEPTH_ATTACHMENT,
++                                          glFramebuffer::RENDERBUFFER, gl.casterDepth.get());
++            if(!gl.fb.isComplete("cast shadow height"))
++                throw std::runtime_error("cast shadow: height buffer incomplete");
++            gl.receiveWidth = gl.width;
++            gl.receiveHeight = gl.height;
++        } catch(const std::exception& e)
++        {
++            LOG.write("Cast shadows: the objects take on no shadows of others: %1%\n") % e.what();
++            gl.receiveWidth = gl.receiveHeight = 0;
++        }
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++        glBindTexture(GL_TEXTURE_2D, 0);
++        VIDEODRIVER.bindTexture(0);
++        return gl.receiveWidth == gl.width && gl.receiveHeight == gl.height;
++    }
++
+     unsigned fine(unsigned value) { return std::min(value, MAX_FINE); }
+ 
++    // getEffectCover: the alpha of the effects into that of the buffer of the shadow on the objects
++    void bindCover()
++    {
++        State& s = state();
++        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &s.coverPrevFbo);
++        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.receivedShadowFbo.get());
++        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
++    }
++    void blendCover() { glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
++    void unbindCover()
++    {
++        const State& s = state();
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(s.coverPrevFbo));
++    }
++    constexpr effectBatch::Cover EFFECT_COVER = {bindCover, blendCover, unbindCover};
++
+     /// Vertex and texture coordinate arrays of the sprite drawn now: from the sprite class, else asked from GL
+     std::pair<const GLvoid*, const GLvoid*> spriteArrays(const frame::SpriteArrays* arrays)
+     {
+@@ -508,16 +666,15 @@ namespace {
+                && color[2] == getBlue(COLOR_SHADOW) && color[3] == getAlpha(COLOR_SHADOW);
+     }
+ 
+-    /// Collects the first quad of the sprite whose vertex arrays are set now. A body (Foot::Body) stands on the foot
+-    /// line of its bitmap above foot.
+-    void collect(const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays, const DrawPoint& foot,
+-                 bool flat, float darkness, bool body = false)
++    /// The first quad of the sprite whose vertex arrays are set now, false if there are none. A body (Foot::Body)
++    /// stands on the foot line of its bitmap above foot.
++    bool makeQuad(Quad& q, const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays,
++                  const DrawPoint& foot, bool flat, float darkness, bool body)
+     {
+         State& s = state();
+         const auto [vp, tp] = spriteArrays(arrays);
+         if(!vp || !tp || s.silent)
+-            return;
+-        Quad q;
++            return false;
+         q.texture = texture.texture;
+         std::copy_n(static_cast<const GLfloat*>(vp), 8, q.v.begin());
+         std::copy_n(static_cast<const GLfloat*>(tp), 8, q.tc.begin());
+@@ -528,6 +685,7 @@ namespace {
+         q.lengthScale = s.lengthScale;
+         q.darkness = darkness;
+         q.body = body;
++        q.alphaMin = texture.bakedShadow ? BODY_MIN_ALPHA : 0.f;
+         if(body)
+         {
+             q.lengthScale = getBuildingLength();
+@@ -547,7 +705,30 @@ namespace {
+             else
+                 q.footY -= static_cast<GLfloat>(q.bodyFoot->raise);
+         }
+-        s.quads.push_back(q);
++        return true;
++    }
++
++    /// Collects the first quad of the sprite whose vertex arrays are set now as a silhouette (and, unless flat, as a
++    /// visible sprite that takes on the shadows of the others)
++    void collect(const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays, const DrawPoint& foot,
++                 bool flat, float darkness, bool body = false)
++    {
++        State& s = state();
++        Quad q;
++        if(!makeQuad(q, texture, arrays, foot, flat, darkness, body))
++            return;
++        if(s.receiving && !flat)
++            s.seen.push_back(q);
++        s.quads.push_back(std::move(q));
++    }
++
++    /// A visible sprite that casts no shadow standing on its own foot: it takes on the shadows of the others
++    void collectSeen(const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays)
++    {
++        State& s = state();
++        Quad q;
++        if(s.receiving && makeQuad(q, texture, arrays, texture.foot, false, 0.f, false))
++            s.seen.push_back(std::move(q));
+     }
+ 
+     /// Collects the shadow bitmap of a ship drawn now (Foot::Hull) as the pad at its waterline
+@@ -718,6 +899,13 @@ namespace {
+         VIDEODRIVER.bindTexture(0);
+     }
+ 
++    /// Alpha of the vertex colour of a silhouette: the length of its shadow (world pixels) in the height buffer
++    GLubyte lengthByte(float length)
++    {
++        constexpr float maxStep = 255.f;
++        return toByte(length / (HEIGHT_UNIT * maxStep));
++    }
++
+     /// Appends the vertices of a quad of the silhouette: rows from y0 to y1 (y0 < y1) of the sprite quad q
+     void addPart(std::vector<Vertex>& out, const Quad& q, const Params& p, float y0, float y1)
+     {
+@@ -754,9 +942,10 @@ namespace {
+             const float yOut = q.flat || y >= q.footY ? y : q.footY - shearY * h;
+             const float dx = q.flat ? 0.f : shearX * h;
+             const GLubyte r = toByte(darkness / COLOR_SCALE), g = toByte(darkness * far / COLOR_SCALE);
++            const GLubyte a = lengthByte(h * p.length * q.lengthScale);
+             // left, right
+-            corners[row == 0 ? 0 : 1] = Vertex{left + dx, yOut, u0, texV, r, g, 0, 255};
+-            corners[row == 0 ? 3 : 2] = Vertex{right + dx, yOut, u1, texV, r, g, 0, 255};
++            corners[row == 0 ? 0 : 1] = Vertex{left + dx, yOut, u0, texV, r, g, 0, a};
++            corners[row == 0 ? 3 : 2] = Vertex{right + dx, yOut, u1, texV, r, g, 0, a};
+         }
+         out.insert(out.end(), corners.begin(), corners.end());
+     }
+@@ -790,7 +979,7 @@ namespace {
+                           r,
+                           g,
+                           0,
+-                          255};
++                          lengthByte(h * p.length * q.lengthScale)};
+         };
+         if(foot.columns.size() < 2)
+             return;
+@@ -1038,6 +1227,212 @@ namespace {
+         drawFullScreen();
+     }
+ 
++    /// Appends the vertices of a visible sprite for the receive pass: the rows above its foot (per strip of the foot
++    /// line of a body) with the place their sun ray meets the ground as the silhouette is sheared, the rows below it
++    /// in place at the height 0
++    void addSeen(std::vector<ReceiveVertex>& out, const Quad& q, const Params& p)
++    {
++        const float left = q.v[0], right = q.v[4], top = q.v[1], bottom = q.v[3];
++        const float height = bottom - top;
++        if(height <= 0.f)
++            return;
++        const float u0 = q.tc[0], u1 = q.tc[4];
++        const float vTop = q.tc[1], vBottom = q.tc[3];
++        const float length = p.length * q.lengthScale;
++        const frame::Sun sun = frame::getSun();
++        const auto vertex = [&](float t, float y, float footY) {
++            const float x = left + (right - left) * t;
++            const float h = std::max(footY - y, 0.f);
++            return ReceiveVertex{x,
++                                 y,
++                                 u0 + (u1 - u0) * t,
++                                 vTop + (vBottom - vTop) * (y - top) / height,
++                                 x + sun.x * length * h,
++                                 y < footY ? footY - sun.y * length * h : y,
++                                 h,
++                                 length};
++        };
++        // A strip from t0 to t1 standing on footY0..footY1: above the line and below it
++        const auto strip = [&](float t0, float t1, float footY0, float footY1) {
++            const float upper0 = std::min(top, footY0), upper1 = std::min(top, footY1);
++            if(upper0 < footY0 || upper1 < footY1)
++                out.insert(out.end(), {vertex(t0, upper0, footY0), vertex(t0, footY0, footY0),
++                                       vertex(t1, footY1, footY1), vertex(t1, upper1, footY1)});
++            const float lower0 = std::clamp(footY0, top, bottom), lower1 = std::clamp(footY1, top, bottom);
++            if(lower0 < bottom || lower1 < bottom)
++                out.insert(out.end(), {vertex(t0, lower0, footY0), vertex(t0, bottom, footY0),
++                                       vertex(t1, bottom, footY1), vertex(t1, lower1, footY1)});
++        };
++        if(!q.bodyFoot)
++        {
++            strip(0.f, 1.f, q.footY, q.footY);
++            return;
++        }
++        const BodyFoot& foot = *q.bodyFoot;
++        const auto t = [&foot](size_t i) {
++            return static_cast<float>(foot.columns[i]) / static_cast<float>(foot.width);
++        };
++        const auto footY = [&](size_t i) { return std::min(q.originY - foot.raises[i], bottom); };
++        for(size_t point = 0; point + 1 < foot.columns.size(); ++point)
++            strip(t(point), t(point + 1), footY(point), footY(point + 1));
++    }
++
++    /// Vertices of the visible sprites in the order drawn, runs of the same texture and alpha test drawn together
++    void buildReceiveVertices(State& s, const Params& p)
++    {
++        s.receiveVertices.clear();
++        s.receiveRuns.clear();
++        for(const Quad& q : s.seen)
++        {
++            const size_t before = s.receiveVertices.size();
++            addSeen(s.receiveVertices, q, p);
++            const auto added = static_cast<unsigned>((s.receiveVertices.size() - before) / QUAD_VERTICES);
++            if(!added)
++                continue;
++            if(s.receiveRuns.empty() || s.receiveRuns.back().texture != q.texture
++               || s.receiveRuns.back().alphaMin != q.alphaMin)
++                s.receiveRuns.push_back(ReceiveRun{q.texture, q.alphaMin, added});
++            else
++                s.receiveRuns.back().count += added;
++        }
++    }
++
++    /// Clears the colour buffer of the framebuffer bound now to 0, also outside the scissor box
++    void clearBuffer(const GLbitfield mask)
++    {
++        const bool scissor = glIsEnabled(GL_SCISSOR_TEST) == GL_TRUE;
++        glDisable(GL_SCISSOR_TEST);
++        std::array<GLfloat, 4> clearColor{};
++        glGetFloatv(GL_COLOR_CLEAR_VALUE, clearColor.data());
++        glClearColor(0.f, 0.f, 0.f, 0.f);
++        glClear(mask);
++        glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
++        if(scissor)
++            glEnable(GL_SCISSOR_TEST);
++    }
++
++    /// The silhouettes (s.vertices, runs as drawn into the shadow buffer) into the height buffer: per place the
++    /// length of the shadow of the highest of them ending there and its darkness. Leaves the alpha test and blending
++    /// off.
++    void drawHeights(State& s, const std::vector<Run>& runs)
++    {
++        Gl& gl = s.gl;
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.casterHeightFbo.get());
++        glDisable(GL_ALPHA_TEST);
++        glDisable(GL_BLEND);
++        glPushAttrib(GL_DEPTH_BUFFER_BIT);
++        glDepthMask(GL_TRUE);
++        clearBuffer(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++        if(s.vertices.empty())
++        {
++            glPopAttrib();
++            return;
++        }
++        // The highest caster wins (its depth is 1 - its length), its darkness comes with it
++        glEnable(GL_DEPTH_TEST);
++        glDepthFunc(GL_LESS);
++        glUseProgram(gl.heightProgram.get());
++        glUniform1i(gl.heightTex, 0);
++        glUniform1i(gl.heightGround, 1);
++        glUniform1f(gl.heightAlphaMin, BODY_MIN_ALPHA);
++        const Vertex* base = s.vertices.data();
++        glEnableClientState(GL_COLOR_ARRAY);
++        glVertexPointer(2, GL_FLOAT, sizeof(Vertex), &base->x);
++        glTexCoordPointer(2, GL_FLOAT, sizeof(Vertex), &base->u);
++        glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vertex), &base->r);
++        const bool groundCoords = !s.groundCoords.empty();
++        if(groundCoords)
++        {
++            glClientActiveTexture(GL_TEXTURE1);
++            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++            glTexCoordPointer(2, GL_FLOAT, 0, s.groundCoords.data());
++            glClientActiveTexture(GL_TEXTURE0);
++        }
++        unsigned first = 0;
++        for(const Run& run : runs)
++        {
++            // The pads of ships lie flat on the water
++            if(!run.pad)
++            {
++                const bool ground = run.ground && groundCoords;
++                glUniform1f(gl.heightGroundOn, ground ? 1.f : 0.f);
++                glActiveTexture(GL_TEXTURE1);
++                glBindTexture(GL_TEXTURE_2D, ground ? run.ground : 0);
++                glActiveTexture(GL_TEXTURE0);
++                glBindTexture(GL_TEXTURE_2D, run.texture);
++                glDrawArrays(GL_QUADS, static_cast<GLint>(first * QUAD_VERTICES),
++                             static_cast<GLsizei>(run.count * QUAD_VERTICES));
++            }
++            first += run.count;
++        }
++        if(groundCoords)
++        {
++            glClientActiveTexture(GL_TEXTURE1);
++            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++            glClientActiveTexture(GL_TEXTURE0);
++        }
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        glActiveTexture(GL_TEXTURE0);
++        glDisableClientState(GL_COLOR_ARRAY);
++        glUseProgram(0);
++        glPopAttrib();
++    }
++
++    /// The visible sprites in the order drawn into the buffer of the shadow on the objects (getReceivedTexture), the
++    /// front one over the back, reading the casters from heights (the height buffer or its blurred copy). Blend and
++    /// alpha test are off. scale: screen pixels per pixel of the world.
++    void drawReceived(State& s, const Params& p, const GLuint heights, const float scale)
++    {
++        Gl& gl = s.gl;
++        buildReceiveVertices(s, p);
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.receivedShadowFbo.get());
++        if(!s.hasCover)
++            clearBuffer(GL_COLOR_BUFFER_BIT);
++        s.hasReceived = true;
++        if(s.receiveVertices.empty())
++            return;
++        // (the alpha keeps the cover of the effects)
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
++        constexpr float maxStep = 255.f;
++        const float sunY = std::max(std::abs(frame::getSun().y), MIN_SUN_Y);
++        glUseProgram(gl.receiveProgram.get());
++        glUniform1i(gl.rcvTex, 0);
++        glUniform1i(gl.rcvHeight, 1);
++        glUniform1f(gl.rcvHeightScale, HEIGHT_UNIT * maxStep);
++        glUniform1f(gl.rcvDarknessScale, COLOR_SCALE);
++        // One texel of the screen upwards is 1 / (scale * sunY) of length, the steps of the buffer come on top
++        glUniform1f(gl.rcvMargin, HEIGHT_SPREAD_TEXELS / (scale * sunY) + HEIGHT_UNIT);
++        glUniform1f(gl.rcvRamp, getReceiveRamp());
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, heights);
++        glActiveTexture(GL_TEXTURE0);
++        const ReceiveVertex* base = s.receiveVertices.data();
++        glVertexPointer(2, GL_FLOAT, sizeof(ReceiveVertex), &base->x);
++        glTexCoordPointer(2, GL_FLOAT, sizeof(ReceiveVertex), &base->u);
++        glClientActiveTexture(GL_TEXTURE1);
++        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++        glTexCoordPointer(4, GL_FLOAT, sizeof(ReceiveVertex), &base->landsX);
++        glClientActiveTexture(GL_TEXTURE0);
++        unsigned first = 0;
++        for(const ReceiveRun& run : s.receiveRuns)
++        {
++            glUniform1f(gl.rcvAlphaMin, run.alphaMin);
++            glBindTexture(GL_TEXTURE_2D, run.texture);
++            glDrawArrays(GL_QUADS, static_cast<GLint>(first * QUAD_VERTICES),
++                         static_cast<GLsizei>(run.count * QUAD_VERTICES));
++            first += run.count;
++        }
++        glClientActiveTexture(GL_TEXTURE1);
++        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++        glClientActiveTexture(GL_TEXTURE0);
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        glActiveTexture(GL_TEXTURE0);
++        glUseProgram(0);
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    }
++
+     void renderShadows(State& s, const GLint* viewport)
+     {
+         Gl& gl = s.gl;
+@@ -1128,15 +1523,22 @@ namespace {
+         glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
+         glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, prevRgbScale);
+         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
++        // The silhouettes into the height buffer as well (the objects take on the shadows of the others)
++        const bool receive = s.receiving && ensureReceive(gl);
++        if(receive)
++            drawHeights(s, runs);
+ 
+         // 2. Blur at half resolution (radius in world pixels, scaled to the screen)
+         const float radius = BLUR_RADIUS * p.softness * worldScale(viewport);
+         const bool soft = radius >= 1.f;
+         const float buildingRadius = getBuildingBlurRadius() * worldScale(viewport);
+         const bool buildingSoft = buildingBuffer && buildingRadius >= 1.f;
++        // The casters over the objects as soft as their shadows on the ground
++        const float heightRadius = std::max(soft ? radius : 0.f, buildingSoft ? buildingRadius : 0.f);
++        const bool heightSoft = receive && heightRadius >= 1.f;
+         glDisable(GL_BLEND);
+         glDisable(GL_ALPHA_TEST);
+-        if(soft || buildingSoft)
++        if(soft || buildingSoft || heightSoft)
+         {
+             glDisable(GL_SCISSOR_TEST);
+             glViewport(0, 0, (width + 1) / 2, (height + 1) / 2);
+@@ -1147,10 +1549,16 @@ namespace {
+             if(buildingSoft)
+                 blur(gl, gl.buildingSharp.get(), gl.buildingBlurAFbo.get(), gl.buildingBlurA.get(),
+                      gl.buildingBlurBFbo.get(), buildingRadius, width, height);
++            if(heightSoft)
++                blur(gl, gl.casterHeight.get(), gl.heightBlurAFbo.get(), gl.heightBlurA.get(), gl.heightBlurBFbo.get(),
++                     heightRadius, width, height);
+             glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+             if(scissor)
+                 glEnable(GL_SCISSOR_TEST);
+         }
++        // The shadow of the others on the visible pixels of the objects
++        if(receive)
++            drawReceived(s, p, heightSoft ? gl.heightBlurB.get() : gl.casterHeight.get(), worldScale(viewport));
+ 
+         // 3. The frame as it is now, 4. the shadows onto the pixels that are still ground
+         gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+@@ -1167,6 +1575,13 @@ namespace {
+         glUniform1f(gl.compBuildingOn, buildingBuffer ? 1.f : 0.f);
+         glUniform1i(gl.compBuildingSharp, 4);
+         glUniform1i(gl.compBuildingSoft, 5);
++        glUniform1f(gl.compReceivedOn, receive ? 1.f : 0.f);
++        glUniform1i(gl.compReceived, 6);
++        if(receive)
++        {
++            glActiveTexture(GL_TEXTURE6);
++            glBindTexture(GL_TEXTURE_2D, gl.receivedShadow.get());
++        }
+         if(buildingBuffer)
+         {
+             glActiveTexture(GL_TEXTURE4);
+@@ -1183,7 +1598,8 @@ namespace {
+         glActiveTexture(GL_TEXTURE0);
+         drawFullScreen();
+         glUseProgram(0);
+-        for(const GLenum unit : {GL_TEXTURE5, GL_TEXTURE4, GL_TEXTURE3, GL_TEXTURE2, GL_TEXTURE1, GL_TEXTURE0})
++        for(const GLenum unit :
++            {GL_TEXTURE6, GL_TEXTURE5, GL_TEXTURE4, GL_TEXTURE3, GL_TEXTURE2, GL_TEXTURE1, GL_TEXTURE0})
+         {
+             glActiveTexture(unit);
+             glBindTexture(GL_TEXTURE_2D, 0);
+@@ -1314,8 +1730,14 @@ void beginObjects(const frame::FrameContext& context)
+     s.silent = false;
+     s.quads.clear();
+     clearReceivers(s);
++    // (the mask pass draws the objects again before the look reads the shadow on them)
++    if(!captureMask::isActive())
++        s.hasReceived = false;
++    s.receiving = false;
++    s.hasCover = false;
+     if(!isShown(context))
+         return;
++    s.receiving = getReceiveRamp() > 0.f;
+     s.farKeep = context.farViewKeep();
+     if(s.farKeep <= 0.f)
+     {
+@@ -1335,6 +1757,15 @@ void beginObjects(const frame::FrameContext& context)
+     glBindTexture(GL_TEXTURE_2D, 0);
+     VIDEODRIVER.bindTexture(0);
+     s.active = true;
++    s.hasCover = s.receiving && !captureMask::isActive() && ensureReceive(s.gl);
++    if(s.hasCover)
++    {
++        GLint prevFbo = 0;
++        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.receivedShadowFbo.get());
++        clearBuffer(GL_COLOR_BUFFER_BIT);
++        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++    }
+ }
+ 
+ void endObjects()
+@@ -1443,6 +1874,31 @@ float getBuildingBlurRadius()
+     return static_cast<float>(reg::value(reg::Key::cast_shadow_building_soft));
+ }
+ 
++float getReceiveRamp()
++{
++    return static_cast<float>(reg::value(reg::Key::cast_shadow_receive));
++}
++
++float getReceivedShare(const float casterLength, const float height, const float lengthPerHeight, const float margin,
++                       const float ramp)
++{
++    RTTR_Assert(lengthPerHeight > 0.f && ramp > 0.f);
++    const float above = casterLength - height * lengthPerHeight - margin;
++    return std::clamp(above / (ramp * lengthPerHeight), 0.f, 1.f);
++}
++
++GLuint getReceivedTexture()
++{
++    const State& s = state();
++    return s.hasReceived ? s.gl.receivedShadow.get() : 0u;
++}
++
++const effectBatch::Cover* getEffectCover()
++{
++    const State& s = state();
++    return s.active && !s.silent && s.hasCover ? &EFFECT_COVER : nullptr;
++}
++
+ RockScope::RockScope() : prevLength_(state().lengthScale)
+ {
+     state().lengthScale = getRockLength();
+@@ -1517,7 +1973,8 @@ SpriteUse onSprite(const frame::SpriteTexture& texture, GLsizei numVertices, boo
+         collect(texture, arrays, texture.foot, false, 0.f);
+         if(s.quads.size() > before)
+             s.quads.back().needsOwnShadow = true;
+-    }
++    } else
++        collectSeen(texture, arrays);
+     return SpriteUse::Draw;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/CastShadow.h b/libs/s25main/graphicsMod/CastShadow.h
+index ec08dbb6f..1cdd8ca20 100644
+--- a/libs/s25main/graphicsMod/CastShadow.h
++++ b/libs/s25main/graphicsMod/CastShadow.h
+@@ -12,6 +12,10 @@
+ #include <limits>
+ #include <vector>
+ 
++namespace graphicsMod::effectBatch {
++struct Cover;
++} // namespace graphicsMod::effectBatch
++
+ /// Cast shadows of the objects in the world instead of the shadow bitmaps of the original (graphics mod).
+ ///
+ /// The original draws a flat shadow bitmap (black, alpha 0x40) with every building, tree, figure and static object:
+@@ -23,8 +27,9 @@
+ /// The silhouettes of one frame are collected while the objects are drawn and rendered into a shadow buffer with the
+ /// maximum blend (overlapping shadows do not darken twice). After the objects the buffer is blurred (the far end is
+ /// softer) and multiplied once onto the pixels that are still ground: a snapshot of the frame taken after the terrain
+-/// and roads tells which pixels the objects left untouched. So shadows lie on ground and roads, never on objects.
+-/// Flat objects on the ground (fields, see Receiver) are drawn into the snapshot as well and receive shadows too.
++/// and roads tells which pixels the objects left untouched. So shadows lie on ground and roads, on objects only with
++/// getReceiveRamp. Flat objects on the ground (fields, see Receiver) are drawn into the snapshot as well and receive
++/// shadows too.
+ ///
+ /// Display only: no game state, nothing in the mask pass of the capture mode (the mask keeps the
+ /// shadows of the original), only while the world look is shown and the switch (setting "cast_shadow") is on. Without
+@@ -216,6 +221,26 @@ float getBuildingStrength();
+ /// shadow buffer of their own, blurred apart from the others (the blur of one buffer has one radius).
+ float getBuildingBlurRadius();
+ 
++/// Setting "cast_shadow_receive": the objects (buildings, trees, figures) take on the cast shadows of the others, not
++/// only the ground. A point of an object at a height h above its foot lies in the shadow where its sun ray meets the
++/// ground in the shadow of a caster that rises higher on that ray: a height buffer keeps per place the length of the
++/// shadow of the highest silhouette ending there (as sheared into the shadow buffer). Its own silhouette lands there
++/// with the length of the point itself and never shades it. The darkness is that of the ground where the ray lands; the
++/// wall light takes the sunny side back by the same share. The value: height in world pixels over which the shadow
++/// fades out at its upper edge on the object, 0 off (only the ground takes the shadows).
++float getReceiveRamp();
++/// Share of the shadow of other objects on a point (0..1): casterLength the length of the shadow of the highest
++/// caster where the sun ray of the point lands, height its height above its foot (world pixels), lengthPerHeight the
++/// length of its shadow per pixel of height, margin the spread of its own silhouette in the height buffer (length),
++/// ramp as getReceiveRamp (above 0). As the receive shader computes it.
++float getReceivedShare(float casterLength, float height, float lengthPerHeight, float margin, float ramp);
++/// Texture of the shadow of other objects on the objects of this frame (red: darkness, green: share of the shadow,
++/// alpha: cover of the effects drawn over them, which keep out of it), in the size of the frame; 0 if there is none
++GLuint getReceivedTexture();
++/// Target for the effects of the objects (effectBatch::setCover) while the objects take on the shadows of others:
++/// their alpha into that of getReceivedTexture. nullptr if they do not.
++const effectBatch::Cover* getEffectCover();
++
+ /// The image of a building at a node (noBaseBuilding::getBuildingImage, set by the object hook of the adapter around
+ /// the building): while an instance exists and cast shadows are active, the sprites of this bitmap cast as under a
+ /// Caster(foot, Foot::Body). Everything else the building draws (door, smoke, flags, animals) stays as it is, so the
+diff --git a/libs/s25main/graphicsMod/EffectBatch.cpp b/libs/s25main/graphicsMod/EffectBatch.cpp
+index 04a53e0ba..c227166fc 100644
+--- a/libs/s25main/graphicsMod/EffectBatch.cpp
++++ b/libs/s25main/graphicsMod/EffectBatch.cpp
+@@ -29,6 +29,7 @@ namespace {
+     struct State
+     {
+         bool collecting = false;
++        const Cover* cover = nullptr;
+         std::vector<Item> items;
+         std::vector<GLfloat> vertices, coords;
+         std::array<uint16_t, GRID * GRID> grid{};
+@@ -148,6 +149,11 @@ std::vector<unsigned> makeRuns(const std::vector<unsigned>& kinds, const std::ve
+     return runOf;
+ }
+ 
++void setCover(const Cover* cover)
++{
++    state().cover = cover;
++}
++
+ void begin()
+ {
+     State& s = state();
+@@ -219,22 +225,33 @@ void flush()
+         glDisable(GL_ALPHA_TEST);
+     glVertexPointer(2, GL_FLOAT, 0, s.vertices.data());
+     glTexCoordPointer(2, GL_FLOAT, 0, s.coords.data());
+-    for(unsigned r = 0; r < numRuns; r++)
+-    {
+-        const Kind* kind = nullptr;
+-        for(unsigned i = 0; i < s.items.size(); i++)
++    const auto drawRuns = [&](void (*blend)()) {
++        for(unsigned r = 0; r < numRuns; r++)
+         {
+-            if(runOf[i] != r)
+-                continue;
+-            if(!kind)
++            const Kind* kind = nullptr;
++            for(unsigned i = 0; i < s.items.size(); i++)
+             {
+-                kind = s.items[i].kind;
+-                kind->begin();
++                if(runOf[i] != r)
++                    continue;
++                if(!kind)
++                {
++                    kind = s.items[i].kind;
++                    kind->begin();
++                    if(blend)
++                        blend();
++                }
++                kind->draw(s.items[i].index, static_cast<GLint>(i * 4u));
+             }
+-            kind->draw(s.items[i].index, static_cast<GLint>(i * 4u));
++            if(kind)
++                kind->end();
+         }
+-        if(kind)
+-            kind->end();
++    };
++    drawRuns(nullptr);
++    if(s.cover)
++    {
++        s.cover->bind();
++        drawRuns(s.cover->blend);
++        s.cover->unbind();
+     }
+     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+     if(alphaTest)
+diff --git a/libs/s25main/graphicsMod/EffectBatch.h b/libs/s25main/graphicsMod/EffectBatch.h
+index 4c7145171..7f6a4e82e 100644
+--- a/libs/s25main/graphicsMod/EffectBatch.h
++++ b/libs/s25main/graphicsMod/EffectBatch.h
+@@ -46,6 +46,17 @@ struct Kind
+     void (*clear)();
+ };
+ 
++/// A second target the effects are drawn into after the frame: bind makes it the target, blend sets the blending after
++/// each kind set its own (begin), unbind makes the frame the target again
++struct Cover
++{
++    void (*bind)();
++    void (*blend)();
++    void (*unbind)();
++};
++/// Draws the effects into cover as well until set again (nullptr: none). cover is not owned and outlives its use.
++void setCover(const Cover* cover);
++
+ /// The objects of the image start: collect the effects from now on
+ void begin();
+ /// The objects are drawn: draw the collected effects, then draw at once again
+diff --git a/libs/s25main/graphicsMod/GBuffer.cpp b/libs/s25main/graphicsMod/GBuffer.cpp
+index 4681c7bce..be54b8db7 100644
+--- a/libs/s25main/graphicsMod/GBuffer.cpp
++++ b/libs/s25main/graphicsMod/GBuffer.cpp
+@@ -46,7 +46,6 @@ namespace {
+     /// Texture units of the height map and of the ground mask of the bodies
+     constexpr GLint HEIGHT_UNIT = 2;
+     constexpr GLint GROUND_UNIT = 3;
+-    constexpr GLenum DEPTH_ATTACHMENT = 0x8D00;
+     constexpr GLenum DEPTH_COMPONENT24 = 0x81A6;
+     constexpr GLenum RG = 0x8227;
+     constexpr GLenum RG16 = 0x822C;
+@@ -284,8 +283,8 @@ namespace {
+         gl.fb.bindRenderbuffer(glFramebuffer::RENDERBUFFER, gl.depthBuffer.get());
+         gl.fb.renderbufferStorage(glFramebuffer::RENDERBUFFER, DEPTH_COMPONENT24, gl.marginWidth, gl.marginHeight);
+         gl.fb.bindRenderbuffer(glFramebuffer::RENDERBUFFER, 0);
+-        gl.fb.framebufferRenderbuffer(glFramebuffer::FRAMEBUFFER, DEPTH_ATTACHMENT, glFramebuffer::RENDERBUFFER,
+-                                      gl.depthBuffer.get());
++        gl.fb.framebufferRenderbuffer(glFramebuffer::FRAMEBUFFER, glFramebuffer::DEPTH_ATTACHMENT,
++                                      glFramebuffer::RENDERBUFFER, gl.depthBuffer.get());
+         glDrawBuffer(glFramebuffer::COLOR_ATTACHMENT0);
+         glReadBuffer(glFramebuffer::COLOR_ATTACHMENT0);
+         const bool complete = isComplete(gl);
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 22a9708d1..dd58db543 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -397,6 +397,8 @@ bool beginObjects(const GameWorldView& view)
+     {
+         objectList::beginImage(key);
+         effectBatch::begin();
++        // (fire and smoke stay out of the shadows of other objects)
++        effectBatch::setCover(castShadow::getEffectCover());
+         // The sprites from one buffer object, with HD graphics or the look shown (the original draws them one by one)
+         if(hdAssets::isActive() || frameContext().isLookShown())
+             spriteBatch::begin();
+@@ -422,6 +424,7 @@ void endObjects()
+     // (the sprites, the rendered fire and smoke before anything reads the image)
+     spriteBatch::end();
+     effectBatch::end();
++    effectBatch::setCover(nullptr);
+     objectList::endImage();
+     {
+         const frameProfile::Scope profileShadow(frameProfile::Shadow);
+diff --git a/libs/s25main/graphicsMod/WallLight.cpp b/libs/s25main/graphicsMod/WallLight.cpp
+index c63d047c9..7f67240ac 100644
+--- a/libs/s25main/graphicsMod/WallLight.cpp
++++ b/libs/s25main/graphicsMod/WallLight.cpp
+@@ -27,7 +27,7 @@ namespace {
+         bool tried = false;
+         gl::Program filterProgram;
+         GLint filterInvSize = -1, filterK = -1, filterKBright = -1, filterShoulder = -1, filterRange = -1,
+-              filterView = -1;
++              filterView = -1, filterReceivedOn = -1;
+         /// 1x1 map of the neutral value 128 for objects without a map on a shaded slope (created on first use)
+         gl::Texture neutralTexture;
+     };
+@@ -101,12 +101,14 @@ namespace {
+             glUseProgram(s.gl.filterProgram.get());
+             glUniform1i(glGetUniformLocation(s.gl.filterProgram.get(), "image"), 0);
+             glUniform1i(glGetUniformLocation(s.gl.filterProgram.get(), "mask"), 1);
++            glUniform1i(glGetUniformLocation(s.gl.filterProgram.get(), "received"), 2);
+             s.gl.filterInvSize = glGetUniformLocation(s.gl.filterProgram.get(), "invSize");
+             s.gl.filterK = glGetUniformLocation(s.gl.filterProgram.get(), "k");
+             s.gl.filterKBright = glGetUniformLocation(s.gl.filterProgram.get(), "kBright");
+             s.gl.filterShoulder = glGetUniformLocation(s.gl.filterProgram.get(), "shoulder");
+             s.gl.filterRange = glGetUniformLocation(s.gl.filterProgram.get(), "range");
+             s.gl.filterView = glGetUniformLocation(s.gl.filterProgram.get(), "view");
++            s.gl.filterReceivedOn = glGetUniformLocation(s.gl.filterProgram.get(), "receivedOn");
+             glUseProgram(0);
+         } catch(const std::exception& e)
+         {
+@@ -543,7 +545,7 @@ bool getMaskBody(uint8_t layer, GLfloat minAlpha, maskProgram::Values& values, G
+     return true;
+ }
+ 
+-void filterImage(unsigned imageTexture, unsigned maskTexture, unsigned width, unsigned height)
++void filterImage(unsigned imageTexture, unsigned maskTexture, unsigned receivedTexture, unsigned width, unsigned height)
+ {
+     State& s = state();
+     if(!s.recorded || !s.gl.filterProgram.isValid() || !width || !height)
+@@ -557,6 +559,12 @@ void filterImage(unsigned imageTexture, unsigned maskTexture, unsigned width, un
+     glUniform1f(s.gl.filterShoulder, curve.shoulder);
+     glUniform1f(s.gl.filterRange, hdAssets::getLightRange());
+     glUniform1f(s.gl.filterView, s.view ? 1.f : 0.f);
++    glUniform1f(s.gl.filterReceivedOn, receivedTexture ? 1.f : 0.f);
++    if(receivedTexture)
++    {
++        glActiveTexture(GL_TEXTURE2);
++        glBindTexture(GL_TEXTURE_2D, receivedTexture);
++    }
+     glActiveTexture(GL_TEXTURE1);
+     glBindTexture(GL_TEXTURE_2D, maskTexture);
+     glActiveTexture(GL_TEXTURE0);
+@@ -567,6 +575,11 @@ void filterImage(unsigned imageTexture, unsigned maskTexture, unsigned width, un
+     glVertex2f(1.f, 1.f);
+     glVertex2f(-1.f, 1.f);
+     glEnd();
++    if(receivedTexture)
++    {
++        glActiveTexture(GL_TEXTURE2);
++        glBindTexture(GL_TEXTURE_2D, 0);
++    }
+     glActiveTexture(GL_TEXTURE1);
+     glBindTexture(GL_TEXTURE_2D, 0);
+     glActiveTexture(GL_TEXTURE0);
+diff --git a/libs/s25main/graphicsMod/WallLight.h b/libs/s25main/graphicsMod/WallLight.h
+index 94f3c28df..1c4651ded 100644
+--- a/libs/s25main/graphicsMod/WallLight.h
++++ b/libs/s25main/graphicsMod/WallLight.h
+@@ -221,8 +221,11 @@ bool getMaskBody(uint8_t layer, GLfloat minAlpha, maskProgram::Values& values, G
+ bool takesSlopeWithoutMap(uint8_t layer);
+ 
+ /// The look (PostChain source filter): draws image * 2^(k * w) into the current framebuffer, image and mask are
+-/// textures of size width x height. Only call when endMask returned true.
+-void filterImage(unsigned imageTexture, unsigned maskTexture, unsigned width, unsigned height);
++/// textures of size width x height. receivedTexture (0: none): the shadow of other objects on the objects in this frame
++/// (castShadow::getReceivedTexture, green the share of the shadow), the sunny side is taken back by that share. Only
++/// call when endMask returned true.
++void filterImage(unsigned imageTexture, unsigned maskTexture, unsigned receivedTexture, unsigned width,
++                 unsigned height);
+ 
+ /// Statistics of the last frame (control channel)
+ struct Stats
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index 350bd873e..2d7361f3f 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -8,6 +8,7 @@
+ #include "GlobalVars.h"
+ #include "Register.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/CastShadow.h"
+ #include "graphicsMod/GBuffer.h"
+ #include "graphicsMod/ObjectHook.h"
+ #include "graphicsMod/ObjectList.h"
+@@ -606,7 +607,8 @@ void DrawScope::drawMask(const Mask& mask)
+             chain->setSourceFilter(
+               [recordLight, farDither, farShare, width, height](unsigned image, unsigned maskTexture) {
+                   if(recordLight)
+-                      graphicsMod::wallLight::filterImage(image, maskTexture, width, height);
++                      graphicsMod::wallLight::filterImage(image, maskTexture,
++                                                          graphicsMod::castShadow::getReceivedTexture(), width, height);
+                   graphicsMod::PostChain* const filtered = state().chain.get();
+                   if(farDither && filtered)
+                   {
+diff --git a/libs/s25main/graphicsMod/core/GlFramebuffer.h b/libs/s25main/graphicsMod/core/GlFramebuffer.h
+index ce3eb3f59..b5d50631c 100644
+--- a/libs/s25main/graphicsMod/core/GlFramebuffer.h
++++ b/libs/s25main/graphicsMod/core/GlFramebuffer.h
+@@ -22,6 +22,7 @@ namespace glFramebuffer {
+     constexpr GLenum COLOR_ATTACHMENT0 = 0x8CE0;
+     constexpr GLenum FRAMEBUFFER_COMPLETE = 0x8CD5;
+     constexpr GLenum FRAMEBUFFER_BINDING = 0x8CA6;
++    constexpr GLenum DEPTH_ATTACHMENT = 0x8D00;
+ 
+     struct Functions
+     {
+diff --git a/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl b/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
+index b2644b8a3..f0158ba06 100644
+--- a/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
++++ b/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
+@@ -14,6 +14,10 @@ uniform float uPadEdge;
+ uniform float uBuildingOn;
+ uniform sampler2D uBuildingSharp;
+ uniform sampler2D uBuildingSoft;
++// The shadows of other objects on the objects (1, uReceived r: darkness, a: cover of the effects over them, which
++// keep out of it; CastShadow.receive.frag.glsl)
++uniform float uReceivedOn;
++uniform sampler2D uReceived;
+ varying vec2 vUv;
+ float isGround(vec2 uv)
+ {
+@@ -53,5 +57,11 @@ void main()
+                   + isGround(vUv + vec2(0.0, uTexel.y)) + isGround(vUv - vec2(0.0, uTexel.y));
+         edge = n > 0.5 ? uPadEdge : 0.0;
+     }
+-    gl_FragColor = vec4(frame.rgb * (1.0 - shadow * max(ground, edge)), frame.a);
++    float dark = shadow * max(ground, edge);
++    if(uReceivedOn > 0.5 && ground < 0.5)
++    {
++        vec4 received = texture2D(uReceived, vUv);
++        dark = max(dark, received.r * (1.0 - received.a));
++    }
++    gl_FragColor = vec4(frame.rgb * (1.0 - dark), frame.a);
+ }
+diff --git a/libs/s25main/graphicsMod/light/CastShadow.height.frag.glsl b/libs/s25main/graphicsMod/light/CastShadow.height.frag.glsl
+new file mode 100644
+index 000000000..5cc20b123
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/CastShadow.height.frag.glsl
+@@ -0,0 +1,21 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform sampler2D uTex;
++// Ground mask of the sprite (uGroundOn 1): its ground texels cast nothing
++uniform sampler2D uGround;
++uniform float uGroundOn;
++// Alpha test of the silhouettes
++uniform float uAlphaMin;
++varying vec2 vGround;
++// The silhouettes as in the shadow buffer, the alpha of the vertex colour carries the length of the shadow at that
++// height, red its darkness: the nearest depth is the highest caster whose shadow ends there
++void main()
++{
++    if(texture2D(uTex, gl_TexCoord[0].st).a <= uAlphaMin || (uGroundOn > 0.5 && texture2D(uGround, vGround).r > 0.5))
++        discard;
++    gl_FragColor = vec4(gl_Color.a, gl_Color.r, 0.0, 0.0);
++    gl_FragDepth = 1.0 - gl_Color.a;
++}
+diff --git a/libs/s25main/graphicsMod/light/CastShadow.height.vert.glsl b/libs/s25main/graphicsMod/light/CastShadow.height.vert.glsl
+new file mode 100644
+index 000000000..5c603e9ae
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/CastShadow.height.vert.glsl
+@@ -0,0 +1,14 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++// gl_MultiTexCoord1: the texel of the ground mask of the sprite (if it has one)
++varying vec2 vGround;
++void main()
++{
++    gl_Position = ftransform();
++    gl_TexCoord[0] = gl_MultiTexCoord0;
++    vGround = gl_MultiTexCoord1.xy;
++    gl_FrontColor = gl_Color;
++}
+diff --git a/libs/s25main/graphicsMod/light/CastShadow.receive.frag.glsl b/libs/s25main/graphicsMod/light/CastShadow.receive.frag.glsl
+new file mode 100644
+index 000000000..dc0ace128
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/CastShadow.receive.frag.glsl
+@@ -0,0 +1,39 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform sampler2D uTex;
++// Alpha test of the sprite as drawn into the frame (the fixed function on 8 bits)
++uniform float uAlphaMin;
++// Highest caster whose shadow ends at a place: r times uHeightScale the length of its shadow in world pixels, g times
++// uDarknessScale its darkness
++uniform sampler2D uHeight;
++uniform float uHeightScale;
++uniform float uDarknessScale;
++// Length of the shadow by which another caster has to rise above the point: the spread of its own silhouette in the
++// height buffer around the place it casts onto
++uniform float uMargin;
++// Height in world pixels over which the shadow on an object fades out at its upper edge
++uniform float uRamp;
++varying vec2 vLands;
++varying float vHeight;
++varying float vLength;
++// The visible pixels of the objects, front over back: r the darkness of the shadow of other objects on it (that of the
++// caster where its sun ray lands, if it rises above it), g the share of the shadow (the alpha is not written: it keeps
++// the cover of the effects)
++void main()
++{
++    if(floor(texture2D(uTex, gl_TexCoord[0].st).a * 255.0 + 0.5) <= floor(uAlphaMin * 255.0 + 0.5))
++        discard;
++    if(any(lessThan(vLands, vec2(0.0))) || any(greaterThan(vLands, vec2(1.0))))
++    {
++        gl_FragColor = vec4(0.0);
++        return;
++    }
++    vec4 caster = texture2D(uHeight, vLands);
++    float above = caster.r * uHeightScale - vHeight * vLength - uMargin;
++    float share = clamp(above / (uRamp * vLength), 0.0, 1.0);
++    float shadow = min(caster.g * uDarknessScale, 1.0);
++    gl_FragColor = vec4(shadow * share, share, 0.0, 0.0);
++}
+diff --git a/libs/s25main/graphicsMod/light/CastShadow.receive.vert.glsl b/libs/s25main/graphicsMod/light/CastShadow.receive.vert.glsl
+new file mode 100644
+index 000000000..d45ba0c70
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/CastShadow.receive.vert.glsl
+@@ -0,0 +1,19 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++// gl_MultiTexCoord1: where the sun ray through this point meets the ground (xy, drawing space), the height of the point
++// above its foot (z, world pixels) and the length of its shadow per pixel of height (w)
++varying vec2 vLands;
++varying float vHeight;
++varying float vLength;
++void main()
++{
++    gl_Position = ftransform();
++    gl_TexCoord[0] = gl_MultiTexCoord0;
++    vec4 lands = gl_ModelViewProjectionMatrix * vec4(gl_MultiTexCoord1.xy, 0.0, 1.0);
++    vLands = lands.xy / lands.w * 0.5 + 0.5;
++    vHeight = gl_MultiTexCoord1.z;
++    vLength = gl_MultiTexCoord1.w;
++}
+diff --git a/libs/s25main/graphicsMod/light/WallLight.filter.frag.glsl b/libs/s25main/graphicsMod/light/WallLight.filter.frag.glsl
+index f1349cdf5..7a0062ac7 100644
+--- a/libs/s25main/graphicsMod/light/WallLight.filter.frag.glsl
++++ b/libs/s25main/graphicsMod/light/WallLight.filter.frag.glsl
+@@ -11,6 +11,10 @@ uniform float kBright;
+ uniform float shoulder;
+ uniform float range;
+ uniform float view;
++// Share of the shadow of other objects on a pixel (receivedOn 1: the green channel without the cover of the effects in
++// alpha, castShadow): no sunny side there
++uniform sampler2D received;
++uniform float receivedOn;
+ #include "core/glsl/color.glsl"
+ void main()
+ {
+@@ -30,7 +34,9 @@ void main()
+     }
+     float w = clamp(2.0 * (a - 63.0) / 127.0 * range, -range, range);
+     // k on the shadow side, kBright on the sunny side (Curve)
+-    float e = w < 0.0 ? k * w : kBright * w;
++    vec4 rec = receivedOn > 0.5 ? texture2D(received, uv) : vec4(0.0);
++    float sun = 1.0 - rec.g * (1.0 - rec.a);
++    float e = w < 0.0 ? k * w : kBright * w * sun;
+     vec3 lin = toLinear(c.rgb);
+     float g = exp2(e);
+     if(e > 0.0 && shoulder > 0.0)
+diff --git a/tests/s25Main/simple/testCastShadow.cpp b/tests/s25Main/simple/testCastShadow.cpp
+index fac971d1f..498a9c883 100644
+--- a/tests/s25Main/simple/testCastShadow.cpp
++++ b/tests/s25Main/simple/testCastShadow.cpp
+@@ -275,11 +275,79 @@ BOOST_AUTO_TEST_CASE(CompositeReadsTheBufferOfTheBuildings)
+ {
+     namespace glsl = graphicsMod::glsl;
+     const glslTest::Interface composite = glslTest::parse(glsl::Source("light/CastShadow.composite.frag.glsl").text());
+-    BOOST_TEST(composite.getUniformNames()
+-                 == (std::set<std::string>{"uBuildingOn", "uBuildingSharp", "uBuildingSoft", "uFrame", "uGround",
+-                                           "uPadEdge", "uSharp", "uSoft", "uSoftOn", "uTexel"}),
+-               boost::test_tools::per_element());
++    BOOST_TEST(
++      composite.getUniformNames()
++        == (std::set<std::string>{"uBuildingOn", "uBuildingSharp", "uBuildingSoft", "uFrame", "uGround", "uPadEdge",
++                                  "uReceived", "uReceivedOn", "uSharp", "uSoft", "uSoftOn", "uTexel"}),
++      boost::test_tools::per_element());
+     BOOST_TEST(composite.uniforms.at("uBuildingSoft").type == "sampler2D");
++    BOOST_TEST(composite.uniforms.at("uReceived").type == "sampler2D");
++}
++
++BOOST_AUTO_TEST_CASE(ObjectsTakeOnTheShadowOfOthersOnlyBySwitch)
++{
++    namespace reg = graphicsMod::reg;
++    const int before = reg::value(reg::Key::cast_shadow_receive);
++    BOOST_TEST(reg::entry(reg::Key::cast_shadow_receive).defaultValue == 0);
++    reg::set(reg::Key::cast_shadow_receive, 0);
++    BOOST_TEST(cs::getReceiveRamp() == 0.f);
++    reg::set(reg::Key::cast_shadow_receive, 16);
++    BOOST_TEST(cs::getReceiveRamp() == 16.f);
++    reg::set(reg::Key::cast_shadow_receive, 99);
++    BOOST_TEST(cs::getReceiveRamp() == 64.f);
++    // Without the world look (tests) nothing is collected and there is no shadow on the objects
++    cs::beginObjects(graphicsMod::frame::current());
++    BOOST_TEST(!cs::isActive());
++    // and the effects draw into nothing else
++    BOOST_TEST(cs::getEffectCover() == nullptr);
++    cs::endObjects();
++    BOOST_TEST(cs::getReceivedTexture() == 0u);
++    reg::set(reg::Key::cast_shadow_receive, before);
++}
++
++BOOST_AUTO_TEST_CASE(ShadowOfOthersOnAPointByTheHeightOfTheCaster)
++{
++    constexpr float lengthPerHeight = 1.5f, margin = 4.f, ramp = 16.f;
++    constexpr float height = 20.f;
++    const float own = height * lengthPerHeight;
++    // Its own silhouette lands where its sun ray meets the ground with its own length: no shadow, also a little higher
++    BOOST_TEST(cs::getReceivedShare(own, height, lengthPerHeight, margin, ramp) == 0.f);
++    BOOST_TEST(cs::getReceivedShare(own + margin, height, lengthPerHeight, margin, ramp) == 0.f);
++    // A caster rising the ramp above it: full shadow, in between a share growing with its height
++    BOOST_TEST(cs::getReceivedShare(own + margin + ramp * lengthPerHeight, height, lengthPerHeight, margin, ramp)
++               == 1.f);
++    BOOST_TEST(cs::getReceivedShare(own + 1000.f, height, lengthPerHeight, margin, ramp) == 1.f);
++    float last = 0.f;
++    for(int step = 1; step <= 4; ++step)
++    {
++        const float share =
++          cs::getReceivedShare(own + margin + static_cast<float>(step) * 5.f, height, lengthPerHeight, margin, ramp);
++        BOOST_TEST(share > last);
++        last = share;
++    }
++    // The higher the point, the higher the caster has to rise
++    BOOST_TEST(cs::getReceivedShare(own + 20.f, 2.f * height, lengthPerHeight, margin, ramp) == 0.f);
++    // No caster at the place (length 0): no shadow
++    BOOST_TEST(cs::getReceivedShare(0.f, 0.f, lengthPerHeight, margin, ramp) == 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(ShadersOfTheShadowOnTheObjects)
++{
++    namespace glsl = graphicsMod::glsl;
++    // The silhouettes into the height buffer: the uniforms drawHeights sets
++    const glslTest::Interface heightVertex = glslTest::parse(glsl::Source("light/CastShadow.height.vert.glsl").text());
++    const glslTest::Interface height = glslTest::parse(glsl::Source("light/CastShadow.height.frag.glsl").text());
++    BOOST_TEST(glslTest::getLinkErrors(heightVertex, height).empty(), boost::test_tools::per_element());
++    BOOST_TEST(height.getUniformNames() == (std::set<std::string>{"uAlphaMin", "uGround", "uGroundOn", "uTex"}),
++               boost::test_tools::per_element());
++    // The visible sprites: the uniforms drawReceived sets, the casters read from the height buffer only
++    const glslTest::Interface vertex = glslTest::parse(glsl::Source("light/CastShadow.receive.vert.glsl").text());
++    const glslTest::Interface receive = glslTest::parse(glsl::Source("light/CastShadow.receive.frag.glsl").text());
++    BOOST_TEST(glslTest::getLinkErrors(vertex, receive).empty(), boost::test_tools::per_element());
++    BOOST_TEST(receive.getUniformNames()
++                 == (std::set<std::string>{"uAlphaMin", "uDarknessScale", "uHeight", "uHeightScale", "uMargin", "uRamp",
++                                           "uTex"}),
++               boost::test_tools::per_element());
+ }
+ 
+ BOOST_AUTO_TEST_CASE(GroundIsLeftOutOnlyBySwitch)
+diff --git a/tests/s25Main/simple/testWallLight.cpp b/tests/s25Main/simple/testWallLight.cpp
+index 10165ff67..45410697e 100644
+--- a/tests/s25Main/simple/testWallLight.cpp
++++ b/tests/s25Main/simple/testWallLight.cpp
+@@ -3,8 +3,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "CaptureMask.h"
++#include "GlslInterface.h"
+ #include "graphicsMod/TerrainShadow.h"
+ #include "graphicsMod/WallLight.h"
++#include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "hd/HdAssets.h"
+ #include <boost/test/unit_test.hpp>
+@@ -346,7 +348,7 @@ BOOST_AUTO_TEST_CASE(NothingHappensWithoutLightMaps)
+     GLuint light = 0;
+     BOOST_TEST(!wl::getMaskBody(5, 0.5f, values, light));
+     wl::endMask();
+-    wl::filterImage(1, 2, 16, 16);
++    wl::filterImage(1, 2, 0, 16, 16);
+     BOOST_TEST(!wl::getStats().shown);
+     BOOST_TEST(wl::getStats().sprites == 0u);
+     wl::setView(true);
+@@ -366,4 +368,15 @@ BOOST_AUTO_TEST_CASE(SpriteScopeRestores)
+     BOOST_TEST(!wl::isRecording());
+ }
+ 
++BOOST_AUTO_TEST_CASE(FilterTakesTheSunnySideBackInTheShadowOfOthers)
++{
++    // The shadow of other objects on the objects (castShadow::getReceivedTexture) as the unit filterImage binds
++    const glslTest::Interface filter =
++      glslTest::parse(graphicsMod::glsl::Source("light/WallLight.filter.frag.glsl").text());
++    BOOST_TEST_REQUIRE(filter.uniforms.count("received") == 1u);
++    BOOST_TEST(filter.uniforms.at("received").type == "sampler2D");
++    BOOST_TEST_REQUIRE(filter.uniforms.count("receivedOn") == 1u);
++    BOOST_TEST(filter.uniforms.at("receivedOn").type == "float");
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

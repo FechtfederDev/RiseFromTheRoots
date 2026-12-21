@@ -1,0 +1,273 @@
+From e4df60cf9ca5873e45839fa6a739a8910d903ee1 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 575/677] Graphics mod: the frames of a smooth sway fade in and
+ out under cast shadows, no popping of the crowns and shadows
+
+Under cast shadows a tree with a shadow baked into its original sprite is drawn with the alpha test of the bodies
+(0x40 plus a little). The smooth sway blends the next frame over the current one with an alpha of 0 to 1/2, so the
+fixed function alpha test let it through only once its share passed that test: the frame came in at once with a
+quarter of its colour and went out the same way, the crowns popped every frame of the sway. Its silhouette cast at
+full darkness from the first step on, so the shadows on the ground switched with it.
+
+The smooth sway tells the share of the frame of a blend it draws (treePace::getDrawnShare), the sprite hook of the
+adapter sets a castShadow::BlendScope around its sprites. Under it a body under the alpha test is drawn
+with the soft edge of the sprite batch, which tests the alpha of the texture alone and multiplies the share in after
+it; its cover goes into the shadows as for the trees leaning in a gust, so the ground behind the frame coming in takes
+the shadow in its share; and its silhouette casts getBlendCast of its darkness, rising from nothing to the whole at the
+middle of the blend, where the two frames swap, so the shadow has no jump there. Without cast shadows or without the
+smooth sway everything is drawn as before; without the program of the soft edge the body keeps its alpha test.
+---
+ libs/s25main/graphicsMod/CastShadow.cpp    | 29 +++++++++++++++++++++-
+ libs/s25main/graphicsMod/CastShadow.h      | 26 +++++++++++++++++++
+ libs/s25main/graphicsMod/SpriteHook.cpp    | 25 +++++++++++++++++--
+ libs/s25main/graphicsMod/wind/TreePace.cpp | 12 +++++++++
+ libs/s25main/graphicsMod/wind/TreePace.h   |  4 +++
+ tests/s25Main/simple/testCastShadow.cpp    | 17 +++++++++++++
+ 6 files changed, 110 insertions(+), 3 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index 0e75a18aa..a69dd7356 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -121,6 +121,8 @@ namespace {
+         GLfloat alphaMin = 0.f;
+         /// A rock (RockScope): the edge of its sprite takes the shadow too (ROCK_EDGE_MARK)
+         bool rock = false;
++        /// Share of the sprite in its pixels, a frame of a blend (BlendScope): it casts getBlendCast of it
++        float share = 1.f;
+     };
+ 
+     /// A vertex of a visible sprite in the receive pass (getReceiveRamp): where it is drawn, where the sun ray through
+@@ -247,6 +249,8 @@ namespace {
+         bool decoOn = false;
+         /// Sprites under a RockScope
+         bool rockOn = false;
++        /// Share of the frame of a blend drawn now (BlendScope), 0 without one
++        float blendShare = 0.f;
+         /// Sprites under an Unshaded scope: drawn as they are
+         bool unshadedOn = false;
+         /// The objects take on the shadows of the others in this frame (getReceiveRamp): every visible sprite in the
+@@ -729,6 +733,7 @@ namespace {
+         q.flat = flat;
+         q.lengthScale = s.lengthScale;
+         q.rock = s.rockOn;
++        q.share = s.blendShare > 0.f ? s.blendShare : 1.f;
+         if(s.decoOn)
+             q.lengthScale *= getDecoBoost(q.v[3] - q.v[1]);
+         q.darkness = darkness;
+@@ -996,7 +1001,7 @@ namespace {
+             {
+                 h = std::max(h, 0.f);
+                 farShare = std::min(h / fadeHeight, 1.f);
+-                darkness = p.strength * q.strengthScale * (1.f - p.fade * farShare);
++                darkness = p.strength * q.strengthScale * (1.f - p.fade * farShare) * getBlendCast(q.share);
+             }
+             const float yOut = q.flat || y >= q.footY ? y : q.footY - shearY * h;
+             const float dx = q.flat ? 0.f : shearX * h;
+@@ -1954,6 +1959,28 @@ Unshaded::~Unshaded()
+     state().unshadedOn = prevOn_;
+ }
+ 
++BlendScope::BlendScope(const float share) : prevShare_(state().blendShare)
++{
++    RTTR_Assert(share > 0.f && share <= 1.f);
++    state().blendShare = share;
++}
++
++BlendScope::~BlendScope()
++{
++    state().blendShare = prevShare_;
++}
++
++bool isBlending()
++{
++    const State& s = state();
++    return s.active && !s.silent && s.blendShare > 0.f;
++}
++
++float getBlendCast(const float share)
++{
++    return std::min(2.f * share, 1.f);
++}
++
+ float getRockLength()
+ {
+     constexpr float percent = 100.f;
+diff --git a/libs/s25main/graphicsMod/CastShadow.h b/libs/s25main/graphicsMod/CastShadow.h
+index 5bda5b402..46f547e18 100644
+--- a/libs/s25main/graphicsMod/CastShadow.h
++++ b/libs/s25main/graphicsMod/CastShadow.h
+@@ -200,6 +200,32 @@ private:
+     bool prevOn_;
+ };
+ 
++/// One of two neighbouring frames of the sway of a tree drawn blended (set by the sprite hook of the adapter around
++/// their sprites, treePace::getDrawnShare): while an instance exists and cast shadows are active, the sprites drawn put
++/// their cover into the shadows (addCover, isBlending) and cast getBlendCast of the darkness. share: that of the frame
++/// (1 the frame below, up to 1/2 the one above). Without it the faint frame coming in turned a pixel from the shaded
++/// ground into an object out of the shadow at once and its silhouette cast at full darkness. Without cast shadows it
++/// does nothing.
++class BlendScope
++{
++public:
++    explicit BlendScope(float share);
++    ~BlendScope();
++    BlendScope(const BlendScope&) = delete;
++    BlendScope& operator=(const BlendScope&) = delete;
++
++private:
++    float prevShare_;
++};
++
++/// True while a BlendScope exists and cast shadows are active: the sprites drawn put their cover into the shadows
++bool isBlending();
++
++/// Share of the darkness a frame of a blend casts at its share of the blend (BlendScope): the frame coming in from 0 to
++/// the whole at the middle of the blend, where the two frames swap, so the silhouettes of both make the shadow there
++/// and it has no jump; the frame below casts the whole
++float getBlendCast(float share);
++
+ /// Setting "cast_shadow_rock_length": length of the shadow of a rock relative to that of other objects, in percent
+ /// (never shorter). The sheared silhouette of a low, wide rock lies mostly behind it, a longer one reaches the ground
+ /// to its right as the shadow of a tree does.
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index cfb44f748..916124d3a 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -24,6 +24,7 @@
+ #include "ogl/glSmartBitmap.h"
+ #include <algorithm>
+ #include <cstdint>
++#include <optional>
+ 
+ namespace graphicsMod::spriteHook {
+ 
+@@ -70,7 +71,7 @@ namespace {
+                 const bool hasLight = !strips.lightColors.empty();
+                 // Under the alpha test (cast shadows) with a soft edge, its cover into the shadows: an edge that
+                 // moves by a part of a pixel does not switch a pixel between leaf and the bright or shaded ground
+-                if(minAlpha > 0.f)
++                if(minAlpha > 0.f || castShadow::isBlending())
+                     castShadow::addCover(texture, numStripVertices, leaning, minAlpha);
+                 if(spriteBatch::hasSoftEdge())
+                 {
+@@ -88,6 +89,18 @@ namespace {
+                 return;
+             }
+         }
++        // A frame of a blended sway: its cover into the shadows, the ground behind it takes the shadow in its share.
++        // Under the alpha test (cast shadows) with a soft edge, that tests the alpha of the texture alone: the frame
++        // coming in with its share as the alpha would appear at once where the share passes the alpha test.
++        if(!shadow && castShadow::isBlending())
++        {
++            castShadow::addCover(texture, numVertices, arrays, minAlpha);
++            if(minAlpha > 0.f && spriteBatch::hasSoftEdge())
++            {
++                spriteBatch::addSoftEdge(texture, numVertices, arrays, nullptr, minAlpha);
++                return;
++            }
++        }
+         spriteBatch::add(texture, numVertices, arrays, minAlpha);
+     }
+ } // namespace
+@@ -236,7 +249,11 @@ void draw(const Texture& texture, GLsizei numVertices, unsigned playerColor, boo
+     // of the original (the mask keeps them)
+     if(objectList::isRecording())
+         objectList::addSprite(texture, numVertices, playerColor, shadow, arrays);
+-    // Cast shadows: the shadows of the original are left out, the objects cast their own
++    // Cast shadows: the shadows of the original are left out, the objects cast their own (a frame of a blended sway
++    // in its share)
++    std::optional<castShadow::BlendScope> blend;
++    if(const std::optional<float> share = treePace::getDrawnShare())
++        blend.emplace(*share);
+     const castShadow::SpriteUse use = castShadow::onSprite(texture, numVertices, shadow, arrays);
+     if(use == castShadow::SpriteUse::Skip)
+         return;
+@@ -277,6 +294,10 @@ bool collect(const Texture& texture, GLsizei numVertices, unsigned playerColor,
+         objectList::addSprite(texture, numVertices, playerColor, shadow, &arrays);
+     const bool groundShaded =
+       !shadow && texture.groundShade && frame::current().world.hdGround && spriteBatch::canShade();
++    // (a frame of a blended sway casts and covers in its share)
++    std::optional<castShadow::BlendScope> blend;
++    if(const std::optional<float> share = treePace::getDrawnShare())
++        blend.emplace(*share);
+     const castShadow::SpriteUse use = castShadow::onSprite(texture, numVertices, shadow, &arrays);
+     if(use == castShadow::SpriteUse::Skip)
+         return true;
+diff --git a/libs/s25main/graphicsMod/wind/TreePace.cpp b/libs/s25main/graphicsMod/wind/TreePace.cpp
+index 470fcaae0..cd3569094 100644
+--- a/libs/s25main/graphicsMod/wind/TreePace.cpp
++++ b/libs/s25main/graphicsMod/wind/TreePace.cpp
+@@ -27,6 +27,8 @@ namespace {
+ 
+     /// Node of the tree being drawn (TreeScope)
+     std::optional<MapPoint> currentNode;
++    /// Share of the frame of a blend drawn now (getDrawnShare)
++    std::optional<float> drawnShare;
+ 
+     /// Frame of the sway of a grown tree that bmp is
+     struct Frame
+@@ -117,11 +119,21 @@ bool draw(glSmartBitmap& bmp, const DrawPoint& drawPt, const unsigned color, con
+     // Without an HD image of the other frame the blend would show the original in it
+     if(!hdAssets::getTexture(below) || !hdAssets::getTexture(above))
+         return false;
++    drawnShare = 1.f;
+     drawWhole(below, drawPt, color, playerColor);
+     const auto alpha = static_cast<unsigned>(std::lround(blend.aboveShare * static_cast<float>(MAX_ALPHA)));
+     if(alpha > 0)
++    {
++        drawnShare = static_cast<float>(alpha) / static_cast<float>(MAX_ALPHA);
+         drawWhole(above, drawPt, setAlpha(color, alpha), playerColor);
++    }
++    drawnShare.reset();
+     return true;
+ }
+ 
++std::optional<float> getDrawnShare()
++{
++    return drawnShare;
++}
++
+ } // namespace graphicsMod::treePace
+diff --git a/libs/s25main/graphicsMod/wind/TreePace.h b/libs/s25main/graphicsMod/wind/TreePace.h
+index d8db65a74..edc933344 100644
+--- a/libs/s25main/graphicsMod/wind/TreePace.h
++++ b/libs/s25main/graphicsMod/wind/TreePace.h
+@@ -69,4 +69,8 @@ private:
+ /// draw bmp as it is.
+ bool draw(glSmartBitmap& bmp, const DrawPoint& drawPt, unsigned color, unsigned playerColor);
+ 
++/// While draw draws the two frames of a blend: the share of the frame drawn now (1 the frame below, up to 1/2 the one
++/// above, its alpha), else empty
++std::optional<float> getDrawnShare();
++
+ } // namespace graphicsMod::treePace
+diff --git a/tests/s25Main/simple/testCastShadow.cpp b/tests/s25Main/simple/testCastShadow.cpp
+index abf44b573..1e0ab6e0b 100644
+--- a/tests/s25Main/simple/testCastShadow.cpp
++++ b/tests/s25Main/simple/testCastShadow.cpp
+@@ -436,6 +436,23 @@ BOOST_AUTO_TEST_CASE(ShadersOfTheShadowOnTheObjects)
+                boost::test_tools::per_element());
+ }
+ 
++BOOST_AUTO_TEST_CASE(FramesOfABlendCastWithoutAJump)
++{
++    // The frame below casts the whole, the one coming in nothing at first
++    BOOST_TEST(cs::getBlendCast(1.f) == 1.f);
++    BOOST_TEST(cs::getBlendCast(0.f) == 0.f);
++    // Where the frames swap, both cast the whole: the shadow is the same before and after the swap
++    BOOST_TEST(cs::getBlendCast(0.5f) == 1.f);
++    BOOST_TEST(cs::getBlendCast(0.25f) == 0.5f);
++    // Without cast shadows a frame of a blend puts no cover into them
++    cs::beginObjects(graphicsMod::frame::current());
++    {
++        const cs::BlendScope blend(0.25f);
++        BOOST_TEST(!cs::isBlending());
++    }
++    cs::endObjects();
++}
++
+ BOOST_AUTO_TEST_CASE(LowerEdgesOfABodyWithoutItsGround)
+ {
+     // A wall (columns 0-1, rows 0-5) behind a yard (columns 0-3, rows 6-7), the origin in row 8 below the yard

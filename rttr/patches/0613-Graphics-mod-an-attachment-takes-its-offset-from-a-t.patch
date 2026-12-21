@@ -1,0 +1,425 @@
+From c762a5675e982f46d2aafdbea3e3fb94c20ec0eb Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 613/677] Graphics mod: an attachment takes its offset from a
+ table by the original of its body
+
+The catapult on the roof of the catapult house is drawn at the same place on
+every tower, but the towers differ: the deck of the nation specific tower of the
+Japanese (addon) lies 4 pixels further right than that of the others. The offset
+that moves the catapult onto the deck is a property of the original tower, not
+of its HD graphics, so it belongs to the catapult: the optional field
+"aufsatz_versatz_je_koerper" of its HD entry maps the content MD5 of the
+original of a body to [dx, dy]. With the field the catapult moves by the value
+for the body it is drawn on, (0, 0) on a body not in it, and the field
+"aufsatz_versatz" of the body no longer counts. Without the field nothing
+changes. Display only.
+---
+ libs/s25main/graphicsMod/SpriteHook.cpp       |  18 ++--
+ libs/s25main/graphicsMod/SpriteHook.h         |  13 ++-
+ libs/s25main/hd/HdAssets.cpp                  |  71 ++++++++++--
+ libs/s25main/hd/HdAssets.h                    |  10 ++
+ .../ogl/glArchivItem_Bitmap_Player.cpp        |   2 +-
+ tests/s25Main/UI/testHdAssets.cpp             | 101 +++++++++++++++++-
+ 6 files changed, 189 insertions(+), 26 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index a413c91f2..614345279 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -37,7 +37,7 @@ namespace {
+     Observer* currentObserver = nullptr;
+     castShadow::Renderer* currentShadows = nullptr;
+     std::optional<Position> currentFoot;
+-    PointF currentAttachmentShift(0.f, 0.f);
++    const glSmartBitmap* currentAttachmentBody = nullptr;
+ 
+     /// Alpha test of a sprite in the colours of the map look: without the shadow of the original drawn into it
+     float getColourMinAlpha(const Texture& texture, const castShadow::SpriteUse use)
+@@ -144,23 +144,21 @@ FootScope::~FootScope()
+     currentFoot = prev_;
+ }
+ 
+-AttachmentScope::AttachmentScope(const glSmartBitmap& body) : prev_(currentAttachmentShift)
++AttachmentScope::AttachmentScope(const glSmartBitmap& body) : prev_(currentAttachmentBody)
+ {
+-    currentAttachmentShift = PointF(0.f, 0.f);
+-    if(!hdAssets::isActive())
+-        return;
+-    if(const hdAssets::Texture* hdTex = hdAssets::getTexture(body))
+-        currentAttachmentShift = hdTex->attachmentOffset.value_or(PointF(0.f, 0.f));
++    currentAttachmentBody = &body;
+ }
+ 
+ AttachmentScope::~AttachmentScope()
+ {
+-    currentAttachmentShift = prev_;
++    currentAttachmentBody = prev_;
+ }
+ 
+-PointF getAttachmentShift()
++PointF getAttachmentShift(const libsiedler2::ArchivItem_BitmapBase& bmp)
+ {
+-    return currentAttachmentShift;
++    if(!currentAttachmentBody)
++        return PointF(0.f, 0.f);
++    return hdAssets::getAttachmentOffset(bmp, *currentAttachmentBody);
+ }
+ 
+ ReplaceScope::ReplaceScope(Replacement& replacement) : prev_(currentReplacement)
+diff --git a/libs/s25main/graphicsMod/SpriteHook.h b/libs/s25main/graphicsMod/SpriteHook.h
+index 1d21af5af..7faf9763a 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.h
++++ b/libs/s25main/graphicsMod/SpriteHook.h
+@@ -16,6 +16,9 @@ class glSmartBitmap;
+ namespace graphicsMod::castShadow {
+ class Renderer;
+ }
++namespace libsiedler2 {
++class ArchivItem_BitmapBase;
++}
+ namespace graphicsMod::objectList {
+ struct Entry;
+ }
+@@ -48,8 +51,8 @@ private:
+ };
+ 
+ /// While an instance exists, the single player bitmaps drawn are an attachment on top of body (the catapult on the roof
+-/// of the catapult house): they move by the attachment offset of the HD texture of body (hdAssets::Texture), so they
+-/// sit on its HD platform. Without HD graphics or without the field they stay where the original draws them.
++/// of the catapult house): they move by hdAssets::getAttachmentOffset, so they sit on the platform of the HD graphics.
++/// Without HD graphics or without the fields they stay where the original draws them.
+ class AttachmentScope
+ {
+ public:
+@@ -59,11 +62,11 @@ public:
+     AttachmentScope& operator=(const AttachmentScope&) = delete;
+ 
+ private:
+-    PointF prev_;
++    const glSmartBitmap* prev_;
+ };
+-/// glArchivItem_Bitmap_Player::Draw: how far the bitmap is moved in pixels of the original, (0, 0) outside of an
++/// glArchivItem_Bitmap_Player::Draw: how far bmp is moved in pixels of the original, (0, 0) outside of an
+ /// AttachmentScope
+-PointF getAttachmentShift();
++PointF getAttachmentShift(const libsiedler2::ArchivItem_BitmapBase& bmp);
+ 
+ /// An effect of the mod drawn instead of single bitmaps of the original (the smoke and the fire of the objects in the
+ /// world, set by the object hook of the adapter around an object that has them)
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 73a0ad4c8..bd02c114d 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -95,6 +95,8 @@ namespace {
+         std::string groundColorMap;
+         /// Field "aufsatz_versatz" (Texture::attachmentOffset)
+         std::optional<PointF> attachmentOffset;
++        /// Field "aufsatz_versatz_je_koerper" (DirectTexture::bodyOffsets)
++        std::optional<std::map<std::string, PointF>> bodyOffsets;
+         /// Field "schatten_flach": the object lies on the ground, its shadow is flat (DirectTexture::flatShadow)
+         bool flatShadow = false;
+         bool isShadow = false;
+@@ -205,6 +207,9 @@ namespace {
+         /// Sprites of the last preload in its order, and those of them not reset or destroyed since
+         std::vector<const glSmartBitmap*> preloadOrder;
+         std::unordered_set<const glSmartBitmap*> preloaded;
++        /// Content MD5 of the originals of the bodies of attachments (getAttachmentOffset), dropped with any archive
++        /// loaded because the bitmaps of the archive it replaces are gone
++        std::unordered_map<const libsiedler2::ArchivItem_BitmapBase*, std::string> bodyMd5s;
+     };
+ 
+     unsigned idx(Area area) { return static_cast<unsigned>(area); }
+@@ -512,8 +517,8 @@ namespace {
+     /// lies a few pixels off that of the original, a larger value is a broken entry
+     constexpr float MAX_ATTACHMENT_OFFSET = 16.f;
+ 
+-    /// Field "aufsatz_versatz": [dx, dy] in pixels of the original
+-    PointF readAttachmentOffset(const boost::property_tree::ptree& node)
++    /// Field "aufsatz_versatz" (or a value of "aufsatz_versatz_je_koerper"): [dx, dy] in pixels of the original
++    PointF readAttachmentOffset(const boost::property_tree::ptree& node, const std::string& field)
+     {
+         std::vector<float> values;
+         for(const auto& child : node)
+@@ -523,12 +528,36 @@ namespace {
+            }))
+         {
+             const std::string limit = std::to_string(static_cast<int>(MAX_ATTACHMENT_OFFSET));
+-            throw std::runtime_error("'aufsatz_versatz' must be [dx, dy] with values in [-" + limit + ", " + limit
+-                                     + "]");
++            throw std::runtime_error("'" + field + "' must be [dx, dy] with values in [-" + limit + ", " + limit + "]");
+         }
+         return PointF(values[0], values[1]);
+     }
+ 
++    /// The text names a content MD5 (getContentMd5): 32 lower case hexadecimal digits
++    bool isContentMd5(const std::string& text)
++    {
++        return text.size() == 32 && std::all_of(text.begin(), text.end(), [](const char c) {
++                   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
++               });
++    }
++
++    /// Field "aufsatz_versatz_je_koerper": {"<content MD5 of the original of a body>": [dx, dy], ...}
++    std::map<std::string, PointF> readBodyOffsets(const boost::property_tree::ptree& node)
++    {
++        const std::string field = "aufsatz_versatz_je_koerper";
++        // A scalar has data but no children, an array has children without keys
++        if(!node.data().empty())
++            throw std::runtime_error("'" + field + "' must be an object");
++        std::map<std::string, PointF> offsets;
++        for(const auto& [bodyMd5, offset] : node)
++        {
++            if(!isContentMd5(bodyMd5))
++                throw std::runtime_error("'" + field + "' must have content MD5s as keys");
++            offsets[bodyMd5] = readAttachmentOffset(offset, field);
++        }
++        return offsets;
++    }
++
+     LayerSpec readLayer(const boost::property_tree::ptree& node, const boost::filesystem::path& dir,
+                         const std::string& imageKey)
+     {
+@@ -1120,6 +1149,7 @@ namespace {
+         geometry.upload(bufSize, result);
+         result.texSize = PointF(buffer.getWidth(), buffer.getHeight()) / static_cast<float>(factor);
+         result.flatShadow = spec.flatShadow;
++        result.bodyOffsets = spec.bodyOffsets;
+         return result;
+     }
+     /// Item at index of the archive the indices of the entries refer to. A BOB file (carrier.bob, jobs.bob, boat.bob)
+@@ -1284,9 +1314,7 @@ namespace {
+             }
+             if(const auto contentMd5 = entry.get_optional<std::string>("inhalt_md5"))
+             {
+-                if(contentMd5->size() != 32 || !std::all_of(contentMd5->begin(), contentMd5->end(), [](char c) {
+-                       return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+-                   }))
++                if(!isContentMd5(*contentMd5))
+                     throw std::runtime_error("'inhalt_md5' must be 32 lower case hexadecimal digits");
+                 spec.contentMd5 = *contentMd5;
+             }
+@@ -1304,7 +1332,9 @@ namespace {
+             readPath("bodenfarbe", spec.groundColorMap);
+             spec.flatShadow = entry.get<bool>("schatten_flach", false);
+             if(const auto offset = entry.get_child_optional("aufsatz_versatz"))
+-                spec.attachmentOffset = readAttachmentOffset(*offset);
++                spec.attachmentOffset = readAttachmentOffset(*offset, "aufsatz_versatz");
++            if(const auto offsets = entry.get_child_optional("aufsatz_versatz_je_koerper"))
++                spec.bodyOffsets = readBodyOffsets(*offsets);
+             std::optional<LayerSpec> shadow;
+             if(const auto shadowNode = entry.get_child_optional("schatten"))
+             {
+@@ -1488,6 +1518,7 @@ void unload()
+     s.lightRange = DEFAULT_LIGHT_RANGE;
+     s.loaded = s.shown = false;
+     s.dirs.clear();
++    s.bodyMd5s.clear();
+ }
+ 
+ bool isLoaded()
+@@ -1744,6 +1775,7 @@ std::string getContentMd5(const libsiedler2::ArchivItem_BitmapBase& bmp)
+ void onArchiveLoaded(const ResourceId& id, const libsiedler2::Archiv& archive)
+ {
+     State& s = state();
++    s.bodyMd5s.clear();
+     if(!s.loaded)
+         return;
+     bool found = false;
+@@ -1933,6 +1965,29 @@ const DirectTexture* getDirectTexture(const libsiedler2::ArchivItem_BitmapBase&
+     return it->second ? &*it->second : nullptr;
+ }
+ 
++PointF getAttachmentOffset(const libsiedler2::ArchivItem_BitmapBase& attachment, const glSmartBitmap& body)
++{
++    if(!isActive())
++        return PointF(0.f, 0.f);
++    const DirectTexture* hdAttachment = getDirectTexture(attachment);
++    if(!hdAttachment || !hdAttachment->bodyOffsets)
++    {
++        const Texture* hdBody = getTexture(body);
++        return hdBody ? hdBody->attachmentOffset.value_or(PointF(0.f, 0.f)) : PointF(0.f, 0.f);
++    }
++    const auto& items = body.getItems();
++    const auto bodyItem = std::find_if(
++      items.begin(), items.end(), [](const glBitmapItem& item) { return item.type != glBitmapItemType::ShadowBitmap; });
++    if(bodyItem == items.end())
++        return PointF(0.f, 0.f);
++    auto& bodyMd5s = state().bodyMd5s;
++    auto bodyMd5 = bodyMd5s.find(bodyItem->bmp);
++    if(bodyMd5 == bodyMd5s.end())
++        bodyMd5 = bodyMd5s.emplace(bodyItem->bmp, getContentMd5(*bodyItem->bmp)).first;
++    const auto offset = hdAttachment->bodyOffsets->find(bodyMd5->second);
++    return offset != hdAttachment->bodyOffsets->end() ? offset->second : PointF(0.f, 0.f);
++}
++
+ void extendToMargin(const Texture& texture, const Extent& size, Rect& dstArea, Rect& srcArea)
+ {
+     extendToMargin(texture.margin, size, dstArea, srcArea);
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 04102c8d7..2d86e0a78 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
++#include <map>
+ #include <optional>
+ #include <string>
+ #include <vector>
+@@ -280,6 +281,10 @@ struct DirectTexture
+     /// The entry lies on the ground (field "schatten_flach"): under cast shadows it casts no silhouette, its shadow
+     /// bitmap goes flat into the shadow buffer (castShadow::Renderer::onSprite)
+     bool flatShadow = false;
++    /// Field "aufsatz_versatz_je_koerper": the bitmap is an attachment (the catapult on the roof of the catapult house)
++    /// whose offset depends on the original of the body it is drawn on, keyed by the content MD5 of that original
++    /// (getContentMd5). A body not in the table moves it by (0, 0). See getAttachmentOffset.
++    std::optional<std::map<std::string, PointF>> bodyOffsets;
+ };
+ 
+ /// The loader (re)loaded the archive with this resource id: map the package entries to its bitmaps.
+@@ -294,6 +299,11 @@ void repeatPreload();
+ const Texture* getTexture(const glSmartBitmap& bmp);
+ /// HD texture for a single bitmap in the current area or nullptr (draw the original then)
+ const DirectTexture* getDirectTexture(const libsiedler2::ArchivItem_BitmapBase& bmp);
++/// How far attachment (a bitmap drawn on top of body, like the catapult on the roof of the catapult house) moves in
++/// pixels of the original to sit on the HD graphics: the value for the original of body in the field
++/// "aufsatz_versatz_je_koerper" of the HD entry of attachment if it has that field, else the field "aufsatz_versatz"
++/// of the HD entry of body. (0, 0) while no HD graphics are shown.
++PointF getAttachmentOffset(const libsiedler2::ArchivItem_BitmapBase& attachment, const glSmartBitmap& body);
+ /// MD5 of the pixels of the bitmap as the field "inhalt_md5" of an entry names them (32 lower case hexadecimal digits):
+ /// the rows from top to bottom, each pixel as blue, green, red, alpha, a transparent one as 4 zeros
+ std::string getContentMd5(const libsiedler2::ArchivItem_BitmapBase& bmp);
+diff --git a/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp b/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
+index 3872f2354..00f650ce0 100644
+--- a/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
++++ b/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
+@@ -80,7 +80,7 @@ void glArchivItem_Bitmap_Player::draw(Rect dstArea, Rect srcArea, unsigned color
+     vertices[0].y = vertices[3].y = GLfloat(dstArea.top);
+     vertices[1].y = vertices[2].y = GLfloat(dstArea.bottom);
+     // Graphics mod: an attachment moved onto its HD body
+-    const Point<GLfloat> shift = graphicsMod::spriteHook::getAttachmentShift();
++    const Point<GLfloat> shift = graphicsMod::spriteHook::getAttachmentShift(*this);
+     for(unsigned i = 0; i < 4; i++)
+         vertices[i] += shift;
+ 
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index 821eb7f3d..7b97cbcea 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -1342,8 +1342,10 @@ BOOST_AUTO_TEST_CASE(AttachmentMovesOntoTheBodyWithTheField)
+     glSmartBitmap body, plain;
+     body.add(&dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archives[0])[1]));
+     plain.add(&dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archives[1])[1]));
+-    const auto isShift = [](const float x, const float y) {
+-        const PointF shift = graphicsMod::spriteHook::getAttachmentShift();
++    // An attachment without an HD entry of its own
++    const auto attachment = makeArchive();
++    const auto isShift = [&attachment](const float x, const float y) {
++        const PointF shift = graphicsMod::spriteHook::getAttachmentShift(getBitmap(*attachment));
+         return shift.x == x && shift.y == y;
+     };
+     {
+@@ -1394,6 +1396,101 @@ BOOST_AUTO_TEST_CASE(BrokenAttachmentOffsetIsRejected)
+     }
+ }
+ 
++namespace {
++/// Archive with a bitmap of the size and origin of makeArchive at index 1 but other pixels
++std::unique_ptr<libsiedler2::Archiv> makeArchiveWithOtherPixels()
++{
++    auto archive = makeArchive();
++    auto bmp = std::make_unique<libsiedler2::ArchivItem_Bitmap_Raw>();
++    BOOST_TEST_REQUIRE(bmp->create(PixelBufferBGRA(4, 3, ColorBGRA(0xFF405060))) == 0);
++    bmp->setNx(1);
++    bmp->setNy(2);
++    archive->set(1, std::move(bmp));
++    return archive;
++}
++} // namespace
++
++BOOST_AUTO_TEST_CASE(AttachmentTakesTheOffsetOfItsTableForTheOriginalOfTheBody)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    const std::string bodyMd5 = hdAssets::getContentMd5(getBitmap(*makeArchive()));
++    BOOST_TEST_REQUIRE(bodyMd5 != hdAssets::getContentMd5(getBitmap(*makeArchiveWithOtherPixels())));
++    // Both bodies have an offset of their own, the attachment a table with an offset for the first one
++    writePackage(dir, withField(entry("bodyarch", 1, "img.png", 2), "aufsatz_versatz", "[1.5, -3]") + ", "
++                        + withField(entry("otherarch", 1, "img.png", 2), "aufsatz_versatz", "[2, 2]") + ", "
++                        + withField(entry("attacharch", 1, "img.png", 2), "aufsatz_versatz_je_koerper",
++                                    "{\"" + bodyMd5 + "\": [4.25, 0.5]}")
++                        + ", " + entry("plainarch", 1, "img.png", 2));
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    auto bodyArchive = makeArchive();
++    const auto otherArchive = makeArchiveWithOtherPixels();
++    const auto attachArchive = makeArchive();
++    const auto plainArchive = makeArchive();
++    hdAssets::onArchiveLoaded(ResourceId("bodyarch"), *bodyArchive);
++    hdAssets::onArchiveLoaded(ResourceId("otherarch"), *otherArchive);
++    hdAssets::onArchiveLoaded(ResourceId("attacharch"), *attachArchive);
++    hdAssets::onArchiveLoaded(ResourceId("plainarch"), *plainArchive);
++    glSmartBitmap body, other;
++    body.add(&dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*bodyArchive)[1]));
++    other.add(&dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*otherArchive)[1]));
++    const auto isShift = [](const libsiedler2::Archiv& attachment, const float x, const float y) {
++        const PointF shift = graphicsMod::spriteHook::getAttachmentShift(getBitmap(attachment));
++        return shift.x == x && shift.y == y;
++    };
++    {
++        const hdAssets::WorldScope world;
++        {
++            const graphicsMod::spriteHook::AttachmentScope onBody(body);
++            // The table of the attachment wins over the offset of the body, without a table that one counts
++            BOOST_TEST(isShift(*attachArchive, 4.25f, 0.5f));
++            BOOST_TEST(isShift(*plainArchive, 1.5f, -3.f));
++        }
++        {
++            const graphicsMod::spriteHook::AttachmentScope onOther(other);
++            // A body not in the table: no offset at all
++            BOOST_TEST(isShift(*attachArchive, 0.f, 0.f));
++            BOOST_TEST(isShift(*plainArchive, 2.f, 2.f));
++        }
++        hdAssets::setShown(false);
++        {
++            const graphicsMod::spriteHook::AttachmentScope onBody(body);
++            BOOST_TEST(isShift(*attachArchive, 0.f, 0.f));
++        }
++        hdAssets::setShown(true);
++    }
++    // The archive of the body is loaded again with other pixels: the table goes by the new original
++    body.reset();
++    bodyArchive = makeArchiveWithOtherPixels();
++    hdAssets::onArchiveLoaded(ResourceId("bodyarch"), *bodyArchive);
++    body.add(&dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*bodyArchive)[1]));
++    {
++        const hdAssets::WorldScope world;
++        const graphicsMod::spriteHook::AttachmentScope onBody(body);
++        BOOST_TEST(isShift(*attachArchive, 0.f, 0.f));
++    }
++    body.reset();
++    other.reset();
++    hdAssets::unload();
++}
++
++BOOST_AUTO_TEST_CASE(BrokenAttachmentTableIsRejected)
++{
++    const std::string md5(32, 'a');
++    writePackage(dir, withField(entry("attacharch", 1, "img.png", 2), "aufsatz_versatz_je_koerper",
++                                "{\"" + md5 + "\": [-16, 16]}"));
++    BOOST_TEST(hdAssets::load(dir.get().string()) == hdAssets::isPngSupported());
++    hdAssets::unload();
++    for(const std::string& value :
++        std::vector<std::string>{"[1, 2]", "2", "{\"abc\": [1, 2]}", "{\"" + std::string(32, 'A') + "\": [1, 2]}",
++                                 "{\"" + md5 + "\": [16.5, 0]}", "{\"" + md5 + "\": [1]}"})
++    {
++        writePackage(dir, withField(entry("attacharch", 1, "img.png", 2), "aufsatz_versatz_je_koerper", value));
++        BOOST_TEST(!hdAssets::load(dir.get().string()), value);
++        hdAssets::unload();
++    }
++}
++
+ BOOST_AUTO_TEST_CASE(WallLightRange)
+ {
+     BOOST_TEST(hdAssets::parseLightRange(std::nullopt) == hdAssets::DEFAULT_LIGHT_RANGE);

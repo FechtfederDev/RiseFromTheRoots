@@ -1,0 +1,1439 @@
+From 63815c7db85f04410695602d6c6514160101ceca Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 641/677] Far view: the reach of an own building shows as a
+ line under the resting mouse
+
+The game shows the reach of a building under the mouse at once, also that of others, and only with its addon. With the
+new look it was shown in the workshops view alone. Now the line of the action window fades in round an own building the
+game knows a reach of (workshops, military buildings, headquarters, harbour, lookout tower, catapult), after the mouse
+has rested on it for far_view_workshop_reach_rest_ms while the map stood still, whatever the addon. In the military
+view only the buildings that hold land have it: the catapults have a pulse of their own there. The pulse stays with the
+workshops in the economy view as a plan and waits the same way.
+
+The building is looked up in the nodes round the mouse instead of while the objects are drawn, so the normal view needs
+no hook of its own there. Building sites show none.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/graphicsMod/FarViewHooks.h       |   5 +-
+ libs/s25main/graphicsMod/WorldViewHook.cpp    |  49 ++-
+ libs/s25main/graphicsMod/WorldViewHook.h      |   3 +-
+ .../graphicsMod/farview/FarViewGame.cpp       |   6 +-
+ .../graphicsMod/farview/FarViewOverlay.cpp    |   1 +
+ .../graphicsMod/farview/FarViewOverlay.glsl   |   8 +-
+ .../graphicsMod/farview/FarViewReachHover.cpp | 214 +++++++-----
+ .../graphicsMod/farview/FarViewReachHover.h   | 130 ++++++--
+ .../farview/FarViewReachPulse.glsl            |  14 +-
+ .../graphicsMod/farview/FarViewRenderer.h     |   5 +-
+ .../graphicsMod/farview/FarViewWorkshops.cpp  |  16 -
+ .../graphicsMod/farview/FarViewWorkshops.h    |  21 +-
+ .../graphicsMod/languages/graphicsMod.pot     |   4 +-
+ libs/s25main/graphicsMod/languages/rttr-de.po |   8 +-
+ libs/s25main/graphicsMod/main/switches.inc    |  13 +-
+ .../graphicsMod/ui/UiRadiusPreview.cpp        |   9 +-
+ libs/s25main/graphicsMod/ui/UiRadiusPreview.h |   8 +-
+ .../testFarViewReachUnderMouse.cpp            | 304 ++++++++++++++++++
+ .../s25Main/simple/testFarViewReachHover.cpp  | 119 ++++++-
+ tests/s25Main/simple/testMapLook.cpp          |   3 +-
+ 20 files changed, 737 insertions(+), 203 deletions(-)
+ create mode 100644 tests/s25Main/integration/testFarViewReachUnderMouse.cpp
+
+diff --git a/libs/s25main/graphicsMod/FarViewHooks.h b/libs/s25main/graphicsMod/FarViewHooks.h
+index 8d707990a..39f76670a 100644
+--- a/libs/s25main/graphicsMod/FarViewHooks.h
++++ b/libs/s25main/graphicsMod/FarViewHooks.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include "graphicsMod/farview/FarViewMapTable.h"
++#include "graphicsMod/farview/FarViewReachHover.h"
+ #include "graphicsMod/farview/FarViewThreads.h"
+ #include "graphicsMod/farview/FarViewWorkshops.h"
+ 
+@@ -16,8 +17,10 @@ struct ViewsState
+ {
+     /// The own flags drawn in the frame, from which the threads and the lights of the chain are placed
+     farView::goods::Threads threads;
+-    /// The clock of the pulses, the rest of the mouse and the work areas of the workshops view
++    /// The clock of the pulses and the work areas of the workshops view
+     farView::workshops::ViewState workshops;
++    /// The building under the mouse and the line of its reach
++    farView::reachHover::Hover reachHover;
+     /// The ground of the map table under the grid and the zones
+     farView::mapTable::GroundTexture ground;
+ };
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index 088ec8733..b32cadb9b 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -7,6 +7,7 @@
+ #include "GamePlayer.h"
+ #include "Loader.h"
+ #include "RTTR_Assert.h"
++#include "ReturnMapPointWithRadius.h"
+ #include "WindowManager.h"
+ #include "buildings/noBaseBuilding.h"
+ #include "drivers/VideoDriverWrapper.h"
+@@ -56,6 +57,39 @@ namespace {
+         const auto* action = dynamic_cast<const iwAction*>(WINDOWMANAGER.findWindowAtPos(VIDEODRIVER.getMousePos()));
+         return action && action->getSelectedPt() == center;
+     }
++
++    /// The line of the reach round the copy of its centre nearest the middle of the view through the nodes at its edge
++    /// (positions on the map, GameWorldView::RadiusPreview). False: not drawn (uiRadiusPreview::draw)
++    bool drawReach(const GameWorldView& view, const MapPoint center, const std::vector<Position>& outline,
++                   const float opacity)
++    {
++        const GameWorldBase& world = view.getWorld();
++        const Extent mapPx = world.getSize() * Extent(TR_W, TR_H);
++        const DrawPoint middle = view.getOffset() + DrawPoint(view.getSize() / 2u);
++        const DrawPoint centre = GameWorldView::snapToNearestCopy(world.getNodePos(center), middle, mapPx);
++        std::vector<DrawPoint> edge;
++        edge.reserve(outline.size());
++        for(const Position& pt : outline)
++            edge.push_back(GameWorldView::snapToNearestCopy(pt, centre, mapPx) - view.getOffset());
++        return uiRadiusPreview::draw(frame::current(), centre - view.getOffset(), edge, opacity);
++    }
++
++    /// The reach of the own building the mouse rests on
++    void drawReachUnderMouse(const GameWorldView& view, const farView::reachHover::Line& line)
++    {
++        if(!line.getReach() || frame::current().isMaskPass() || captureMask::isActive()
++           || !farView::reachHover::isMainView(view))
++            return;
++        const auto [center, radius] = *line.getReach();
++        const GameWorldBase& world = view.getWorld();
++        std::vector<Position> outline;
++        for(const auto& [pt, distance] : world.getPointsInRadius(center, radius, ReturnMapPointWithRadius{}))
++        {
++            if(distance == radius)
++                outline.push_back(world.getNodePos(pt));
++        }
++        drawReach(view, center, outline, line.getOpacity());
++    }
+ } // namespace
+ 
+ namespace {
+@@ -120,7 +154,7 @@ bool DrawScope::beginObjects()
+     farView::militaryPlan::beginFrame();
+     views.workshops.beginFrame(frame::current(), view_, farView::economyWindow::getHovered);
+     farView::workshopCauses::beginFrame();
+-    farView::reachHover::beginFrame(frame::current(), view_, views.workshops.getMouseRest());
++    views.reachHover.beginFrame(frame::current(), view_);
+     farView::observeGround(views.ground, view_.getViewer(), view_.getFirstPt(), view_.getLastPt());
+     // The views of the far view add the spots of the buildings round the drawn nodes (their glow reaches in)
+     if(drawObjects)
+@@ -155,6 +189,7 @@ void DrawScope::endObjects()
+     // The lights of the chain, the gauges of the productivity and its causes over the workshops of the economy view
+     farView::chainFlow::draw(frame::current(), views.threads);
+     farView::workshopCauses::draw(frame::current(), PointF(view_.viewPosToMap(VIDEODRIVER.getMousePos())));
++    drawReachUnderMouse(view_, views.reachHover.getLine());
+     profile_.emplace(frameProfile::Gui);
+ }
+ 
+@@ -206,18 +241,10 @@ bool drawRadiusPreview(const GameWorldView& view)
+     const auto& preview = view.getRadiusPreview();
+     if(!preview)
+         return false;
+-    // (the reach under the mouse: none, the workshops view shows its own, farView::reachHover)
++    // (the reach under the mouse: none, endObjects has drawn it, farView::reachHover)
+     if(!uiRadiusPreview::showsOutlineUnderMouse() && !isReachToBuild(preview->center))
+         return true;
+-    const GameWorldBase& world = view.getWorld();
+-    const Extent mapPx = world.getSize() * Extent(TR_W, TR_H);
+-    const DrawPoint middle = view.getOffset() + DrawPoint(view.getSize() / 2u);
+-    const DrawPoint centre = GameWorldView::snapToNearestCopy(world.getNodePos(preview->center), middle, mapPx);
+-    std::vector<DrawPoint> edge;
+-    edge.reserve(preview->outline.size());
+-    for(const Position& pt : preview->outline)
+-        edge.push_back(GameWorldView::snapToNearestCopy(pt, centre, mapPx) - view.getOffset());
+-    return uiRadiusPreview::draw(frame::current(), centre - view.getOffset(), edge);
++    return drawReach(view, preview->center, preview->outline, 1.f);
+ }
+ 
+ namespace {
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.h b/libs/s25main/graphicsMod/WorldViewHook.h
+index a7f99dbd1..cc7c9e0be 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.h
++++ b/libs/s25main/graphicsMod/WorldViewHook.h
+@@ -86,7 +86,8 @@ void drawStatus(const noBaseBuilding& building, const DrawPoint& pos, const std:
+ /// The reach of a building the view shows (GameWorldView::getRadiusPreview) drawn by the interface theme round the
+ /// copy of its centre nearest the middle of the view (uiRadiusPreview). False: the view draws its original outline.
+ /// Without the outline under the mouse (uiRadiusPreview::showsOutlineUnderMouse) only the reach of a building to build
+-/// in the action window under the mouse, else none: the workshops view shows its own (farView::reachHover).
++/// in the action window under the mouse, else none: DrawScope::endObjects draws that of the own building the mouse
++/// rests on (farView::reachHover).
+ bool drawRadiusPreview(const GameWorldView& view);
+ 
+ /// One boundary stone of node pt at its position bPos, drawn with its foot at foot (objectHook::StoneScope on the
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 805845d21..ea5f81ae6 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -27,7 +27,6 @@
+ #include "graphicsMod/farview/FarViewMilitaryZones.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewOverlay.h"
+-#include "graphicsMod/farview/FarViewReachHover.h"
+ #include "graphicsMod/farview/FarViewReachPulse.h"
+ #include "graphicsMod/farview/FarViewRenderer.h"
+ #include "graphicsMod/farview/FarViewThreads.h"
+@@ -190,7 +189,7 @@ namespace {
+     }
+ 
+     /// The economy view as a plan: the own flags for the threads, the own buildings of the chain for the light of their
+-    /// roles, the gauges of the productivity over the workshops and the reach of the one under the mouse
++    /// roles and the gauges of the productivity over the workshops
+     void observeChain(const frame::FrameContext& context, goods::Threads& threads, const GameWorldBase& world,
+                       const noBase& object, const DrawPoint& pos)
+     {
+@@ -219,9 +218,6 @@ namespace {
+                 workshopCauses::add(
+                   world, viewerId, workshop,
+                   workshopCauses::getRoof(building, PointF(static_cast<float>(pos.x), static_cast<float>(pos.y))));
+-            if(const std::optional<Spot> reach =
+-                 reachHover::observe(workshop, static_cast<float>(pos.x), static_cast<float>(pos.y)))
+-                overlay::add(*reach);
+         }
+         if(facts.role == ChainRole::None)
+             return;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp b/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+index 5861cb3b8..603b6fd8c 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+@@ -97,6 +97,7 @@ std::array<float, 2> getExtent(const Spot& spot)
+         case SpotKind::WaterBand:
+         case SpotKind::BandRim:
+         case SpotKind::BandPulse:
++        case SpotKind::PulseFront:
+             return {REACH_EXTENT_PER_NODE[0] * spot.radius, REACH_EXTENT_PER_NODE[1] * spot.radius};
+     }
+     RTTR_Assert(false);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+index 317e253d0..0e1bfac47 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+@@ -687,17 +687,19 @@ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+         float px;
+         float nodes = fvNodes(d, px);
+         float sd = (a.z - nodes) * px;
+-        vec2 pulse = kind == FV_KIND_BAND_PULSE ? fvPulseOf(a.w) : vec2(0.0, -1.0);
++        bool isFront = kind == FV_KIND_PULSE_FRONT;
++        vec2 pulse = kind == FV_KIND_BAND_PULSE || isFront ? fvPulseOf(a.w) : vec2(0.0, -1.0);
+         if(pulse.y >= 0.0)
+         {
+-            float front = pulse.x * fvPulseWave(nodes, a.z, pulse.y, px, abs(planScale.x));
++            float merge = isFront ? FV_PULSE_FRONT_MERGE : FV_PULSE_MERGE;
++            float front = pulse.x * fvPulseWave(nodes, a.z, pulse.y, px, abs(planScale.x), merge);
+             if(front > frontA)
+             {
+                 frontA = front;
+                 frontColour = fvPulseFrontColour(b.rgb);
+             }
+         }
+-        if(sd > bandSd)
++        if(!isFront && sd > bandSd)
+         {
+             bandSd = sd;
+             bandFill = a.w;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewReachHover.cpp b/libs/s25main/graphicsMod/farview/FarViewReachHover.cpp
+index f9c71d6f8..e98cd35bb 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewReachHover.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewReachHover.cpp
+@@ -5,7 +5,8 @@
+ #include "graphicsMod/farview/FarViewReachHover.h"
+ #include "RTTR_Assert.h"
+ #include "WindowManager.h"
+-#include "buildings/nobUsual.h"
++#include "buildings/noBaseBuilding.h"
++#include "desktops/dskGameInterface.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewEconomy.h"
+@@ -20,47 +21,14 @@
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldView.h"
+ #include "world/GameWorldViewer.h"
++#include "gameData/BuildingProperties.h"
++#include "gameData/MapConsts.h"
++#include <algorithm>
+ #include <cmath>
+-#include <utility>
+ 
+ namespace graphicsMod::farView::reachHover {
+ 
+ namespace {
+-    /// The workshop whose pulse is drawn in this frame
+-    struct Shown
+-    {
+-        MapPoint pt;
+-        float reachNodes;
+-        float phase;
+-    };
+-
+-    /// The workshop the mouse is on as the objects are drawn: its node and object
+-    struct Hit
+-    {
+-        MapPoint pt;
+-        unsigned objId;
+-    };
+-
+-    std::optional<Shown>& shown()
+-    {
+-        static std::optional<Shown> value;
+-        return value;
+-    }
+-
+-    /// The mouse in pixels of the world view while the view looks for the workshop under it in this frame
+-    std::optional<PointF>& frameMouse()
+-    {
+-        static std::optional<PointF> value;
+-        return value;
+-    }
+-
+-    /// The workshop the mouse is on in the objects drawn so far (the next frame shows its pulse)
+-    std::optional<Hit>& frameHit()
+-    {
+-        static std::optional<Hit> value;
+-        return value;
+-    }
+-
+     /// The building on its plate is half as wide as the plate
+     constexpr float BODY_PER_PLATE_WIDTH = 0.5f;
+     /// The plate is half as high as wide (as its spot, SpotKind::PlinthGears)
+@@ -68,6 +36,19 @@ namespace {
+     /// The roof reaches above the top where the troops stand by a quarter of its height (a hut 40 pixels, a house 55,
+     /// a castle 75: militaryPlan::getTopHeight)
+     constexpr float BODY_HEIGHT_PER_TOP = 1.25f;
++    /// The feet of the buildings the mouse can be on are at most this many nodes from the node nearest to it: a castle
++    /// is three rows high on flat ground, more on a slope that falls away from the viewer
++    constexpr unsigned SEARCH_RADIUS_NODES = 8;
++    /// Seconds the line takes to appear and to go: softly in, out of the way at once
++    constexpr float FADE_IN_S = 0.15f;
++    constexpr float FADE_OUT_S = 0.06f;
++
++    /// The game whose map the view is, nullptr: a view in a window or without a game
++    const dskGameInterface* getGame(const GameWorldView& view)
++    {
++        const auto* game = dynamic_cast<const dskGameInterface*>(WINDOWMANAGER.getCurrentDesktop());
++        return game && &game->getView() == &view ? game : nullptr;
++    }
+ 
+     /// The mouse is on the map: on no window of the game nor of the views
+     bool isMouseOnMap()
+@@ -76,36 +57,27 @@ namespace {
+         return !WINDOWMANAGER.findWindowAtPos(mouse) && !switcher::isOverWindow(mouse);
+     }
+ 
+-    /// The view looks for the workshop under the mouse: whatever the addon "Show building radius" of the game, which
+-    /// only rules the outline of the game under the mouse (most games are set up without it)
+-    bool looksForHovered(const frame::FrameContext& context)
+-    {
+-        return !uiRadiusPreview::showsOutlineUnderMouse() && showsEconomyPlan() && context.world.viewer
+-               && mapLook::isGlowing(context) && isMouseOnMap();
+-    }
+-
+-    /// The own workshop the mouse was on in the last frame with its reach in nodes
+-    const nobUsual* getHovered(const GameWorldView& view, const std::optional<Hit>& hit, unsigned& reach)
++    /// Where the view draws the node: the copy of it nearest to the mouse, in pixels of the view
++    PointF getFoot(const GameWorldView& view, const MapPoint pt, const PointF& mouse)
+     {
+-        if(!hit)
+-            return nullptr;
+-        const auto* building = view.getWorld().getSpecObj<nobUsual>(hit->pt);
+-        // (the same object still: the mouse may have been on one torn down since)
+-        if(!building || building->getObjId() != hit->objId)
+-            return nullptr;
+-        reach = view.getBuildingRadius(building->getBuildingType());
+-        return reach > 0 ? building : nullptr;
++        const GameWorldBase& world = view.getWorld();
++        const Extent mapPx = world.getSize() * Extent(TR_W, TR_H);
++        const DrawPoint near = view.getOffset() + DrawPoint(mouse);
++        return PointF(GameWorldView::snapToNearestCopy(world.getNodePos(pt), near, mapPx) - view.getOffset());
+     }
+ } // namespace
+ 
+-bool isOnWorkshop(const PointF& mouse, const PointF& foot, const BuildingQuality size, const float plateRadiusPx)
++bool isOnBuilding(const PointF& mouse, const PointF& foot, const BuildingQuality size, const float plateRadiusPx,
++                  const bool onPlate)
+ {
+     RTTR_Assert(plateRadiusPx > 0.f);
++    const float bodyRadiusPx = plateRadiusPx * BODY_PER_PLATE_WIDTH;
++    const float groundRadiusPx = onPlate ? plateRadiusPx : bodyRadiusPx;
+     const PointF d = mouse - foot;
+-    const float plateY = d.y / PLATE_HEIGHT_PER_WIDTH;
+-    if(d.x * d.x + plateY * plateY <= plateRadiusPx * plateRadiusPx)
++    const float groundY = d.y / PLATE_HEIGHT_PER_WIDTH;
++    if(d.x * d.x + groundY * groundY <= groundRadiusPx * groundRadiusPx)
+         return true;
+-    return std::abs(d.x) <= plateRadiusPx * BODY_PER_PLATE_WIDTH && d.y <= 0.f
++    return std::abs(d.x) <= bodyRadiusPx && d.y <= 0.f
+            && d.y >= -BODY_HEIGHT_PER_TOP * militaryPlan::getTopHeight(size);
+ }
+ 
+@@ -131,36 +103,120 @@ std::optional<float> getPhase(const double restS, const unsigned restMs, const r
+     return static_cast<float>(loops - std::floor(loops));
+ }
+ 
+-void beginFrame(const frame::FrameContext& context, const GameWorldView& view, workshops::Rest& mouseRest)
++Spot getPulseSpot(const reachPulse::Params& params, const PointF& foot, const unsigned radius, const float phase)
+ {
+-    if(context.isMaskPass())
+-        return;
+-    shown().reset();
+-    const std::optional<Hit> hit = std::exchange(frameHit(), std::nullopt);
+-    frameMouse().reset();
+-    if(!looksForHovered(context))
++    Spot spot = reachPulse::getSpot(params, foot.x, foot.y, static_cast<float>(radius), phase, workshops::AREA_COLOR);
++    spot.kind = SpotKind::PulseFront;
++    return spot;
++}
++
++bool isMainView(const GameWorldView& view)
++{
++    return getGame(view) != nullptr;
++}
++
++std::optional<PointF> getMouse(const GameWorldView& view)
++{
++    if(uiRadiusPreview::showsOutlineUnderMouse())
++        return std::nullopt;
++    const dskGameInterface* game = getGame(view);
++    if(!game || game->getRoadMode() != RoadBuildMode::Disabled || !isMouseOnMap())
++        return std::nullopt;
++    return PointF(view.viewPosToMap(VIDEODRIVER.getMousePos()));
++}
++
++bool showsReachIn(const View view, const BuildingType type)
++{
++    return view != View::Military || BuildingProperties::isMilitary(type) || type == BuildingType::Headquarters
++           || type == BuildingType::HarborBuilding;
++}
++
++const noBaseBuilding* findBuilding(const GameWorldView& view, const MapPoint near, const PointF& mouse,
++                                   const bool onPlate)
++{
++    const GameWorldBase& world = view.getWorld();
++    const unsigned viewerId = view.getViewer().getPlayerId();
++    const float plateRadiusPx = getPlinthParams().radiusPx;
++    const noBaseBuilding* front = nullptr;
++    float frontY = 0.f;
++    for(const MapPoint pt : world.getPointsInRadiusWithCenter(near, SEARCH_RADIUS_NODES))
++    {
++        const auto* building = world.getSpecObj<noBaseBuilding>(pt);
++        if(!building || !isOwnLand(viewerId, building->getPlayer() + 1u))
++            continue;
++        const PointF foot = getFoot(view, pt, mouse);
++        if((!front || foot.y > frontY) && isOnBuilding(mouse, foot, building->getSize(), plateRadiusPx, onPlate))
++        {
++            front = building;
++            frontY = foot.y;
++        }
++    }
++    // (a building site has the type of the building it becomes)
++    if(!front || front->getGOT() == GO_Type::Buildingsite || !showsReachIn(current(), front->getBuildingType())
++       || view.getBuildingRadius(front->getBuildingType()) == 0)
++        return nullptr;
++    return front;
++}
++
++double Rest::update(const unsigned objId, const DrawPoint& offset, const float zoom, const double seconds)
++{
++    // (the time of the overlay may start anew with a game: no rest from before it)
++    const bool isAtRest = objId != 0 && objId == objId_ && offset == offset_ && zoom == zoom_ //-V550
++                          && seconds >= since_;
++    if(!isAtRest)
+     {
+-        mouseRest.update(0u, overlay::getSeconds());
++        objId_ = objId;
++        offset_ = offset;
++        zoom_ = zoom;
++        since_ = seconds;
++    }
++    return seconds - since_;
++}
++
++void Line::update(const std::optional<Reach>& reach, const double seconds)
++{
++    const float passedS = static_cast<float>(std::max(0., seconds - lastSeconds_));
++    lastSeconds_ = seconds;
++    // (the line of another reach goes first)
++    if(reach && (!reach_ || *reach_ == *reach))
++    {
++        reach_ = reach;
++        opacity_ = std::min(1.f, opacity_ + (passedS / FADE_IN_S));
+         return;
+     }
+-    frameMouse() = PointF(view.viewPosToMap(VIDEODRIVER.getMousePos()));
+-    unsigned reach = 0;
+-    const nobUsual* building = getHovered(view, hit, reach);
+-    const double restS = mouseRest.update(building ? building->getObjId() : 0u, overlay::getSeconds());
++    opacity_ = std::max(0.f, opacity_ - (passedS / FADE_OUT_S));
++    if(opacity_ <= 0.f)
++        reach_.reset();
++}
++
++void Hover::beginFrame(const frame::FrameContext& context, const GameWorldView& view)
++{
++    if(context.isMaskPass() || !isMainView(view))
++        return;
++    const bool onPlan = showsEconomyPlan() && mapLook::isGlowing(context);
++    const std::optional<PointF> mouse = getMouse(view);
++    const noBaseBuilding* building = mouse ? findBuilding(view, view.getSelectedPt(), *mouse, onPlan) : nullptr;
++    const double restS = update(view, building, overlay::getSeconds());
+     const reachPulse::Params params = getPulseParams();
+-    if(!building || params.strength <= 0.f)
++    // (the pulse is that of the work of a workshop, the others have the line alone)
++    if(!building || !isWorkshop(building->getBuildingType()) || !onPlan || params.strength <= 0.f)
+         return;
+     if(const std::optional<float> phase = getPhase(restS, getRestMs(), params))
+-        shown() = Shown{building->getPos(), static_cast<float>(reach) + workshops::AREA_EDGE_BEYOND_NODES, *phase};
++    {
++        const PointF foot = getFoot(view, building->getPos(), *mouse);
++        overlay::add(getPulseSpot(params, foot, view.getBuildingRadius(building->getBuildingType()), *phase));
++    }
+ }
+ 
+-std::optional<Spot> observe(const nobUsual& building, const float x, const float y)
++double Hover::update(const GameWorldView& view, const noBaseBuilding* building, const double seconds)
+ {
+-    if(frameMouse() && isOnWorkshop(*frameMouse(), PointF(x, y), building.getSize(), getPlinthParams().radiusPx))
+-        frameHit() = Hit{building.getPos(), building.getObjId()};
+-    if(!shown() || shown()->pt != building.getPos())
+-        return std::nullopt;
+-    return reachPulse::getSpot(getPulseParams(), x, y, shown()->reachNodes, shown()->phase, workshops::AREA_COLOR);
++    const double restS =
++      rest_.update(building ? building->getObjId() : 0u, view.getOffset(), view.getZoomFactor(), seconds);
++    std::optional<Reach> reach;
++    if(building && restS * 1000. >= getRestMs())
++        reach = Reach{building->getPos(), view.getBuildingRadius(building->getBuildingType())};
++    line_.update(reach, seconds);
++    return restS;
+ }
+ 
+ } // namespace graphicsMod::farView::reachHover
+diff --git a/libs/s25main/graphicsMod/farview/FarViewReachHover.h b/libs/s25main/graphicsMod/farview/FarViewReachHover.h
+index 9e3ce6e21..2ca34e0d1 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewReachHover.h
++++ b/libs/s25main/graphicsMod/farview/FarViewReachHover.h
+@@ -4,34 +4,39 @@
+ 
+ #pragma once
+ 
++#include "DrawPoint.h"
+ #include "Point.h"
++#include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewReachPulse.h"
++#include "graphicsMod/farview/FarViewRenderer.h"
+ #include "gameTypes/BuildingQuality.h"
++#include "gameTypes/BuildingType.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include <optional>
+ 
+ class GameWorldView;
+-class nobUsual;
++class noBaseBuilding;
+ namespace graphicsMod::frame {
+ struct FrameContext;
+ }
+-namespace graphicsMod::farView::workshops {
+-class Rest;
+-}
+ 
+-/// The reach of an own workshop the mouse rests on in the workshops view as a plan (register
+-/// far_view_workshop_reach_rest_ms): once the mouse has stayed on the workshop that long, a pulse of light runs out
+-/// from it to the rim of its reach, flares there and dies away, and again while the mouse stays, as the pulse of a
+-/// catapult in the military view (reachPulse, its loop), with its own brightness (far_view_workshop_reach_percent: the
+-/// pulses of the catapults run all the time, this one only on demand). The wait keeps it quiet while the mouse only
+-/// crosses the map. The reach is that the game shows with its addon "Show building radius"
+-/// (GameWorldView::getBuildingRadius), shown here with the addon off as well; with the new look the game shows it
+-/// under the mouse no more (uiRadiusPreview::showsOutlineUnderMouse), as in the original game.
++/// The reach of an own building the mouse rests on (register far_view_workshop_reach_rest_ms): once the mouse has
++/// stayed on the building that long and the map has not moved under it, the line of the reach fades in as the action
++/// window shows it for a building to build (uiRadiusPreview). Every building the game knows a reach of has it: the
++/// area a workshop works in, the land a military building, the headquarters and a harbour hold, the sight of a
++/// lookout tower, the shots of a catapult. In the military view only those that hold land (showsReachIn). In the
++/// economy view as a plan a pulse of light runs out from a workshop to that line with it, and again while the mouse
++/// stays, as the pulse of a catapult in the military view (reachPulse, its loop) but without a rim of its own, with
++/// its own brightness (far_view_workshop_reach_percent: the pulses of the catapults run all the time, this one only
++/// on demand). The wait keeps both quiet while the mouse only crosses the map. The reach is that the game shows with
++/// its addon "Show building radius" (GameWorldView::getBuildingRadius), shown here with the addon off as well; with the
++/// new look the game does not show it under the mouse itself (uiRadiusPreview::showsOutlineUnderMouse), so there is one
++/// line only.
+ ///
+ /// Display only: the buildings of the viewer only (never those of other players), the time that of the overlay.
+ namespace graphicsMod::farView::reachHover {
+ 
+-/// The setting in its unit: milliseconds the mouse rests on a workshop before its pulse starts
++/// The setting in its unit: milliseconds the mouse rests on a building before its reach shows
+ unsigned getRestMs();
+ /// The pulse: "far_view_workshop_reach_percent" as its strength (0 none), the loop that of the catapults
+ reachPulse::Params getPulseParams();
+@@ -40,20 +45,89 @@ reachPulse::Params getPulseParams();
+ /// as the first pulse leaves the workshop, running round with the loop of the pulse
+ std::optional<float> getPhase(double restS, unsigned restMs, const reachPulse::Params& params);
+ 
+-/// The mouse at mouse is on the workshop of size whose foot is at foot (both in pixels of the world view): on its plate
+-/// (plateRadiusPx half its width, half as high) or on the building standing on it (half as wide as the plate, up to
+-/// the top of its roof, a quarter above militaryPlan::getTopHeight). The node under the mouse
+-/// (GameWorldView::getSelectedPt) is the one nearest to it: on the building it is mostly a node above the workshop.
+-bool isOnWorkshop(const PointF& mouse, const PointF& foot, BuildingQuality size, float plateRadiusPx);
+-
+-/// A new frame of the objects starts in view: the own workshop with a reach the mouse was on in the last frame
+-/// (observe), in the workshops view as a plan with the mouse on the map, how long it rests there kept by mouseRest
+-/// (workshops::ViewState::getMouseRest). Nothing in the mask pass (it keeps the workshop of the image).
+-void beginFrame(const frame::FrameContext& context, const GameWorldView& view, workshops::Rest& mouseRest);
+-
+-/// An own workshop of the workshops view drawn with its foot at (x, y) in pixels of the world view: notes whether the
+-/// mouse is on it (isOnWorkshop, the one drawn last in front) and gives its pulse if it is the one the mouse rests
+-/// on (SpotKind::BandPulse in the copper of the work areas)
+-std::optional<Spot> observe(const nobUsual& building, float x, float y);
++/// The pulse at the phase round the workshop at foot (in world pixels) with its reach of radius nodes: it ends at the
++/// line of the reach, which runs through the outermost nodes (SpotKind::PulseFront)
++Spot getPulseSpot(const reachPulse::Params& params, const PointF& foot, unsigned radius, float phase);
++
++/// The mouse at mouse is on the building of size whose foot is at foot (both in pixels of the world view): on the
++/// building (half as wide as a plate of the economy view, plateRadiusPx half its width, up to the top of its roof, a
++/// quarter above militaryPlan::getTopHeight) or on the ground it stands on (an ellipse half as high as wide): the
++/// whole plate where it is drawn (onPlate), as wide as the building elsewhere. The node under the mouse
++/// (GameWorldView::getSelectedPt) is the one nearest to it: on the building it is mostly a node above its foot.
++bool isOnBuilding(const PointF& mouse, const PointF& foot, BuildingQuality size, float plateRadiusPx, bool onPlate);
++
++/// The view is the map of the game, none in a window on it (iwObservate)
++bool isMainView(const GameWorldView& view);
++/// The mouse in pixels of the view where the reach of the building under it may show. None while a road is built, on a
++/// window of the game or of the views, in a view that is not the map of the game (isMainView), and where the game
++/// shows the reach under the mouse itself.
++std::optional<PointF> getMouse(const GameWorldView& view);
++/// The view shows the line for an own building of the type that has a reach: every view but the military one for all,
++/// that one for the buildings that hold land (its catapults have their own pulse, the workshops are not its business)
++bool showsReachIn(View view, BuildingType type);
++/// The own building with a reach under the mouse (isOnBuilding) the view shown has the line for (showsReachIn), nullptr
++/// for none: of the own buildings round the node near the one in front. One without a line, as a building site, hides
++/// those behind it.
++const noBaseBuilding* findBuilding(const GameWorldView& view, MapPoint near, const PointF& mouse, bool onPlate);
++
++/// How long the mouse has rested on one thing while the map stood still
++class Rest
++{
++public:
++    /// The thing under the mouse now (an object id, 0 for none) in a view with this offset and zoom at seconds: the
++    /// seconds it has been under the mouse without a break (0 for none, when it has just come and while the map moves)
++    double update(unsigned objId, const DrawPoint& offset, float zoom, double seconds);
++
++private:
++    unsigned objId_ = 0;
++    DrawPoint offset_ = DrawPoint(0, 0);
++    float zoom_ = 0.f;
++    double since_ = 0.;
++};
++
++/// A reach round a node of the map in nodes
++struct Reach
++{
++    MapPoint center;
++    unsigned radius;
++
++    bool operator==(const Reach& other) const { return center == other.center && radius == other.radius; }
++};
++
++/// The line of the reach: it fades in softly and out fast, one at a time
++class Line
++{
++public:
++    /// The reach to show at seconds, none if the mouse rests on no building (long enough)
++    void update(const std::optional<Reach>& reach, double seconds);
++    /// The reach drawn now, none while nothing is seen of it
++    const std::optional<Reach>& getReach() const { return reach_; }
++    /// Its opacity, above 0 up to 1
++    float getOpacity() const { return opacity_; }
++
++private:
++    std::optional<Reach> reach_;
++    float opacity_ = 0.f;
++    double lastSeconds_ = 0.;
++};
++
++/// The building under the mouse from frame to frame. The adapter keeps it.
++class Hover
++{
++public:
++    /// A new frame of the objects starts in view: looks for the building under the mouse and lays the pulse of a
++    /// workshop on the overlay in the economy view as a plan. Nothing in the mask pass (it keeps what the image has)
++    /// and in a view that is not the map of the game.
++    void beginFrame(const frame::FrameContext& context, const GameWorldView& view);
++    /// The building under the mouse (nullptr: none) in view at seconds: the line follows. The seconds the mouse has
++    /// rested on it.
++    double update(const GameWorldView& view, const noBaseBuilding* building, double seconds);
++    /// The line to draw over the map of the game
++    const Line& getLine() const { return line_; }
++
++private:
++    Rest rest_;
++    Line line_;
++};
+ 
+ } // namespace graphicsMod::farView::reachHover
+diff --git a/libs/s25main/graphicsMod/farview/FarViewReachPulse.glsl b/libs/s25main/graphicsMod/farview/FarViewReachPulse.glsl
+index 550965993..674952ad5 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewReachPulse.glsl
++++ b/libs/s25main/graphicsMod/farview/FarViewReachPulse.glsl
+@@ -6,11 +6,12 @@
+ // A spot of FV_KIND_BAND_PULSE holds the reach in nodes and the strength of the pulse in whole steps of FV_PULSE_WHOLE
+ // with its phase as the fraction. In the first FV_PULSE_TRAVEL of a loop a front of light runs out from the catapult
+ // to the rim of its reach, the rim flares up as it arrives and dies away until the next one starts; between two pulses
+-// the rim is a faint line.
++// the rim is a faint line. A spot of FV_KIND_PULSE_FRONT is the same without the rim.
+ #ifndef GRAPHICS_MOD_FAR_VIEW_REACH_PULSE_GLSL
+ #define GRAPHICS_MOD_FAR_VIEW_REACH_PULSE_GLSL
+ 
+ const int FV_KIND_BAND_PULSE = 12;
++const int FV_KIND_PULSE_FRONT = 13;
+ const float FV_PULSE_WHOLE = 100.0;
+ 
+ // Share of a loop in which the front runs out to the rim, and the share before it arrives in which the rim flares up
+@@ -18,7 +19,7 @@ const float FV_PULSE_TRAVEL = 0.5;
+ const float FV_PULSE_RISE = 0.06;
+ // The front: its crest and its soft edge outwards in pixels of the screen, its tail inwards falling to 1/e over this
+ // share of the reach, their opacities at the full strength. It grows in over the first FV_PULSE_EMERGE of its way and
+-// fades out over the last FV_PULSE_MERGE, where the flaring rim takes over.
++// fades out over the last FV_PULSE_MERGE, where the flaring rim takes over, without a rim only just before its end.
+ const float FV_PULSE_CREST_PX = 2.5;
+ const float FV_PULSE_EDGE_PX = 1.5;
+ const float FV_PULSE_TAIL = 0.1;
+@@ -26,6 +27,7 @@ const float FV_PULSE_CREST_ALPHA = 0.7;
+ const float FV_PULSE_TAIL_ALPHA = 0.16;
+ const float FV_PULSE_EMERGE = 0.08;
+ const float FV_PULSE_MERGE = 0.2;
++const float FV_PULSE_FRONT_MERGE = 0.06;
+ // The rim: a line this many pixels of the screen wide (wider when near, as the rim of a front line), its opacity at
+ // rest and flared, a glow inwards falling to a third over FV_PULSE_GLOW_PX with its opacity and its light flared
+ const float FV_PULSE_LINE_PX = 2.0;
+@@ -56,9 +58,9 @@ float fvPulseFlare(float phase)
+ }
+ 
+ // Opacity of the front at nodes from the catapult (reach those of its rim) at the phase, px pixels of the map per node
+-// across the edge there, screenPx those per pixel of the screen. The tail is measured in nodes: its hexagon has no seam
+-// where the sides meet.
+-float fvPulseWave(float nodes, float reach, float phase, float px, float screenPx)
++// across the edge there, screenPx those per pixel of the screen, fading out over the last merge of its way. The tail is
++// measured in nodes: its hexagon has no seam where the sides meet.
++float fvPulseWave(float nodes, float reach, float phase, float px, float screenPx, float merge)
+ {
+     if(phase >= FV_PULSE_TRAVEL)
+         return 0.0;
+@@ -69,7 +71,7 @@ float fvPulseWave(float nodes, float reach, float phase, float px, float screenP
+     float tail = behindNodes >= 0.0 ? exp(-behindNodes / (FV_PULSE_TAIL * reach))
+                                     : 1.0 - smoothstep(0.0, FV_PULSE_EDGE_PX, -behindPx);
+     float within = smoothstep(-screenPx, screenPx, (reach - nodes) * px);
+-    float life = smoothstep(0.0, FV_PULSE_EMERGE, way) * (1.0 - smoothstep(1.0 - FV_PULSE_MERGE, 1.0, way));
++    float life = smoothstep(0.0, FV_PULSE_EMERGE, way) * (1.0 - smoothstep(1.0 - merge, 1.0, way));
+     return within * life * max(FV_PULSE_CREST_ALPHA * crest, FV_PULSE_TAIL_ALPHA * tail);
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRenderer.h b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+index 7045dc2ba..9e948ea57 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRenderer.h
++++ b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+@@ -84,7 +84,10 @@ enum class SpotKind : unsigned
+     CircleRosettes,
+     /// The reach as BandRim with a pulse of light running out to its rim (FarViewReachPulse, radius in nodes, strength
+     /// in whole percent with the phase of the pulse as the fraction)
+-    BandPulse
++    BandPulse,
++    /// The pulse of BandPulse alone, without a rim: the light runs out up to the line drawn along the reach
++    /// (FarViewReachHover)
++    PulseFront
+ };
+ 
+ /// A mark of a view on the map, drawn by the overlay of the far view (FarViewOverlay): centre in world pixels, radius
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp b/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp
+index 436e129e3..0bd67ba0d 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewWorkshops.cpp
+@@ -197,22 +197,6 @@ void PulseClock::forget(const double seconds)
+     }
+ }
+ 
+-double Rest::update(const unsigned objId, const double seconds)
+-{
+-    if(objId != objId_)
+-    {
+-        objId_ = objId;
+-        since_ = seconds;
+-    }
+-    // (the time of the overlay may start anew with a game: no rest from before it)
+-    if(objId_ == 0 || seconds < since_)
+-    {
+-        since_ = seconds;
+-        return 0.;
+-    }
+-    return seconds - since_;
+-}
+-
+ void ViewState::beginFrame(const frame::FrameContext& context, const GameWorldView& view, const HoveredType getHovered)
+ {
+     pulses_.forget(overlay::getSeconds());
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWorkshops.h b/libs/s25main/graphicsMod/farview/FarViewWorkshops.h
+index 913b2f0d7..68990139d 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewWorkshops.h
++++ b/libs/s25main/graphicsMod/farview/FarViewWorkshops.h
+@@ -111,30 +111,14 @@ private:
+     std::map<unsigned, Phase> phases_;
+ };
+ 
+-/// How long the mouse has rested on one thing
+-class Rest
+-{
+-public:
+-    /// The thing under the mouse now (an object id, 0 for none) at seconds: the seconds it has been under the mouse
+-    /// without a break (0 for none, and when it has just come)
+-    double update(unsigned objId, double seconds);
+-
+-private:
+-    unsigned objId_ = 0;
+-    double since_ = 0.;
+-};
+-
+ /// The type of workshop under the mouse in the window of the workshops for the player, none elsewhere
+ using HoveredType = std::optional<BuildingType> (*)(const GamePlayer& player);
+ 
+-/// What the workshops view keeps from frame to frame: the clock of the pulses, the rest of the mouse and the work areas
+-/// of the frame. The adapter keeps it.
++/// What the workshops view keeps from frame to frame: the clock of the pulses and the work areas of the frame. The
++/// adapter keeps it.
+ class ViewState
+ {
+ public:
+-    /// The rest of the mouse on a workshop, kept beside the clock of the pulses (farView::reachHover)
+-    Rest& getMouseRest() { return mouseRest_; }
+-
+     /// A new frame of the objects starts in view: the work areas of the own workshops of the chosen types and of the
+     /// type getHovered tells are collected, those reaching into the view laid on the overlay as bands (the band of a
+     /// fisher fills the water only). Nothing in the mask pass or without the workshops view as a plan.
+@@ -152,7 +136,6 @@ public:
+ 
+ private:
+     PulseClock pulses_;
+-    Rest mouseRest_;
+     std::vector<WorkArea> areas_;
+ };
+ 
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 70be35780..17adb23a8 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -3119,7 +3119,7 @@ msgid "Size of the causes (px)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Workshops view as a plan: milliseconds the mouse rests on an own workshop before a pulse of light runs out to the rim of its reach, as the pulse of the catapults (game addon \"Show building radius\")"
++msgid "Milliseconds the mouse rests on an own building while the map stands still before the line of its reach shows, round a workshop in the economy view as a plan with a pulse of light running out to it as from the catapults"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+@@ -3688,7 +3688,7 @@ msgid "Reach of buildings"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Reach of a building on the map (game addon \"Show building radius\"): a bronze line with a dark halo instead of the red squares of the original, the reach under the mouse only in the workshops view as a pulse (0 original, 1 line)"
++msgid "Reach of a building on the map: a bronze line with a dark halo instead of the red squares of the original, also round an own building the mouse rests on, without the game addon \"Show building radius\" too, in the military view only round buildings that hold land (0 original, 1 line)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/sprites/switches.inc
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index ae9b0710a..3dd3bcc5a 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -3124,8 +3124,8 @@ msgid "Size of the causes (px)"
+ msgstr "Größe der Ursachen (px)"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Workshops view as a plan: milliseconds the mouse rests on an own workshop before a pulse of light runs out to the rim of its reach, as the pulse of the catapults (game addon \"Show building radius\")"
+-msgstr "Betriebe als Plan: Millisekunden, die die Maus auf einem eigenen Betrieb ruht, bevor ein Lichtpuls bis an den Rand seiner Reichweite läuft, wie der Puls der Katapulte (Spiel-Addon „Show building radius“)"
++msgid "Milliseconds the mouse rests on an own building while the map stands still before the line of its reach shows, round a workshop in the economy view as a plan with a pulse of light running out to it as from the catapults"
++msgstr "Millisekunden, die die Maus bei stehender Karte auf einem eigenen Gebäude ruht, bevor die Linie seiner Reichweite erscheint, um einen Betrieb in der Wirtschaft als Plan mit einem Lichtpuls, der wie bei den Katapulten bis an sie läuft"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+ msgid "Rest before the reach (ms)"
+@@ -3693,8 +3693,8 @@ msgid "Reach of buildings"
+ msgstr "Reichweite der Gebäude"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Reach of a building on the map (game addon \"Show building radius\"): a bronze line with a dark halo instead of the red squares of the original, the reach under the mouse only in the workshops view as a pulse (0 original, 1 line)"
+-msgstr "Reichweite eines Gebäudes auf der Karte (Spiel-Addon „Show building radius“): eine Bronzelinie mit dunklem Saum statt der roten Quadrate des Originals, die Reichweite unter der Maus nur noch in der Ansicht Betriebe als Puls (0 Original, 1 Linie)"
++msgid "Reach of a building on the map: a bronze line with a dark halo instead of the red squares of the original, also round an own building the mouse rests on, without the game addon \"Show building radius\" too, in the military view only round buildings that hold land (0 original, 1 line)"
++msgstr "Reichweite eines Gebäudes auf der Karte: eine Bronzelinie mit dunklem Saum statt der roten Quadrate des Originals, auch um ein eigenes Gebäude, auf dem die Maus ruht, ebenso ohne das Spiel-Addon „Show building radius“, in der Ansicht Militär nur um Gebäude, die Land halten (0 Original, 1 Linie)"
+ 
+ #: libs/s25main/graphicsMod/sprites/switches.inc
+ msgid "Wind in the forests: share of the height of a tree from its foot that stays rigid in percent, the crown above it bends"
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index ff000d17c..d004cd1a9 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -17,9 +17,10 @@ GM_SWITCH(new_look, Main, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-
+           gettext_noop("Top level"), "", gettext_noop("New look"), "", gettext_noop("New look (F5)"))
+ GM_SWITCH(radius_preview, Main, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-12-13",
+           gettext_noop("Top level"), "", gettext_noop("Reach of buildings"), "",
+-          gettext_noop("Reach of a building on the map (game addon \"Show building radius\"): a bronze line with a "
+-                       "dark halo instead of the red squares of the original, the reach under the mouse only in the "
+-                       "workshops view as a pulse (0 original, 1 line)"))
++          gettext_noop("Reach of a building on the map: a bronze line with a dark halo instead of the red squares of "
++                       "the original, also round an own building the mouse rests on, without the game addon \"Show "
++                       "building radius\" too, in the military view only round buildings that hold land (0 original, 1 "
++                       "line)"))
+ GM_SWITCH(ui_theme, Main, true, true, 0, 1, 0x03, 0, 1, Stages, Accepted, "2026-11-07",
+           gettext_noop("Top level"), "", gettext_noop("New interface"), "",
+           gettext_noop("New interface (0 off, 1 Roman plan)"))
+@@ -449,9 +450,9 @@ GM_SWITCH(far_view_workshop_cause_px, Main, false, true, 12, 48, 0, 19, 19, Swit
+                        "interface"))
+ GM_SWITCH(far_view_workshop_reach_rest_ms, Main, false, true, 0, 2000, 0, 500, 500, Switch, Accepted, "2026-12-13",
+           gettext_noop("Top level"), "", gettext_noop("Rest before the reach (ms)"), "far_view_economy_plan",
+-          gettext_noop("Workshops view as a plan: milliseconds the mouse rests on an own workshop before a pulse of "
+-                       "light runs out to the rim of its reach, as the pulse of the catapults (game addon \"Show "
+-                       "building radius\")"))
++          gettext_noop("Milliseconds the mouse rests on an own building while the map stands still before the line of "
++                       "its reach shows, round a workshop in the economy view as a plan with a pulse of light running "
++                       "out to it as from the catapults"))
+ GM_SWITCH(far_view_workshop_reach_percent, Main, false, true, 0, 200, 0, 100, 100, Switch, Accepted, "2026-12-13",
+           gettext_noop("Top level"), "", gettext_noop("Pulse of the reach (percent)"), "far_view_economy_plan",
+           gettext_noop("Workshops view as a plan: brightness in percent of the pulse of light running out to the rim "
+diff --git a/libs/s25main/graphicsMod/ui/UiRadiusPreview.cpp b/libs/s25main/graphicsMod/ui/UiRadiusPreview.cpp
+index 753df8611..f2350d524 100644
+--- a/libs/s25main/graphicsMod/ui/UiRadiusPreview.cpp
++++ b/libs/s25main/graphicsMod/ui/UiRadiusPreview.cpp
+@@ -45,8 +45,10 @@ bool showsOutlineUnderMouse()
+     return showsOutlineUnderMouse(newLook::isOn(), reg::value(reg::Key::radius_preview));
+ }
+ 
+-bool draw(const frame::FrameContext& context, const DrawPoint& centre, const std::vector<DrawPoint>& edge)
++bool draw(const frame::FrameContext& context, const DrawPoint& centre, const std::vector<DrawPoint>& edge,
++          const float opacity)
+ {
++    RTTR_Assert(opacity >= 0.f && opacity <= 1.f);
+     if(!newLook::isOn() || reg::value(reg::Key::radius_preview) == 0)
+         return false;
+     const std::vector<DrawPoint> ring = getRing(centre, edge);
+@@ -58,8 +60,9 @@ bool draw(const frame::FrameContext& context, const DrawPoint& centre, const std
+     glEnable(GL_BLEND);
+     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+     glDisable(GL_TEXTURE_2D);
+-    uiPainter::polyline(ring, HALO_PX / screenPerWorld, HALO, screenPerWorld);
+-    uiPainter::polyline(ring, LINE_PX / screenPerWorld, uiTokens::ORNAMENT, screenPerWorld);
++    uiPainter::polyline(ring, HALO_PX / screenPerWorld, uiTokens::withAlpha(HALO, opacity), screenPerWorld);
++    uiPainter::polyline(ring, LINE_PX / screenPerWorld, uiTokens::withAlpha(uiTokens::ORNAMENT, opacity),
++                        screenPerWorld);
+     glPopAttrib();
+     return true;
+ }
+diff --git a/libs/s25main/graphicsMod/ui/UiRadiusPreview.h b/libs/s25main/graphicsMod/ui/UiRadiusPreview.h
+index 00e61a1b9..b3fcf4201 100644
+--- a/libs/s25main/graphicsMod/ui/UiRadiusPreview.h
++++ b/libs/s25main/graphicsMod/ui/UiRadiusPreview.h
+@@ -20,13 +20,15 @@ namespace graphicsMod::uiRadiusPreview {
+ /// the end. Fewer than three nodes: none.
+ std::vector<DrawPoint> getRing(const DrawPoint& centre, std::vector<DrawPoint> edge);
+ /// Draws the ring of the nodes at the edge round the centre (positions as the view draws, after its offset). False
+-/// without the new look or with the setting radius_preview off: the view draws the original then.
+-bool draw(const frame::FrameContext& context, const DrawPoint& centre, const std::vector<DrawPoint>& edge);
++/// without the new look or with the setting radius_preview off: the view draws the original then. The opacity (0 to 1)
++/// is that of the whole line, for one that fades.
++bool draw(const frame::FrameContext& context, const DrawPoint& centre, const std::vector<DrawPoint>& edge,
++          float opacity = 1.f);
+ 
+ /// The game shows the reach of the building under the mouse in every view
+ /// (GameWorldView::updateRadiusPreviewForMousePos, which the original game does not have): without the new look
+ /// (newLookOn) or with the setting radius_preview off. Else only the action window shows a reach, of the building to
+-/// build, and the workshops view the reach of an own workshop the mouse rests on (farView::reachHover).
++/// build, and the mod that of an own building the mouse rests on, whatever the addon (farView::reachHover).
+ bool showsOutlineUnderMouse(bool newLookOn, int setting);
+ /// The same for the new look and the setting now
+ bool showsOutlineUnderMouse();
+diff --git a/tests/s25Main/integration/testFarViewReachUnderMouse.cpp b/tests/s25Main/integration/testFarViewReachUnderMouse.cpp
+new file mode 100644
+index 000000000..e013e5aa9
+--- /dev/null
++++ b/tests/s25Main/integration/testFarViewReachUnderMouse.cpp
+@@ -0,0 +1,304 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GamePlayer.h"
++#include "WindowManager.h"
++#include "buildings/noBuildingSite.h"
++#include "buildings/nobBaseWarehouse.h"
++#include "desktops/dskGameInterface.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "factories/BuildingFactory.h"
++#include "graphicsMod/NewLook.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/WorldViewHook.h"
++#include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/farview/FarViewReachHover.h"
++#include "graphicsMod/farview/FarViewSwitcher.h"
++#include "graphicsMod/ui/UiTheme.h"
++#include "ingameWindows/IngameWindow.h"
++#include "uiHelper/uiHelpers.hpp"
++#include "worldFixtures/CreateEmptyWorld.h"
++#include "worldFixtures/WorldFixture.h"
++#include "world/GameWorldView.h"
++#include "world/GameWorldViewer.h"
++#include "gameData/JobConsts.h"
++#include "gameData/MilitaryConsts.h"
++#include <boost/test/unit_test.hpp>
++#include <array>
++#include <memory>
++#include <utility>
++
++namespace farView = graphicsMod::farView;
++namespace hover = graphicsMod::farView::reachHover;
++namespace reg = graphicsMod::reg;
++
++namespace {
++struct MapDesktop : dskGameInterface
++{
++    explicit MapDesktop(std::shared_ptr<Game> game)
++        : dskGameInterface(std::move(game), std::shared_ptr<NWFInfo>(), VIEWER, false)
++    {}
++    void msgPaintBefore() override {}
++    void msgPaintAfter() override {}
++
++    static constexpr unsigned VIEWER = 0;
++};
++
++/// The map of a game of two players with the view on the land of the first, every switch of the register on its default
++struct ReachFixture : uiHelper::Fixture
++{
++    WorldFixture<CreateEmptyWorld, 2, 40, 40> game;
++    MapDesktop* desktop;
++    GameWorldView* view;
++    hover::Hover state;
++
++    ReachFixture()
++    {
++        reg::resetToDefaults();
++        // (the new look is on with the interface theme, no package of graphics is loaded here)
++        reg::set(reg::Key::ui_theme, 1);
++        graphicsMod::uiTheme::setShown(true);
++        farView::switcher::startGame(false);
++        desktop = static_cast<MapDesktop*>(WINDOWMANAGER.switchTo(std::make_unique<MapDesktop>(game.game)));
++        WINDOWMANAGER.draw();
++        view = &desktop->getWorldView();
++        view->setZoomFactor(1.f, false);
++        view->moveToMapPt(getPos(0));
++        BOOST_TEST_REQUIRE(graphicsMod::newLook::isOn());
++    }
++    ~ReachFixture() { reg::resetToDefaults(); }
++
++    /// The node dx nodes east and dy rows south of the headquarters of the player
++    MapPoint getPos(const int dx, const unsigned player = MapDesktop::VIEWER, const int dy = 0) const
++    {
++        const MapPoint hq = game.world.getPlayer(player).getHQPos();
++        return game.world.makeMapPoint(Position(hq.x + dx, hq.y + dy));
++    }
++    const noBaseBuilding& build(const BuildingType type, const MapPoint pt, const unsigned char player)
++    {
++        const noBaseBuilding* building = BuildingFactory::createBuilding(game.world, type, pt, player, Nation::Romans);
++        BOOST_TEST_REQUIRE(building);
++        return *building;
++    }
++    const noBaseBuilding& build(const BuildingType type, const int dx, const unsigned char player = MapDesktop::VIEWER)
++    {
++        return build(type, getPos(dx, player), player);
++    }
++    /// Puts the mouse onto the wall of the building, a little above its foot
++    void pointAt(const noBaseBuilding& building) const
++    {
++        const Position foot(game.world.getNodePos(building.getPos()) - view->getOffset());
++        VIDEODRIVER.setMousePos(foot - Position(0, 10));
++    }
++    const noBaseBuilding* getFound(const noBaseBuilding& under) const
++    {
++        const PointF mouse(game.world.getNodePos(under.getPos()) - view->getOffset() - DrawPoint(0, 10));
++        return hover::findBuilding(*view, under.getPos(), mouse, false);
++    }
++    /// A frame at seconds as the adapter runs it, the node nearest to the mouse that of the building
++    void runFrame(const noBaseBuilding& under, const double seconds)
++    {
++        const auto mouse = hover::getMouse(*view);
++        state.update(*view, mouse ? hover::findBuilding(*view, under.getPos(), *mouse, false) : nullptr, seconds);
++    }
++    bool isLineShown() const { return state.getLine().getReach().has_value(); }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(FarViewReachUnderMouseSuite, ReachFixture)
++
++BOOST_AUTO_TEST_CASE(EveryOwnBuildingWithAReachIsFound)
++{
++    const auto* hq = game.world.getPlayer(0).getFirstWH();
++    BOOST_TEST(getFound(*hq) == hq);
++    // In two rows round the headquarters: the radius is the one the game knows
++    const std::array<std::pair<BuildingType, unsigned>, 8> reaches = {
++      {{BuildingType::Barracks, MILITARY_RADIUS[0]},
++       {BuildingType::Guardhouse, MILITARY_RADIUS[1]},
++       {BuildingType::Watchtower, MILITARY_RADIUS[2]},
++       {BuildingType::Fortress, MILITARY_RADIUS[3]},
++       {BuildingType::HarborBuilding, HARBOR_RADIUS},
++       {BuildingType::LookoutTower, VISUALRANGE_LOOKOUTTOWER},
++       {BuildingType::Catapult, CATAPULT_MAX_TARGET_RANGE},
++       {BuildingType::Woodcutter, view->getBuildingRadius(BuildingType::Woodcutter)}}};
++    double seconds = 0.;
++    int i = 0;
++    for(const auto& [type, radius] : reaches)
++    {
++        const MapPoint pt = getPos(-6 + (i % 4) * 4, MapDesktop::VIEWER, i < 4 ? -4 : 4);
++        ++i;
++        BOOST_TEST_CONTEXT("type " << static_cast<unsigned>(type))
++        {
++            const noBaseBuilding& building = build(type, pt, MapDesktop::VIEWER);
++            view->moveToMapPt(pt);
++            BOOST_TEST(getFound(building) == &building);
++            pointAt(building);
++            runFrame(building, seconds += 1.);
++            runFrame(building, seconds += 0.6);
++            BOOST_TEST_REQUIRE(isLineShown());
++            BOOST_TEST((state.getLine().getReach()->center == building.getPos()));
++            BOOST_TEST(state.getLine().getReach()->radius == radius);
++            state.update(*view, nullptr, seconds += 1.);
++            BOOST_TEST(!isLineShown());
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(NoReachNoLineNorOnABuildingSiteNorOfAnotherPlayer)
++{
++    BOOST_TEST(!getFound(build(BuildingType::Sawmill, -4)));
++    for(const BuildingType type : {BuildingType::Woodcutter, BuildingType::Watchtower})
++    {
++        // (the game allows no military building within four nodes of the headquarters)
++        const int dy = type == BuildingType::Woodcutter ? 4 : -6;
++        const MapPoint sitePt = getPos(0, MapDesktop::VIEWER, dy);
++        game.world.SetBuildingSite(type, sitePt, MapDesktop::VIEWER);
++        const auto* site = game.world.getSpecObj<noBuildingSite>(sitePt);
++        BOOST_TEST_REQUIRE(site);
++        BOOST_TEST(!getFound(*site));
++    }
++    // Never of another player
++    BOOST_TEST(!getFound(build(BuildingType::Woodcutter, 4, 1)));
++    BOOST_TEST(!getFound(build(BuildingType::Watchtower, -4, 1)));
++    BOOST_TEST(!getFound(*game.world.getPlayer(1).getFirstWH()));
++}
++
++BOOST_AUTO_TEST_CASE(TheBuildingIsFoundFromTheNodeAboveItToo)
++{
++    // (the mouse on the roof: the nearest node is the one above the building)
++    const noBaseBuilding& woodcutter = build(BuildingType::Woodcutter, 4);
++    const PointF roof(game.world.getNodePos(woodcutter.getPos()) - view->getOffset() - DrawPoint(0, 36));
++    const MapPoint above = game.world.getNeighbour(woodcutter.getPos(), Direction::NorthEast);
++    BOOST_TEST(hover::findBuilding(*view, above, roof, false) == &woodcutter);
++}
++
++BOOST_AUTO_TEST_CASE(TheLineShowsAfterTheMouseHasRestedAndGoesWithIt)
++{
++    const noBaseBuilding& woodcutter = build(BuildingType::Woodcutter, 4);
++    const noBaseBuilding& fishery = build(BuildingType::Fishery, -4);
++    pointAt(woodcutter);
++    runFrame(woodcutter, 1.);
++    runFrame(woodcutter, 1.49);
++    BOOST_TEST(!isLineShown());
++    runFrame(woodcutter, 1.51);
++    BOOST_TEST_REQUIRE(isLineShown());
++    BOOST_TEST((state.getLine().getReach()->center == woodcutter.getPos()));
++    BOOST_TEST(state.getLine().getReach()->radius == view->getBuildingRadius(BuildingType::Woodcutter));
++    // Onto another one: gone, and its line only after the wait there
++    pointAt(fishery);
++    runFrame(fishery, 2.);
++    runFrame(fishery, 2.45);
++    BOOST_TEST(!isLineShown());
++    runFrame(fishery, 2.55);
++    BOOST_TEST_REQUIRE(isLineShown());
++    BOOST_TEST((state.getLine().getReach()->center == fishery.getPos()));
++    // The wait is the one setting of the economy view
++    reg::set(reg::Key::far_view_workshop_reach_rest_ms, 1000);
++    pointAt(woodcutter);
++    runFrame(woodcutter, 3.);
++    runFrame(woodcutter, 3.9);
++    BOOST_TEST(!isLineShown());
++    runFrame(woodcutter, 4.1);
++    BOOST_TEST(isLineShown());
++}
++
++BOOST_AUTO_TEST_CASE(ScrollingAndZoomingStartTheWaitAnew)
++{
++    const noBaseBuilding& woodcutter = build(BuildingType::Woodcutter, 4);
++    pointAt(woodcutter);
++    runFrame(woodcutter, 1.);
++    // (a little, the mouse stays on the workshop)
++    view->moveBy(DrawPoint(2, 1));
++    runFrame(woodcutter, 1.4);
++    runFrame(woodcutter, 1.8);
++    BOOST_TEST(!isLineShown());
++    runFrame(woodcutter, 2.);
++    BOOST_TEST(isLineShown());
++    // The mouse in the middle of the view stays where it is as the view zooms
++    const Position middle(view->getSize() / 2u);
++    view->moveBy(DrawPoint(game.world.getNodePos(woodcutter.getPos()) - view->getOffset()) - DrawPoint(middle));
++    VIDEODRIVER.setMousePos(middle);
++    runFrame(woodcutter, 3.);
++    runFrame(woodcutter, 3.6);
++    BOOST_TEST_REQUIRE(isLineShown());
++    view->setZoomFactor(1.1f, false);
++    runFrame(woodcutter, 3.7);
++    runFrame(woodcutter, 4.1);
++    BOOST_TEST(!isLineShown());
++    runFrame(woodcutter, 4.3);
++    BOOST_TEST(isLineShown());
++}
++
++BOOST_AUTO_TEST_CASE(TheMilitaryViewHasTheLineOnlyOfTheBuildingsThatHoldLand)
++{
++    const noBaseBuilding& woodcutter = build(BuildingType::Woodcutter, 4);
++    const noBaseBuilding& watchtower = build(BuildingType::Watchtower, -4);
++    const noBaseBuilding& catapult = build(BuildingType::Catapult, 8);
++    const noBaseBuilding& lookout = build(BuildingType::LookoutTower, -8);
++    const noBaseBuilding& foreign = build(BuildingType::Watchtower, 4, 1);
++    const auto* hq = game.world.getPlayer(0).getFirstWH();
++    reg::set(reg::Key::far_view_sites, 1);
++    for(const farView::View shown : {farView::View::Off, farView::View::Economy, farView::View::Military})
++    {
++        reg::set(reg::Key::far_view_mode, static_cast<int>(shown));
++        BOOST_TEST_REQUIRE((farView::current() == shown));
++        pointAt(watchtower);
++        BOOST_TEST(hover::getMouse(*view).has_value());
++        BOOST_TEST(getFound(watchtower) == &watchtower);
++        BOOST_TEST(getFound(*hq) == hq);
++        BOOST_TEST(!getFound(foreign));
++        // (the catapults have their own pulse in the military view)
++        const bool isMilitary = shown == farView::View::Military;
++        BOOST_TEST((getFound(woodcutter) == nullptr) == isMilitary);
++        BOOST_TEST((getFound(catapult) == nullptr) == isMilitary);
++        BOOST_TEST((getFound(lookout) == nullptr) == isMilitary);
++        BOOST_TEST(hover::showsReachIn(shown, BuildingType::HarborBuilding));
++    }
++}
++
++BOOST_AUTO_TEST_CASE(NothingOnAWindowNorWhileARoadIsBuilt)
++{
++    pointAt(build(BuildingType::Woodcutter, 4));
++    BOOST_TEST_REQUIRE(hover::getMouse(*view).has_value());
++    const Position mouse = VIDEODRIVER.getMousePos();
++    auto& window =
++      WINDOWMANAGER.show(std::make_unique<IngameWindow>(0, mouse - Position(20, 20), Extent(100, 100), "", nullptr));
++    BOOST_TEST(!hover::getMouse(*view).has_value());
++    window.close();
++    WINDOWMANAGER.draw();
++    BOOST_TEST_REQUIRE(hover::getMouse(*view).has_value());
++    desktop->GI_StartRoadBuilding(game.world.getPlayer(0).getFirstWH()->getFlagPos(), false);
++    BOOST_TEST(!hover::getMouse(*view).has_value());
++    desktop->GI_CancelRoadBuilding();
++    BOOST_TEST(hover::getMouse(*view).has_value());
++}
++
++BOOST_AUTO_TEST_CASE(NothingInAViewThatIsNotTheMapOfTheGame)
++{
++    pointAt(build(BuildingType::Woodcutter, 4));
++    const GameWorldView other(view->getViewer(), Position(0, 0), view->getSize());
++    BOOST_TEST(hover::isMainView(*view));
++    BOOST_TEST(!hover::isMainView(other));
++    BOOST_TEST(!hover::getMouse(other).has_value());
++}
++
++BOOST_AUTO_TEST_CASE(OneLineWithTheAddonOfTheGameOnOrOff)
++{
++    const noBaseBuilding& woodcutter = build(BuildingType::Woodcutter, 4);
++    pointAt(woodcutter);
++    for(const unsigned addon : {0u, 1u})
++    {
++        game.ggs.setSelection(AddonId::BUILDING_RADIUS, addon);
++        BOOST_TEST(hover::getMouse(*view).has_value());
++        // The reach of the game under the mouse counts as drawn: no second line and no red squares of the original
++        view->showRadiusPreview(woodcutter.getPos(), view->getBuildingRadius(BuildingType::Woodcutter));
++        BOOST_TEST(graphicsMod::worldViewHook::drawRadiusPreview(*view));
++    }
++    // With the original look of the reach the game shows it as it does without the mod, and the mod none
++    reg::set(reg::Key::radius_preview, 0);
++    BOOST_TEST(!hover::getMouse(*view).has_value());
++    BOOST_TEST(!graphicsMod::worldViewHook::drawRadiusPreview(*view));
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testFarViewReachHover.cpp b/tests/s25Main/simple/testFarViewReachHover.cpp
+index cd5d1f42d..fcaaeaa49 100644
+--- a/tests/s25Main/simple/testFarViewReachHover.cpp
++++ b/tests/s25Main/simple/testFarViewReachHover.cpp
+@@ -4,10 +4,12 @@
+ 
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewReachHover.h"
+-#include "graphicsMod/farview/FarViewWorkshops.h"
++#include "graphicsMod/farview/FarViewReachPulse.h"
++#include "graphicsMod/farview/FarViewRenderer.h"
+ #include "graphicsMod/ui/UiRadiusPreview.h"
+ #include "gameTypes/BuildingQuality.h"
+ #include <boost/test/unit_test.hpp>
++#include <optional>
+ 
+ namespace hover = graphicsMod::farView::reachHover;
+ namespace reg = graphicsMod::reg;
+@@ -23,20 +25,82 @@ BOOST_AUTO_TEST_CASE(TheGameShowsTheReachUnderTheMouseOnlyWithoutTheNewLookOrThe
+ 
+ BOOST_AUTO_TEST_CASE(TheMouseRestsAsLongAsItStaysOnTheSameWorkshop)
+ {
+-    graphicsMod::farView::workshops::Rest rest;
+-    BOOST_TEST(rest.update(0, 1.) == 0.);
+-    BOOST_TEST(rest.update(7, 2.) == 0.);
+-    BOOST_TEST(rest.update(7, 2.25) == 0.25);
+-    BOOST_TEST(rest.update(7, 3.) == 1.);
++    const DrawPoint offset(100, 50);
++    hover::Rest rest;
++    const auto update = [&](const unsigned objId, const double seconds) {
++        return rest.update(objId, offset, 1.f, seconds);
++    };
++    BOOST_TEST(update(0, 1.) == 0.);
++    BOOST_TEST(update(7, 2.) == 0.);
++    BOOST_TEST(update(7, 2.25) == 0.25);
++    BOOST_TEST(update(7, 3.) == 1.);
+     // Onto another workshop, off the workshops and back: the rest starts anew each time
+-    BOOST_TEST(rest.update(9, 3.5) == 0.);
+-    BOOST_TEST(rest.update(9, 4.) == 0.5);
+-    BOOST_TEST(rest.update(0, 4.5) == 0.);
+-    BOOST_TEST(rest.update(9, 5.) == 0.);
+-    BOOST_TEST(rest.update(9, 5.5) == 0.5);
++    BOOST_TEST(update(9, 3.5) == 0.);
++    BOOST_TEST(update(9, 4.) == 0.5);
++    BOOST_TEST(update(0, 4.5) == 0.);
++    BOOST_TEST(update(0, 4.75) == 0.);
++    BOOST_TEST(update(9, 5.) == 0.);
++    BOOST_TEST(update(9, 5.5) == 0.5);
+     // A time that runs back (a new game) gives no rest from before it
+-    BOOST_TEST(rest.update(9, 1.) == 0.);
+-    BOOST_TEST(rest.update(9, 1.5) == 0.5);
++    BOOST_TEST(update(9, 1.) == 0.);
++    BOOST_TEST(update(9, 1.5) == 0.5);
++}
++
++BOOST_AUTO_TEST_CASE(TheRestStartsAnewWhileTheMapMovesUnderTheMouse)
++{
++    hover::Rest rest;
++    BOOST_TEST(rest.update(7, DrawPoint(100, 50), 1.f, 1.) == 0.);
++    BOOST_TEST(rest.update(7, DrawPoint(100, 50), 1.f, 1.5) == 0.5);
++    // Scrolled in each direction, then zoomed: from the last move on
++    BOOST_TEST(rest.update(7, DrawPoint(101, 50), 1.f, 2.) == 0.);
++    BOOST_TEST(rest.update(7, DrawPoint(101, 49), 1.f, 2.5) == 0.);
++    BOOST_TEST(rest.update(7, DrawPoint(101, 49), 1.f, 2.75) == 0.25);
++    BOOST_TEST(rest.update(7, DrawPoint(101, 49), 1.5f, 3.) == 0.);
++    BOOST_TEST(rest.update(7, DrawPoint(101, 49), 1.5f, 3.5) == 0.5);
++}
++
++BOOST_AUTO_TEST_CASE(TheLineFadesInSoftlyAndOutFast)
++{
++    const hover::Reach reach{MapPoint(3, 4), 6};
++    hover::Line line;
++    line.update(std::nullopt, 10.);
++    BOOST_TEST(!line.getReach());
++    BOOST_TEST(line.getOpacity() == 0.f);
++    line.update(reach, 10.05);
++    BOOST_TEST_REQUIRE(line.getReach().has_value());
++    BOOST_TEST((*line.getReach() == reach));
++    const float first = line.getOpacity();
++    BOOST_TEST(first > 0.f);
++    BOOST_TEST(first < 0.5f);
++    line.update(reach, 10.1);
++    BOOST_TEST(line.getOpacity() > first);
++    BOOST_TEST(line.getOpacity() < 1.f);
++    line.update(reach, 10.2);
++    BOOST_TEST(line.getOpacity() == 1.f);
++    // It goes faster than it came, still at its place
++    line.update(std::nullopt, 10.22);
++    BOOST_TEST_REQUIRE(line.getReach().has_value());
++    BOOST_TEST((*line.getReach() == reach));
++    BOOST_TEST(line.getOpacity() < 1.f);
++    line.update(std::nullopt, 10.3);
++    BOOST_TEST(!line.getReach());
++    BOOST_TEST(line.getOpacity() == 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(TheLineOfAnotherReachWaitsUntilTheFirstIsGone)
++{
++    const hover::Reach first{MapPoint(3, 4), 6};
++    const hover::Reach second{MapPoint(8, 4), 6};
++    hover::Line line;
++    line.update(first, 1.);
++    line.update(first, 2.);
++    line.update(second, 2.02);
++    BOOST_TEST((line.getReach() == first));
++    line.update(second, 2.2);
++    BOOST_TEST(!line.getReach());
++    line.update(second, 2.25);
++    BOOST_TEST((line.getReach() == second));
++    BOOST_TEST(line.getOpacity() < 1.f);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(TheMouseIsOnAWorkshopOnItsPlateAndOnTheBuildingUpToItsRoof)
+@@ -44,7 +108,7 @@ BOOST_AUTO_TEST_CASE(TheMouseIsOnAWorkshopOnItsPlateAndOnTheBuildingUpToItsRoof)
+     // (the plate: 64 pixels half its width, the foot at (100, 200))
+     const PointF foot(100.f, 200.f);
+     const auto isOn = [&foot](const float dx, const float dy, const BuildingQuality size) {
+-        return hover::isOnWorkshop(foot + PointF(dx, dy), foot, size, 64.f);
++        return hover::isOnBuilding(foot + PointF(dx, dy), foot, size, 64.f, true);
+     };
+     // On the plate: half as high as wide
+     BOOST_TEST(isOn(0.f, 0.f, BuildingQuality::Hut));
+@@ -62,6 +126,22 @@ BOOST_AUTO_TEST_CASE(TheMouseIsOnAWorkshopOnItsPlateAndOnTheBuildingUpToItsRoof)
+     BOOST_TEST(isOn(0.f, -74.f, BuildingQuality::Castle));
+ }
+ 
++BOOST_AUTO_TEST_CASE(WithoutThePlateOnlyTheBuildingAndTheGroundUnderItCount)
++{
++    const PointF foot(100.f, 200.f);
++    const auto isOn = [&foot](const float dx, const float dy) {
++        return hover::isOnBuilding(foot + PointF(dx, dy), foot, BuildingQuality::Hut, 64.f, false);
++    };
++    BOOST_TEST(isOn(0.f, 0.f));
++    BOOST_TEST(isOn(-31.f, 0.f));
++    BOOST_TEST(isOn(0.f, 15.f));
++    BOOST_TEST(isOn(20.f, -39.f));
++    // (on the plate, but the next node beside and the one in front of the building)
++    BOOST_TEST(!isOn(-56.f, 0.f));
++    BOOST_TEST(!isOn(0.f, 28.f));
++    BOOST_TEST(!isOn(0.f, -41.f));
++}
++
+ BOOST_AUTO_TEST_CASE(ThePulseStartsAfterTheRestAndRunsRoundWithTheLoopOfTheCatapults)
+ {
+     const graphicsMod::farView::reachPulse::Params params{1.f, 4.f};
+@@ -74,6 +154,17 @@ BOOST_AUTO_TEST_CASE(ThePulseStartsAfterTheRestAndRunsRoundWithTheLoopOfTheCatap
+     BOOST_TEST(hover::getPhase(0., 0, params).value() == 0.f);
+ }
+ 
++BOOST_AUTO_TEST_CASE(ThePulseEndsAtTheLineOfTheReachAndHasNoRimOfItsOwn)
++{
++    const graphicsMod::farView::reachPulse::Params params{1.f, 4.f};
++    const graphicsMod::farView::Spot spot = hover::getPulseSpot(params, PointF(300.f, 200.f), 6, 0.25f);
++    BOOST_TEST((spot.kind == graphicsMod::farView::SpotKind::PulseFront));
++    BOOST_TEST(spot.x == 300.f);
++    BOOST_TEST(spot.y == 200.f);
++    BOOST_TEST(spot.radius == 6.f);
++    BOOST_TEST(spot.strength == graphicsMod::farView::reachPulse::packStrengthAndPhase(1.f, 0.25f));
++}
++
+ BOOST_AUTO_TEST_CASE(TheWaitIsHalfASecondAndTheF6PageOfTheWorkshopsSetsIt)
+ {
+     BOOST_TEST(hover::getRestMs() == 500u);
+diff --git a/tests/s25Main/simple/testMapLook.cpp b/tests/s25Main/simple/testMapLook.cpp
+index 3dbfa0f2a..cfb2c9b56 100644
+--- a/tests/s25Main/simple/testMapLook.cpp
++++ b/tests/s25Main/simple/testMapLook.cpp
+@@ -672,7 +672,8 @@ BOOST_AUTO_TEST_CASE(ColourShaderInterface)
+                                                                  {"FV_KIND_PLINTH_EARS", SpotKind::PlinthEars},
+                                                                  {"FV_KIND_CIRCLE_FIRST", SpotKind::CircleMeander},
+                                                                  {"FV_KIND_CIRCLE_LAST", SpotKind::CircleRosettes},
+-                                                                 {"FV_KIND_BAND_PULSE", SpotKind::BandPulse}};
++                                                                 {"FV_KIND_BAND_PULSE", SpotKind::BandPulse},
++                                                                 {"FV_KIND_PULSE_FRONT", SpotKind::PulseFront}};
+     for(const auto& [name, kind] : kinds)
+         BOOST_TEST(fs.constants.at(name) == static_cast<double>(static_cast<unsigned>(kind)), name);
+     // The pulse of a catapult reads its strength in the steps the code packs it in

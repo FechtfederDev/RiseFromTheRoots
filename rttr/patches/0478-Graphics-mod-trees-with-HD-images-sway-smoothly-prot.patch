@@ -1,0 +1,261 @@
+From e7978cf6aeb83ee6c7360a2977eed306d4290d5d Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 478/677] Graphics mod: trees with HD images sway smoothly
+ (prototype)
+
+The original shows one of eight frames per sway of a grown tree, each for
+95 to 184 ms, so the HD trees with their fine detail move in steps. With
+the setting tree_smooth (0 off = default, 1 on) a tree drawn with HD images
+shows the in-between images its HD package gives for the frames, and
+without them two neighbouring frames blended by how far the sway is from
+one to the next: the frame below is drawn whole, the next one comes in over
+it until halfway, then the next one is below and the frame goes out, so
+the blend has no jump and the share over it stays at most one half.
+
+The step of the sway comes from the same global animation as the frame of
+the original with finer steps, so the frame of the original is the one of
+the step: the trees sway as fast and with the same offsets to each other
+as in the original. A tree growing in (its frame 0 faded in with another
+color) and every other sprite are drawn as they are.
+
+Display only: the step comes from the time of the global animations of the
+display, nothing goes into the game state, savegames, replays or the
+network. Without the setting or without HD the trees are drawn as in the
+original.
+
+The module is hooked in by the next commit.
+---
+ libs/s25main/graphicsMod/sprites/switches.inc |   4 +
+ libs/s25main/graphicsMod/wind/TreePace.cpp    | 127 ++++++++++++++++++
+ libs/s25main/graphicsMod/wind/TreePace.h      |  72 ++++++++++
+ 3 files changed, 203 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/wind/TreePace.cpp
+ create mode 100644 libs/s25main/graphicsMod/wind/TreePace.h
+
+diff --git a/libs/s25main/graphicsMod/sprites/switches.inc b/libs/s25main/graphicsMod/sprites/switches.inc
+index 8b40c207b..d911e16c8 100644
+--- a/libs/s25main/graphicsMod/sprites/switches.inc
++++ b/libs/s25main/graphicsMod/sprites/switches.inc
+@@ -22,6 +22,10 @@ GM_SWITCH(mill_sails_smooth, Hd, false, true, 0, 3, 0x0f, 0, 3, Stages, Prototyp
+ GM_SWITCH(flag_pace, Hd, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-11-14", gettext_noop("Sprites"),
+           gettext_noop("HD"), gettext_noop("Faster flags"), "hd",
+           gettext_noop("Road flags with HD images wave a little faster (0 pace of the original)"))
++GM_SWITCH(tree_smooth, Hd, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-11-28", gettext_noop("Sprites"),
++          gettext_noop("Trees"), gettext_noop("Smooth trees"), "hd",
++          gettext_noop("Trees with HD images sway smoothly: the in-between images of the package, else the frames "
++                       "blended (0 frames of the original)"))
+ GM_SWITCH(hd_player_smooth, Hd, false, false, 0, 2, 0, 2, 2, Internal, Accepted, "2026-10-24",
+           gettext_noop("Sprites"), gettext_noop("Figures"), gettext_noop("Soft player color"), "",
+           gettext_noop("Soft player color"))
+diff --git a/libs/s25main/graphicsMod/wind/TreePace.cpp b/libs/s25main/graphicsMod/wind/TreePace.cpp
+new file mode 100644
+index 000000000..470fcaae0
+--- /dev/null
++++ b/libs/s25main/graphicsMod/wind/TreePace.cpp
+@@ -0,0 +1,127 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/wind/TreePace.h"
++#include "Loader.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/Register.h"
++#include "hd/HdAssets.h"
++#include "network/GameClient.h"
++#include "ogl/glSmartBitmap.h"
++#include "s25util/colors.h"
++#include <cmath>
++
++namespace graphicsMod::treePace {
++
++namespace {
++    /// Pace of the sway as noTree::Draw gives it: a sway takes (7 - x % 2) / (3 + y % 3) units of the global
++    /// animations, the offset of a tree is x * y * 10 * type frames
++    constexpr unsigned PACE_NUMERATOR_BASE = 7;
++    constexpr unsigned PACE_DENOMINATOR_BASE = 3;
++    constexpr unsigned PACE_DENOMINATOR_SPREAD = 3;
++    constexpr unsigned OFFSET_FACTOR = 10;
++    /// Percent drawn of a sprite (the whole of it)
++    constexpr unsigned WHOLE_PERCENT = 100;
++    constexpr unsigned MAX_ALPHA = 0xFF;
++
++    /// Node of the tree being drawn (TreeScope)
++    std::optional<MapPoint> currentNode;
++
++    /// Frame of the sway of a grown tree that bmp is
++    struct Frame
++    {
++        unsigned type;
++        unsigned frame;
++    };
++    std::optional<Frame> findFrame(const glSmartBitmap& bmp)
++    {
++        for(unsigned type = 0; type < LOADER.tree_cache.size(); type++)
++        {
++            for(unsigned frame = 0; frame < NUM_FRAMES; frame++)
++            {
++                if(&LOADER.tree_cache[type][frame] == &bmp)
++                    return Frame{type, frame};
++            }
++        }
++        return std::nullopt;
++    }
++
++    void drawWhole(glSmartBitmap& bmp, const DrawPoint& drawPt, const unsigned color, const unsigned playerColor)
++    {
++        bmp.drawPercent(drawPt, WHOLE_PERCENT, color, playerColor);
++    }
++} // namespace
++
++bool isOn()
++{
++    return reg::value(reg::Key::tree_smooth) != 0 && hdAssets::isActive();
++}
++
++unsigned getStep(const unsigned nodeX, const unsigned nodeY, const unsigned type)
++{
++    const auto numerator = static_cast<unsigned char>(PACE_NUMERATOR_BASE - (nodeX % 2));
++    const auto denominator = static_cast<unsigned char>(PACE_DENOMINATOR_BASE + (nodeY % PACE_DENOMINATOR_SPREAD));
++    // The offset in whole frames as in the original: the frame of the step is the frame the original shows
++    const unsigned offsetFrames = (nodeX * nodeY * OFFSET_FACTOR * type) % NUM_FRAMES;
++    return GAMECLIENT.getGlobalAnimation(NUM_STEPS, numerator, denominator, offsetFrames * STEPS_PER_FRAME);
++}
++
++unsigned getInBetween(const unsigned step, const unsigned numInBetween)
++{
++    RTTR_Assert(step < NUM_STEPS && numInBetween >= 1);
++    return (step % STEPS_PER_FRAME) * numInBetween / STEPS_PER_FRAME;
++}
++
++Blend getBlend(const unsigned step)
++{
++    RTTR_Assert(step < NUM_STEPS);
++    const unsigned frame = step / STEPS_PER_FRAME;
++    const unsigned next = (frame + 1) % NUM_FRAMES;
++    const float share = static_cast<float>(step % STEPS_PER_FRAME) / static_cast<float>(STEPS_PER_FRAME);
++    if(share < 0.5f)
++        return Blend{frame, next, share};
++    return Blend{next, frame, 1.f - share};
++}
++
++TreeScope::TreeScope(const MapPoint pt) : prevNode_(currentNode)
++{
++    currentNode = pt;
++}
++
++TreeScope::~TreeScope()
++{
++    currentNode = prevNode_;
++}
++
++bool draw(glSmartBitmap& bmp, const DrawPoint& drawPt, const unsigned color, const unsigned playerColor)
++{
++    // A tree growing in fades its frame 0 in with another color
++    if(!currentNode || color != COLOR_WHITE || !isOn())
++        return false;
++    const std::optional<Frame> drawn = findFrame(bmp);
++    if(!drawn || !hdAssets::getTexture(bmp))
++        return false;
++    const unsigned step = getStep(currentNode->x, currentNode->y, drawn->type);
++    if(step / STEPS_PER_FRAME != drawn->frame)
++        return false;
++    if(const unsigned numInBetween = hdAssets::getNumInBetween(bmp); numInBetween > 1)
++    {
++        const hdAssets::InBetweenScope inBetween(getInBetween(step, numInBetween));
++        drawWhole(bmp, drawPt, color, playerColor);
++        return true;
++    }
++    const Blend blend = getBlend(step);
++    glSmartBitmap& below = LOADER.tree_cache[drawn->type][blend.below];
++    glSmartBitmap& above = LOADER.tree_cache[drawn->type][blend.above];
++    // Without an HD image of the other frame the blend would show the original in it
++    if(!hdAssets::getTexture(below) || !hdAssets::getTexture(above))
++        return false;
++    drawWhole(below, drawPt, color, playerColor);
++    const auto alpha = static_cast<unsigned>(std::lround(blend.aboveShare * static_cast<float>(MAX_ALPHA)));
++    if(alpha > 0)
++        drawWhole(above, drawPt, setAlpha(color, alpha), playerColor);
++    return true;
++}
++
++} // namespace graphicsMod::treePace
+diff --git a/libs/s25main/graphicsMod/wind/TreePace.h b/libs/s25main/graphicsMod/wind/TreePace.h
+new file mode 100644
+index 000000000..d8db65a74
+--- /dev/null
++++ b/libs/s25main/graphicsMod/wind/TreePace.h
+@@ -0,0 +1,72 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "DrawPoint.h"
++#include "gameTypes/MapCoordinates.h"
++#include <optional>
++
++class glSmartBitmap;
++
++/// Smooth swaying of the grown trees with HD images (graphics mod). The original shows one of eight frames per sway of
++/// a tree (noTree::Draw), each for 95 to 184 ms. With the setting "tree_smooth" a tree drawn with HD images shows the
++/// in-between images an HD package gives for its frames (hdAssets::InBetweenScope), and without them two neighbouring
++/// frames blended by how far the sway is from one to the next. The frame of the original is the one the sway is in,
++/// so the tree sways as fast and with the same offset to its neighbours as in the original.
++/// Display only: the position in the sway comes from the time of the global animations of the display, nothing goes
++/// into the game state, savegames, replays or the network. Without the setting, without HD or for any other sprite
++/// everything is drawn as in the original.
++namespace graphicsMod::treePace {
++
++/// Frames of the sway of a grown tree (noTree::Draw)
++constexpr unsigned NUM_FRAMES = 8;
++/// Steps of the sway from one frame to the next: a multiple of every number of in-between images (2 to 8), so each of
++/// them gets the same share of the way
++constexpr unsigned STEPS_PER_FRAME = 840;
++/// Steps of a whole sway
++constexpr unsigned NUM_STEPS = NUM_FRAMES * STEPS_PER_FRAME;
++
++/// True if the setting is on and HD graphics are shown
++bool isOn();
++
++/// Step of the sway (0 .. NUM_STEPS - 1) of a tree of type at node (nodeX, nodeY) at the time of the global animations:
++/// step / STEPS_PER_FRAME is the frame the original shows
++unsigned getStep(unsigned nodeX, unsigned nodeY, unsigned type);
++
++/// In-between image (0 .. numInBetween - 1) of the frame step / STEPS_PER_FRAME for step of the sway, if the frame has
++/// numInBetween (>= 1) of them, image 0 being the frame itself
++unsigned getInBetween(unsigned step, unsigned numInBetween);
++
++/// Two neighbouring frames blended at a step of the sway: the frame below is drawn as it is, the one above over it with
++/// a share of 0 .. 1/2. Until halfway the frame of the step is below and the next one comes in, from halfway on the
++/// next one is below and the frame of the step goes out, so the blend has no jump.
++struct Blend
++{
++    unsigned below;
++    unsigned above;
++    float aboveShare;
++};
++Blend getBlend(unsigned step);
++
++/// While an instance exists (a tree at node pt is drawn, set by the object hook), its frames of the sway are drawn
++/// smoothly (draw)
++class TreeScope
++{
++public:
++    explicit TreeScope(MapPoint pt);
++    ~TreeScope();
++    TreeScope(const TreeScope&) = delete;
++    TreeScope& operator=(const TreeScope&) = delete;
++
++private:
++    std::optional<MapPoint> prevNode_;
++};
++
++/// glSmartBitmap::draw: true if bmp drawn with color at drawPt is a frame of the sway of the tree of the TreeScope and
++/// was drawn smoothly instead (the setting is on, the frame and its next one have HD images, color is white). false:
++/// draw bmp as it is.
++bool draw(glSmartBitmap& bmp, const DrawPoint& drawPt, unsigned color, unsigned playerColor);
++
++} // namespace graphicsMod::treePace

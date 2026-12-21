@@ -1,0 +1,523 @@
+From ed54e2dc133daccda9e44178628e881961b185f6 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 436/677] Graphics mod: the tall grass keeps the scales of its
+ clumps at the objects over the frames and bends them in the wind with one
+ bend per rhythm of the trees, the same frames (development switch
+ CLUMP_CACHE)
+
+---
+ libs/s25main/graphicsMod/TallGrass.cpp        | 54 ++++++++++++++--
+ libs/s25main/graphicsMod/TallGrass.h          | 18 ++++++
+ libs/s25main/graphicsMod/core/DevConfig.cpp   |  1 +
+ libs/s25main/graphicsMod/core/DevConfig.h     |  4 ++
+ libs/s25main/graphicsMod/core/MathHelpers.h   | 12 ++++
+ .../graphicsMod/terrain/ClumpScales.cpp       | 61 +++++++++++++++++++
+ .../s25main/graphicsMod/terrain/ClumpScales.h | 39 ++++++++++++
+ .../graphicsMod/terrain/DecorationLayer.cpp   | 37 +++++++----
+ tests/s25Main/simple/testDevConfig.cpp        |  5 ++
+ tests/s25Main/simple/testMathHelpers.cpp      | 11 ++++
+ tests/s25Main/simple/testTallGrass.cpp        | 40 ++++++++++++
+ 11 files changed, 265 insertions(+), 17 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/terrain/ClumpScales.cpp
+ create mode 100644 libs/s25main/graphicsMod/terrain/ClumpScales.h
+
+diff --git a/libs/s25main/graphicsMod/TallGrass.cpp b/libs/s25main/graphicsMod/TallGrass.cpp
+index 8efd386bb..bd99413f7 100644
+--- a/libs/s25main/graphicsMod/TallGrass.cpp
++++ b/libs/s25main/graphicsMod/TallGrass.cpp
+@@ -1206,19 +1206,61 @@ float getScaleAtObstacle(const Clump& clump, Obstacle obstacle, float dx, float
+     return 0.f;
+ }
+ 
++bool CornerObstacles::isSame(const CornerObstacles& other) const
++{
++    return obstacles == other.obstacles && math::isSameBits(dx.data(), other.dx.data(), dx.size())
++           && math::isSameBits(dy.data(), other.dy.data(), dy.size());
++}
++
++float getScaleAtCorners(const Clump& clump, const CornerObstacles& corners, Profile profile)
++{
++    float scale = clump.scale;
++    for(unsigned i = 0; i < 3 && scale > 0.f; i++)
++    {
++        if(corners.obstacles[i] != Obstacle::None)
++            scale =
++              std::min(scale, getScaleAtObstacle(clump, corners.obstacles[i], corners.dx[i], corners.dy[i], profile));
++    }
++    return scale;
++}
++
+ std::array<unsigned, 3> getTreeRhythm(unsigned x, unsigned y)
+ {
+     return {{7u - x % 2u, 3u + y % 3u, (x * y * 10u) % 8u}};
+ }
+ 
++namespace {
++    /// The bend of the trees at a phase of the cycle: the fundamental and the first harmonic of the
++    /// bend of the 3D trees, normalised to 1
++    float getBend(const std::array<float, 6>& phases, unsigned phase, unsigned offset)
++    {
++        const float cycle = phases[phase] + (static_cast<float>(offset) / 8.f);
++        const float phi = 2.f * math::PI * cycle;
++        return (std::sin(phi) + (0.35f * std::sin((2.f * phi) + 1.1f))) / 1.334f;
++    }
++    unsigned getBendIndex(unsigned x, unsigned y)
++    {
++        return ((((x % 2u) * 3u) + (y % 3u)) * 8u) + getTreeRhythm(x, y)[2];
++    }
++} // namespace
++
+ float getSway(const std::array<float, 6>& phases, unsigned x, unsigned y, float strength)
+ {
+-    const auto rhythm = getTreeRhythm(x, y);
+-    const float cycle = phases[(x % 2u) * 3u + y % 3u] + static_cast<float>(rhythm[2]) / 8.f;
+-    const float phi = 2.f * math::PI * cycle;
+-    // (the bend of the trees: the fundamental and the first harmonic, the bend of the 3D trees, normalised to 1)
+-    const float g = (std::sin(phi) + 0.35f * std::sin(2.f * phi + 1.1f)) / 1.334f;
+-    return WIND_SWAY * strength * g;
++    const unsigned index = getBendIndex(x, y);
++    return WIND_SWAY * strength * getBend(phases, index / 8u, index % 8u);
++}
++
++Bends getBends(const std::array<float, 6>& phases)
++{
++    Bends bends{};
++    for(unsigned i = 0; i < NUM_BENDS; i++)
++        bends[i] = getBend(phases, i / 8u, i % 8u);
++    return bends;
++}
++
++float getSway(const Bends& bends, unsigned x, unsigned y, float strength)
++{
++    return WIND_SWAY * strength * bends[getBendIndex(x, y)];
+ }
+ 
+ void appendQuad(std::vector<Vertex>& out, const Clump& clump, float x, float y, float sway, float shade, float opacity)
+diff --git a/libs/s25main/graphicsMod/TallGrass.h b/libs/s25main/graphicsMod/TallGrass.h
+index 1ebf70897..f9bc9d118 100644
+--- a/libs/s25main/graphicsMod/TallGrass.h
++++ b/libs/s25main/graphicsMod/TallGrass.h
+@@ -268,12 +268,30 @@ constexpr unsigned OBSTACLE_STEPS = 24;
+ /// clump (the root minus the node of the object, dy > 0: the clump grows in front of it): clump.scale, smaller in front
+ /// of the object, 0 on its foot or where it would be tiny
+ float getScaleAtObstacle(const Clump& clump, Obstacle obstacle, float dx, float dy, Profile profile = Profile::Meadow);
++/// The objects on the three corners of the triangle of a clump and the root of the clump minus each corner (dx, dy as
++/// in getScaleAtObstacle; 0 where no object stands)
++struct CornerObstacles
++{
++    std::array<Obstacle, 3> obstacles;
++    std::array<float, 3> dx, dy;
++    /// The same objects at the same distances, bit for bit
++    bool isSame(const CornerObstacles& other) const;
++};
++/// The scale a clump grows at between the objects on its corners: the smallest of getScaleAtObstacle over them
++float getScaleAtCorners(const Clump& clump, const CornerObstacles& corners, Profile profile = Profile::Meadow);
+ 
+ /// Wind: the bend of the trees of the original (8 frames per cycle; the bend of the 3D trees
+ /// with the harmonics 1 and 2) at the phase of a tree at node (x, y). phases: the share of the cycle of the frame for
+ /// the six rhythms of the trees, index (x % 2) * 3 + y % 3. Returns the sway (offset of the tip by its height)
+ constexpr float WIND_SWAY = 0.045f;
+ float getSway(const std::array<float, 6>& phases, unsigned x, unsigned y, float strength);
++/// The bends of the wind of one frame for every rhythm of the trees (the phases of getSway and the offset of the node):
++/// the same for all clumps of the frame, so the sway of each clump needs no sine
++constexpr unsigned NUM_BENDS = 6 * 8;
++using Bends = std::array<float, NUM_BENDS>;
++Bends getBends(const std::array<float, 6>& phases);
++/// getSway with the bends of the frame (the same value)
++float getSway(const Bends& bends, unsigned x, unsigned y, float strength);
+ /// The rhythm of a tree at node (x, y): numerator and denominator of the 630 ms unit of the game, the offset in frames
+ /// (noTree::Draw with a tree type of 1)
+ std::array<unsigned, 3> getTreeRhythm(unsigned x, unsigned y);
+diff --git a/libs/s25main/graphicsMod/core/DevConfig.cpp b/libs/s25main/graphicsMod/core/DevConfig.cpp
+index 07c5fcc38..68e30a52e 100644
+--- a/libs/s25main/graphicsMod/core/DevConfig.cpp
++++ b/libs/s25main/graphicsMod/core/DevConfig.cpp
+@@ -157,6 +157,7 @@ Config read(const std::function<const char*(const std::string&)>& getVariable)
+     config.glState = env.mode("GLSTATE");
+     config.streamArrays = env.isNotZero("STREAM_ARRAYS");
+     config.nodeCache = env.mode("NODE_CACHE");
++    config.clumpCache = env.mode("CLUMP_CACHE");
+     config.mudNoise = env.isNotZero("MUD_NOISE");
+     return config;
+ }
+diff --git a/libs/s25main/graphicsMod/core/DevConfig.h b/libs/s25main/graphicsMod/core/DevConfig.h
+index a3af5e041..3d185e128 100644
+--- a/libs/s25main/graphicsMod/core/DevConfig.h
++++ b/libs/s25main/graphicsMod/core/DevConfig.h
+@@ -52,6 +52,9 @@
+ ///   STREAM_ARRAYS=0        Vertices drawn from client arrays instead of a stream buffer (core/StreamArrays)
+ ///   NODE_CACHE=0|check     0: the terrain layers build their vertices in every frame (terrain/NodeCache); check:
+ ///                          every prepare also builds them again and reports each difference on stderr
++///   CLUMP_CACHE=0|check    0: the tall grass fits its clumps at the objects (terrain/ClumpScales) and bends them in
++///                          the wind clump by clump in every frame; check: also fits the kept ones again and reports
++///                          each difference on stderr
+ ///   MUD_NOISE=0            The streaks of the mud hash their noise for every tap instead of the baked texture
+ /// and without the prefix:
+ ///   RTTR_GLSL_DIR=<folder> Source folder of the .glsl files that glsl_reload reads (default: the one of the build)
+@@ -105,6 +108,7 @@ struct Config
+     Mode glState = Mode::On;
+     bool streamArrays = true;
+     Mode nodeCache = Mode::On;
++    Mode clumpCache = Mode::On;
+     bool mudNoise = true;
+ };
+ 
+diff --git a/libs/s25main/graphicsMod/core/MathHelpers.h b/libs/s25main/graphicsMod/core/MathHelpers.h
+index cc2deee59..aa91132fe 100644
+--- a/libs/s25main/graphicsMod/core/MathHelpers.h
++++ b/libs/s25main/graphicsMod/core/MathHelpers.h
+@@ -9,6 +9,8 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstring>
++#include <type_traits>
+ 
+ /// Small numeric helpers shared by the features of the graphics mod (textures baked on the CPU, motion, the node grid
+ /// of the map). They follow the GLSL functions of the same name, so CPU and shader code read alike.
+@@ -19,6 +21,16 @@ constexpr float PI = 3.14159265f;
+ /// A full turn in double precision, for the phases of the effects driven by the game time
+ constexpr double TWO_PI = 6.283185307179586;
+ 
++/// count values at a and b the same bit for bit, unlike ==: -0 is not 0 and a NaN equals itself. For the keys of
++/// caches that hold a result as long as its input stays the very same. T: no padding between its bytes.
++template<typename T>
++bool isSameBits(const T* a, const T* b, size_t count)
++{
++    static_assert(std::is_trivially_copyable_v<T>, "compared as bytes");
++    // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): the bytes are what is compared
++    return count == 0 || std::memcmp(a, b, count * sizeof(T)) == 0;
++}
++
+ /// Hermite step as GLSL smoothstep: 0 up to e0, 1 from e1 on, smooth in between
+ inline float smoothstep(float e0, float e1, float x)
+ {
+diff --git a/libs/s25main/graphicsMod/terrain/ClumpScales.cpp b/libs/s25main/graphicsMod/terrain/ClumpScales.cpp
+new file mode 100644
+index 000000000..0904e6bd9
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/ClumpScales.cpp
+@@ -0,0 +1,61 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/terrain/ClumpScales.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/core/DevConfig.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include <array>
++#include <cstdio>
++
++namespace graphicsMod::clumpScales {
++
++ClumpScales::ClumpScales(const unsigned numClumps, const tallGrass::Profile profile)
++    : profile_(profile), slots_(numClumps, 0u)
++{}
++
++ClumpScales::~ClumpScales()
++{
++    if(devConfig::get().clumpCache == devConfig::Mode::Check)
++        std::fprintf(stderr, "clumpScales: check of %zu kept clumps: %u differences\n", entries_.size(), differences_);
++}
++
++float ClumpScales::get(const unsigned clumpIdx, const tallGrass::Clump& clump,
++                       const tallGrass::CornerObstacles& corners)
++{
++    RTTR_Assert(clumpIdx < slots_.size());
++    // (most clumps stand away from every object: nothing to fit, nothing to keep)
++    constexpr std::array<tallGrass::Obstacle, 3> noObstacles = {
++      {tallGrass::Obstacle::None, tallGrass::Obstacle::None, tallGrass::Obstacle::None}};
++    if(corners.obstacles == noObstacles)
++        return clump.scale;
++    const devConfig::Mode mode = devConfig::get().clumpCache;
++    if(mode == devConfig::Mode::Off)
++        return tallGrass::getScaleAtCorners(clump, corners, profile_);
++    unsigned& slot = slots_[clumpIdx];
++    if(slot == 0)
++    {
++        entries_.push_back(Entry{.corners = corners, .scale = tallGrass::getScaleAtCorners(clump, corners, profile_)});
++        slot = static_cast<unsigned>(entries_.size());
++        return entries_.back().scale;
++    }
++    Entry& entry = entries_[slot - 1];
++    if(!entry.corners.isSame(corners))
++    {
++        entry.corners = corners;
++        entry.scale = tallGrass::getScaleAtCorners(clump, corners, profile_);
++    } else if(mode == devConfig::Mode::Check)
++    {
++        const float fitted = tallGrass::getScaleAtCorners(clump, corners, profile_);
++        if(!math::isSameBits(&fitted, &entry.scale, 1))
++        {
++            differences_++;
++            std::fprintf(stderr, "clumpScales: clump %u kept %g fitted %g\n", clumpIdx,
++                         static_cast<double>(entry.scale), static_cast<double>(fitted));
++        }
++    }
++    return entry.scale;
++}
++
++} // namespace graphicsMod::clumpScales
+diff --git a/libs/s25main/graphicsMod/terrain/ClumpScales.h b/libs/s25main/graphicsMod/terrain/ClumpScales.h
+new file mode 100644
+index 000000000..ddb6bcd69
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/ClumpScales.h
+@@ -0,0 +1,39 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/TallGrass.h"
++#include <vector>
++
++namespace graphicsMod::clumpScales {
++
++/// The scales of the clumps of the tall grass at the objects on the corners of their triangles
++/// (tallGrass::getScaleAtCorners), kept over the frames: a scale is fitted again only for a clump whose objects or
++/// distances to them changed, so a still view does not fit the same clumps in front of the same objects in every
++/// frame. The result is always that of tallGrass::getScaleAtCorners. Game independent.
++class ClumpScales
++{
++public:
++    /// numClumps: clumps of the map (their numbers in get), profile: the grass they belong to
++    ClumpScales(unsigned numClumps, tallGrass::Profile profile);
++    ~ClumpScales();
++    /// The scale of the clump with this number at the objects on its corners
++    float get(unsigned clumpIdx, const tallGrass::Clump& clump, const tallGrass::CornerObstacles& corners);
++
++private:
++    struct Entry
++    {
++        tallGrass::CornerObstacles corners;
++        float scale;
++    };
++    tallGrass::Profile profile_;
++    /// Per clump: 0 none kept, else 1 + its index in entries_ (only clumps that ever had an object on a corner)
++    std::vector<unsigned> slots_;
++    std::vector<Entry> entries_;
++    /// Kept scales that differed from the one fitted again (devConfig CLUMP_CACHE=check)
++    unsigned differences_ = 0;
++};
++
++} // namespace graphicsMod::clumpScales
+diff --git a/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp b/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp
+index cf3756f16..0db844251 100644
+--- a/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp
++++ b/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp
+@@ -7,9 +7,11 @@
+ #include "graphicsMod/TallGrass.h"
+ #include "graphicsMod/TerrainSurface.h"
+ #include "graphicsMod/core/ColorMatrix.h"
++#include "graphicsMod/core/DevConfig.h"
+ #include "graphicsMod/core/FrameProfile.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/terrain/ClumpOrder.h"
++#include "graphicsMod/terrain/ClumpScales.h"
+ #include "graphicsMod/terrain/GroundState.h"
+ #include "graphicsMod/terrain/MapGame.h"
+ #include "graphicsMod/terrain/MountainLook.h"
+@@ -95,6 +97,8 @@ struct TallGrassData
+     std::vector<std::pair<unsigned, MapPos>> builtFor;
+     unsigned builtStage = 0;
+     std::unique_ptr<clumpOrder::ClumpOrder> order;
++    /// The scales of the clumps at the objects on their corners, kept over the frames
++    std::unique_ptr<clumpScales::ClumpScales> scales;
+     std::vector<tallGrass::Vertex> vertices;
+     /// The tint of the patches is drawn with the vertices of the ground decoration (one per visible node, its shading
+     /// and whether the game shows something there): the coverage per vertex, for this build of them and this stage
+@@ -531,6 +535,7 @@ void GrassLayer::buildTallGrass(const MapView& desc)
+         return;
+     data->profile = profile;
+     data->order = std::make_unique<clumpOrder::ClumpOrder>(size.x, static_cast<unsigned>(terrain.size() * 2));
++    data->scales = std::make_unique<clumpScales::ClumpScales>(static_cast<unsigned>(data->clumps.size()), profile);
+     if(wasteland)
+         data->nodePatch = std::move(patch);
+     grassData_ = std::move(data);
+@@ -637,9 +642,11 @@ void GrassLayer::drawTallGrass()
+             g.builtStage = stage;
+         }
+         // The wind in the rhythm of the trees (noTree::Draw: getGlobalAnimation(8, 7 - x % 2, 3 + y % 3, ...)): the
+-        // share of the cycle of each of the six rhythms in this frame, from the same clock
++        // share of the cycle of each of the six rhythms in this frame, from the same clock, and the bend of each rhythm
+         std::array<float, 6> phases{};
+         const bool wind = groundDecoration::getWind();
++        tallGrass::Bends bends{};
++        const bool keep = devConfig::get().clumpCache != devConfig::Mode::Off;
+         if(wind)
+         {
+             constexpr unsigned STEPS = 10000;
+@@ -649,6 +656,8 @@ void GrassLayer::drawTallGrass()
+                       static_cast<float>(game_.getGlobalAnimation(STEPS, static_cast<unsigned char>(7 - i),
+                                                                   static_cast<unsigned char>(3 + j), 0))
+                       / static_cast<float>(STEPS);
++            if(keep)
++                bends = tallGrass::getBends(phases);
+         }
+         for(const auto& it : g.order->getOrder())
+         {
+@@ -667,21 +676,27 @@ void GrassLayer::drawTallGrass()
+             const float opacity = clumpFade * tallGrass::getFreeFade(free + freeShift);
+             if(opacity <= 0.f)
+                 continue;
+-            // (objects on the corners: none on their foot, shorter in front of them, so none seems to stand on it)
+-            tallGrass::Clump grown = clump;
+-            for(unsigned i = 0; i < 3 && grown.scale > 0.f; i++)
++            // (objects on the corners: none on their foot, shorter in front of them, so none seems to stand on it;
++            //  fitted again only where the objects or the heights changed)
++            tallGrass::CornerObstacles at{};
++            for(unsigned i = 0; i < 3; i++)
+             {
+-                const tallGrass::Obstacle obstacle = deco.obstacles[corners[i]];
+-                if(obstacle != tallGrass::Obstacle::None)
+-                    grown.scale =
+-                      std::min(grown.scale, tallGrass::getScaleAtObstacle(
+-                                              clump, obstacle, x - static_cast<float>(it.second.x) - r.corner(tri, i).x,
+-                                              y - static_cast<float>(it.second.y) - r.corner(tri, i).y, g.profile));
++                at.obstacles[i] = deco.obstacles[corners[i]];
++                if(at.obstacles[i] != tallGrass::Obstacle::None)
++                {
++                    at.dx[i] = x - static_cast<float>(it.second.x) - r.corner(tri, i).x;
++                    at.dy[i] = y - static_cast<float>(it.second.y) - r.corner(tri, i).y;
++                }
+             }
++            tallGrass::Clump grown = clump;
++            grown.scale = g.scales->get(it.first, clump, at);
+             if(grown.scale <= 0.f)
+                 continue;
+             const unsigned node = corners[clump.corner];
+-            const float sway = wind ? tallGrass::getSway(phases, node % r.size.x, node / r.size.x, clump.sway) : 0.f;
++            const float sway = wind ?
++                                 (keep ? tallGrass::getSway(bends, node % r.size.x, node / r.size.x, clump.sway) :
++                                         tallGrass::getSway(phases, node % r.size.x, node / r.size.x, clump.sway)) :
++                                 0.f;
+             tallGrass::appendQuad(g.vertices, grown, x, y, sway, shade, opacity);
+         }
+     }
+diff --git a/tests/s25Main/simple/testDevConfig.cpp b/tests/s25Main/simple/testDevConfig.cpp
+index 0911360fe..4a98abb92 100644
+--- a/tests/s25Main/simple/testDevConfig.cpp
++++ b/tests/s25Main/simple/testDevConfig.cpp
+@@ -51,6 +51,7 @@ BOOST_FIXTURE_TEST_CASE(WithoutVariablesEverythingHasItsDefault, Environment)
+     BOOST_TEST((config.glState == devConfig::Mode::On));
+     BOOST_TEST(config.streamArrays);
+     BOOST_TEST((config.nodeCache == devConfig::Mode::On));
++    BOOST_TEST((config.clumpCache == devConfig::Mode::On));
+     BOOST_TEST(config.mudNoise);
+ }
+ 
+@@ -132,21 +133,25 @@ BOOST_FIXTURE_TEST_CASE(DiagnosisSwitchesTakeOffAndCheck, Environment)
+     set("GLSTATE", "0");
+     set("STREAM_ARRAYS", "0");
+     set("NODE_CACHE", "check");
++    set("CLUMP_CACHE", "0");
+     set("MUD_NOISE", "0");
+     devConfig::Config config = read();
+     BOOST_TEST((config.glState == devConfig::Mode::Off));
+     BOOST_TEST(!config.streamArrays);
+     BOOST_TEST((config.nodeCache == devConfig::Mode::Check));
++    BOOST_TEST((config.clumpCache == devConfig::Mode::Off));
+     BOOST_TEST(!config.mudNoise);
+ 
+     set("GLSTATE", "check");
+     set("STREAM_ARRAYS", "1");
+     set("NODE_CACHE", "0");
++    set("CLUMP_CACHE", "check");
+     set("MUD_NOISE", "");
+     config = read();
+     BOOST_TEST((config.glState == devConfig::Mode::Check));
+     BOOST_TEST(config.streamArrays);
+     BOOST_TEST((config.nodeCache == devConfig::Mode::Off));
++    BOOST_TEST((config.clumpCache == devConfig::Mode::Check));
+     BOOST_TEST(config.mudNoise);
+ }
+ 
+diff --git a/tests/s25Main/simple/testMathHelpers.cpp b/tests/s25Main/simple/testMathHelpers.cpp
+index 0c8841d7f..23ef22933 100644
+--- a/tests/s25Main/simple/testMathHelpers.cpp
++++ b/tests/s25Main/simple/testMathHelpers.cpp
+@@ -24,6 +24,17 @@ BOOST_AUTO_TEST_CASE(SmoothstepAndFractFollowGlsl)
+     BOOST_TEST(math::fract(-0.25f) == 0.75f);
+ }
+ 
++BOOST_AUTO_TEST_CASE(SameBitsTellsZeroSignsAndFindsNanEqual)
++{
++    const std::array<float, 3> a = {{1.f, 0.f, std::nanf("")}};
++    std::array<float, 3> b = a;
++    BOOST_TEST(math::isSameBits(a.data(), b.data(), a.size()));
++    b[1] = -0.f;
++    BOOST_TEST(!math::isSameBits(a.data(), b.data(), a.size()));
++    BOOST_TEST(math::isSameBits(a.data(), b.data(), 1u));
++    BOOST_TEST(math::isSameBits(a.data(), b.data(), 0u));
++}
++
+ BOOST_AUTO_TEST_CASE(WrapRepeats)
+ {
+     constexpr unsigned size = 5;
+diff --git a/tests/s25Main/simple/testTallGrass.cpp b/tests/s25Main/simple/testTallGrass.cpp
+index 5370143d1..8ce37bd57 100644
+--- a/tests/s25Main/simple/testTallGrass.cpp
++++ b/tests/s25Main/simple/testTallGrass.cpp
+@@ -7,6 +7,7 @@
+ #include "graphicsMod/GroundDecoration.h"
+ #include "graphicsMod/TallGrass.h"
+ #include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/terrain/ClumpScales.h"
+ #include <boost/test/unit_test.hpp>
+ #include <algorithm>
+ #include <array>
+@@ -274,6 +275,15 @@ BOOST_AUTO_TEST_CASE(WindInTheRhythmOfTheTrees)
+     phases.fill(0.f);
+     phases[1] = 0.3f;
+     BOOST_TEST(tg::getSway(phases, 4, 3, 1.f) == s0);
++    // The bends of a frame give every node the same sway, bit for bit
++    for(unsigned k = 0; k < 6; k++)
++        phases[k] = 0.13f * static_cast<float>(k) + 0.05f;
++    const tg::Bends bends = tg::getBends(phases);
++    for(unsigned y = 0; y < 12; y++)
++    {
++        for(unsigned x = 0; x < 12; x++)
++            BOOST_TEST(tg::getSway(bends, x, y, 0.7f) == tg::getSway(phases, x, y, 0.7f));
++    }
+ }
+ 
+ BOOST_AUTO_TEST_CASE(AtlasPremultipliedLitAndShadowed)
+@@ -471,4 +481,34 @@ BOOST_AUTO_TEST_CASE(GrowsAroundObjects)
+     }
+ }
+ 
++BOOST_AUTO_TEST_CASE(ScalesAtObjectsKeptOverFrames)
++{
++    using tg::Obstacle;
++    // The smallest scale over the objects on the corners, none without objects
++    const tg::Clump clump{0, 0.3f, 0.3f, 0, 1.f, 0.f, 1.f, 0.f, 1.f, 0};
++    const float ry = tg::getFootprint(Obstacle::Tree).ry;
++    tg::CornerObstacles at{};
++    BOOST_TEST(tg::getScaleAtCorners(clump, at) == 1.f);
++    at.obstacles = {{Obstacle::None, Obstacle::Tree, Obstacle::Tree}};
++    at.dy = {{0.f, ry + 3.f, ry + tg::CELL_PX}};
++    const float inFront = tg::getScaleAtObstacle(clump, Obstacle::Tree, 0.f, ry + 3.f);
++    BOOST_TEST(inFront < 1.f);
++    BOOST_TEST(tg::getScaleAtCorners(clump, at) == inFront);
++    // Kept: the same as fitted in every frame, fitted again when an object or a distance changed
++    graphicsMod::clumpScales::ClumpScales scales(2, tg::Profile::Meadow);
++    for(unsigned frame = 0; frame < 3; frame++)
++        BOOST_TEST(scales.get(1, clump, at) == inFront);
++    tg::CornerObstacles moved = at;
++    moved.dy[1] = ry + 1.f;
++    BOOST_TEST(!moved.isSame(at));
++    BOOST_TEST(scales.get(1, clump, moved) == tg::getScaleAtCorners(clump, moved));
++    tg::CornerObstacles felled = at;
++    felled.obstacles[1] = Obstacle::None;
++    BOOST_TEST(scales.get(1, clump, felled) == 1.f);
++    BOOST_TEST(scales.get(1, clump, at) == inFront);
++    // Each clump keeps its own
++    BOOST_TEST(scales.get(0, clump, felled) == 1.f);
++    BOOST_TEST(scales.get(1, clump, at) == inFront);
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

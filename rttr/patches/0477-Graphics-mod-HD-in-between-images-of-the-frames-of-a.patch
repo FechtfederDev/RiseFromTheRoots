@@ -1,0 +1,385 @@
+From f7eb8578e669fb833b1af2ae39f7cf8c9e18b9ac Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 477/677] Graphics mod: HD in-between images of the frames of
+ an animation
+
+An entry of an HD package may be an in-between image of a frame (field
+"zwischen", 1 to 7): in-between image j of n shows the animation j / n of
+the way from that frame to the next one. It belongs to the variant of its
+entry and is no variant itself, so the number of variants of a graphic
+stays the same.
+
+While an InBetweenScope exists, a sprite or a bitmap drawn on its own takes
+the layers of the in-between image of the variant it is drawn in; without
+one it is drawn as without the scope. getNumInBetween tells how many a
+sprite has. The textures of the in-between images are preloaded with those
+of the variants.
+
+Display only, nothing uses the scope yet: without such entries everything
+is drawn as before.
+---
+ libs/s25main/hd/HdAssets.cpp      | 118 +++++++++++++++++++++++++-----
+ libs/s25main/hd/HdAssets.h        |  24 ++++++
+ tests/s25Main/UI/testHdAssets.cpp |  83 +++++++++++++++++++++
+ 3 files changed, 207 insertions(+), 18 deletions(-)
+
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 59098d82e..21f1b2d78 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -105,6 +105,8 @@ namespace {
+         std::string landscape;
+         /// Variant of the graphic (field "variante"), 0: the graphic without variants
+         unsigned variant = 0;
++        /// In-between image of the frame (field "zwischen"), 0: the frame itself
++        unsigned inBetween = 0;
+         /// MD5 of the pixels of the original (field "inhalt_md5", getContentMd5), empty: any pixels. Tells apart
+         /// graphics of the same size and origin at the same index (an addon replaces the archive)
+         std::string contentMd5;
+@@ -131,9 +133,14 @@ namespace {
+     template<typename T>
+     using PerArea = std::array<T, NUM_AREAS>;
+     using SpecMap = std::unordered_map<const libsiedler2::ArchivItem_BitmapBase*, const LayerSpec*>;
+-    /// A graphic in one of its variants from 1 on
++    /// A graphic in one of its variants from 1 on or in one of the in-between images of a variant (variantSlot)
+     template<typename T>
+     using VariantKey = std::pair<const T*, unsigned>;
++    /// Key of a variant and one of its in-between images among the variants of a graphic, 0 for the graphic itself
++    constexpr unsigned variantSlot(const unsigned variant, const unsigned inBetween)
++    {
++        return variant + ((MAX_VARIANT + 1) * inBetween);
++    }
+     template<typename T, typename Value>
+     using VariantMap = std::unordered_map<VariantKey<T>, Value, boost::hash<VariantKey<T>>>;
+ 
+@@ -165,16 +172,20 @@ namespace {
+         PerArea<std::unordered_map<const glSmartBitmap*, std::optional<Texture>>> textures;
+         PerArea<std::unordered_map<const libsiedler2::ArchivItem_BitmapBase*, std::optional<DirectTexture>>>
+           directTextures;
+-        /// Layers of the variants from 1 on (variant 0: byBitmap), the highest variant bound to a bitmap (only bitmaps
+-        /// with variants) and the textures made of them
++        /// Layers of the variants from 1 on and of their in-between images (variantSlot; variant 0: byBitmap), the
++        /// highest variant bound to a bitmap (only bitmaps with variants) and the textures made of them
+         PerArea<VariantMap<libsiedler2::ArchivItem_BitmapBase, const LayerSpec*>> byVariant;
+         PerArea<std::unordered_map<const libsiedler2::ArchivItem_BitmapBase*, unsigned>> maxVariant;
++        /// The highest in-between image bound to a bitmap in any variant (only bitmaps with in-between images)
++        PerArea<std::unordered_map<const libsiedler2::ArchivItem_BitmapBase*, unsigned>> maxInBetween;
+         PerArea<VariantMap<glSmartBitmap, std::optional<Texture>>> variantTextures;
+         PerArea<VariantMap<libsiedler2::ArchivItem_BitmapBase, std::optional<DirectTexture>>> directVariantTextures;
+         /// Variant drawn right now (VariantScope)
+         unsigned currentVariant = 0;
+         /// Node whose variant each graphic takes among its own (NodeVariantScope) while currentVariant is 0
+         std::optional<MapPoint> variantNode;
++        /// In-between image drawn right now (InBetweenScope)
++        unsigned currentInBetween = 0;
+         /// Switch of the variants (setVariantsShown)
+         bool variantsShown = true;
+         /// Bytes uploaded to HD textures (without mipmaps), for the log
+@@ -873,6 +884,38 @@ namespace {
+             return findLayer(item.bmp, area, variant) != nullptr;
+         });
+     }
++    bool hasVariant(const libsiedler2::ArchivItem_BitmapBase& bmp, Area area, unsigned variant)
++    {
++        return findLayer(&bmp, area, variant) != nullptr;
++    }
++
++    unsigned numInBetween(const glSmartBitmap& bmp, Area area)
++    {
++        const auto& maxInBetween = state().maxInBetween[idx(area)];
++        unsigned result = 1;
++        if(maxInBetween.empty())
++            return result;
++        for(const glBitmapItem& item : bmp.getItems())
++        {
++            const auto it = maxInBetween.find(item.bmp);
++            if(it != maxInBetween.end())
++                result = std::max(result, it->second + 1);
++        }
++        return result;
++    }
++
++    /// Variant slot to draw a graphic in now: the in-between image of the InBetweenScope of the variant drawn
++    /// (drawnVariant) if the graphic has it, else that variant
++    template<typename T>
++    unsigned drawnSlot(const T& bmp, Area area)
++    {
++        const unsigned variant = drawnVariant(bmp, area);
++        const State& s = state();
++        if(!s.currentInBetween || s.maxInBetween[idx(area)].empty())
++            return variant;
++        const unsigned slot = variantSlot(variant, s.currentInBetween);
++        return hasVariant(bmp, area, slot) ? slot : variant;
++    }
+ 
+     std::optional<Texture> createTexture(const glSmartBitmap& bmp, Area area, unsigned variant)
+     {
+@@ -1146,14 +1189,23 @@ namespace {
+             byVariant.clear();
+         for(auto& maxVariant : s.maxVariant)
+             maxVariant.clear();
++        for(auto& maxInBetween : s.maxInBetween)
++            maxInBetween.clear();
+         const auto bind = [&s](const LayerSpec& spec) {
+             const unsigned area = idx(spec.area);
+-            if(!spec.variant)
++            const unsigned slot = variantSlot(spec.variant, spec.inBetween);
++            if(!slot)
+             {
+                 s.byBitmap[area][spec.bitmap] = &spec;
+                 return;
+             }
+-            s.byVariant[area][{spec.bitmap, spec.variant}] = &spec;
++            s.byVariant[area][{spec.bitmap, slot}] = &spec;
++            if(spec.inBetween)
++            {
++                unsigned& maxInBetween = s.maxInBetween[area][spec.bitmap];
++                maxInBetween = std::max(maxInBetween, spec.inBetween);
++                return;
++            }
+             unsigned& maxVariant = s.maxVariant[area][spec.bitmap];
+             maxVariant = std::max(maxVariant, spec.variant);
+         };
+@@ -1238,6 +1290,13 @@ namespace {
+                     throw std::runtime_error("'variante' must be in [0, " + std::to_string(MAX_VARIANT) + "]");
+                 spec.variant = static_cast<unsigned>(variant);
+             }
++            if(entry.get_child_optional("zwischen"))
++            {
++                const int inBetween = entry.get<int>("zwischen");
++                if(inBetween < 0 || inBetween > static_cast<int>(MAX_IN_BETWEEN))
++                    throw std::runtime_error("'zwischen' must be in [0, " + std::to_string(MAX_IN_BETWEEN) + "]");
++                spec.inBetween = static_cast<unsigned>(inBetween);
++            }
+             if(const auto contentMd5 = entry.get_optional<std::string>("inhalt_md5"))
+             {
+                 if(contentMd5->size() != 32 || !std::all_of(contentMd5->begin(), contentMd5->end(), [](char c) {
+@@ -1270,6 +1329,7 @@ namespace {
+                 shadow->area = spec.area;
+                 shadow->landscape = spec.landscape;
+                 shadow->variant = spec.variant;
++                shadow->inBetween = spec.inBetween;
+                 shadow->isShadow = true;
+                 shadow->flatShadow = spec.flatShadow;
+             }
+@@ -1407,6 +1467,8 @@ void unload()
+         byVariant.clear();
+     for(auto& maxVariant : s.maxVariant)
+         maxVariant.clear();
++    for(auto& maxInBetween : s.maxInBetween)
++        maxInBetween.clear();
+     s.specs.clear();
+     s.numEntries = 0;
+     s.numLightMaps = 0;
+@@ -1603,6 +1665,22 @@ VariantScope::~VariantScope()
+     state().currentVariant = prevVariant_;
+ }
+ 
++unsigned getNumInBetween(const glSmartBitmap& bmp)
++{
++    return numInBetween(bmp, state().currentArea);
++}
++
++InBetweenScope::InBetweenScope(const unsigned inBetween) : prevInBetween_(state().currentInBetween)
++{
++    RTTR_Assert(inBetween <= MAX_IN_BETWEEN);
++    state().currentInBetween = inBetween;
++}
++
++InBetweenScope::~InBetweenScope()
++{
++    state().currentInBetween = prevInBetween_;
++}
++
+ NodeVariantScope::NodeVariantScope(const MapPoint pt) : prevNode_(state().variantNode)
+ {
+     state().variantNode = pt;
+@@ -1733,13 +1811,17 @@ void repeatPreload()
+             continue;
+         const auto it = s.textures[world].emplace(sprite, createTexture(*sprite, Area::World, 0)).first;
+         numTextures += it->second ? 1 : 0;
+-        for(unsigned variant = 1; variant < numVariants(*sprite, Area::World); variant++)
++        for(unsigned variant = 0; variant < numVariants(*sprite, Area::World); variant++)
+         {
+-            if(!hasVariant(*sprite, Area::World, variant))
+-                continue;
+-            const auto itVariant = s.variantTextures[world].emplace(VariantKey<glSmartBitmap>(sprite, variant),
+-                                                                    createTexture(*sprite, Area::World, variant));
+-            numTextures += itVariant.first->second ? 1 : 0;
++            for(unsigned inBetween = 0; inBetween < numInBetween(*sprite, Area::World); inBetween++)
++            {
++                const unsigned slot = variantSlot(variant, inBetween);
++                if(!slot || !hasVariant(*sprite, Area::World, slot))
++                    continue;
++                const auto itVariant = s.variantTextures[world].emplace(VariantKey<glSmartBitmap>(sprite, slot),
++                                                                        createTexture(*sprite, Area::World, slot));
++                numTextures += itVariant.first->second ? 1 : 0;
++            }
+         }
+     }
+     // Bitmaps drawn on their own: everything in the UI, in the world only what is not part of a sprite
+@@ -1768,14 +1850,14 @@ const Texture* getTexture(const glSmartBitmap& bmp)
+     const Area area = s.currentArea;
+     if(!isActive())
+         return nullptr;
+-    const unsigned variant = drawnVariant(bmp, area);
+-    if(variant && !s.byVariant[idx(area)].empty() && hasVariant(bmp, area, variant))
++    const unsigned slot = drawnSlot(bmp, area);
++    if(slot && !s.byVariant[idx(area)].empty() && hasVariant(bmp, area, slot))
+     {
+         auto& textures = s.variantTextures[idx(area)];
+-        const VariantKey<glSmartBitmap> key(&bmp, variant);
++        const VariantKey<glSmartBitmap> key(&bmp, slot);
+         auto it = textures.find(key);
+         if(it == textures.end())
+-            it = textures.emplace(key, createTexture(bmp, area, variant)).first;
++            it = textures.emplace(key, createTexture(bmp, area, slot)).first;
+         return it->second ? &*it->second : nullptr;
+     }
+     if(s.byBitmap[idx(area)].empty())
+@@ -1793,12 +1875,12 @@ const DirectTexture* getDirectTexture(const libsiedler2::ArchivItem_BitmapBase&
+     if(!isActive())
+         return nullptr;
+     const unsigned area = idx(s.currentArea);
+-    if(const unsigned variant = drawnVariant(bmp, s.currentArea))
++    if(const unsigned slot = drawnSlot(bmp, s.currentArea))
+     {
+-        if(const LayerSpec* spec = findLayer(&bmp, s.currentArea, variant))
++        if(const LayerSpec* spec = findLayer(&bmp, s.currentArea, slot))
+         {
+             auto& textures = s.directVariantTextures[area];
+-            const VariantKey<libsiedler2::ArchivItem_BitmapBase> key(&bmp, variant);
++            const VariantKey<libsiedler2::ArchivItem_BitmapBase> key(&bmp, slot);
+             auto it = textures.find(key);
+             if(it == textures.end())
+                 it = textures.emplace(key, createDirectTexture(bmp, *spec)).first;
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index f834c42ef..c051e311f 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -94,6 +94,30 @@ private:
+     std::optional<MapPoint> prevNode_;
+ };
+ 
++/// An entry may be an in-between image of a frame of an animation (field "zwischen", 0 without it, at most
++/// MAX_IN_BETWEEN): in-between image j of n of a frame shows the animation j / n of the way from that frame to the next
++/// one, in the area of that frame. An in-between image belongs to the variant of its entry, in-between image 0 is the
++/// frame itself. While an InBetweenScope with j exists, a sprite takes the layers of the entries of in-between image j
++/// of the variant it is drawn in; if none of its layers has one, it is drawn as without the scope. Which in-between
++/// image is drawn is up to the code that draws the animation, it is display only.
++constexpr unsigned MAX_IN_BETWEEN = 7;
++/// Number of in-between images of the sprite in the current area: 1 + the highest in-between image of an entry bound
++/// to one of its layers in any variant (1 if it has none)
++unsigned getNumInBetween(const glSmartBitmap& bmp);
++
++/// While an instance exists, the graphics drawn take the given in-between image of their frame
++class InBetweenScope
++{
++public:
++    explicit InBetweenScope(unsigned inBetween);
++    ~InBetweenScope();
++    InBetweenScope(const InBetweenScope&) = delete;
++    InBetweenScope& operator=(const InBetweenScope&) = delete;
++
++private:
++    unsigned prevInBetween_;
++};
++
+ /// Display of the variants (default on): off, every graphic is drawn in variant 0 whatever the scopes say
+ bool areVariantsShown();
+ void setVariantsShown(bool shown);
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index 5a51e9196..85aa31f2f 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -779,6 +779,89 @@ BOOST_AUTO_TEST_CASE(VariantsOfAGraphic)
+     sprite.reset();
+ }
+ 
++BOOST_AUTO_TEST_CASE(InBetweenImagesOfAFrame)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    // In-between image 1 is told apart by its ground mask, in-between image 1 of variant 1 by its light map
++    writePng(dir / "map.png", PixelBufferBGRA(4, 3, ColorBGRA(0xFFFFFFFF)));
++    const std::string base = entry("testarch", 1, "img.png", 2);
++    const std::string inBetween1 = withField(withField(base, "bodenmaske", "\"map.png\""), "zwischen", "1");
++    const std::string variant1 = withField(base, "variante", "1");
++    const std::string variant1InBetween1 =
++      withField(withField(withLight(base, "map.png"), "variante", "1"), "zwischen", "1");
++    enum class Shown
++    {
++        Original,
++        Frame,
++        InBetween,
++        InBetweenOfVariant1
++    };
++    const auto shownBy = [](const auto* tex) {
++        if(!tex)
++            return Shown::Original;
++        if(tex->groundTexture)
++            return Shown::InBetween;
++        return tex->lightTexture ? Shown::InBetweenOfVariant1 : Shown::Frame;
++    };
++    const auto archive = makeArchive();
++    auto& bmp = dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archive)[1]);
++    glSmartBitmap sprite;
++    sprite.add(&bmp);
++    // As a sprite and as a bitmap drawn on its own
++    const auto shown = [&](unsigned variant, unsigned inBetween) {
++        const hdAssets::WorldScope world;
++        const hdAssets::VariantScope variantScope(variant);
++        const hdAssets::InBetweenScope inBetweenScope(inBetween);
++        const Shown bySprite = shownBy(hdAssets::getTexture(sprite));
++        BOOST_TEST((shownBy(hdAssets::getDirectTexture(bmp)) == bySprite), variant << "/" << inBetween);
++        return bySprite;
++    };
++
++    writePackage(dir, inBetween1 + ", " + base + ", " + variant1InBetween1 + ", " + variant1);
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++    BOOST_TEST(hdAssets::getNumResolved() == 4u);
++    {
++        // In-between images are no variants
++        const hdAssets::WorldScope world;
++        BOOST_TEST(hdAssets::getNumInBetween(sprite) == 2u);
++        BOOST_TEST(hdAssets::getNumVariants(sprite) == 2u);
++    }
++    BOOST_TEST((shown(0, 0) == Shown::Frame));
++    BOOST_TEST((shown(0, 1) == Shown::InBetween));
++    BOOST_TEST((shown(1, 0) == Shown::Frame));
++    BOOST_TEST((shown(1, 1) == Shown::InBetweenOfVariant1));
++    // An in-between image the frame does not have: the frame
++    BOOST_TEST((shown(0, 2) == Shown::Frame));
++    // The same texture on every call
++    {
++        const hdAssets::WorldScope world;
++        const hdAssets::InBetweenScope scope(1);
++        BOOST_TEST(hdAssets::getTexture(sprite) == hdAssets::getTexture(sprite));
++    }
++
++    // Without in-between images an in-between scope changes nothing: the same texture as without it
++    writePackage(dir, base);
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++    {
++        const hdAssets::WorldScope world;
++        BOOST_TEST(hdAssets::getNumInBetween(sprite) == 1u);
++        const hdAssets::Texture* tex = hdAssets::getTexture(sprite);
++        BOOST_TEST_REQUIRE(tex);
++        const hdAssets::InBetweenScope scope(1);
++        BOOST_TEST(hdAssets::getTexture(sprite) == tex);
++    }
++
++    for(const std::string invalid : {"-1", "8", "1.5"})
++    {
++        writePackage(dir, withField(base, "zwischen", invalid));
++        BOOST_TEST(!hdAssets::load(dir.get().string()), invalid);
++    }
++    sprite.reset();
++}
++
+ BOOST_AUTO_TEST_CASE(VariantIsFixedByThePositionAndWellSpread)
+ {
+     constexpr unsigned NUM_VARIANTS = 3;

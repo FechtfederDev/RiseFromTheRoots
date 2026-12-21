@@ -1,0 +1,425 @@
+From ac125b5d50722168ef925f3f9a7599abd928874c Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 107/677] Graphics mod: ground apron around the buildings
+
+Buildings seemed to float: the grass pattern of the HD ground, the tall
+grass and the ground decoration ran on up to and below their walls. The
+new pass blends a strip of calm ground over the world around the foot
+of every building: the mean color of the terrain around (a coarse
+mipmap level of a copy of the world, objects left out), a little paler,
+more earthy and darker, fading out softly away from the foot. Only the
+terrain changes, the ground drawn with the sprite (its yard, stone bases
+with their ivy) stays. On bright ground without colour (snow) the strip
+fades out, there is no grass pattern to calm. The
+foot is found in the G-buffer of the mask pass (a pixel of a building stands its height lower, its yard is the
+foot itself), distances in world pixels.
+
+Switch ground_apron (0 off, 1 narrow, 2 medium, 3 wide: 3, 5 and 8
+world pixels; default 1, part of the new look). Display only, with 0
+nothing changes.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ .../s25main/graphicsMod/apron/GroundApron.cpp | 170 ++++++++++++++++++
+ .../graphicsMod/apron/GroundApron.frag.glsl   | 147 +++++++++++++++
+ libs/s25main/graphicsMod/apron/GroundApron.h  |  44 +++++
+ libs/s25main/graphicsMod/terrain/switches.inc |   3 +
+ 4 files changed, 364 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/apron/GroundApron.cpp
+ create mode 100644 libs/s25main/graphicsMod/apron/GroundApron.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/apron/GroundApron.h
+
+diff --git a/libs/s25main/graphicsMod/apron/GroundApron.cpp b/libs/s25main/graphicsMod/apron/GroundApron.cpp
+new file mode 100644
+index 000000000..3efafe0b3
+--- /dev/null
++++ b/libs/s25main/graphicsMod/apron/GroundApron.cpp
+@@ -0,0 +1,170 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/apron/GroundApron.h"
++#include "graphicsMod/GBuffer.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++
++namespace graphicsMod::groundApron {
++
++namespace {
++    /// Size of a texel of the level the calm color is read from, in world pixels: about the size of the blades of the
++    /// grass pattern of the HD ground, so the level holds their mean
++    constexpr float CALM_TEXEL = 2.f;
++
++    struct Gl
++    {
++        bool tried = false;
++        gl::Program program;
++        gl::Texture image;
++        int imageWidth = 0, imageHeight = 0;
++        GLint gbufferInvSize = -1, imageInvSize = -1, margin = -1, screenPerWorld = -1, width = -1, calmLod = -1,
++              keep = -1;
++    };
++
++    void releaseGl(bool /*contextCurrent*/);
++
++    Gl& gl()
++    {
++        static Gl g;
++        static const bool registered = (glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return g;
++    }
++
++    void releaseGl(bool /*contextCurrent*/) { gl() = Gl(); }
++
++    // The full screen quad of the object shadows
++    const graphicsMod::glsl::Source VERTEX_SHADER("light/ObjectShadow.vert.glsl");
++    const graphicsMod::glsl::Source FRAGMENT_SHADER("apron/GroundApron.frag.glsl");
++
++    /// Sets the program up on first use; false if it is not available
++    bool ensureProgram(Gl& g)
++    {
++        if(g.tried)
++            return g.program.isValid();
++        g.tried = true;
++        try
++        {
++            fallback::require(glCreateShader && glUseProgram && glActiveTexture, "OpenGL 2.0 functions are missing");
++            g.program = glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "ground apron shader", "ground apron shader",
++                                         "ground apron program");
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::ground_apron, e.what());
++            LOG.write("Ground apron is not available: %1%\n") % e.what();
++            return false;
++        }
++        const GLuint program = g.program.get();
++        glUseProgram(program);
++        glUniform1i(glGetUniformLocation(program, "gbuffer"), 0);
++        glUniform1i(glGetUniformLocation(program, "mask"), 1);
++        glUniform1i(glGetUniformLocation(program, "image"), 2);
++        g.gbufferInvSize = glGetUniformLocation(program, "gbufferInvSize");
++        g.imageInvSize = glGetUniformLocation(program, "imageInvSize");
++        g.margin = glGetUniformLocation(program, "margin");
++        g.screenPerWorld = glGetUniformLocation(program, "screenPerWorld");
++        g.width = glGetUniformLocation(program, "width");
++        g.calmLod = glGetUniformLocation(program, "calmLod");
++        g.keep = glGetUniformLocation(program, "keep");
++        glUseProgram(0);
++        return true;
++    }
++
++    /// Copies the world drawn so far (bound framebuffer, viewport at 0, 0) into the image texture with its mipmaps
++    void copyImage(Gl& g, int width, int height)
++    {
++        if(!g.image.isValid())
++            g.image.create();
++        glBindTexture(GL_TEXTURE_2D, g.image.get());
++        if(g.imageWidth != width || g.imageHeight != height)
++        {
++            glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++            g.imageWidth = width;
++            g.imageHeight = height;
++        }
++        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
++    }
++
++    unsigned getLevel() { return static_cast<unsigned>(reg::value(reg::Key::ground_apron)); }
++} // namespace
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::ground_apron).maxValue);
++
++float getWidth(unsigned level)
++{
++    // World pixels from the foot: a narrow trodden strip, the widest about two steps of a settler
++    constexpr float widths[MAX_LEVEL + 1] = {0.f, 3.f, 5.f, 8.f};
++    return widths[std::min(level, MAX_LEVEL)];
++}
++
++float getCalmLod(float screenPerWorld)
++{
++    return std::log2(std::max(1.f, CALM_TEXEL * screenPerWorld));
++}
++
++bool isWanted()
++{
++    return getLevel() > 0 && !reg::isFailed(reg::Key::ground_apron) && gbuffer::isAvailable();
++}
++
++void apply(unsigned maskTexture, unsigned width, unsigned height, const float keep)
++{
++    if(!isWanted() || !maskTexture || !width || !height || keep <= 0.f)
++        return;
++    gbuffer::Target target{};
++    Gl& g = gl();
++    if(!gbuffer::getTarget(target) || !ensureProgram(g))
++        return;
++    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_VIEWPORT_BIT);
++    glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
++    glActiveTexture(GL_TEXTURE2);
++    copyImage(g, static_cast<int>(width), static_cast<int>(height));
++    glDisable(GL_ALPHA_TEST);
++    glEnable(GL_BLEND);
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    glUseProgram(g.program.get());
++    glUniform2f(g.gbufferInvSize, 1.f / static_cast<float>(target.width), 1.f / static_cast<float>(target.height));
++    glUniform2f(g.imageInvSize, 1.f / static_cast<float>(width), 1.f / static_cast<float>(height));
++    glUniform1f(g.margin, static_cast<float>(target.margin));
++    glUniform1f(g.screenPerWorld, target.screenPerWorld);
++    glUniform1f(g.width, getWidth(getLevel()));
++    glUniform1f(g.calmLod, getCalmLod(target.screenPerWorld));
++    glUniform1f(g.keep, keep);
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, maskTexture);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, target.texture);
++    glBegin(GL_QUADS);
++    glVertex2f(-1.f, -1.f);
++    glVertex2f(1.f, -1.f);
++    glVertex2f(1.f, 1.f);
++    glVertex2f(-1.f, 1.f);
++    glEnd();
++    glActiveTexture(GL_TEXTURE2);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glUseProgram(0);
++    glPopAttrib();
++}
++
++} // namespace graphicsMod::groundApron
+diff --git a/libs/s25main/graphicsMod/apron/GroundApron.frag.glsl b/libs/s25main/graphicsMod/apron/GroundApron.frag.glsl
+new file mode 100644
+index 000000000..da6169341
+--- /dev/null
++++ b/libs/s25main/graphicsMod/apron/GroundApron.frag.glsl
+@@ -0,0 +1,147 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform sampler2D gbuffer; // RG16: red = absolute height * 64 / 65535, green = object id / 65535 (0 none)
++uniform sampler2D mask;    // RGBA8: red = layer, green = player
++uniform sampler2D image;   // the world drawn so far, with mipmaps
++uniform vec2 gbufferInvSize;
++uniform vec2 imageInvSize;
++uniform float margin;
++uniform float screenPerWorld;
++// Width of the apron from the foot of a building (world pixels)
++uniform float width;
++// Mipmap level of the image that holds the calm color of the ground
++uniform float calmLod;
++// Share of the strength kept far out
++uniform float keep;
++const float HEIGHT = 65535.0 / 64.0;
++// Ground distances: a screen row is two world pixels deep (the isometric ground)
++const float DEPTH = 2.0;
++// Share of the width the apron keeps its full strength, the rest fades out
++const float INNER = 0.5;
++// Rings and directions of the pattern that looks for the foot (rings evenly up to the width)
++const int RINGS = 6;
++const int DIRECTIONS = 12;
++// Points around the pixel the calm color is averaged over (world pixels)
++const float CALM_RADIUS = 5.0;
++const int CALM_POINTS = 12;
++// The calm ground: share of the color of the grass taken away, then a little towards the color of earth, a little
++// darker (trodden)
++const float DESATURATE = 0.15;
++const float EARTH = 0.2;
++const vec3 EARTH_TONE = vec3(1.12, 0.97, 0.78);
++const float TRODDEN = 0.93;
++// Share of the ground replaced by the calm color at full strength (a trace of the texture stays)
++const float REPLACE = 0.95;
++// Bright ground without colour (snow) has no pattern of grass to calm: the apron fades out between these values of
++// its brightness times (1 - saturation)
++const vec2 SNOW = vec2(0.3, 0.42);
++const vec3 LUMA = vec3(0.299, 0.587, 0.114);
++// Object ids above this one are figures (graphicsMod::gbuffer::FIGURE_ID): they walk, they have no foot of a building
++const float FIGURE_ID = 32768.0;
++// Layers of the mask (captureMask::Layer)
++const float BUILDING = 5.0;
++const float TERRAIN = 1.0;
++float idOf(vec4 g)
++{
++    return floor(g.g * 65535.0 + 0.5);
++}
++float layerAt(vec2 frag)
++{
++    return floor(texture2D(mask, frag * imageInvSize).r * 255.0 + 0.5);
++}
++vec4 gbufferAt(vec2 base)
++{
++    return texture2D(gbuffer, base * gbufferInvSize);
++}
++// Distance on the ground (world pixels) from the pixel to the foot of the building pixel at the screen offset at (y up)
++// or a large value if there is none
++float footDistance(vec2 frag, vec2 base, vec2 at, float h)
++{
++    if(layerAt(frag + at) != BUILDING)
++        return 1e4;
++    vec4 c = gbufferAt(base + at);
++    float id = idOf(c);
++    if(id > FIGURE_ID)
++        return 1e4;
++    // The ground drawn with the sprite (its yard) is the foot itself, a pixel of its body stands its height lower
++    float above = id == 0.0 ? 0.0 : max(c.r * HEIGHT - h, 0.0);
++    vec2 foot = vec2(at.x / screenPerWorld, (-at.y / screenPerWorld + above) * DEPTH);
++    return length(foot);
++}
++// Nearest foot of a building around the pixel (world pixels on the ground)
++float nearestFoot(vec2 frag, vec2 base, float h)
++{
++    // Quick test on the outer ring: no building around, no apron
++    bool near = false;
++    for(int k = 0; k < 8; k++)
++    {
++        float angle = radians(45.0 * float(k));
++        vec2 at = floor(width * screenPerWorld * vec2(cos(angle), sin(angle)) + 0.5);
++        near = near || layerAt(frag + at) == BUILDING;
++    }
++    if(!near)
++        return 1e4;
++    float best = 1e4;
++    for(int ring = 1; ring <= RINGS; ring++)
++    {
++        float radius = width * float(ring) / float(RINGS);
++        float turn = mod(float(ring), 2.0) * 0.5;
++        for(int k = 0; k < DIRECTIONS; k++)
++        {
++            float angle = radians(360.0 * (float(k) + turn) / float(DIRECTIONS));
++            vec2 at = floor(radius * screenPerWorld * vec2(cos(angle), sin(angle)) + 0.5);
++            best = min(best, footDistance(frag, base, at, h));
++        }
++    }
++    return best;
++}
++// Mean color of the ground around the pixel from a coarse level of the image, objects left out
++vec3 groundColor(vec2 frag)
++{
++    vec3 sum = texture2D(image, frag * imageInvSize, calmLod).rgb;
++    float n = 1.0;
++    for(int k = 0; k < CALM_POINTS; k++)
++    {
++        float angle = radians(360.0 * float(k) / float(CALM_POINTS));
++        float radius = CALM_RADIUS * (mod(float(k), 2.0) == 0.0 ? 1.0 : 0.55);
++        vec2 at = floor(radius * screenPerWorld * vec2(cos(angle), sin(angle)) + 0.5);
++        if(layerAt(frag + at) != TERRAIN)
++            continue;
++        sum += texture2D(image, (frag + at) * imageInvSize, calmLod).rgb;
++        n += 1.0;
++    }
++    return sum / n;
++}
++// The calm ground of the apron from the mean color of the ground
++vec3 calmColor(vec3 c)
++{
++    float luma = dot(c, LUMA);
++    c = mix(c, vec3(luma), DESATURATE);
++    return TRODDEN * mix(c, luma * EARTH_TONE / dot(EARTH_TONE, LUMA), EARTH);
++}
++void main()
++{
++    float layer = layerAt(gl_FragCoord.xy);
++    // The visible pixel in the G-buffer (margin left and above)
++    vec2 base = floor(gl_FragCoord.xy) + vec2(margin, 0.0) + 0.5;
++    vec4 g = gbufferAt(base);
++    if(idOf(g) != 0.0)
++        discard;
++    if(layer == TERRAIN)
++    {
++        float strength = 1.0 - smoothstep(INNER * width, width, nearestFoot(gl_FragCoord.xy, base, g.r * HEIGHT));
++        if(strength <= 0.0)
++            discard;
++        vec3 ground = groundColor(gl_FragCoord.xy);
++        float brightest = max(ground.r, max(ground.g, ground.b));
++        float saturation = (brightest - min(ground.r, min(ground.g, ground.b))) / max(brightest, 1e-3);
++        strength *= 1.0 - smoothstep(SNOW.x, SNOW.y, dot(ground, LUMA) * (1.0 - saturation));
++        if(strength <= 0.0)
++            discard;
++        gl_FragColor = vec4(calmColor(ground), REPLACE * strength * keep);
++    } else
++        discard;
++}
+diff --git a/libs/s25main/graphicsMod/apron/GroundApron.h b/libs/s25main/graphicsMod/apron/GroundApron.h
+new file mode 100644
+index 000000000..f136e7efe
+--- /dev/null
++++ b/libs/s25main/graphicsMod/apron/GroundApron.h
+@@ -0,0 +1,44 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++/// Ground apron of the buildings (graphics mod): a narrow strip of calm ground around the foot of every building.
++/// There the pattern of the grass of the ground texture, the tall grass and the ground decoration give way to the mean
++/// color of the ground around it, a little paler and more earthy, so a building stands on trodden ground instead of
++/// floating on the grass that runs on below it. The strip fades out softly away from the foot and on bright ground
++/// without colour (snow), which has no pattern to calm. Only the terrain changes: the sprite of a building with its
++/// yard, its stone base and the plants on it stays as it is. The tall grass does not grow on the yard and the strip
++/// (tallGrass::Obstacle::Building).
++///
++/// The pass reads the G-buffer of the mask pass (graphicsMod::gbuffer: absolute height and object id per pixel) and
++/// the mask of the look (layers): the foot of a pixel of a building lies its height lower on
++/// the screen, the yard of a building is its foot. The calm color comes from a coarse mipmap level of a copy of the
++/// world drawn so far, averaged over points of the ground around the pixel (objects left out). All distances are world
++/// pixels, so the apron keeps its size in the world at every zoom.
++///
++/// The pass is a full screen quad blended over the world after the objects and before the shadows of the objects on
++/// each other and at their foot, which lie on the apron.
++///
++/// Display only: no game state, only while the world look with its mask pass is shown and the switch (setting
++/// "ground_apron") is on; it switches the G-buffer on with it. Without it, nothing changes.
++namespace graphicsMod::groundApron {
++
++/// Setting "ground_apron": 0 off, 1 narrow, 2 medium, 3 wide
++constexpr unsigned MAX_LEVEL = 3;
++/// Width of the apron from the foot of a building in world pixels (0 for level 0)
++float getWidth(unsigned level);
++/// Mipmap level of the copy of the world the calm color is taken from at a zoom (screen pixels per world pixel)
++float getCalmLod(float screenPerWorld);
++
++/// True if the next frame wants the pass: switched on and the G-buffer can be drawn
++bool isWanted();
++
++/// worldLook::DrawScope::finish: blends the apron over the world just drawn into the bound framebuffer. The G-buffer
++/// must come from the mask pass of the same frame, maskTexture is the mask of the look (layers, player colors), width
++/// and height the size of the world (viewport at 0, 0), keep the share of the strength kept far out
++/// (frame::FrameContext::farViewKeep). Does nothing if switched off or unavailable.
++void apply(unsigned maskTexture, unsigned width, unsigned height, float keep);
++
++} // namespace graphicsMod::groundApron
+diff --git a/libs/s25main/graphicsMod/terrain/switches.inc b/libs/s25main/graphicsMod/terrain/switches.inc
+index 91f353b88..8b29060a2 100644
+--- a/libs/s25main/graphicsMod/terrain/switches.inc
++++ b/libs/s25main/graphicsMod/terrain/switches.inc
+@@ -111,6 +111,9 @@ GM_SWITCH(deco_grass_free, Deco, false, true, 0, 3, 0, 1, 1, Switch, Accepted, "
+ GM_SWITCH(deco_wasteland_grass, Deco, false, true, 0, 3, 0, 2, 2, Switch, Accepted, "2026-10-24",
+           gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Tall grass"), "",
+           gettext_noop("Bunch grass in the wasteland"))
++GM_SWITCH(ground_apron, Deco, false, true, 0, 3, 0x0f, 1, 1, Stages, Accepted, "2026-11-08",
++          gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Ground apron"), "",
++          gettext_noop("Calm ground around the buildings, without grass (0 off, 1 narrow, 2 medium, 3 wide)"))
+ GM_SWITCH(roads, Roads, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
+           gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Soft roads"), "", gettext_noop("Soft roads"))
+ GM_SWITCH(roads_round, Roads, false, true, 0, 2, 0, 2, 2, Switch, Accepted, "2026-10-24",

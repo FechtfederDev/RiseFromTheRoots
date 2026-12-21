@@ -1,0 +1,694 @@
+From e11328a0951f65fcb98c848f664ac7ec28d3e999 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 245/677] Graphics mod: colour balance of buildings, foliage
+ and ground in real units, a pass over the mask classes after the world look
+ (prototype)
+
+---
+ libs/s25main/CMakeLists.txt                   |   1 +
+ libs/s25main/graphicsMod/WorldLook.cpp        |   9 +-
+ .../colourbalance/ColourBalance.cpp           | 267 ++++++++++++++++++
+ .../colourbalance/ColourBalance.frag.glsl     | 100 +++++++
+ .../graphicsMod/colourbalance/ColourBalance.h |  65 +++++
+ .../graphicsMod/languages/graphicsMod.pot     |  28 ++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  28 ++
+ tests/s25Main/simple/testColourBalance.cpp    |  98 +++++++
+ 8 files changed, 595 insertions(+), 1 deletion(-)
+ create mode 100644 libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
+ create mode 100644 libs/s25main/graphicsMod/colourbalance/ColourBalance.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/colourbalance/ColourBalance.h
+ create mode 100644 tests/s25Main/simple/testColourBalance.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index 99b974eaa..b09e58214 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -75,6 +75,7 @@ AddDirectory(gameTypes)
+ AddDirectory(graphicsMod)
+ AddDirectory(graphicsMod/apron)
+ AddDirectory(graphicsMod/assetViewer)
++AddDirectory(graphicsMod/colourbalance)
+ AddDirectory(graphicsMod/borderband)
+ AddDirectory(graphicsMod/chronicle)
+ AddDirectory(graphicsMod/clouds)
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index 2d7361f3f..592e2f1e4 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -18,6 +18,7 @@
+ #include "graphicsMod/WaterReflection.h"
+ #include "graphicsMod/apron/GroundApron.h"
+ #include "graphicsMod/clouds/CloudShadow.h"
++#include "graphicsMod/colourbalance/ColourBalance.h"
+ #include "graphicsMod/core/FrameProfile.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/PostChain.h"
+@@ -477,7 +478,7 @@ DrawScope::DrawScope(GameWorldView& view)
+     s.waterReflection = false;
+     // (kept as it was while the far view is full: changing it recreates the textures of the chain)
+     if(!farFull)
+-        chain->setMaskWanted(wallLight || gbuffer);
++        chain->setMaskWanted(wallLight || gbuffer || graphicsMod::colourBalance::isWanted());
+     chain->setSourceFilter(nullptr);
+     try
+     {
+@@ -701,6 +702,12 @@ void DrawScope::finish()
+                                                 s.reflectionCenter, s.reflectionMapHeight, s.farKeep);
+         }
+         s.chain->finish();
++        // Colour balance of the classes of the world, after the passes of the look
++        if(graphicsMod::colourBalance::isWanted() && s.chain->hasMask())
++        {
++            const auto size = s.chain->getSize();
++            graphicsMod::colourBalance::apply(s.chain->getMaskTexture(), size[0], size[1]);
++        }
+         // The chain leaves texture 0 bound on unit 0: keep the texture cache of the video driver in sync
+         VIDEODRIVER.bindTexture(0);
+     }
+diff --git a/libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp b/libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
+new file mode 100644
+index 000000000..26e90f165
+--- /dev/null
++++ b/libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
+@@ -0,0 +1,267 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/colourbalance/ColourBalance.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "helpers/format.hpp"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <mygettext/mygettext.h>
++#include <stdexcept>
++
++namespace graphicsMod::colourBalance {
++
++namespace {
++    constexpr std::array<std::array<reg::Key, NUM_PARAMS>, NUM_CLASSES> KEYS = {{
++      {reg::Key::colour_balance_building_shadow_percent, reg::Key::colour_balance_building_contrast_percent,
++       reg::Key::colour_balance_building_saturation_percent, reg::Key::colour_balance_building_hue_degrees},
++      {reg::Key::colour_balance_foliage_shadow_percent, reg::Key::colour_balance_foliage_contrast_percent,
++       reg::Key::colour_balance_foliage_saturation_percent, reg::Key::colour_balance_foliage_hue_degrees},
++      {reg::Key::colour_balance_ground_shadow_percent, reg::Key::colour_balance_ground_contrast_percent,
++       reg::Key::colour_balance_ground_saturation_percent, reg::Key::colour_balance_ground_hue_degrees},
++    }};
++
++    /// Median L* and dark end (3rd percentile of L*) of a class in the greenland of the new look, measured over
++    /// recordings of reference scenes
++    struct Tones
++    {
++        float median, darkEnd;
++    };
++    constexpr std::array<Tones, NUM_CLASSES> TONES = {{{37.45f, 11.23f}, {22.63f, 9.25f}, {38.71f, 18.76f}}};
++
++    /// Values measured for the buildings and the foliage (setSuggestion): lift the shadows until the shady side is a
++    /// third as bright as the sunny one, buildings as colourful as the ground, foliage hue turned to that of the grass
++    constexpr int SUGGESTED_BUILDING_SHADOW_PERCENT = 52;
++    constexpr int SUGGESTED_BUILDING_SATURATION_PERCENT = -36;
++    constexpr int SUGGESTED_FOLIAGE_HUE_DEGREES = -15;
++
++    struct Gl
++    {
++        bool tried = false;
++        gl::Program program;
++        gl::Texture image;
++        int imageWidth = 0, imageHeight = 0;
++        GLint invSize = -1, shadow = -1, contrast = -1, saturation = -1, hueCos = -1, hueSin = -1, median = -1,
++              darkEnd = -1;
++    };
++
++    void releaseGl(bool /*contextCurrent*/);
++
++    Gl& gl()
++    {
++        static Gl g;
++        static const bool registered = (glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return g;
++    }
++
++    void releaseGl(bool /*contextCurrent*/) { gl() = Gl(); }
++
++    const graphicsMod::glsl::Source VERTEX_SHADER("light/ObjectShadow.vert.glsl");
++    const graphicsMod::glsl::Source FRAGMENT_SHADER("colourbalance/ColourBalance.frag.glsl");
++
++    /// Sets the program up on first use; false if it is not available
++    bool ensureProgram(Gl& g)
++    {
++        if(g.tried)
++            return g.program.isValid();
++        g.tried = true;
++        try
++        {
++            fallback::require(glCreateShader && glUseProgram && glActiveTexture, "OpenGL 2.0 functions are missing");
++            g.program = glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "colour balance shader",
++                                         "colour balance shader", "colour balance program");
++        } catch(const std::exception& e)
++        {
++            reg::fail(KEYS[0][0], e.what());
++            LOG.write("Colour balance is not available: %1%\n") % e.what();
++            return false;
++        }
++        const GLuint program = g.program.get();
++        glUseProgram(program);
++        glUniform1i(glGetUniformLocation(program, "image"), 0);
++        glUniform1i(glGetUniformLocation(program, "mask"), 1);
++        g.invSize = glGetUniformLocation(program, "invSize");
++        g.shadow = glGetUniformLocation(program, "shadow");
++        g.contrast = glGetUniformLocation(program, "contrast");
++        g.saturation = glGetUniformLocation(program, "saturation");
++        g.hueCos = glGetUniformLocation(program, "hueCos");
++        g.hueSin = glGetUniformLocation(program, "hueSin");
++        g.median = glGetUniformLocation(program, "median");
++        g.darkEnd = glGetUniformLocation(program, "darkEnd");
++        glUseProgram(0);
++        return true;
++    }
++
++    /// Copies the world drawn so far (bound framebuffer, viewport at 0, 0) into the image texture
++    void copyImage(Gl& g, int width, int height)
++    {
++        if(!g.image.isValid())
++            g.image.create();
++        glBindTexture(GL_TEXTURE_2D, g.image.get());
++        if(g.imageWidth != width || g.imageHeight != height)
++        {
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++            g.imageWidth = width;
++            g.imageHeight = height;
++        }
++        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
++    }
++
++    bool isClassSet(unsigned cls)
++    {
++        return std::any_of(KEYS[cls].begin(), KEYS[cls].end(), [](reg::Key key) { return reg::value(key) != 0; });
++    }
++
++    constexpr float PERCENT = 0.01f;
++    constexpr float DEGREES_TO_RADIANS = 3.14159265358979f / 180.f;
++} // namespace
++
++reg::Key getKey(Class cls, Param param)
++{
++    return KEYS[static_cast<unsigned>(cls)][static_cast<unsigned>(param)];
++}
++
++int getValue(Class cls, Param param)
++{
++    return reg::value(getKey(cls, param));
++}
++
++void setValue(GraphicsModSettings& settings, Class cls, Param param, int value)
++{
++    const reg::Key key = getKey(cls, param);
++    const reg::Entry& entry = reg::entry(key);
++    const int clamped = std::clamp(value, entry.minValue, entry.maxValue);
++    settings.set(key, clamped);
++    reg::set(key, clamped);
++}
++
++void reset(GraphicsModSettings& settings, Class cls)
++{
++    for(unsigned p = 0; p < NUM_PARAMS; p++)
++        setValue(settings, cls, static_cast<Param>(p), 0);
++}
++
++void setSuggestion(GraphicsModSettings& settings, Class cls)
++{
++    reset(settings, cls);
++    switch(cls)
++    {
++        case Class::Building:
++            setValue(settings, cls, Param::Shadow, SUGGESTED_BUILDING_SHADOW_PERCENT);
++            setValue(settings, cls, Param::Saturation, SUGGESTED_BUILDING_SATURATION_PERCENT);
++            break;
++        case Class::Foliage: setValue(settings, cls, Param::Hue, SUGGESTED_FOLIAGE_HUE_DEGREES); break;
++        case Class::Ground: break;
++    }
++}
++
++std::string getClassName(Class cls)
++{
++    switch(cls)
++    {
++        case Class::Building: return _("Buildings");
++        case Class::Foliage: return _("Foliage");
++        case Class::Ground: break;
++    }
++    return _("Ground");
++}
++
++std::string getParamName(Param param)
++{
++    switch(param)
++    {
++        case Param::Shadow: return _("Lift shadows");
++        case Param::Contrast: return _("Contrast");
++        case Param::Saturation: return _("Saturation");
++        case Param::Hue: break;
++    }
++    return _("Hue");
++}
++
++std::string getValueText(Param param, int value)
++{
++    const char* const unit = param == Param::Hue ? "\xC2\xB0" : " %";
++    return helpers::format("%1$+d%2%", value, unit);
++}
++
++bool isWanted()
++{
++    if(reg::isFailed(KEYS[0][0]))
++        return false;
++    for(unsigned cls = 0; cls < NUM_CLASSES; cls++)
++    {
++        if(isClassSet(cls))
++            return true;
++    }
++    return false;
++}
++
++void apply(unsigned maskTexture, unsigned width, unsigned height)
++{
++    if(!maskTexture || !width || !height || !isWanted())
++        return;
++    Gl& g = gl();
++    if(!ensureProgram(g))
++        return;
++    std::array<float, NUM_CLASSES> shadow{}, contrast{}, saturation{}, hueCos{}, hueSin{}, median{}, darkEnd{};
++    for(unsigned cls = 0; cls < NUM_CLASSES; cls++)
++    {
++        const auto value = [cls](Param param) {
++            return static_cast<float>(reg::value(KEYS[cls][static_cast<unsigned>(param)]));
++        };
++        const float hue = value(Param::Hue) * DEGREES_TO_RADIANS;
++        shadow[cls] = value(Param::Shadow) * PERCENT;
++        contrast[cls] = value(Param::Contrast) * PERCENT;
++        saturation[cls] = 1.f + value(Param::Saturation) * PERCENT;
++        hueCos[cls] = std::cos(hue);
++        hueSin[cls] = std::sin(hue);
++        median[cls] = TONES[cls].median;
++        darkEnd[cls] = TONES[cls].darkEnd;
++    }
++    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_VIEWPORT_BIT);
++    glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
++    glActiveTexture(GL_TEXTURE0);
++    copyImage(g, static_cast<int>(width), static_cast<int>(height));
++    glDisable(GL_ALPHA_TEST);
++    glDisable(GL_BLEND);
++    glUseProgram(g.program.get());
++    glUniform2f(g.invSize, 1.f / static_cast<float>(width), 1.f / static_cast<float>(height));
++    glUniform3fv(g.shadow, 1, shadow.data());
++    glUniform3fv(g.contrast, 1, contrast.data());
++    glUniform3fv(g.saturation, 1, saturation.data());
++    glUniform3fv(g.hueCos, 1, hueCos.data());
++    glUniform3fv(g.hueSin, 1, hueSin.data());
++    glUniform3fv(g.median, 1, median.data());
++    glUniform3fv(g.darkEnd, 1, darkEnd.data());
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, maskTexture);
++    glActiveTexture(GL_TEXTURE0);
++    glBegin(GL_QUADS);
++    glVertex2f(-1.f, -1.f);
++    glVertex2f(1.f, -1.f);
++    glVertex2f(1.f, 1.f);
++    glVertex2f(-1.f, 1.f);
++    glEnd();
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glUseProgram(0);
++    glPopAttrib();
++}
++
++} // namespace graphicsMod::colourBalance
+diff --git a/libs/s25main/graphicsMod/colourbalance/ColourBalance.frag.glsl b/libs/s25main/graphicsMod/colourbalance/ColourBalance.frag.glsl
+new file mode 100644
+index 000000000..9b98b570b
+--- /dev/null
++++ b/libs/s25main/graphicsMod/colourbalance/ColourBalance.frag.glsl
+@@ -0,0 +1,100 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform sampler2D image; // the world drawn so far
++uniform sampler2D mask;  // RGBA8: red = layer, blue = strength of a cast shadow
++uniform vec2 invSize;
++// Per class (building, foliage, ground): shadow lift (1 = 100 %), contrast change, saturation factor, hue turn (cos, sin);
++// median and dark end of L*
++uniform vec3 shadow;
++uniform vec3 contrast;
++uniform vec3 saturation;
++uniform vec3 hueCos;
++uniform vec3 hueSin;
++uniform vec3 median;
++uniform vec3 darkEnd;
++#include "core/glsl/color.glsl"
++
++const float BUILDING = 5.0;
++const float TREE = 8.0;
++const float TERRAIN = 1.0;
++// A pixel with a cast shadow of this strength (of 255) or more belongs to no class: light, not material
++const float SHADOW_LIMIT = 32.0;
++const float DARK_LIMIT = 8.0;
++const vec3 WHITE = vec3(0.95047, 1.0, 1.08883);
++const mat3 TO_XYZ = mat3(0.4124564, 0.2126729, 0.0193339, 0.3575761, 0.7151522, 0.1191920, 0.1804375, 0.0721750,
++                         0.9503041);
++const mat3 FROM_XYZ = mat3(3.2404542, -0.9692660, 0.0556434, -1.5371385, 1.8760108, -0.2040259, -0.4985314, 0.0415560,
++                           1.0572252);
++
++vec3 toLab(vec3 rgb)
++{
++    vec3 xyz = TO_XYZ * toLinear(rgb) / WHITE;
++    vec3 f = mix((24389.0 / 27.0 * xyz + 16.0) / 116.0, pow(xyz, vec3(1.0 / 3.0)), step(vec3(216.0 / 24389.0), xyz));
++    return vec3(116.0 * f.y - 16.0, 500.0 * (f.x - f.y), 200.0 * (f.y - f.z));
++}
++
++vec3 fromLab(vec3 lab)
++{
++    float fy = (lab.x + 16.0) / 116.0;
++    vec3 f = vec3(fy + lab.y / 500.0, fy, fy - lab.z / 200.0);
++    vec3 f3 = f * f * f;
++    vec3 xyz = mix((116.0 * f - 16.0) / (24389.0 / 27.0), f3, step(vec3(216.0 / 24389.0), f3)) * WHITE;
++    return toSrgb(clamp(FROM_XYZ * xyz, 0.0, 1.0));
++}
++
++// Class of a pixel of the mask: 0 building, 1 foliage, 2 ground, -1 none
++int classAt(vec2 uv)
++{
++    vec4 m = texture2D(mask, uv);
++    if(m.b * 255.0 >= SHADOW_LIMIT)
++        return -1;
++    float layer = floor(m.r * 255.0 + 0.5);
++    if(layer == BUILDING)
++        return 0;
++    if(layer == TREE)
++        return 1;
++    return layer == TERRAIN ? 2 : -1;
++}
++
++// Share of the class around the pixel (3x3 neighbourhood, binomial weights, softens the borders of the class)
++float share(vec2 uv, int cls)
++{
++    float sum = 0.0;
++    for(int y = -1; y <= 1; y++)
++    {
++        for(int x = -1; x <= 1; x++)
++        {
++            float weight = (2.0 - abs(float(x))) * (2.0 - abs(float(y)));
++            if(classAt(uv + vec2(float(x), float(y)) * invSize) == cls)
++                sum += weight;
++        }
++    }
++    return sum / 16.0;
++}
++
++void main()
++{
++    vec2 uv = gl_FragCoord.xy * invSize;
++    vec4 c = texture2D(image, uv);
++    vec3 lab = toLab(c.rgb);
++    vec3 out_lab = lab;
++    for(int cls = 0; cls < 3; cls++)
++    {
++        float w = share(uv, cls);
++        if(w <= 0.0 || lab.x <= DARK_LIMIT)
++            continue;
++        float med = median[cls];
++        float l = lab.x;
++        float dark = clamp((med - l) / max(med - darkEnd[cls], 1.0), 0.0, 1.0);
++        dark = dark * dark * (3.0 - 2.0 * dark);
++        l *= 1.0 + shadow[cls] * dark;
++        l = med + (l - med) * (1.0 + contrast[cls]);
++        vec2 ab = saturation[cls] * vec2(lab.y * hueCos[cls] - lab.z * hueSin[cls],
++                                          lab.y * hueSin[cls] + lab.z * hueCos[cls]);
++        out_lab = mix(out_lab, vec3(clamp(l, 0.0, 100.0), ab), w);
++    }
++    gl_FragColor = vec4(fromLab(out_lab), c.a);
++}
+diff --git a/libs/s25main/graphicsMod/colourbalance/ColourBalance.h b/libs/s25main/graphicsMod/colourbalance/ColourBalance.h
+new file mode 100644
+index 000000000..e848862f6
+--- /dev/null
++++ b/libs/s25main/graphicsMod/colourbalance/ColourBalance.h
+@@ -0,0 +1,65 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/Register.h"
++#include <string>
++
++struct GraphicsModSettings;
++
++/// Colour balance of the world (graphics mod): after the world look, the colours of three classes of what is drawn
++/// (buildings, foliage, ground) can be adjusted by four values each, in real units: lift the shadows in percent (only
++/// the pixels below the median tone of the class get lighter, the lights stay), contrast in percent around that median,
++/// saturation in percent and hue in degrees. The class of a pixel comes from the layer of the mask of the look; pixels
++/// of cast shadows (mask blue channel) belong to none, and the class borders are softened over a pixel.
++///
++/// The colour is changed in CIE Lab with the same formulas as the offline measurement, so a measurement of a
++/// recording and the game agree. The median tone and the dark end of a class are fixed values per class.
++///
++/// Display only: nothing in game state, savegames, replays or network. With all values 0 (the default) the pass is
++/// skipped and the picture is exactly as before; without the world look nothing happens.
++namespace graphicsMod::colourBalance {
++
++enum class Class
++{
++    Building,
++    Foliage,
++    Ground
++};
++enum class Param
++{
++    Shadow,
++    Contrast,
++    Saturation,
++    Hue
++};
++constexpr unsigned NUM_CLASSES = 3;
++constexpr unsigned NUM_PARAMS = 4;
++
++/// Row of the register of a class and a parameter
++reg::Key getKey(Class cls, Param param);
++/// Value of a parameter in the running game (percent or degrees)
++int getValue(Class cls, Param param);
++/// Sets a parameter, clamped to its range, in the settings and in the running game
++void setValue(GraphicsModSettings& settings, Class cls, Param param, int value);
++/// Sets the four values of a class to the values measured for it (the start for fine tuning), all of them neutral for
++/// the ground
++void setSuggestion(GraphicsModSettings& settings, Class cls);
++/// Sets all values of a class to 0
++void reset(GraphicsModSettings& settings, Class cls);
++
++/// Name of a class and a parameter for the menu, and a value with its unit
++std::string getClassName(Class cls);
++std::string getParamName(Param param);
++std::string getValueText(Param param, int value);
++
++/// True if the next frame wants the pass: a value is not 0 and the pass is available
++bool isWanted();
++
++/// worldLook::DrawScope::finish: changes the colours of the world just drawn into the bound framebuffer (viewport at 0,
++/// 0, size width x height) by the mask of the look (maskTexture). Does nothing if no value is set or unavailable.
++void apply(unsigned maskTexture, unsigned width, unsigned height);
++
++} // namespace graphicsMod::colourBalance
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 7bc63f1b8..6cb1d990a 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -1811,3 +1811,31 @@ msgstr ""
+ #: libs/s25main/graphicsMod/light/switches.inc
+ msgid "Colour balance: hue of the class turned in degrees"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Buildings"
++msgstr ""
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Foliage"
++msgstr ""
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Ground"
++msgstr ""
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Lift shadows"
++msgstr ""
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Contrast"
++msgstr ""
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Saturation"
++msgstr ""
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Hue"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index d8f96133a..b8cb63483 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -1811,3 +1811,31 @@ msgstr "Farbbilanz: Farbstärke der Klasse in Prozent"
+ #: libs/s25main/graphicsMod/light/switches.inc
+ msgid "Colour balance: hue of the class turned in degrees"
+ msgstr "Farbbilanz: Farbton der Klasse, gedreht in Grad"
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Buildings"
++msgstr "Gebäude"
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Foliage"
++msgstr "Laub"
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Ground"
++msgstr "Gelände"
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Lift shadows"
++msgstr "Schatten aufhellen"
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Contrast"
++msgstr "Kontrast"
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Saturation"
++msgstr "Sättigung"
++
++#: libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++msgid "Hue"
++msgstr "Farbton"
+diff --git a/tests/s25Main/simple/testColourBalance.cpp b/tests/s25Main/simple/testColourBalance.cpp
+new file mode 100644
+index 000000000..d3bb250ad
+--- /dev/null
++++ b/tests/s25Main/simple/testColourBalance.cpp
+@@ -0,0 +1,98 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "CaptureMask.h"
++#include "GlslInterface.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/colourbalance/ColourBalance.h"
++#include "graphicsMod/core/Glsl.h"
++#include <boost/test/unit_test.hpp>
++
++namespace cb = graphicsMod::colourBalance;
++namespace reg = graphicsMod::reg;
++
++namespace {
++struct NeutralFixture
++{
++    GraphicsModSettings settings;
++    NeutralFixture() { resetAll(); }
++    ~NeutralFixture() { resetAll(); }
++    void resetAll()
++    {
++        for(unsigned c = 0; c < cb::NUM_CLASSES; c++)
++            cb::reset(settings, static_cast<cb::Class>(c));
++    }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(ColourBalanceSuite, NeutralFixture)
++
++BOOST_AUTO_TEST_CASE(NeutralByDefaultAndSkipped)
++{
++    for(unsigned c = 0; c < cb::NUM_CLASSES; c++)
++    {
++        for(unsigned p = 0; p < cb::NUM_PARAMS; p++)
++            BOOST_TEST(reg::entry(cb::getKey(static_cast<cb::Class>(c), static_cast<cb::Param>(p))).defaultValue == 0);
++    }
++    BOOST_TEST(!cb::isWanted());
++    cb::setValue(settings, cb::Class::Foliage, cb::Param::Hue, 5);
++    BOOST_TEST(cb::isWanted());
++}
++
++BOOST_AUTO_TEST_CASE(ValuesAreInTheirUnitsAndClamped)
++{
++    cb::setValue(settings, cb::Class::Building, cb::Param::Shadow, 200);
++    BOOST_TEST(cb::getValue(cb::Class::Building, cb::Param::Shadow) == 80);
++    cb::setValue(settings, cb::Class::Building, cb::Param::Shadow, -5);
++    BOOST_TEST(cb::getValue(cb::Class::Building, cb::Param::Shadow) == 0);
++    cb::setValue(settings, cb::Class::Ground, cb::Param::Saturation, -90);
++    BOOST_TEST(cb::getValue(cb::Class::Ground, cb::Param::Saturation) == -50);
++    cb::setValue(settings, cb::Class::Ground, cb::Param::Hue, 45);
++    BOOST_TEST(cb::getValue(cb::Class::Ground, cb::Param::Hue) == 30);
++    cb::setValue(settings, cb::Class::Ground, cb::Param::Contrast, -31);
++    BOOST_TEST(cb::getValue(cb::Class::Ground, cb::Param::Contrast) == -30);
++    BOOST_TEST(cb::getValueText(cb::Param::Saturation, -36) == "-36 %");
++    BOOST_TEST(cb::getValueText(cb::Param::Shadow, 52) == "+52 %");
++    BOOST_TEST(cb::getValueText(cb::Param::Hue, -15) == "-15\xC2\xB0");
++}
++
++BOOST_AUTO_TEST_CASE(SuggestionSetsTheMeasuredValuesOfItsClassOnly)
++{
++    cb::setValue(settings, cb::Class::Ground, cb::Param::Contrast, 10);
++    cb::setSuggestion(settings, cb::Class::Building);
++    cb::setSuggestion(settings, cb::Class::Foliage);
++    BOOST_TEST(cb::getValue(cb::Class::Building, cb::Param::Shadow) == 52);
++    BOOST_TEST(cb::getValue(cb::Class::Building, cb::Param::Saturation) == -36);
++    BOOST_TEST(cb::getValue(cb::Class::Building, cb::Param::Hue) == 0);
++    BOOST_TEST(cb::getValue(cb::Class::Foliage, cb::Param::Hue) == -15);
++    BOOST_TEST(cb::getValue(cb::Class::Ground, cb::Param::Contrast) == 10);
++    cb::setSuggestion(settings, cb::Class::Ground);
++    BOOST_TEST(cb::getValue(cb::Class::Ground, cb::Param::Contrast) == 0);
++}
++
++BOOST_AUTO_TEST_CASE(ShaderReadsWhatTheCodeSets)
++{
++    const glslTest::Interface fs =
++      glslTest::parse(graphicsMod::glsl::Source("colourbalance/ColourBalance.frag.glsl").text());
++    const glslTest::Interface vs = glslTest::parse(graphicsMod::glsl::Source("light/ObjectShadow.vert.glsl").text());
++    BOOST_TEST(fs.version == glslTest::MOD_VERSION);
++    BOOST_TEST(glslTest::getLinkErrors(vs, fs).empty(), boost::test_tools::per_element());
++    const std::map<std::string, glslTest::Variable> expected = {
++      {"image", {"sampler2D", 0}}, {"mask", {"sampler2D", 0}},  {"invSize", {"vec2", 0}}, {"shadow", {"vec3", 0}},
++      {"contrast", {"vec3", 0}},   {"saturation", {"vec3", 0}}, {"hueCos", {"vec3", 0}},  {"hueSin", {"vec3", 0}},
++      {"median", {"vec3", 0}},     {"darkEnd", {"vec3", 0}}};
++    BOOST_TEST((fs.uniforms == expected));
++}
++
++BOOST_AUTO_TEST_CASE(ShaderKnowsTheLayersOfTheMask)
++{
++    const glslTest::Interface fs =
++      glslTest::parse(graphicsMod::glsl::Source("colourbalance/ColourBalance.frag.glsl").text());
++    BOOST_TEST(fs.constants.at("BUILDING") == static_cast<int>(captureMask::Layer::Building));
++    BOOST_TEST(fs.constants.at("TREE") == static_cast<int>(captureMask::Layer::Tree));
++    BOOST_TEST(fs.constants.at("TERRAIN") == static_cast<int>(captureMask::Layer::Terrain));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

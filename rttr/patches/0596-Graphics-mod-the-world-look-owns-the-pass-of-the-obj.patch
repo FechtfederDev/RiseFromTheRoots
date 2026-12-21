@@ -1,0 +1,408 @@
+From 94848ff9f50ba157f028f00ee77eeebe709d65a5 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 596/677] Graphics mod: the world look owns the pass of the
+ object shadows
+
+The program of the shadows the objects cast on each other belongs to an object of
+the pass instead of a static state of the module, together with its statistics and
+its last error. The world look holds it, releases it with its chain when the GL
+context goes away and gives it to the control channel. Same pass, same pictures.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/CaptureControl.cpp           |   5 +-
+ libs/s25main/graphicsMod/ObjectShadow.cpp | 119 +++++++++-------------
+ libs/s25main/graphicsMod/ObjectShadow.h   |  44 ++++++--
+ libs/s25main/graphicsMod/WorldLook.cpp    |  32 +++---
+ libs/s25main/graphicsMod/WorldLook.h      |   6 ++
+ tests/s25Main/simple/testObjectShadow.cpp |  10 +-
+ 6 files changed, 118 insertions(+), 98 deletions(-)
+
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index d3c6856b1..e7d53ca92 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -892,9 +892,10 @@ namespace {
+     json::value objectShadowInfo()
+     {
+         namespace os = graphicsMod::objectShadow;
+-        const os::Stats stats = os::getStats();
++        const os::Pass& pass = graphicsMod::worldLook::getObjectShadow();
++        const os::Stats& stats = pass.getStats();
+         return json::object{
+-          {"level", os::getLevel()}, {"shown", stats.shown}, {"strength", stats.strength}, {"error", os::getError()}};
++          {"level", os::getLevel()}, {"shown", stats.shown}, {"strength", stats.strength}, {"error", pass.getError()}};
+     }
+ 
+     /// Rendered smoke and fire: plumes and CPU time drawn since the last call, effects, runs and batches of their batch
+diff --git a/libs/s25main/graphicsMod/ObjectShadow.cpp b/libs/s25main/graphicsMod/ObjectShadow.cpp
+index 111e82fd8..591039f35 100644
+--- a/libs/s25main/graphicsMod/ObjectShadow.cpp
++++ b/libs/s25main/graphicsMod/ObjectShadow.cpp
+@@ -7,7 +7,6 @@
+ #include "graphicsMod/GBuffer.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/Fallback.h"
+-#include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
+ #include "graphicsMod/core/GlProgram.h"
+ #include "graphicsMod/core/Glsl.h"
+@@ -16,42 +15,20 @@
+ #include <glad/glad.h>
+ #include <algorithm>
+ #include <cmath>
++#include <memory>
+ #include <stdexcept>
+ #include <string>
+ 
+ namespace graphicsMod::objectShadow {
+ 
+-namespace {
+-    struct Gl
+-    {
+-        bool tried = false;
+-        gl::Program program;
+-        GLint gbufferInvSize = -1, maskInvSize = -1, margin = -1, ray = -1, strength = -1;
+-    };
+-
+-    struct State
+-    {
+-        std::string error;
+-        Stats stats;
+-        Gl gl;
+-    };
+-
+-    void releaseGl(bool /*contextCurrent*/);
+-
+-    State& state()
+-    {
+-        static State s;
+-        static const bool registered = (glContext::addReleaser(releaseGl), true);
+-        (void)registered;
+-        return s;
+-    }
+-
+-    void releaseGl(bool /*contextCurrent*/)
+-    {
+-        State& s = state();
+-        s.gl = Gl();
+-    }
++struct Pass::Gl
++{
++    bool tried = false;
++    gl::Program program;
++    GLint gbufferInvSize = -1, maskInvSize = -1, margin = -1, ray = -1, strength = -1;
++};
+ 
++namespace {
+     const graphicsMod::glsl::Source VERTEX_SHADER("light/ObjectShadow.vert.glsl");
+ 
+     // Ray marching in the G-buffer, upscaler/gbuffer.raymarch
+@@ -63,31 +40,31 @@ namespace {
+                                 "object shadow program");
+     }
+ 
+-    /// Sets the program up on first use; false if it is not available
+-    bool ensureProgram(State& s)
++    /// Sets the program up on first use; false if it is not available (error: why)
++    bool ensureProgram(Pass::Gl& g, std::string& error)
+     {
+-        if(s.gl.tried)
+-            return s.gl.program.isValid();
+-        s.gl.tried = true;
++        if(g.tried)
++            return g.program.isValid();
++        g.tried = true;
+         try
+         {
+             fallback::require(glCreateShader && glUseProgram && glActiveTexture, "OpenGL 2.0 functions are missing");
+-            s.gl.program = link();
++            g.program = link();
+         } catch(const std::exception& e)
+         {
+             reg::fail(reg::Key::object_shadow, e.what());
+-            s.error = e.what();
+-            LOG.write("Object shadows are not available: %1%\n") % s.error;
++            error = e.what();
++            LOG.write("Object shadows are not available: %1%\n") % error;
+             return false;
+         }
+-        glUseProgram(s.gl.program.get());
+-        glUniform1i(glGetUniformLocation(s.gl.program.get(), "gbuffer"), 0);
+-        glUniform1i(glGetUniformLocation(s.gl.program.get(), "mask"), 1);
+-        s.gl.gbufferInvSize = glGetUniformLocation(s.gl.program.get(), "gbufferInvSize");
+-        s.gl.maskInvSize = glGetUniformLocation(s.gl.program.get(), "maskInvSize");
+-        s.gl.margin = glGetUniformLocation(s.gl.program.get(), "margin");
+-        s.gl.ray = glGetUniformLocation(s.gl.program.get(), "ray");
+-        s.gl.strength = glGetUniformLocation(s.gl.program.get(), "strength");
++        glUseProgram(g.program.get());
++        glUniform1i(glGetUniformLocation(g.program.get(), "gbuffer"), 0);
++        glUniform1i(glGetUniformLocation(g.program.get(), "mask"), 1);
++        g.gbufferInvSize = glGetUniformLocation(g.program.get(), "gbufferInvSize");
++        g.maskInvSize = glGetUniformLocation(g.program.get(), "maskInvSize");
++        g.margin = glGetUniformLocation(g.program.get(), "margin");
++        g.ray = glGetUniformLocation(g.program.get(), "ray");
++        g.strength = glGetUniformLocation(g.program.get(), "strength");
+         glUseProgram(0);
+         return true;
+     }
+@@ -132,29 +109,41 @@ float occlusion(float casterHeight, float rayHeight, float t)
+     return above * thick;
+ }
+ 
+-void apply(unsigned maskTexture, unsigned width, unsigned height, const float keep)
++Pass::Pass() = default;
++Pass::~Pass() = default;
++
++void Pass::release() noexcept
++{
++    gl_.reset();
++}
++
++void Pass::apply(unsigned maskTexture, unsigned width, unsigned height, const float keep)
+ {
+-    State& s = state();
+-    s.stats = Stats();
++    stats_ = Stats();
+     if(!getLevel() || reg::isFailed(reg::Key::object_shadow) || !maskTexture || !width || !height)
+         return;
+     gbuffer::Target target{};
+-    if(!gbuffer::getTarget(target) || !ensureProgram(s))
++    if(!gbuffer::getTarget(target))
++        return;
++    if(!gl_)
++        gl_ = std::make_unique<Gl>();
++    if(!ensureProgram(*gl_, error_))
+         return;
++    const Gl& g = *gl_;
+     glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_VIEWPORT_BIT);
+     glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+     glDisable(GL_ALPHA_TEST);
+     glEnable(GL_BLEND);
+     // Destination times the factor of the shader
+     glBlendFunc(GL_DST_COLOR, GL_ZERO);
+-    glUseProgram(s.gl.program.get());
+-    glUniform2f(s.gl.gbufferInvSize, 1.f / static_cast<float>(target.width), 1.f / static_cast<float>(target.height));
+-    glUniform2f(s.gl.maskInvSize, 1.f / static_cast<float>(width), 1.f / static_cast<float>(height));
+-    glUniform1f(s.gl.margin, static_cast<float>(target.margin));
++    glUseProgram(g.program.get());
++    glUniform2f(g.gbufferInvSize, 1.f / static_cast<float>(target.width), 1.f / static_cast<float>(target.height));
++    glUniform2f(g.maskInvSize, 1.f / static_cast<float>(width), 1.f / static_cast<float>(height));
++    glUniform1f(g.margin, static_cast<float>(target.margin));
+     const frame::Sun sun = frame::getSun();
+-    glUniform2f(s.gl.ray, -sun.x * target.screenPerWorld, -(1.f - sun.y) * target.screenPerWorld);
++    glUniform2f(g.ray, -sun.x * target.screenPerWorld, -(1.f - sun.y) * target.screenPerWorld);
+     const float strength = getStrength(getLevel()) * keep;
+-    glUniform1f(s.gl.strength, strength);
++    glUniform1f(g.strength, strength);
+     glActiveTexture(GL_TEXTURE1);
+     glBindTexture(GL_TEXTURE_2D, maskTexture);
+     glActiveTexture(GL_TEXTURE0);
+@@ -171,19 +160,9 @@ void apply(unsigned maskTexture, unsigned width, unsigned height, const float ke
+     glBindTexture(GL_TEXTURE_2D, 0);
+     glUseProgram(0);
+     glPopAttrib();
+-    s.stats.shown = true;
+-    s.stats.strength = strength;
+-    s.stats.margin = target.margin;
+-}
+-
+-const char* getError()
+-{
+-    return state().error.c_str();
+-}
+-
+-Stats getStats()
+-{
+-    return state().stats;
++    stats_.shown = true;
++    stats_.strength = strength;
++    stats_.margin = target.margin;
+ }
+ 
+ } // namespace graphicsMod::objectShadow
+diff --git a/libs/s25main/graphicsMod/ObjectShadow.h b/libs/s25main/graphicsMod/ObjectShadow.h
+index 99848c578..c11f67b55 100644
+--- a/libs/s25main/graphicsMod/ObjectShadow.h
++++ b/libs/s25main/graphicsMod/ObjectShadow.h
+@@ -5,6 +5,8 @@
+ #pragma once
+ 
+ #include "Point.h"
++#include <memory>
++#include <string>
+ 
+ /// Shadows the objects cast on each other (graphics mod, ray marched
+ /// pass over the G-buffer): trees and buildings darken where another, higher object stands between them and the sun.
+@@ -50,16 +52,7 @@ Point<int> stepOffset(unsigned k, float screenPerWorld);
+ /// Occlusion 0..1 of a ray at height rayHeight (world pixels) by a caster of height casterHeight at distance t
+ float occlusion(float casterHeight, float rayHeight, float t);
+ 
+-/// worldLook::DrawScope::finish: multiplies the shadows onto the world just drawn into the bound framebuffer. The
+-/// G-buffer must come from the mask pass of the same frame, maskTexture is the mask of the look (layers, player
+-/// colors), width and height the size of the world (viewport at 0, 0), keep the share of the strength kept far out
+-/// (frame::FrameContext::farViewKeep). Does nothing if switched off or unavailable.
+-void apply(unsigned maskTexture, unsigned width, unsigned height, float keep);
+-
+-/// Last error (empty: none); after an error the switch stays without effect
+-const char* getError();
+-
+-/// State of the last frame (control channel)
++/// State of the last frame
+ struct Stats
+ {
+     /// The pass ran in the last frame drawn with the look
+@@ -67,6 +60,35 @@ struct Stats
+     float strength = 0.f;
+     unsigned margin = 0;
+ };
+-Stats getStats();
++
++/// The pass with its program, created on first use. The world look owns it and releases it with its GL context.
++class Pass
++{
++public:
++    Pass();
++    ~Pass();
++    Pass(const Pass&) = delete;
++    Pass& operator=(const Pass&) = delete;
++
++    /// worldLook::DrawScope::finish: multiplies the shadows onto the world just drawn into the bound framebuffer. The
++    /// G-buffer must come from the mask pass of the same frame, maskTexture is the mask of the look (layers, player
++    /// colors), width and height the size of the world (viewport at 0, 0), keep the share of the strength kept far
++    /// out (frame::FrameContext::farViewKeep). Does nothing if switched off or unavailable.
++    void apply(unsigned maskTexture, unsigned width, unsigned height, float keep);
++    /// Deletes the program (only forgets it if its context is gone). The next apply creates it again, a program that
++    /// failed is tried again.
++    void release() noexcept;
++    const Stats& getStats() const { return stats_; }
++    /// Last error (empty: none); after an error the switch stays without effect
++    const char* getError() const { return error_.c_str(); }
++
++    /// GL objects of the pass (defined in the source)
++    struct Gl;
++
++private:
++    std::unique_ptr<Gl> gl_;
++    Stats stats_;
++    std::string error_;
++};
+ 
+ } // namespace graphicsMod::objectShadow
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index 9ba46568f..3582d676e 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -54,6 +54,8 @@ namespace {
+         /// The mask pass of this frame drew the G-buffer for the object shadows: size of the world
+         bool objectShadow = false;
+         unsigned objectShadowSize[2] = {0, 0};
++        /// The passes of the light after the objects, with their GL objects
++        graphicsMod::objectShadow::Pass objectShadowPass;
+         /// Water reflections in this frame and the world position at the centre of the view
+         bool waterReflection = false;
+         PointF reflectionCenter;
+@@ -76,6 +78,16 @@ namespace {
+         static State s;
+         return s;
+     }
++    /// A new GL context gets a new chain and new passes (programs, textures and framebuffers belong to the old one)
++    void releaseGl(bool contextCurrent) noexcept
++    {
++        State& s = state();
++        if(contextCurrent)
++            s.chain.reset();
++        else
++            (void)s.chain.release(); // NOLINT(bugprone-unused-return-value): its context is gone, only forget it
++        s.objectShadowPass.release();
++    }
+     /// What the features read of the look (shown, suppressed, drawing, mood)
+     graphicsMod::frame::FrameContext& context() { return graphicsMod::frame::detail::edit(); }
+ 
+@@ -85,16 +97,7 @@ namespace {
+         State& s = state();
+         if(s.chain || reg::isFailed(reg::Key::look) || !s.desc)
+             return s.chain.get();
+-        // A new GL context gets a new chain (programs, textures and framebuffers belong to the old one)
+-        static const bool registered = [] {
+-            graphicsMod::glContext::addReleaser([](bool contextCurrent) noexcept {
+-                if(contextCurrent)
+-                    state().chain.reset();
+-                else
+-                    (void)state().chain.release();
+-            });
+-            return true;
+-        }();
++        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
+         (void)registered;
+         try
+         {
+@@ -450,6 +453,11 @@ bool arePassesEnabled()
+     return state().passesEnabled;
+ }
+ 
++const graphicsMod::objectShadow::Pass& getObjectShadow()
++{
++    return state().objectShadowPass;
++}
++
+ Info getInfo()
+ {
+     const State& s = state();
+@@ -764,8 +772,8 @@ void DrawScope::finish()
+                                                 s.farKeep);
+             }
+             const graphicsMod::frameProfile::Scope profileObjectShadow(graphicsMod::frameProfile::ObjectShadow);
+-            graphicsMod::objectShadow::apply(s.chain->getMaskTexture(), s.objectShadowSize[0], s.objectShadowSize[1],
+-                                             s.farKeep);
++            s.objectShadowPass.apply(s.chain->getMaskTexture(), s.objectShadowSize[0], s.objectShadowSize[1],
++                                     s.farKeep);
+         }
+         // Shadows of the clouds over the whole world, with its objects and their shadows
+         if(graphicsMod::cloudShadow::isWanted())
+diff --git a/libs/s25main/graphicsMod/WorldLook.h b/libs/s25main/graphicsMod/WorldLook.h
+index e5cd050da..6a4a1c46f 100644
+--- a/libs/s25main/graphicsMod/WorldLook.h
++++ b/libs/s25main/graphicsMod/WorldLook.h
+@@ -15,6 +15,10 @@
+ class GameWorldView;
+ class GameWorldViewer;
+ 
++namespace graphicsMod::objectShadow {
++class Pass;
++}
++
+ /// New look of the game world: after drawing the world, a chain of GLSL shaders from a look package (--look <dir>,
+ /// graphicsMod::PostChainDesc) processes it on the GPU and writes the result back. Overlays of the world view
+ /// (names, build marks, mouse) and the user interface are drawn afterwards, unchanged.
+@@ -102,6 +106,8 @@ struct Info
+     unsigned numMoods = 0;
+ };
+ Info getInfo();
++/// The pass of the shadows the objects cast on each other, drawn by finish() (its statistics for the control channel)
++const objectShadow::Pass& getObjectShadow();
+ 
+ /// The mask of the last frame drawn with the look (control channel, diagnosis): rows bottom-up as glReadPixels, RGBA.
+ /// False without mask.
+diff --git a/tests/s25Main/simple/testObjectShadow.cpp b/tests/s25Main/simple/testObjectShadow.cpp
+index 6530e693a..1220b5758 100644
+--- a/tests/s25Main/simple/testObjectShadow.cpp
++++ b/tests/s25Main/simple/testObjectShadow.cpp
+@@ -26,9 +26,13 @@ BOOST_AUTO_TEST_CASE(LevelsAndStrengths)
+     os::setLevel(9);
+     BOOST_TEST(os::getLevel() == os::MAX_LEVEL);
+     os::setLevel(0);
+-    // Off: no pass, no statistics
+-    os::apply(1, 64, 64, 1.f);
+-    BOOST_TEST(!os::getStats().shown);
++    // Off: no pass and no statistics, also after the pass released its GL objects
++    os::Pass pass;
++    pass.apply(1, 64, 64, 1.f);
++    BOOST_TEST(!pass.getStats().shown);
++    pass.release();
++    pass.apply(1, 64, 64, 1.f);
++    BOOST_TEST(!pass.getStats().shown);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(RayGoesLeftAndUp)

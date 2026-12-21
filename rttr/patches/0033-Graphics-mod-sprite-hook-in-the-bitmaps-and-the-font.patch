@@ -1,0 +1,869 @@
+From 9ed5a9483578704bd400d342c96ea8b92da2dd8c Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 033/677] Graphics mod: sprite hook in the bitmaps and the font
+
+---
+ libs/s25main/graphicsMod/SpriteHook.cpp       | 207 ++++++++++++++++++
+ libs/s25main/graphicsMod/SpriteHook.h         |  98 +++++++++
+ libs/s25main/ogl/glArchivItem_Bitmap.cpp      |  31 ++-
+ .../ogl/glArchivItem_Bitmap_Player.cpp        |  20 +-
+ libs/s25main/ogl/glArchivItem_Bob.cpp         |   3 +
+ libs/s25main/ogl/glFont.cpp                   |   6 +
+ libs/s25main/ogl/glSmartBitmap.cpp            |  35 ++-
+ tests/s25Main/simple/testCastShadow.cpp       | 184 ++++++++++++++++
+ .../s25Main/simple/testSpriteHookReplace.cpp  |  70 ++++++
+ 9 files changed, 630 insertions(+), 24 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/SpriteHook.cpp
+ create mode 100644 libs/s25main/graphicsMod/SpriteHook.h
+ create mode 100644 tests/s25Main/simple/testCastShadow.cpp
+ create mode 100644 tests/s25Main/simple/testSpriteHookReplace.cpp
+
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+new file mode 100644
+index 000000000..a7ab83afe
+--- /dev/null
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -0,0 +1,207 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/SpriteHook.h"
++#include "CaptureMask.h"
++#include "RTTR_Assert.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/CastShadow.h"
++#include "graphicsMod/EffectBatch.h"
++#include "graphicsMod/GBuffer.h"
++#include "graphicsMod/ObjectList.h"
++#include "graphicsMod/SpriteBatch.h"
++#include "graphicsMod/WallLight.h"
++#include "hd/HdAssets.h"
++#include "ogl/glArchivItem_BitmapBase.h"
++#include "ogl/glBitmapItem.h"
++#include "ogl/glSmartBitmap.h"
++#include <algorithm>
++#include <cstdint>
++
++namespace graphicsMod::spriteHook {
++
++namespace {
++    Replacement* currentReplacement = nullptr;
++    std::optional<Position> currentFoot;
++} // namespace
++
++Texture getTexture(glArchivItem_BitmapBase& bmp, const Position& origin)
++{
++    Texture result = getTexture(bmp);
++    result.foot = currentFoot.value_or(origin);
++    return result;
++}
++
++FootScope::FootScope(const Position& foot) : prev_(currentFoot)
++{
++    currentFoot = foot;
++}
++
++FootScope::~FootScope()
++{
++    currentFoot = prev_;
++}
++
++ReplaceScope::ReplaceScope(Replacement& replacement) : prev_(currentReplacement)
++{
++    currentReplacement = &replacement;
++}
++
++ReplaceScope::~ReplaceScope()
++{
++    currentReplacement = prev_;
++}
++
++bool replace(const glArchivItem_Bitmap& bmp, const Position& origin)
++{
++    return currentReplacement && currentReplacement->replace(bmp, origin);
++}
++
++Texture getTexture(glArchivItem_BitmapBase& bmp)
++{
++    Texture result;
++    result.texture = bmp.getTexture();
++    result.texSize = PointF(bmp.getTexSize());
++    if(hdAssets::isActive())
++    {
++        if(const hdAssets::DirectTexture* hdTex = hdAssets::getDirectTexture(bmp))
++        {
++            result.texture = hdTex->texture;
++            result.texSize = hdTex->texSize;
++            result.margin = hdTex->margin;
++            result.hd = true;
++            result.light = hdTex->lightTexture;
++            result.lightScale = hdTex->lightScale;
++            result.height = hdTex->heightTexture;
++            result.geometryScale = hdTex->geometryScale;
++        }
++    }
++    return result;
++}
++
++void extendToMargin(const Texture& texture, const Extent& size, Rect& dstArea, Rect& srcArea)
++{
++    if(!texture.margin)
++        return;
++    hdAssets::extendToMargin(texture.margin, size, dstArea, srcArea);
++    // The texture starts margin pixels before the bitmap
++    srcArea.move(Position::all(texture.margin));
++}
++
++Texture getTexture(const glSmartBitmap& bmp, unsigned texture, const std::array<PointF, 8>& texCoords,
++                   const Extent& size, Rect& dstArea, Rect& srcArea)
++{
++    Texture result;
++    result.texture = texture;
++    result.texCoords = &texCoords;
++    result.smartBitmap = &bmp;
++    // Cast shadows: the sprite stands where its origin is drawn
++    result.foot = dstArea.getOrigin() - srcArea.getOrigin();
++    result.bakedShadow = std::any_of(bmp.getItems().begin(), bmp.getItems().end(), [](const glBitmapItem& item) {
++        return item.type == glBitmapItemType::ShadowBitmap;
++    });
++    if(hdAssets::isActive())
++    {
++        if(const hdAssets::Texture* hdTex = hdAssets::getTexture(bmp))
++        {
++            result.texture = hdTex->texture;
++            result.texCoords = &hdTex->texCoords;
++            result.hd = true;
++            result.light = hdTex->lightTexture;
++            result.lightScale = hdTex->lightScale;
++            result.height = hdTex->heightTexture;
++            result.geometryScale = hdTex->geometryScale;
++            hdAssets::extendToMargin(*hdTex, size, dstArea, srcArea);
++        }
++    }
++    return result;
++}
++
++void draw(const Texture& texture, GLsizei numVertices, unsigned playerColor, bool shadow, const Arrays* arrays)
++{
++    RTTR_Assert(numVertices > 0 && numVertices % 4 == 0); // quads
++    // Rendered fire and smoke collected under this sprite are drawn before it
++    effectBatch::beforeSprite(arrays, numVertices, texture.texture);
++    // Object list of the mask pass: the sprite as the mask pass draws it, before the cast shadows leave out the shadows
++    // of the original (the mask keeps them)
++    if(objectList::isRecording())
++        objectList::addSprite(texture, numVertices, playerColor, shadow, arrays);
++    // Cast shadows: the shadows of the original are left out, the objects cast their own
++    const castShadow::SpriteUse use = castShadow::onSprite(texture, numVertices, shadow, arrays);
++    if(use == castShadow::SpriteUse::Skip)
++        return;
++    if(use == castShadow::SpriteUse::DrawBody)
++        glAlphaFunc(GL_GREATER, castShadow::BODY_MIN_ALPHA);
++    if(shadow)
++        captureMask::drawShadow(GL_QUADS, 0, numVertices, texture.hd);
++    else
++    {
++        // Wall light: the mask pass writes the light of this sprite
++        const wallLight::SpriteScope light(texture.light, texture.lightScale);
++        const gbuffer::SpriteScope geometry(texture.height, texture.geometryScale, texture.texture,
++                                            arrays ? arrays->vertices : nullptr, arrays ? arrays->texCoords : nullptr);
++        captureMask::drawSprite(numVertices, playerColor, texture.hd);
++    }
++    if(use == castShadow::SpriteUse::DrawBody)
++    {
++        glAlphaFunc(GL_GREATER, 0.f);
++        captureMask::forgetState();
++    }
++}
++
++bool collect(const Texture& texture, GLsizei numVertices, unsigned playerColor, bool shadow, const Arrays& arrays)
++{
++    RTTR_Assert(numVertices > 0 && numVertices % 4 == 0); // quads
++    RTTR_Assert(arrays.vertices && arrays.texCoords);
++    if(!spriteBatch::isCollecting())
++        return false;
++    // As draw(): fire and smoke under it before it (they draw the batch before them; the color array of the sprite
++    // is not set up, nothing to switch), the object list, the cast shadows
++    Arrays noColorArray = arrays;
++    noColorArray.colors = nullptr;
++    effectBatch::beforeSprite(&noColorArray, numVertices, texture.texture);
++    if(objectList::isRecording())
++        objectList::addSprite(texture, numVertices, playerColor, shadow, &arrays);
++    const castShadow::SpriteUse use = castShadow::onSprite(texture, numVertices, shadow, &arrays);
++    if(use == castShadow::SpriteUse::Skip)
++        return true;
++    // (outside of the mask pass the sprite draws its quads as they are, shadows as bodies)
++    spriteBatch::add(texture.texture, numVertices, arrays,
++                     use == castShadow::SpriteUse::DrawBody ? castShadow::BODY_MIN_ALPHA : 0.f);
++    if(use == castShadow::SpriteUse::DrawBody)
++        captureMask::forgetState();
++    return true;
++}
++
++void drawListed(const objectList::Entry& sprite)
++{
++    RTTR_Assert(sprite.kind == objectList::Kind::Sprite);
++    // As the sprite classes set up their draw, with the recorded arrays (the mask pass reads no vertex colors)
++    const auto texCoords = static_cast<size_t>(sprite.numVertices) * 2u;
++    // (the batch of the mask pass and the G-buffer take the CPU copy of the arrays)
++    const GLfloat* data = objectList::data(sprite);
++    const captureMask::ListedSprite listed(sprite.texture, data, data + texCoords);
++    if(!listed.isBatched())
++    {
++        const GLfloat* arrays = objectList::glData(sprite);
++        glVertexPointer(2, GL_FLOAT, 0, arrays);
++        // (an offset into the buffer object of the list: computed as an address, not as a pointer)
++        glTexCoordPointer(
++          2, GL_FLOAT, 0,
++          reinterpret_cast<const GLfloat*>(reinterpret_cast<uintptr_t>(arrays) + texCoords * sizeof(GLfloat)));
++        VIDEODRIVER.bindTexture(sprite.texture);
++    }
++    const captureMask::ScopedLayer layer(sprite.layer);
++    if(sprite.shadow)
++        captureMask::drawShadow(GL_QUADS, 0, sprite.numVertices, sprite.hd);
++    else
++    {
++        const wallLight::SpriteScope light(sprite.light, sprite.lightScale);
++        const gbuffer::SpriteScope geometry(sprite.height, sprite.geometryScale, sprite.texture, data,
++                                            data + texCoords);
++        captureMask::drawSprite(sprite.numVertices, sprite.playerColor, sprite.hd);
++    }
++}
++
++} // namespace graphicsMod::spriteHook
+diff --git a/libs/s25main/graphicsMod/SpriteHook.h b/libs/s25main/graphicsMod/SpriteHook.h
+new file mode 100644
+index 000000000..a024bf352
+--- /dev/null
++++ b/libs/s25main/graphicsMod/SpriteHook.h
+@@ -0,0 +1,98 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Rect.h"
++#include "graphicsMod/frame/SpriteDraw.h"
++#include <glad/glad.h>
++#include <array>
++#include <optional>
++
++class glArchivItem_Bitmap;
++class glArchivItem_BitmapBase;
++class glSmartBitmap;
++namespace graphicsMod::objectList {
++struct Entry;
++}
++
++/// The graphics mod where sprites are drawn (glArchivItem_Bitmap, glArchivItem_Bitmap_Player, glSmartBitmap): the HD
++/// replacement of the texture (hdAssets) and the mask pass (captureMask). The sprite classes ask for the texture, set
++/// up their vertices as always and draw through draw(). Without HD graphics and outside the mask pass everything is
++/// drawn exactly as in the original.
++namespace graphicsMod::spriteHook {
++
++/// Texture a sprite is drawn with (graphicsMod::frame::SpriteTexture)
++using Texture = frame::SpriteTexture;
++
++/// Texture of a single bitmap drawn directly (glArchivItem_Bitmap, glArchivItem_Bitmap_Player)
++Texture getTexture(glArchivItem_BitmapBase& bmp);
++/// The same for a draw of the bitmap whose origin is at origin: Texture::foot is origin, or the foot of a FootScope
++Texture getTexture(glArchivItem_BitmapBase& bmp, const Position& origin);
++/// glArchivItem_Bob: while an instance exists, the single bitmaps drawn stand on foot (Texture::foot), not on their own
++/// origin: the overlay of a figure (ware, tool) is drawn higher up but stands where its body stands
++class FootScope
++{
++public:
++    explicit FootScope(const Position& foot);
++    ~FootScope();
++    FootScope(const FootScope&) = delete;
++    FootScope& operator=(const FootScope&) = delete;
++
++private:
++    std::optional<Position> prev_;
++};
++
++/// An effect of the mod drawn instead of single bitmaps of the original (the smoke and the fire of the objects in the
++/// world, set by the object hook of the adapter around an object that has them)
++class Replacement
++{
++public:
++    /// True if the effect was drawn instead of bmp, whose origin is drawn at origin: the bitmap is left out
++    virtual bool replace(const glArchivItem_Bitmap& bmp, const Position& origin) = 0;
++
++protected:
++    ~Replacement() = default;
++};
++/// While an instance exists, replace() asks replacement
++class ReplaceScope
++{
++public:
++    explicit ReplaceScope(Replacement& replacement);
++    ~ReplaceScope();
++    ReplaceScope(const ReplaceScope&) = delete;
++    ReplaceScope& operator=(const ReplaceScope&) = delete;
++
++private:
++    Replacement* prev_;
++};
++/// glArchivItem_Bitmap::Draw, before anything else: true if an effect was drawn instead of bmp (see Replacement)
++bool replace(const glArchivItem_Bitmap& bmp, const Position& origin);
++/// Extends the areas of a single bitmap (size) drawn with this texture by its margin at the edges of the bitmap and
++/// moves the source area into the texture. Without margin nothing changes.
++void extendToMargin(const Texture& texture, const Extent& size, Rect& dstArea, Rect& srcArea);
++/// Texture of a sprite of the sprite caches (its own texture and coordinates). An HD texture with soft edges beyond the
++/// sprite extends the areas of the draw call.
++Texture getTexture(const glSmartBitmap& bmp, unsigned texture, const std::array<PointF, 8>& texCoords,
++                   const Extent& size, Rect& dstArea, Rect& srcArea);
++
++/// The vertex arrays the sprite class set up for the draw (graphicsMod::frame::SpriteArrays)
++using Arrays = frame::SpriteArrays;
++
++/// Draws the sprite from the current vertex arrays (replaces glDrawArrays(GL_QUADS, 0, numVertices)): 4 vertices for
++/// the body, 8 with the player color layer. shadow: the bitmap is a shadow (BobType::BitmapShadow), an HD shadow has
++/// its strength in the alpha of the texture. arrays: the vertex arrays set up for this draw (nullptr: asked from GL).
++void draw(const Texture& texture, GLsizei numVertices, unsigned playerColor = 0, bool shadow = false,
++          const Arrays* arrays = nullptr);
++
++/// Collects the sprite into the batch of the objects of the image (graphicsMod::spriteBatch) instead of drawing it:
++/// does what draw() does, the draw itself comes with the batch. The sprite classes call it before they set up their
++/// GL arrays. false: no batch, the sprite class draws as before (set up the arrays, then draw()).
++bool collect(const Texture& texture, GLsizei numVertices, unsigned playerColor, bool shadow, const Arrays& arrays);
++
++/// Mask pass: draws a sprite of the object list (graphicsMod::objectList) as draw() would draw it in the mask pass,
++/// from its recorded vertex arrays (objectList::glData, bound with objectList::bindData)
++void drawListed(const objectList::Entry& sprite);
++
++} // namespace graphicsMod::spriteHook
+diff --git a/libs/s25main/ogl/glArchivItem_Bitmap.cpp b/libs/s25main/ogl/glArchivItem_Bitmap.cpp
+index f8472a0db..6d7bf367f 100644
+--- a/libs/s25main/ogl/glArchivItem_Bitmap.cpp
++++ b/libs/s25main/ogl/glArchivItem_Bitmap.cpp
+@@ -3,9 +3,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "glArchivItem_Bitmap.h"
+-#include "CaptureMask.h"
+ #include "Point.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/SpriteHook.h"
+ #include "libsiedler2/PixelBufferBGRA.h"
+ #include <glad/glad.h>
+ 
+@@ -41,8 +41,17 @@ void glArchivItem_Bitmap::draw(Rect dstArea, Rect srcArea, unsigned color /*= CO
+ 
+     RTTR_Assert(getBobType() != libsiedler2::BobType::BitmapPlayer);
+ 
++    // Graphics mod: an effect drawn instead of the sprite (smoke, fire)
++    const Position origin = dstArea.getOrigin() - srcArea.getOrigin();
++    if(graphicsMod::spriteHook::replace(*this, origin))
++        return;
++
+     std::array<Point<GLfloat>, 4> texCoords, vertices;
+ 
++    // Graphics mod: texture or its HD replacement (same vertices, an HD shadow may reach beyond them)
++    const graphicsMod::spriteHook::Texture tex = graphicsMod::spriteHook::getTexture(*this, origin);
++    graphicsMod::spriteHook::extendToMargin(tex, getSize(), dstArea, srcArea);
++
+     dstArea.move(-getOrigin());
+ 
+     vertices[0].x = vertices[1].x = GLfloat(dstArea.left);
+@@ -50,21 +59,27 @@ void glArchivItem_Bitmap::draw(Rect dstArea, Rect srcArea, unsigned color /*= CO
+     vertices[0].y = vertices[3].y = GLfloat(dstArea.top);
+     vertices[1].y = vertices[2].y = GLfloat(dstArea.bottom);
+ 
+-    Point<GLfloat> srcOrig = Point<GLfloat>(srcArea.getOrigin()) / getTexSize();
+-    Point<GLfloat> srcEndPt = Point<GLfloat>(srcArea.getEndPt()) / getTexSize();
++    Point<GLfloat> srcOrig = Point<GLfloat>(srcArea.getOrigin()) / tex.texSize;
++    Point<GLfloat> srcEndPt = Point<GLfloat>(srcArea.getEndPt()) / tex.texSize;
+     texCoords[0].x = texCoords[1].x = srcOrig.x;
+     texCoords[2].x = texCoords[3].x = srcEndPt.x;
+     texCoords[0].y = texCoords[3].y = srcOrig.y;
+     texCoords[1].y = texCoords[2].y = srcEndPt.y;
+ 
++    graphicsMod::spriteHook::Arrays arrays;
++    arrays.vertices = &vertices[0].x;
++    arrays.texCoords = &texCoords[0].x;
++    arrays.color = {static_cast<GLubyte>(getRed(color)), static_cast<GLubyte>(getGreen(color)),
++                    static_cast<GLubyte>(getBlue(color)), static_cast<GLubyte>(getAlpha(color))};
++    const bool shadow = getBobType() == libsiedler2::BobType::BitmapShadow;
++    // Graphics mod: collected into the batch of the objects instead of drawn now
++    if(graphicsMod::spriteHook::collect(tex, 4, 0, shadow, arrays))
++        return;
+     glVertexPointer(2, GL_FLOAT, 0, vertices.data());
+     glTexCoordPointer(2, GL_FLOAT, 0, texCoords.data());
+-    VIDEODRIVER.bindTexture(getTexture());
++    VIDEODRIVER.bindTexture(tex.texture);
+     glColor4ub(getRed(color), getGreen(color), getBlue(color), getAlpha(color));
+-    if(getBobType() == libsiedler2::BobType::BitmapShadow)
+-        captureMask::drawShadow(GL_QUADS, 0, 4);
+-    else
+-        captureMask::drawSprite(4);
++    graphicsMod::spriteHook::draw(tex, 4, 0, shadow, &arrays);
+ }
+ 
+ void glArchivItem_Bitmap::drawFull(const Rect& destArea, unsigned color)
+diff --git a/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp b/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
+index f66e5b6f7..52b868ed9 100644
+--- a/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
++++ b/libs/s25main/ogl/glArchivItem_Bitmap_Player.cpp
+@@ -3,10 +3,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "glArchivItem_Bitmap_Player.h"
+-#include "CaptureMask.h"
+ #include "Loader.h"
+ #include "Point.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/SpriteHook.h"
+ #include "libsiedler2/PixelBufferBGRA.h"
+ #include <glad/glad.h>
+ 
+@@ -72,6 +72,7 @@ void glArchivItem_Bitmap_Player::draw(Rect dstArea, Rect srcArea, unsigned color
+ 
+     std::array<Point<GLfloat>, 8> texCoords, vertices;
+ 
++    const Position origin = dstArea.getOrigin() - srcArea.getOrigin();
+     dstArea.move(-getOrigin());
+ 
+     vertices[0].x = vertices[1].x = GLfloat(dstArea.left);
+@@ -79,8 +80,10 @@ void glArchivItem_Bitmap_Player::draw(Rect dstArea, Rect srcArea, unsigned color
+     vertices[0].y = vertices[3].y = GLfloat(dstArea.top);
+     vertices[1].y = vertices[2].y = GLfloat(dstArea.bottom);
+ 
+-    Point<GLfloat> srcOrig = Point<GLfloat>(srcArea.getOrigin()) / getTexSize();
+-    Point<GLfloat> srcEndPt = Point<GLfloat>(srcArea.getEndPt()) / getTexSize();
++    // Graphics mod: texture or its HD replacement (same vertices)
++    const graphicsMod::spriteHook::Texture tex = graphicsMod::spriteHook::getTexture(*this, origin);
++    Point<GLfloat> srcOrig = Point<GLfloat>(srcArea.getOrigin()) / tex.texSize;
++    Point<GLfloat> srcEndPt = Point<GLfloat>(srcArea.getEndPt()) / tex.texSize;
+     texCoords[0].x = texCoords[1].x = srcOrig.x;
+     texCoords[2].x = texCoords[3].x = srcEndPt.x;
+     texCoords[0].y = texCoords[3].y = srcOrig.y;
+@@ -107,12 +110,19 @@ void glArchivItem_Bitmap_Player::draw(Rect dstArea, Rect srcArea, unsigned color
+     colors[4].a = getAlpha(player_color);
+     colors[7] = colors[6] = colors[5] = colors[4];
+ 
++    graphicsMod::spriteHook::Arrays arrays;
++    arrays.vertices = &vertices[0].x;
++    arrays.texCoords = &texCoords[0].x;
++    arrays.colors = reinterpret_cast<const GLubyte*>(colors.data());
++    // Graphics mod: collected into the batch of the objects instead of drawn now
++    if(graphicsMod::spriteHook::collect(tex, 8, player_color, false, arrays))
++        return;
+     glEnableClientState(GL_COLOR_ARRAY);
+     glVertexPointer(2, GL_FLOAT, 0, vertices.data());
+     glTexCoordPointer(2, GL_FLOAT, 0, texCoords.data());
+     glColorPointer(4, GL_UNSIGNED_BYTE, 0, colors.data());
+-    VIDEODRIVER.bindTexture(getTexture());
+-    captureMask::drawSprite(8, player_color);
++    VIDEODRIVER.bindTexture(tex.texture);
++    graphicsMod::spriteHook::draw(tex, 8, player_color, false, &arrays);
+     glDisableClientState(GL_COLOR_ARRAY);
+ }
+ 
+diff --git a/libs/s25main/ogl/glArchivItem_Bob.cpp b/libs/s25main/ogl/glArchivItem_Bob.cpp
+index c36c521c3..10a3bf764 100644
+--- a/libs/s25main/ogl/glArchivItem_Bob.cpp
++++ b/libs/s25main/ogl/glArchivItem_Bob.cpp
+@@ -5,6 +5,7 @@
+ #include "glArchivItem_Bob.h"
+ #include "DrawPoint.h"
+ #include "glArchivItem_Bitmap_Player.h"
++#include "graphicsMod/SpriteHook.h"
+ #include "s25util/colors.h"
+ 
+ /**
+@@ -13,6 +14,8 @@
+ void glArchivItem_Bob::draw(unsigned item, libsiedler2::ImgDir direction, bool fat, unsigned animationstep,
+                             DrawPoint drawPt, unsigned color)
+ {
++    // Graphics mod: body and overlay stand on drawPt (cast shadows)
++    const graphicsMod::spriteHook::FootScope foot(drawPt);
+     auto* body = dynamic_cast<glArchivItem_Bitmap_Player*>(getBody(fat, direction, animationstep));
+     if(body)
+         body->drawFull(drawPt, COLOR_WHITE, color);
+diff --git a/libs/s25main/ogl/glFont.cpp b/libs/s25main/ogl/glFont.cpp
+index 4731ab6e6..01dbca4bf 100644
+--- a/libs/s25main/ogl/glFont.cpp
++++ b/libs/s25main/ogl/glFont.cpp
+@@ -3,10 +3,12 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "glFont.h"
++#include "CaptureMask.h"
+ #include "FontStyle.h"
+ #include "Loader.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "glArchivItem_Bitmap_Raw.h"
++#include "graphicsMod/EffectBatch.h"
+ #include "helpers/containerUtils.h"
+ #include "libsiedler2/ArchivItem_Bitmap_Player.h"
+ #include "libsiedler2/ArchivItem_Font.h"
+@@ -248,10 +250,14 @@ void glFont::draw(DrawPoint pos, const std::string& text, FontStyle format, unsi
+     for(GlPoint& pt : texList.texCoords)
+         pt /= texSize;
+ 
++    // Graphics mod: rendered fire and smoke collected in the objects of the image are drawn before the text
++    graphicsMod::effectBatch::beforeOther();
+     glVertexPointer(2, GL_FLOAT, 0, texList.vertices.data());
+     glTexCoordPointer(2, GL_FLOAT, 0, texList.texCoords.data());
+     VIDEODRIVER.bindTexture(texture);
+     glColor4ub(getRed(color), getGreen(color), getBlue(color), getAlpha(color));
++    // Graphics mod: text in the mask pass of the world look is drawn with the fixed function
++    captureMask::restoreState();
+     glDrawArrays(GL_QUADS, 0, texList.vertices.size());
+ }
+ 
+diff --git a/libs/s25main/ogl/glSmartBitmap.cpp b/libs/s25main/ogl/glSmartBitmap.cpp
+index c5614a67f..9f08a541a 100644
+--- a/libs/s25main/ogl/glSmartBitmap.cpp
++++ b/libs/s25main/ogl/glSmartBitmap.cpp
+@@ -3,9 +3,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "glSmartBitmap.h"
+-#include "CaptureMask.h"
+ #include "Loader.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/SpriteHook.h"
++#include "hd/HdAssets.h"
+ #include "helpers/mathFuncs.h"
+ #include "ogl/glBitmapItem.h"
+ #include "libsiedler2/ArchivItem_Bitmap.h"
+@@ -32,6 +33,7 @@ glSmartBitmap::~glSmartBitmap()
+ 
+ void glSmartBitmap::reset()
+ {
++    hdAssets::forget(*this);
+     if(texture && !sharedTexture)
+         VIDEODRIVER.deleteTexture(texture);
+     texture = 0;
+@@ -276,6 +278,10 @@ void glSmartBitmap::drawRect(Rect dstArea, Rect srcArea, unsigned color /*= 0xFF
+             return;
+     }
+ 
++    // Graphics mod: texture or its HD replacement (same vertices)
++    const auto tex = graphicsMod::spriteHook::getTexture(*this, texture, texCoords, size_, dstArea, srcArea);
++    const std::array<PointF, 8>& tc = *tex.texCoords;
++
+     std::array<Point<GLfloat>, 8> vertices, curTexCoords;
+     std::array<GL_RGBAColor, 8> colors;
+ 
+@@ -299,10 +305,10 @@ void glSmartBitmap::drawRect(Rect dstArea, Rect srcArea, unsigned color /*= 0xFF
+     //  |   |   |
+     //  1--2/5--6
+     // Remap srcArea to texture coords
+-    curTexCoords[0].x = helpers::lerp(texCoords[0].x, texCoords[3].x, srcArea.getOrigin().x / float(size_.x));
+-    curTexCoords[0].y = helpers::lerp(texCoords[0].y, texCoords[1].y, srcArea.getOrigin().y / float(size_.y));
+-    curTexCoords[2].x = helpers::lerp(texCoords[0].x, texCoords[3].x, srcArea.getEndPt().x / float(size_.x));
+-    curTexCoords[2].y = helpers::lerp(texCoords[0].y, texCoords[1].y, srcArea.getEndPt().y / float(size_.y));
++    curTexCoords[0].x = helpers::lerp(tc[0].x, tc[3].x, srcArea.getOrigin().x / float(size_.x));
++    curTexCoords[0].y = helpers::lerp(tc[0].y, tc[1].y, srcArea.getOrigin().y / float(size_.y));
++    curTexCoords[2].x = helpers::lerp(tc[0].x, tc[3].x, srcArea.getEndPt().x / float(size_.x));
++    curTexCoords[2].y = helpers::lerp(tc[0].y, tc[1].y, srcArea.getEndPt().y / float(size_.y));
+ 
+     curTexCoords[1] = PointF(curTexCoords[0].x, curTexCoords[2].y);
+     curTexCoords[3] = PointF(curTexCoords[2].x, curTexCoords[0].y);
+@@ -318,21 +324,28 @@ void glSmartBitmap::drawRect(Rect dstArea, Rect srcArea, unsigned color /*= 0xFF
+         colors[4].a = getAlpha(player_color);
+         colors[7] = colors[6] = colors[5] = colors[4];
+ 
+-        curTexCoords[4] = texCoords[4];
+-        curTexCoords[5] = texCoords[5];
+-        curTexCoords[6] = texCoords[6];
+-        curTexCoords[7] = texCoords[7];
++        curTexCoords[4] = tc[4];
++        curTexCoords[5] = tc[5];
++        curTexCoords[6] = tc[6];
++        curTexCoords[7] = tc[7];
+         curTexCoords[4].y = curTexCoords[7].y = curTexCoords[0].y;
+ 
+         numQuads = 8;
+     } else
+         numQuads = 4;
+ 
++    graphicsMod::spriteHook::Arrays arrays;
++    arrays.vertices = &vertices[0].x;
++    arrays.texCoords = &curTexCoords[0].x;
++    arrays.colors = reinterpret_cast<const GLubyte*>(colors.data());
++    // Graphics mod: collected into the batch of the objects instead of drawn now
++    if(graphicsMod::spriteHook::collect(tex, numQuads, player_color, false, arrays))
++        return;
+     glEnableClientState(GL_COLOR_ARRAY);
+     glVertexPointer(2, GL_FLOAT, 0, vertices.data());
+     glTexCoordPointer(2, GL_FLOAT, 0, curTexCoords.data());
+     glColorPointer(4, GL_UNSIGNED_BYTE, 0, colors.data());
+-    VIDEODRIVER.bindTexture(texture);
+-    captureMask::drawSprite(numQuads, player_color);
++    VIDEODRIVER.bindTexture(tex.texture);
++    graphicsMod::spriteHook::draw(tex, numQuads, player_color, false, &arrays);
+     glDisableClientState(GL_COLOR_ARRAY);
+ }
+diff --git a/tests/s25Main/simple/testCastShadow.cpp b/tests/s25Main/simple/testCastShadow.cpp
+new file mode 100644
+index 000000000..e44e40e0b
+--- /dev/null
++++ b/tests/s25Main/simple/testCastShadow.cpp
+@@ -0,0 +1,184 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/CastShadow.h"
++#include "graphicsMod/SpriteHook.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++
++namespace cs = graphicsMod::castShadow;
++
++BOOST_AUTO_TEST_SUITE(CastShadowSuite)
++
++BOOST_AUTO_TEST_CASE(LevelAndFineValuesAreClampedAndNotShownWithoutLook)
++{
++    const unsigned level = cs::getLevel(), strength = cs::getStrength(), length = cs::getLength(),
++                   soft = cs::getSoftness();
++    cs::setLevel(9);
++    BOOST_TEST(cs::getLevel() == cs::MAX_LEVEL);
++    BOOST_TEST(!cs::isShown(graphicsMod::frame::current())); // no world look in the tests
++    BOOST_TEST(!cs::isActive());
++    // Without the look nothing is collected and no shadow bitmap left out
++    cs::beginObjects(graphicsMod::frame::current());
++    BOOST_TEST(!cs::isActive());
++    cs::endObjects();
++    cs::setStrength(99);
++    cs::setLength(11);
++    cs::setSoftness(cs::MAX_FINE);
++    BOOST_TEST(cs::getStrength() == cs::MAX_FINE);
++    BOOST_TEST(cs::getLength() == cs::MAX_FINE);
++    BOOST_TEST(cs::getSoftness() == cs::MAX_FINE);
++    cs::setLevel(0);
++    BOOST_TEST(cs::getLevel() == 0u);
++    BOOST_TEST(!cs::isShown(graphicsMod::frame::current()));
++    cs::setLevel(level);
++    cs::setStrength(strength);
++    cs::setLength(length);
++    cs::setSoftness(soft);
++}
++
++BOOST_AUTO_TEST_CASE(PresetsGrowWithTheLevel)
++{
++    const cs::Params off = cs::getParams(0, 2, 2, 2);
++    BOOST_TEST(off.strength == 0.f); // level 0: the shadows of the original, fine values do not apply
++    for(unsigned level = 2; level <= cs::MAX_LEVEL; level++)
++    {
++        const cs::Params a = cs::getParams(level - 1, 0, 0, 0), b = cs::getParams(level, 0, 0, 0);
++        BOOST_TEST(b.strength > a.strength);
++        BOOST_TEST(b.length >= a.length);
++        BOOST_TEST(b.softness >= a.softness);
++    }
++    for(unsigned level = 1; level <= cs::MAX_LEVEL; level++)
++    {
++        const cs::Params p = cs::getParams(level, 0, 0, 0);
++        BOOST_TEST(p.strength > 0.f);
++        // Black at most right at the foot: above 1 only level 3 (1.04, the look as it was with the scale 2 of the
++        // terrain left set in the silhouette pass), below 1 everywhere a tenth of the height above the foot
++        BOOST_TEST(p.strength <= 1.04f);
++        BOOST_TEST(p.strength * (1.f - p.fade * 0.1f) < 1.f);
++        BOOST_TEST(p.fade >= 0.f);
++        BOOST_TEST(p.fade < 1.f);
++        BOOST_TEST(p.softness > 0.f);
++        BOOST_TEST(p.softness <= 1.f);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(FineValuesReplaceThePreset)
++{
++    const cs::Params preset = cs::getParams(2, 0, 0, 0);
++    const cs::Params p = cs::getParams(2, 2, 3, cs::MAX_FINE);
++    BOOST_TEST(p.strength == 0.7f, boost::test_tools::tolerance(1e-5f));
++    BOOST_TEST(p.length == 1.f, boost::test_tools::tolerance(1e-5f)); // 3: as long as the shadows of the original
++    BOOST_TEST(p.softness == 1.f, boost::test_tools::tolerance(1e-5f));
++    // Only the given values change
++    const cs::Params onlyLength = cs::getParams(2, 0, 1, 0);
++    BOOST_TEST(onlyLength.strength == preset.strength);
++    BOOST_TEST(onlyLength.softness == preset.softness);
++    BOOST_TEST(onlyLength.fade == preset.fade);
++    BOOST_TEST(onlyLength.length < preset.length);
++    // Monotonic in every fine value, clamped at MAX_FINE
++    for(unsigned v = 2; v <= cs::MAX_FINE; v++)
++    {
++        BOOST_TEST(cs::getParams(1, v, 0, 0).strength > cs::getParams(1, v - 1, 0, 0).strength);
++        BOOST_TEST(cs::getParams(1, 0, v, 0).length > cs::getParams(1, 0, v - 1, 0).length);
++        BOOST_TEST(cs::getParams(1, 0, 0, v).softness > cs::getParams(1, 0, 0, v - 1).softness);
++    }
++    BOOST_TEST(cs::MAX_FINE == 4u); // the menu has room for 5 stages
++    BOOST_TEST(cs::getParams(3, 50, 0, 0).strength == cs::getParams(3, cs::MAX_FINE, 0, 0).strength);
++}
++
++BOOST_AUTO_TEST_CASE(SunFromTheFrontLeft)
++{
++    // Measured on the shadow bitmaps of the original trees: the shadow falls to the right and backwards (up)
++    BOOST_TEST(cs::SUN_X > 0.f);
++    BOOST_TEST(cs::SUN_Y > 0.f);
++    BOOST_TEST(cs::SUN_X > cs::SUN_Y);
++    // The baked shadow of a glSmartBitmap (alpha 0x40) fails the alpha test of a body
++    BOOST_TEST(0x40 / 255.f < cs::BODY_MIN_ALPHA);
++    BOOST_TEST(cs::BODY_MIN_ALPHA < 0.5f);
++}
++
++BOOST_AUTO_TEST_CASE(PadOfShipsAtTheWaterline)
++{
++    // Full at and below the foot, fading upwards, gone where the sails begin
++    BOOST_TEST(cs::getHullPad(-5.f) == 1.f);
++    BOOST_TEST(cs::getHullPad(0.f) == 1.f);
++    BOOST_TEST(cs::getHullPad(cs::HULL_PAD_HEIGHT / 2.f) == 0.5f);
++    BOOST_TEST(cs::getHullPad(cs::HULL_PAD_HEIGHT) == 0.f);
++    BOOST_TEST(cs::getHullPad(cs::HULL_PAD_HEIGHT * 3.f) == 0.f);
++    for(float h = 0.f; h < cs::HULL_PAD_HEIGHT; h += 1.f)
++        BOOST_TEST(cs::getHullPad(h + 1.f) <= cs::getHullPad(h));
++    // The shadow bitmaps (alpha up to 0x40) pass the alpha test of the pad, not that of a body
++    BOOST_TEST(cs::HULL_PAD_MIN_ALPHA < 0x40 / 255.f);
++    BOOST_TEST(cs::HULL_PAD_MIN_ALPHA > 0.f);
++    BOOST_TEST(cs::HULL_PAD_DARKNESS > 0.f);
++    BOOST_TEST(cs::HULL_PAD_DARKNESS <= 1.f);
++}
++
++BOOST_AUTO_TEST_CASE(ToByteRoundsAsLround)
++{
++    const auto reference = [](float v) { return static_cast<GLubyte>(std::lround(std::clamp(v, 0.f, 1.f) * 255.f)); };
++    const auto fromBits = [](uint32_t bits) {
++        float f;
++        std::memcpy(&f, &bits, sizeof(f));
++        return f;
++    };
++    const auto toBits = [](float f) {
++        uint32_t bits;
++        std::memcpy(&bits, &f, sizeof(bits));
++        return bits;
++    };
++    // Both are monotonic in the value (a product with a positive constant, a sum and the rounding are): equal at each
++    // step of the reference (the first float giving the byte and the one before it) means equal on all of [0, 1].
++    // Positive floats are ordered as their bits, the steps are found by bisection.
++    const uint32_t one = toBits(1.f);
++    for(unsigned byte = 1; byte <= 255; byte++)
++    {
++        uint32_t lo = 0, hi = one; // reference(lo) < byte <= reference(hi)
++        while(hi - lo > 1)
++        {
++            const uint32_t mid = lo + (hi - lo) / 2;
++            (reference(fromBits(mid)) >= byte ? hi : lo) = mid;
++        }
++        BOOST_TEST(reference(fromBits(hi)) == byte);
++        BOOST_TEST(cs::toByte(fromBits(hi)) == byte);
++        BOOST_TEST(cs::toByte(fromBits(lo)) == reference(fromBits(lo)));
++    }
++    // A sweep over [0, 1] and the values out of it
++    unsigned differ = 0;
++    for(uint32_t bits = 0; bits <= one; bits += 997)
++        differ += cs::toByte(fromBits(bits)) != reference(fromBits(bits)) ? 1u : 0u;
++    BOOST_TEST(differ == 0u);
++    for(const float v : {0.f, -0.f, 1.f, -1.f, 2.f, 1e30f, -1e30f, std::numeric_limits<float>::infinity(),
++                         -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::denorm_min(),
++                         std::nextafter(1.f, 2.f), 0.5f / 255.f, std::nextafter(0.5f / 255.f, 0.f)})
++        BOOST_TEST(cs::toByte(v) == reference(v));
++    BOOST_TEST(cs::toByte(std::numeric_limits<float>::quiet_NaN()) == 0);
++}
++
++BOOST_AUTO_TEST_CASE(CastersAndReceiversDrawAsAlwaysWithoutCastShadows)
++{
++    // Without the world look (tests) the scopes of buildings and fields change nothing: every sprite, its shadow
++    // bitmap included, is drawn as in the original
++    cs::beginObjects(graphicsMod::frame::current());
++    graphicsMod::spriteHook::Texture baked;
++    baked.bakedShadow = true;
++    const graphicsMod::spriteHook::Texture plain;
++    {
++        const cs::Receiver field;
++        BOOST_TEST((cs::onSprite(baked, 4, false) == cs::SpriteUse::Draw));
++        BOOST_TEST((cs::onSprite(plain, 4, true) == cs::SpriteUse::Draw));
++        const cs::Caster building(DrawPoint(10, 20));
++        BOOST_TEST((cs::onSprite(plain, 8, false) == cs::SpriteUse::Draw));
++    }
++    BOOST_TEST((cs::onSprite(baked, 4, false) == cs::SpriteUse::Draw));
++    cs::endObjects();
++    BOOST_TEST(!cs::isActive());
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testSpriteHookReplace.cpp b/tests/s25Main/simple/testSpriteHookReplace.cpp
+new file mode 100644
+index 000000000..44dc4c731
+--- /dev/null
++++ b/tests/s25Main/simple/testSpriteHookReplace.cpp
+@@ -0,0 +1,70 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "PointOutput.h"
++#include "graphicsMod/SpriteHook.h"
++#include "ogl/glArchivItem_Bitmap_Raw.h"
++#include <boost/test/unit_test.hpp>
++
++namespace {
++/// Replaces one bitmap and records what it was asked
++class RecordingReplacement final : public graphicsMod::spriteHook::Replacement
++{
++public:
++    explicit RecordingReplacement(const glArchivItem_Bitmap& replaced) : replaced_(replaced) {}
++
++    bool replace(const glArchivItem_Bitmap& bmp, const Position& origin) override
++    {
++        numAsked++;
++        lastOrigin = origin;
++        return &bmp == &replaced_;
++    }
++
++    unsigned numAsked = 0;
++    Position lastOrigin;
++
++private:
++    const glArchivItem_Bitmap& replaced_;
++};
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(SpriteHookReplaceSuite)
++
++BOOST_AUTO_TEST_CASE(OnlyAnOpenScopeReplacesItsBitmaps)
++{
++    namespace sh = graphicsMod::spriteHook;
++    const glArchivItem_Bitmap_Raw smoke, other;
++    const Position origin(12, -7);
++    BOOST_TEST(!sh::replace(smoke, origin));
++
++    RecordingReplacement replacement(smoke);
++    {
++        const sh::ReplaceScope scope(replacement);
++        BOOST_TEST(sh::replace(smoke, origin));
++        BOOST_TEST(!sh::replace(other, origin));
++        BOOST_TEST(replacement.numAsked == 2u);
++        BOOST_TEST(replacement.lastOrigin == origin);
++    }
++    BOOST_TEST(!sh::replace(smoke, origin));
++    BOOST_TEST(replacement.numAsked == 2u);
++}
++
++BOOST_AUTO_TEST_CASE(InnerScopeHidesTheOuterOneUntilItEnds)
++{
++    namespace sh = graphicsMod::spriteHook;
++    const glArchivItem_Bitmap_Raw outerBmp, innerBmp;
++    const Position origin(0, 0);
++    RecordingReplacement outer(outerBmp), inner(innerBmp);
++    const sh::ReplaceScope outerScope(outer);
++    {
++        const sh::ReplaceScope innerScope(inner);
++        BOOST_TEST(!sh::replace(outerBmp, origin));
++        BOOST_TEST(sh::replace(innerBmp, origin));
++        BOOST_TEST(outer.numAsked == 0u);
++    }
++    BOOST_TEST(sh::replace(outerBmp, origin));
++    BOOST_TEST(outer.numAsked == 1u);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

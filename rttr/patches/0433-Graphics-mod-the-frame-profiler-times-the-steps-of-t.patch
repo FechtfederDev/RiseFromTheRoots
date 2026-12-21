@@ -1,0 +1,162 @@
+From 9f9784b57b0089ee96c22411508acf3f946695fa Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 433/677] Graphics mod: the frame profiler times the steps of
+ the cast shadows one by one (ground, silhouettes, heights, blur, shadow on
+ the objects, composite)
+
+---
+ libs/s25main/graphicsMod/CastShadow.cpp       | 23 +++++++++++++++++--
+ .../s25main/graphicsMod/core/FrameProfile.cpp | 15 ++++++------
+ libs/s25main/graphicsMod/core/FrameProfile.h  |  9 ++++++++
+ libs/s25main/graphicsMod/frame/Pass.cpp       |  9 +++++++-
+ 4 files changed, 46 insertions(+), 10 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index bfa9ae068..287bd3798 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -9,6 +9,7 @@
+ #include "graphicsMod/EffectBatch.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/FrameProfile.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlFramebuffer.h"
+ #include "graphicsMod/core/GlHandle.h"
+@@ -29,6 +30,7 @@
+ #include <limits>
+ #include <memory>
+ #include <numeric>
++#include <optional>
+ #include <stdexcept>
+ #include <string>
+ #include <unordered_map>
+@@ -1409,7 +1411,10 @@ namespace {
+     void drawReceived(State& s, const Params& p, const GLuint heights, const float scale)
+     {
+         Gl& gl = s.gl;
+-        buildReceiveVertices(s, p);
++        {
++            const frameProfile::Scope profileBuild(frameProfile::ShadowReceiveBuild);
++            buildReceiveVertices(s, p);
++        }
+         if(s.hasCover)
+         {
+             // The cover of the effects from the snapshot of the ground into the alpha, the colour cleared
+@@ -1486,8 +1491,11 @@ namespace {
+         glDisable(GL_CULL_FACE);
+ 
+         // 1. Silhouettes into the shadow buffer: r = darkness, g = darkness * relative height, maximum of all
++        std::optional<frameProfile::Scope> step(std::in_place, frameProfile::ShadowBuild);
+         std::vector<Run> runs;
+         buildVertices(s, p, runs);
++        step.reset();
++        step.emplace(frameProfile::ShadowSharp);
+         // The buildings into a buffer of their own if they have a blur of their own (their runs come last)
+         const bool buildingBuffer = !runs.empty() && runs.back().ownBuffer && ensureBuildingTargets(gl);
+         glDisable(GL_SCISSOR_TEST);
+@@ -1563,8 +1571,12 @@ namespace {
+         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+         // The silhouettes into the height buffer as well (the objects take on the shadows of the others)
+         const bool receive = s.receiving && ensureReceive(gl);
++        step.reset();
++        step.emplace(frameProfile::ShadowHeights);
+         if(receive)
+             drawHeights(s, runs);
++        step.reset();
++        step.emplace(frameProfile::ShadowBlur);
+ 
+         // 2. Blur at half resolution (radius in world pixels, scaled to the screen)
+         const float radius = BLUR_RADIUS * p.softness * worldScale(viewport);
+@@ -1595,8 +1607,12 @@ namespace {
+                 glEnable(GL_SCISSOR_TEST);
+         }
+         // The shadow of the others on the visible pixels of the objects
++        step.reset();
++        step.emplace(frameProfile::ShadowReceived);
+         if(receive)
+             drawReceived(s, p, heightSoft ? gl.heightBlurB.get() : gl.casterHeight.get(), worldScale(viewport));
++        step.reset();
++        step.emplace(frameProfile::ShadowComposite);
+ 
+         // 3. The frame as it is now, 4. the shadows onto the pixels that are still ground
+         gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+@@ -1825,7 +1841,10 @@ void endObjects()
+     glGetIntegerv(GL_VIEWPORT, viewport);
+     if(viewport[2] == s.gl.width && viewport[3] == s.gl.height)
+     {
+-        drawReceivers(s);
++        {
++            const frameProfile::Scope profileGround(frameProfile::ShadowGround);
++            drawReceivers(s);
++        }
+         renderShadows(s, viewport);
+     }
+     s.stats.casters = static_cast<unsigned>(s.quads.size());
+diff --git a/libs/s25main/graphicsMod/core/FrameProfile.cpp b/libs/s25main/graphicsMod/core/FrameProfile.cpp
+index 4838a6b9f..a157aa80d 100644
+--- a/libs/s25main/graphicsMod/core/FrameProfile.cpp
++++ b/libs/s25main/graphicsMod/core/FrameProfile.cpp
+@@ -29,13 +29,14 @@ namespace {
+     constexpr unsigned MAX_LAG = 600;
+ 
+     constexpr std::array<const char*, NumSections> NAMES = {
+-      "world",       "t_prep",     "t_draw",     "overlays",   "deco",       "plants",    "edges",    "roads",
+-      "objects",     "look_begin", "look_setup", "mask_clear", "clear",      "mask",      "look",     "pass0",
+-      "pass1",       "pass2",      "pass3",      "pass4",      "pass5",      "pass6",     "pass7",    "gui",
+-      "shadow",      "other",      "m_t_prep",   "m_t_draw",   "m_overlays", "m_deco",    "m_plants", "m_edges",
+-      "m_roads",     "m_objects",  "m_shadow",   "m_sprites",  "m_soft",     "m_light",   "o_shadow", "m_gb_flush",
+-      "m_gb_margin", "w_refl",     "l_glow",     "c_cloud",    "tl_water",   "tl_ground", "tl_snow",  "tl_lava",
+-      "tl_deco",     "tl_plants",  "tl_grass",   "tl_roads",   "tl_shadow",  "tl_begin",  "tl_nodes"};
++      "world",       "t_prep",     "t_draw",     "overlays",   "deco",       "plants",    "edges",      "roads",
++      "objects",     "look_begin", "look_setup", "mask_clear", "clear",      "mask",      "look",       "pass0",
++      "pass1",       "pass2",      "pass3",      "pass4",      "pass5",      "pass6",     "pass7",      "gui",
++      "shadow",      "other",      "m_t_prep",   "m_t_draw",   "m_overlays", "m_deco",    "m_plants",   "m_edges",
++      "m_roads",     "m_objects",  "m_shadow",   "m_sprites",  "m_soft",     "m_light",   "o_shadow",   "m_gb_flush",
++      "m_gb_margin", "w_refl",     "l_glow",     "c_cloud",    "tl_water",   "tl_ground", "tl_snow",    "tl_lava",
++      "tl_deco",     "tl_plants",  "tl_grass",   "tl_roads",   "tl_shadow",  "tl_begin",  "tl_nodes",   "s_ground",
++      "s_build",     "s_sharp",    "s_heights",  "s_blur",     "s_received", "s_comp",    "s_rcv_build"};
+ 
+     /// The section recorded for a section opened inside the mask pass, -1: none
+     int maskSection(int section)
+diff --git a/libs/s25main/graphicsMod/core/FrameProfile.h b/libs/s25main/graphicsMod/core/FrameProfile.h
+index 9aa766bb3..ed0dc6f3c 100644
+--- a/libs/s25main/graphicsMod/core/FrameProfile.h
++++ b/libs/s25main/graphicsMod/core/FrameProfile.h
+@@ -80,6 +80,15 @@ enum Section
+     TerrainLayerShadow,
+     TerrainLayersBegin, ///< of these: the starts of the frame of all layers
+     TerrainLayersNodes, ///< of these: the visible nodes of all layers
++    // Inside Shadow (the cast shadows after the objects), one by one
++    ShadowGround,       ///< flat objects drawn into the snapshot of the ground (castShadow::Receiver)
++    ShadowBuild,        ///< silhouettes sorted and their vertices built (CPU)
++    ShadowSharp,        ///< silhouettes drawn into the shadow buffers
++    ShadowHeights,      ///< silhouettes drawn into the height buffer (the objects take on the shadows)
++    ShadowBlur,         ///< blur of the shadow buffers and the height buffer
++    ShadowReceived,     ///< visible sprites drawn into the buffer of the shadow on the objects
++    ShadowComposite,    ///< copy of the frame and the shadows put onto it
++    ShadowReceiveBuild, ///< of ShadowReceived: the vertices of the visible sprites built (CPU)
+     NumSections
+ };
+ 
+diff --git a/libs/s25main/graphicsMod/frame/Pass.cpp b/libs/s25main/graphicsMod/frame/Pass.cpp
+index a6f388cb1..6721ce393 100644
+--- a/libs/s25main/graphicsMod/frame/Pass.cpp
++++ b/libs/s25main/graphicsMod/frame/Pass.cpp
+@@ -49,7 +49,14 @@ const std::array<Pass, NUM_PASSES>& getPasses()
+        {},
+        "the original texture per sprite",
+        {fp::Objects}},
+-      {PassId::ShadowBlend, "P5_shadow", Shadow, Scene, {K::cast_shadow}, "shadows of the original", {fp::Shadow}},
++      {PassId::ShadowBlend,
++       "P5_shadow",
++       Shadow,
++       Scene,
++       {K::cast_shadow},
++       "shadows of the original",
++       {fp::Shadow, fp::ShadowGround, fp::ShadowBuild, fp::ShadowSharp, fp::ShadowHeights, fp::ShadowBlur,
++        fp::ShadowReceived, fp::ShadowComposite, fp::ShadowReceiveBuild}},
+       {PassId::GBufferLight,
+        "P6_object_shadow",
+        GBuffer | Mask | SceneCopy,

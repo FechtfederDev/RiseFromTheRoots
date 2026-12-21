@@ -1,0 +1,805 @@
+From e99a155777b5d9a90764f219c788377988251afa Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 216/677] Graphics mod: rocks in the lava darker, glowing from
+ below, with a ring of melt at the foot
+
+---
+ libs/s25main/CMakeLists.txt                   |   1 +
+ libs/s25main/graphicsMod/ObjectHook.cpp       |   2 +
+ libs/s25main/graphicsMod/ObjectHook.h         |   6 +-
+ libs/s25main/graphicsMod/SpriteHook.cpp       |  18 +-
+ .../s25main/graphicsMod/lavafoot/LavaFoot.cpp | 260 ++++++++++++++++++
+ .../graphicsMod/lavafoot/LavaFoot.frag.glsl   | 166 +++++++++++
+ libs/s25main/graphicsMod/lavafoot/LavaFoot.h  |  78 ++++++
+ .../graphicsMod/lavafoot/LavaFoot.vert.glsl   |  13 +
+ tests/s25Main/simple/testLavaFoot.cpp         | 132 +++++++++
+ 9 files changed, 673 insertions(+), 3 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/lavafoot/LavaFoot.cpp
+ create mode 100644 libs/s25main/graphicsMod/lavafoot/LavaFoot.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/lavafoot/LavaFoot.h
+ create mode 100644 libs/s25main/graphicsMod/lavafoot/LavaFoot.vert.glsl
+ create mode 100644 tests/s25Main/simple/testLavaFoot.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index 91d0a2c86..99b974eaa 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -81,6 +81,7 @@ AddDirectory(graphicsMod/clouds)
+ AddDirectory(graphicsMod/fade)
+ AddDirectory(graphicsMod/flagpace)
+ AddDirectory(graphicsMod/frame)
++AddDirectory(graphicsMod/lavafoot)
+ AddDirectory(graphicsMod/maplook)
+ AddDirectory(graphicsMod/millsails)
+ AddDirectory(graphicsMod/roadglow)
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 51c611b12..22a9708d1 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -546,6 +546,8 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+             && (obj.getGOT() == GO_Type::Envobject || obj.getGOT() == GO_Type::Staticobject
+                 || obj.getGOT() == GO_Type::Granite))
+         decoVariant_.emplace(pt);
++    if(captureMask::layerOf(obj) == captureMask::Layer::Nature)
++        lavaFoot_.emplace(world, pt);
+     if(canSmoke(obj))
+     {
+         objectEffects().beginSmoke(checkedCast<const noCoordBase*>(&obj)->getPos());
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index acd329620..0160a7be9 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -12,6 +12,7 @@
+ #include "graphicsMod/SpriteHook.h"
+ #include "graphicsMod/WallLight.h"
+ #include "graphicsMod/core/UnwindCheck.h"
++#include "graphicsMod/lavafoot/LavaFoot.h"
+ #include "graphicsMod/millsails/MillSails.h"
+ #include "hd/HdAssets.h"
+ #include "gameTypes/MapCoordinates.h"
+@@ -42,7 +43,8 @@ class noBase;
+ /// - the HD variant of a tree and of the decoration of the map (environment and static objects, granite), chosen by
+ ///   their node (hdAssets::VariantScope and hdAssets::NodeVariantScope, switch hd_variants),
+ /// - the object list of the mask pass (objectList): the image records its objects, the mask pass of the same frame
+-///   draws the list instead of going through the objects again (beginObjects).
++///   draws the list instead of going through the objects again (beginObjects),
++/// - whether granite and the decoration of the map stand in lava (lavaFoot).
+ ///
+ /// Display only: the scopes read the objects, never change them, and do nothing while the parts are switched off. The
+ /// objects themselves know nothing of the mod.
+@@ -95,6 +97,8 @@ private:
+     std::optional<hdAssets::VariantScope> variant_;
+     /// HD variant of the decoration of the map and of granite, each of its graphics among its own variants
+     std::optional<hdAssets::NodeVariantScope> decoVariant_;
++    /// Granite and the decoration of the map standing in lava
++    std::optional<lavaFoot::NodeScope> lavaFoot_;
+     UnwindCheck unwind_;
+ };
+ 
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index 173a10455..bc253f145 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -14,6 +14,7 @@
+ #include "graphicsMod/WallLight.h"
+ #include "graphicsMod/flagpace/FlagPace.h"
+ #include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/lavafoot/LavaFoot.h"
+ #include "graphicsMod/maplook/MapLook.h"
+ #include "hd/HdAssets.h"
+ #include "ogl/glArchivItem_BitmapBase.h"
+@@ -35,6 +36,19 @@ namespace {
+     {
+         return (use == castShadow::SpriteUse::DrawBody || texture.bakedShadow) ? castShadow::BODY_MIN_ALPHA : 0.f;
+     }
++
++    /// The body of a collected sprite into the batch; a rock in lava draws after what is collected before it
++    void addBody(const unsigned texture, const GLsizei numVertices, const Arrays& arrays, const GLfloat minAlpha,
++                 const bool shadow)
++    {
++        if(!shadow && lavaFoot::isInLava())
++        {
++            spriteBatch::flush();
++            if(lavaFoot::draw(texture, numVertices, arrays, minAlpha))
++                return;
++        }
++        spriteBatch::add(texture, numVertices, arrays, minAlpha);
++    }
+ } // namespace
+ 
+ Texture getTexture(glArchivItem_BitmapBase& bmp, const Position& origin)
+@@ -200,12 +214,12 @@ bool collect(const Texture& texture, GLsizei numVertices, unsigned playerColor,
+         shadeArrays.colors = nullptr;
+         shadeArrays.color = {255, 255, 255, 255};
+         spriteBatch::add(texture.groundShade, QUAD_VERTICES, shadeArrays, 0.f, spriteBatch::Blend::Shade);
+-        spriteBatch::add(texture.groundBody, numVertices, arrays, minAlpha);
++        addBody(texture.groundBody, numVertices, arrays, minAlpha, shadow);
+         if(!shadow)
+             mapLook::addSprite(texture.groundBody, numVertices, getColourMinAlpha(texture, use), &arrays);
+     } else
+     {
+-        spriteBatch::add(texture.texture, numVertices, arrays, minAlpha);
++        addBody(texture.texture, numVertices, arrays, minAlpha, shadow);
+         if(!shadow)
+             mapLook::addSprite(texture.texture, numVertices, getColourMinAlpha(texture, use), &arrays);
+     }
+diff --git a/libs/s25main/graphicsMod/lavafoot/LavaFoot.cpp b/libs/s25main/graphicsMod/lavafoot/LavaFoot.cpp
+new file mode 100644
+index 000000000..a8f5142d6
+--- /dev/null
++++ b/libs/s25main/graphicsMod/lavafoot/LavaFoot.cpp
+@@ -0,0 +1,260 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/lavafoot/LavaFoot.h"
++#include "RTTR_Assert.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "world/GameWorldBase.h"
++#include "gameData/TerrainDesc.h"
++#include "s25util/Log.h"
++#include <algorithm>
++#include <stdexcept>
++#include <vector>
++
++namespace graphicsMod::lavaFoot {
++
++namespace {
++    /// Triangles around a node; with two or fewer of lava the node is the shore, with five the object stands in the
++    /// melt
++    constexpr unsigned NUM_TRIANGLES = 6;
++    constexpr unsigned SHORE_TRIANGLES = 2;
++    constexpr unsigned FULL_TRIANGLES = 5;
++    /// Radius in nodes around an object over which the share of lava is averaged
++    constexpr unsigned SMOOTH_RADIUS = 2;
++    /// Radius of the ring around the lower edge of the body and the width of its soft edge in world pixels (the same
++    /// constants as in the fragment shader)
++    constexpr float RING_RADIUS = 1.7f;
++    constexpr float RING_SOFTNESS = 0.8f;
++
++    struct Current
++    {
++        float strength = 0.f;
++        MapPoint pt;
++    };
++    Current& current()
++    {
++        static Current c;
++        return c;
++    }
++
++    /// The settings, found by their keys (nullptr without them)
++    const reg::Entry* getSetting()
++    {
++        static const reg::Entry* const entry = reg::find(SETTING_KEY);
++        return entry;
++    }
++    const reg::Entry* getRingSetting()
++    {
++        static const reg::Entry* const entry = reg::find(RING_KEY);
++        return entry;
++    }
++
++    struct Gl
++    {
++        bool tried = false;
++        gl::Program program;
++        GLint uvRect = -1, uvPerWorld = -1, minAlpha = -1, strength = -1, ringStrength = -1, node = -1;
++    };
++
++    void releaseGl(bool /*contextCurrent*/);
++
++    Gl& gl()
++    {
++        static Gl g;
++        static const bool registered = (glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return g;
++    }
++
++    void releaseGl(bool /*contextCurrent*/) { gl() = Gl(); }
++
++    const graphicsMod::glsl::Source VERTEX_SHADER("lavafoot/LavaFoot.vert.glsl");
++    const graphicsMod::glsl::Source FRAGMENT_SHADER("lavafoot/LavaFoot.frag.glsl");
++
++    bool ensureProgram(Gl& g)
++    {
++        if(g.tried)
++            return g.program.isValid();
++        g.tried = true;
++        try
++        {
++            fallback::require(glCreateShader && glUseProgram && glUniform4f, "OpenGL 2.0 functions are missing");
++            g.program = glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "lava foot shader", "lava foot shader",
++                                         "lava foot program");
++        } catch(const std::exception& e)
++        {
++            if(const reg::Entry* const entry = getSetting())
++                reg::fail(reg::keyOf(*entry), e.what());
++            LOG.write("Rocks in the lava are drawn as before: %1%\n") % e.what();
++            return false;
++        }
++        const GLuint program = g.program.get();
++        glUseProgram(program);
++        glUniform1i(glGetUniformLocation(program, "tex"), 0);
++        g.uvRect = glGetUniformLocation(program, "uvRect");
++        g.uvPerWorld = glGetUniformLocation(program, "uvPerWorld");
++        g.minAlpha = glGetUniformLocation(program, "minAlpha");
++        g.strength = glGetUniformLocation(program, "strength");
++        g.ringStrength = glGetUniformLocation(program, "ringStrength");
++        g.node = glGetUniformLocation(program, "node");
++        glUseProgram(0);
++        return true;
++    }
++
++    float getRingShare()
++    {
++        return static_cast<float>(std::min(getRingPercent(), MAX_PERCENT)) / static_cast<float>(MAX_PERCENT);
++    }
++
++    bool isOn()
++    {
++        const reg::Entry* const entry = getSetting();
++        return entry && reg::value(reg::keyOf(*entry)) > 0 && !reg::isFailed(reg::keyOf(*entry));
++    }
++} // namespace
++
++unsigned getRingPercent()
++{
++    const reg::Entry* const entry = getRingSetting();
++    return entry && isOn() ? static_cast<unsigned>(std::max(0, reg::value(reg::keyOf(*entry)))) : 0u;
++}
++
++float getStrength(const unsigned numLavaTriangles)
++{
++    RTTR_Assert(numLavaTriangles <= NUM_TRIANGLES);
++    if(numLavaTriangles <= SHORE_TRIANGLES)
++        return 0.f;
++    return std::min(1.f, static_cast<float>(numLavaTriangles - SHORE_TRIANGLES)
++                           / static_cast<float>(FULL_TRIANGLES - SHORE_TRIANGLES));
++}
++
++float getStrength(const GameWorldBase& world, const MapPoint pt)
++{
++    unsigned numLava = 0;
++    for(const DescIdx<TerrainDesc> t : world.getTerrainsAround(pt))
++    {
++        if(world.getDescription().get(t).kind == TerrainKind::Lava)
++            numLava++;
++    }
++    return getStrength(numLava);
++}
++
++float getSmoothStrength(const GameWorldBase& world, const MapPoint pt)
++{
++    const std::vector<MapPoint> nodes = world.getPointsInRadiusWithCenter(pt, SMOOTH_RADIUS);
++    float sum = 0.f;
++    for(const MapPoint& node : nodes)
++        sum += getStrength(world, node);
++    return sum / static_cast<float>(nodes.size());
++}
++
++Quad getQuad(const frame::SpriteArrays& arrays)
++{
++    RTTR_Assert(arrays.vertices && arrays.texCoords);
++    Quad q;
++    q.x0 = q.x1 = arrays.vertices[0];
++    q.y0 = q.y1 = arrays.vertices[1];
++    q.u0 = q.u1 = arrays.texCoords[0];
++    q.v0 = q.v1 = arrays.texCoords[1];
++    for(unsigned i = 1; i < 4; i++)
++    {
++        const float x = arrays.vertices[i * 2], y = arrays.vertices[i * 2 + 1];
++        const float u = arrays.texCoords[i * 2], v = arrays.texCoords[i * 2 + 1];
++        if(x < q.x0)
++        {
++            q.x0 = x;
++            q.u0 = u;
++        } else if(x > q.x1)
++        {
++            q.x1 = x;
++            q.u1 = u;
++        }
++        if(y < q.y0)
++        {
++            q.y0 = y;
++            q.v0 = v;
++        } else if(y > q.y1)
++        {
++            q.y1 = y;
++            q.v1 = v;
++        }
++    }
++    return q;
++}
++
++Quad extend(const Quad& quad, const float margin)
++{
++    RTTR_Assert(quad.x1 > quad.x0 && quad.y1 > quad.y0);
++    const float duPerWorld = (quad.u1 - quad.u0) / (quad.x1 - quad.x0);
++    const float dvPerWorld = (quad.v1 - quad.v0) / (quad.y1 - quad.y0);
++    Quad q = quad;
++    q.x0 -= margin;
++    q.x1 += margin;
++    q.y1 += margin;
++    q.u0 -= margin * duPerWorld;
++    q.u1 += margin * duPerWorld;
++    q.v1 += margin * dvPerWorld;
++    return q;
++}
++
++float getRingReach()
++{
++    return RING_RADIUS + RING_SOFTNESS;
++}
++
++NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt)
++    : prevStrength_(current().strength), prevPt_(current().pt)
++{
++    current().strength = isOn() ? getSmoothStrength(world, pt) : 0.f;
++    current().pt = pt;
++}
++
++NodeScope::~NodeScope()
++{
++    current().strength = prevStrength_;
++    current().pt = prevPt_;
++}
++
++bool isInLava()
++{
++    return current().strength > 0.f && isOn();
++}
++
++bool draw(const unsigned texture, const GLsizei numVertices, const frame::SpriteArrays& arrays, const GLfloat minAlpha)
++{
++    // (natural objects have no layer of the player color: their sprite is one quad)
++    if(numVertices != 4)
++        return false;
++    const Quad body = getQuad(arrays);
++    if(!(body.x1 > body.x0 && body.y1 > body.y0))
++        return false;
++    Gl& g = gl();
++    if(!ensureProgram(g))
++        return false;
++    const Quad q = extend(body, getRingReach());
++    const std::array<GLfloat, 8> vertices = {q.x0, q.y0, q.x0, q.y1, q.x1, q.y1, q.x1, q.y0};
++    const std::array<GLfloat, 8> texCoords = {q.u0, q.v0, q.u0, q.v1, q.u1, q.v1, q.u1, q.v0};
++    glUseProgram(g.program.get());
++    glUniform4f(g.uvRect, body.u0, body.v0, body.u1, body.v1);
++    glUniform2f(g.uvPerWorld, (body.u1 - body.u0) / (body.x1 - body.x0), (body.v1 - body.v0) / (body.y1 - body.y0));
++    glUniform1f(g.minAlpha, minAlpha);
++    glUniform1f(g.strength, current().strength);
++    glUniform1f(g.ringStrength, getRingShare());
++    glUniform2f(g.node, static_cast<GLfloat>(current().pt.x), static_cast<GLfloat>(current().pt.y));
++    VIDEODRIVER.bindTexture(texture);
++    glColor4ubv(arrays.colors ? arrays.colors : arrays.color.data());
++    glVertexPointer(2, GL_FLOAT, 0, vertices.data());
++    glTexCoordPointer(2, GL_FLOAT, 0, texCoords.data());
++    glDrawArrays(GL_QUADS, 0, 4);
++    glUseProgram(0);
++    return true;
++}
++
++} // namespace graphicsMod::lavaFoot
+diff --git a/libs/s25main/graphicsMod/lavafoot/LavaFoot.frag.glsl b/libs/s25main/graphicsMod/lavafoot/LavaFoot.frag.glsl
+new file mode 100644
+index 000000000..117eb8125
+--- /dev/null
++++ b/libs/s25main/graphicsMod/lavafoot/LavaFoot.frag.glsl
+@@ -0,0 +1,166 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform sampler2D tex;
++uniform vec4 uvRect;        // texture coordinates of the sprite at its left, top, right and bottom edge
++uniform vec2 uvPerWorld;    // change of the texture coordinates per world pixel to the right and downwards
++uniform float minAlpha;     // texels with this alpha or less are not part of the body
++uniform float strength;     // how much the node stands in the lava (0 .. 1)
++uniform float ringStrength; // strength of the ring of melt (0 .. 1)
++uniform vec2 node;          // the node of the object: its own pattern of the ring
++varying vec2 vUv;
++varying vec4 vColor;
++
++#include "core/glsl/noise.glsl"
++
++// Rock darkened to a neutral grey (no brown cast: grey rock stays grey); the darkening fades towards the top: at
++// DARK_TOP_SHARE of it at the tip, over DARK_HEIGHT world pixels
++const vec3 DARK = vec3(0.42, 0.42, 0.43);
++const float DARK_TOP_SHARE = 0.3;
++const float DARK_HEIGHT = 14.0;
++// Glow of the lava around the foot, added as with a screen: a share GLOW_TOP is left at the top (none: the glow
++// is only at the foot), the rest fades out over GLOW_HEIGHT world pixels above the lower edge of the body
++const vec3 GLOW = vec3(0.58, 0.19, 0.022);
++const float GLOW_TOP = 0.0;
++const float GLOW_HEIGHT = 2.5;
++// The lowest FOOT_HEIGHT world pixels of the body glimmer: half way to the colour of embers at the edge
++const vec3 FOOT_COLOR = vec3(0.35, 0.10, 0.03);
++const float FOOT_HEIGHT = 2.7;
++const float FOOT_SHARE = 0.5;
++// Ring of melt on the ground around the lowest RING_BAND world pixels of the body: RING_RADIUS world pixels to the
++// sides, half of it up and down (flat as the ground), with a soft edge of RING_SOFTNESS; its strength varies over
++// cells of RING_CELL world pixels
++const float RING_BAND = 1.7;
++const float RING_RADIUS = 1.7;
++const float RING_SOFTNESS = 0.8;
++const float RING_CELL = 2.5;
++const float RING_MAX = 0.95;
++const vec3 RING_GLOW = vec3(1.0, 0.42, 0.06);
++const vec3 RING_HOT = vec3(1.0, 0.75, 0.3);
++// The denser the ring, the more of it is hot
++const float RING_HOT_SHARE = 0.4;
++// Taps on the outer ellipse count less, so the ring fades out there; the cover of a full ring reaches 1 early
++const float RING_OUTER_WEIGHT = 0.6;
++const float RING_COVER_GAIN = 1.2;
++// The pattern scales the ring by RING_PATTERN_GAIN times RING_PATTERN_MIN up to RING_PATTERN_MIN + RING_PATTERN_RANGE
++const float RING_PATTERN_MIN = 0.35;
++const float RING_PATTERN_RANGE = 0.9;
++const float RING_PATTERN_GAIN = 1.2;
++// Shift of the pattern per node, so neighbouring rocks of the same sprite do not repeat it
++const vec2 NODE_SHIFT = vec2(7.31, 3.17);
++// A pixel this opaque hides the ring below it
++const float OPAQUE_ALPHA = 0.99;
++// The lower edge is searched in fine steps close to the pixel, then in coarse ones (world pixels)
++const float FINE_STEP = 0.5;
++const int FINE_STEPS = 6;
++const float COARSE_STEP = 2.0;
++const int COARSE_STEPS = 12;
++const int RING_TAPS = 8;
++// Alpha above which the soft edge of a sprite counts as covered
++const float COVERED_ALPHA = 0.15;
++
++bool isInside(vec2 uv)
++{
++    vec2 lo = min(uvRect.xy, uvRect.zw);
++    vec2 hi = max(uvRect.xy, uvRect.zw);
++    return all(greaterThanEqual(uv, lo)) && all(lessThanEqual(uv, hi));
++}
++
++float bodyAlpha(vec2 uv)
++{
++    if(!isInside(uv))
++        return 0.0;
++    float a = texture2D(tex, uv).a;
++    return a > minAlpha ? a : 0.0;
++}
++
++// The body for the ring: its silhouette at half alpha
++bool isBody(vec2 uv)
++{
++    return bodyAlpha(uv) > 0.5;
++}
++
++// The body for the height above its lower edge: also the soft edge, so the edge of the sprite does not glimmer
++bool isCovered(vec2 uv)
++{
++    return bodyAlpha(uv) > COVERED_ALPHA;
++}
++
++vec2 below(float worldPixels)
++{
++    return vec2(0.0, worldPixels * uvPerWorld.y);
++}
++
++// Height of a pixel of the body above the lower edge of the body in its column, in world pixels
++float heightAboveEdge(vec2 uv)
++{
++    for(int i = 1; i <= FINE_STEPS; i++)
++    {
++        if(!isCovered(uv + below(float(i) * FINE_STEP)))
++            return (float(i) - 0.5) * FINE_STEP;
++    }
++    float fine = float(FINE_STEPS) * FINE_STEP;
++    for(int i = 1; i <= COARSE_STEPS; i++)
++    {
++        if(!isCovered(uv + below(fine + float(i) * COARSE_STEP)))
++            return fine + (float(i) - 0.5) * COARSE_STEP;
++    }
++    return fine + float(COARSE_STEPS) * COARSE_STEP;
++}
++
++// True if the point is on the lowest RING_BAND world pixels of the body, where its lower edge runs across: nothing
++// below it and beside that (a ragged vertical edge of a sprite is no foot)
++bool isLowEdge(vec2 uv)
++{
++    vec2 under = uv + below(RING_BAND);
++    vec2 side = vec2(uvPerWorld.x, 0.0);
++    return isBody(uv) && !isCovered(under) && !isCovered(under - side) && !isCovered(under + side);
++}
++
++// Cover of the ring at a pixel off the body (0 .. 1): taps on an inner and an outer flat ellipse around it
++float ringCover(vec2 uv)
++{
++    float cover = 0.0;
++    for(int i = 0; i < RING_TAPS; i++)
++    {
++        float angle = (float(i) + 0.5) * (6.2831853 / float(RING_TAPS));
++        vec2 dir = vec2(cos(angle), 0.5 * sin(angle));
++        if(isLowEdge(uv + dir * RING_RADIUS * uvPerWorld))
++            cover += 1.0;
++        if(isLowEdge(uv + dir * (RING_RADIUS + RING_SOFTNESS) * uvPerWorld))
++            cover += RING_OUTER_WEIGHT;
++    }
++    return clamp(cover * RING_COVER_GAIN, 0.0, 1.0);
++}
++
++void main()
++{
++    vec4 texel = isInside(vUv) ? texture2D(tex, vUv) : vec4(0.0);
++    float a = texel.a > minAlpha ? texel.a * vColor.a : 0.0;
++    vec3 rock = texel.rgb * vColor.rgb;
++    if(a > 0.0)
++    {
++        float h = heightAboveEdge(vUv);
++        float darkness = strength * (DARK_TOP_SHARE + (1.0 - DARK_TOP_SHARE) * exp(-h / DARK_HEIGHT));
++        rock *= mix(vec3(1.0), DARK, darkness);
++        vec3 glow = clamp(GLOW * (GLOW_TOP + (1.0 - GLOW_TOP) * exp(-h / GLOW_HEIGHT)) * strength, 0.0, 1.0);
++        rock = 1.0 - (1.0 - rock) * (1.0 - glow);
++        float foot = clamp(1.0 - h / FOOT_HEIGHT, 0.0, 1.0) * FOOT_SHARE * strength;
++        rock = mix(rock, FOOT_COLOR, foot);
++    }
++    float ring = 0.0;
++    if(a < OPAQUE_ALPHA && ringStrength > 0.0)
++    {
++        vec2 local = (vUv - uvRect.xy) / uvPerWorld;
++        float pattern = valueNoise(local / RING_CELL + node * NODE_SHIFT);
++        ring = clamp(ringCover(vUv) * (RING_PATTERN_MIN + RING_PATTERN_RANGE * pattern) * RING_PATTERN_GAIN, 0.0,
++                     RING_MAX) * ringStrength * strength;
++    }
++    vec3 melt = mix(RING_GLOW, RING_HOT, RING_HOT_SHARE * ring);
++    float alpha = a + ring * (1.0 - a);
++    if(alpha <= 0.0)
++        discard;
++    gl_FragColor = vec4((rock * a + melt * ring * (1.0 - a)) / alpha, alpha);
++}
+diff --git a/libs/s25main/graphicsMod/lavafoot/LavaFoot.h b/libs/s25main/graphicsMod/lavafoot/LavaFoot.h
+new file mode 100644
+index 000000000..aa0ef705e
+--- /dev/null
++++ b/libs/s25main/graphicsMod/lavafoot/LavaFoot.h
+@@ -0,0 +1,78 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/frame/SpriteDraw.h"
++#include "gameTypes/MapCoordinates.h"
++#include <glad/glad.h>
++
++class GameWorldBase;
++
++/// Rocks standing in lava (graphics mod, setting "lava_foot"): granite, static and environment objects on a node
++/// surrounded by lava stand in the melt instead of on it. Their rock is darker and warmer like the crust of the lava,
++/// the glow of the lava lights it softly from below, its lowest pixels glimmer, and a narrow, irregular ring of melt
++/// lies on the ground around its foot. The same sprite on sand or at the shore stays as it is.
++///
++/// The sprite of such an object is drawn with a GLSL program instead of the batch (spriteHook::collect): the program
++/// reads the alpha of the sprite for the height of a pixel above the lower edge of the body in its column and for the
++/// ring, which it draws on a quad a little wider and lower than the sprite. All distances are world pixels.
++///
++/// Display only: no game state; nothing while the setting is 0, without GLSL, or if the program fails (then the
++/// sprite is drawn as before).
++namespace graphicsMod::lavaFoot {
++
++/// Setting "lava_foot": the effect on (1) or off (0)
++constexpr const char* SETTING_KEY = "lava_foot";
++/// Setting "lava_foot_ring": strength of the ring in percent
++constexpr const char* RING_KEY = "lava_foot_ring";
++constexpr unsigned MAX_PERCENT = 100;
++/// Strength of the ring, read by its key: 0 while the effect is off or without the settings
++unsigned getRingPercent();
++
++/// Strength of the effect on a node with this many of its six triangles of lava: 0 at the shore with two or fewer, 1
++/// with five or six
++float getStrength(unsigned numLavaTriangles);
++/// The same for node pt of the world
++float getStrength(const GameWorldBase& world, MapPoint pt);
++/// The mean of that over node pt and all nodes up to 2 steps away: groups of rocks at the edge of an island pass
++/// into each other without steps from one node to the next
++float getSmoothStrength(const GameWorldBase& world, MapPoint pt);
++
++/// A sprite quad, axis aligned: its corners and the texture coordinates there (u0 at x0, v0 at y0)
++struct Quad
++{
++    float x0 = 0.f, y0 = 0.f, x1 = 0.f, y1 = 0.f;
++    float u0 = 0.f, v0 = 0.f, u1 = 0.f, v1 = 0.f;
++};
++/// The quad of the 4 vertices of a sprite (x0 < x1, y0 < y1 on the screen); empty if it has no area
++Quad getQuad(const frame::SpriteArrays& arrays);
++/// The quad widened by margin world pixels to the left, the right and below, its texture coordinates extrapolated
++Quad extend(const Quad& quad, float margin);
++/// World pixels the ring reaches beyond the body (the margin of the quad drawn)
++float getRingReach();
++
++/// GameWorldView::drawObject (objectHook::NodeScope): while an instance exists, the sprites drawn belong to a natural
++/// object on node pt. Does nothing while the setting is 0 or the node is not in the lava.
++class NodeScope
++{
++public:
++    NodeScope(const GameWorldBase& world, MapPoint pt);
++    ~NodeScope();
++    NodeScope(const NodeScope&) = delete;
++    NodeScope& operator=(const NodeScope&) = delete;
++
++private:
++    float prevStrength_;
++    MapPoint prevPt_;
++};
++
++/// True if the sprite drawn now stands in lava (inside a NodeScope on lava, switched on, not failed)
++bool isInLava();
++/// spriteHook::collect: draws the body of a sprite in lava with texture (4 vertices from arrays, texels with an alpha
++/// at or below minAlpha left out) right away. The batch must be drawn before. False if the program is not available:
++/// then nothing is drawn.
++bool draw(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha);
++
++} // namespace graphicsMod::lavaFoot
+diff --git a/libs/s25main/graphicsMod/lavafoot/LavaFoot.vert.glsl b/libs/s25main/graphicsMod/lavafoot/LavaFoot.vert.glsl
+new file mode 100644
+index 000000000..94a835e4c
+--- /dev/null
++++ b/libs/s25main/graphicsMod/lavafoot/LavaFoot.vert.glsl
+@@ -0,0 +1,13 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++varying vec2 vUv;
++varying vec4 vColor;
++void main()
++{
++    gl_Position = ftransform();
++    vUv = gl_MultiTexCoord0.xy;
++    vColor = gl_Color;
++}
+diff --git a/tests/s25Main/simple/testLavaFoot.cpp b/tests/s25Main/simple/testLavaFoot.cpp
+new file mode 100644
+index 000000000..9829cfa12
+--- /dev/null
++++ b/tests/s25Main/simple/testLavaFoot.cpp
+@@ -0,0 +1,132 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GlslInterface.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/lavafoot/LavaFoot.h"
++#include <boost/test/unit_test.hpp>
++#include <array>
++#include <string>
++
++namespace lf = graphicsMod::lavaFoot;
++namespace reg = graphicsMod::reg;
++
++namespace {
++const reg::Entry& entryOf(const char* key)
++{
++    const reg::Entry* const entry = reg::find(key);
++    BOOST_TEST_REQUIRE(entry);
++    return *entry;
++}
++const reg::Entry& setting()
++{
++    return entryOf(lf::SETTING_KEY);
++}
++const reg::Entry& ringSetting()
++{
++    return entryOf(lf::RING_KEY);
++}
++
++void resetSettings()
++{
++    reg::set(reg::keyOf(setting()), setting().defaultValue);
++    reg::set(reg::keyOf(ringSetting()), ringSetting().defaultValue);
++}
++
++struct SwitchFixture
++{
++    SwitchFixture() { resetSettings(); }
++    ~SwitchFixture() { resetSettings(); }
++};
++
++/// A sprite of 20 x 40 world pixels at (100, 50) as the sprite classes set it up: top left, bottom left, bottom right,
++/// top right, its texture the right half of an atlas
++constexpr std::array<float, 8> VERTICES = {100.f, 50.f, 100.f, 90.f, 120.f, 90.f, 120.f, 50.f};
++constexpr std::array<float, 8> TEX_COORDS = {0.5f, 0.f, 0.5f, 1.f, 1.f, 1.f, 1.f, 0.f};
++
++graphicsMod::frame::SpriteArrays spriteArrays()
++{
++    graphicsMod::frame::SpriteArrays arrays;
++    arrays.vertices = VERTICES.data();
++    arrays.texCoords = TEX_COORDS.data();
++    return arrays;
++}
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(LavaFootSuite, SwitchFixture)
++
++BOOST_AUTO_TEST_CASE(OffByDefault)
++{
++    const reg::Entry& e = setting();
++    const reg::Entry& ring = ringSetting();
++    BOOST_TEST(e.defaultValue == 0);
++    BOOST_TEST(e.onValue == 1);
++    BOOST_TEST(ring.maxValue == static_cast<int>(lf::MAX_PERCENT));
++    BOOST_TEST(ring.defaultValue > 0);
++    BOOST_TEST(std::string(ring.dependsOn) == lf::SETTING_KEY);
++    // Off: no ring whatever its strength
++    BOOST_TEST(lf::getRingPercent() == 0u);
++    BOOST_TEST(!lf::isInLava());
++    reg::set(reg::keyOf(e), e.onValue);
++    BOOST_TEST(lf::getRingPercent() == static_cast<unsigned>(ring.defaultValue));
++    reg::set(reg::keyOf(ring), 30);
++    BOOST_TEST(lf::getRingPercent() == 30u);
++    // (outside of a node in the lava nothing changes)
++    BOOST_TEST(!lf::isInLava());
++}
++
++BOOST_AUTO_TEST_CASE(OnlyANodeInTheLavaTakesIt)
++{
++    // The shore keeps its rocks as they are, in the melt they take the full effect
++    for(unsigned n = 0; n <= 2; n++)
++        BOOST_TEST(lf::getStrength(n) == 0.f);
++    BOOST_TEST(lf::getStrength(3) > 0.f);
++    BOOST_TEST(lf::getStrength(4) > lf::getStrength(3));
++    BOOST_TEST(lf::getStrength(4) < 1.f);
++    BOOST_TEST(lf::getStrength(5) == 1.f);
++    BOOST_TEST(lf::getStrength(6) == 1.f);
++}
++
++BOOST_AUTO_TEST_CASE(QuadOfASpriteAndItsMargin)
++{
++    const lf::Quad q = lf::getQuad(spriteArrays());
++    BOOST_TEST(q.x0 == 100.f);
++    BOOST_TEST(q.x1 == 120.f);
++    BOOST_TEST(q.y0 == 50.f);
++    BOOST_TEST(q.y1 == 90.f);
++    BOOST_TEST(q.u0 == 0.5f);
++    BOOST_TEST(q.u1 == 1.f);
++    BOOST_TEST(q.v0 == 0.f);
++    BOOST_TEST(q.v1 == 1.f);
++    // Wider to the sides and lower, the top stays; the texture coordinates go on at the same rate
++    const lf::Quad e = lf::extend(q, 2.f);
++    BOOST_TEST(e.x0 == 98.f);
++    BOOST_TEST(e.x1 == 122.f);
++    BOOST_TEST(e.y0 == 50.f);
++    BOOST_TEST(e.y1 == 92.f);
++    BOOST_TEST(e.u0 == 0.45f, boost::test_tools::tolerance(1e-6f));
++    BOOST_TEST(e.u1 == 1.05f, boost::test_tools::tolerance(1e-6f));
++    BOOST_TEST(e.v0 == 0.f);
++    BOOST_TEST(e.v1 == 1.05f, boost::test_tools::tolerance(1e-6f));
++}
++
++BOOST_AUTO_TEST_CASE(ShaderReadsWhatTheCodeSets)
++{
++    const glslTest::Interface fs = glslTest::parse(graphicsMod::glsl::Source("lavafoot/LavaFoot.frag.glsl").text());
++    const glslTest::Interface vs = glslTest::parse(graphicsMod::glsl::Source("lavafoot/LavaFoot.vert.glsl").text());
++    BOOST_TEST(fs.version == glslTest::MOD_VERSION);
++    BOOST_TEST(vs.version == glslTest::MOD_VERSION);
++    BOOST_TEST(glslTest::getLinkErrors(vs, fs).empty(), boost::test_tools::per_element());
++    const std::map<std::string, glslTest::Variable> expected = {
++      {"tex", {"sampler2D", 0}},  {"uvRect", {"vec4", 0}},    {"uvPerWorld", {"vec2", 0}},
++      {"minAlpha", {"float", 0}}, {"strength", {"float", 0}}, {"ringStrength", {"float", 0}},
++      {"node", {"vec2", 0}}};
++    BOOST_TEST((fs.uniforms == expected));
++    // The quad drawn reaches as far as the ring
++    BOOST_TEST(fs.constants.at("RING_RADIUS") + fs.constants.at("RING_SOFTNESS") == lf::getRingReach(),
++               boost::test_tools::tolerance(1e-6));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

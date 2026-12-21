@@ -1,0 +1,1626 @@
+From 77b810d1f81f56be6eac31473859300a91d11ecd Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 609/677] Graphics mod: the object hook owns the cast shadows
+
+The sprites collected in a frame and the GL objects of the passes belong to a
+renderer object of the cast shadows instead of a static state of the module. The
+object hook holds it with the effects, marks the begin and the end of the objects,
+gives it to its scopes and releases it when the GL context goes away. While the
+objects are drawn a scope of the sprite hook hands it every sprite; without that
+scope a sprite is drawn as in the original. The cover of the effects is an
+interface now, implemented with the state of the renderer. The status and the wall
+light ask the hook for the renderer. Same shadows, same pictures.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/CaptureControl.cpp               |   2 +-
+ libs/s25main/graphicsMod/CastShadow.cpp       | 164 ++++++++----------
+ libs/s25main/graphicsMod/CastShadow.h         | 139 ++++++++++-----
+ .../s25main/graphicsMod/CastShadow.internal.h |  25 ++-
+ libs/s25main/graphicsMod/CastShadowPasses.cpp |   3 +-
+ .../s25main/graphicsMod/CastShadowReceive.cpp |  33 ++--
+ libs/s25main/graphicsMod/EffectBatch.cpp      |   8 +-
+ libs/s25main/graphicsMod/EffectBatch.h        |  21 ++-
+ libs/s25main/graphicsMod/ObjectHook.cpp       |  76 +++++---
+ libs/s25main/graphicsMod/ObjectHook.h         |   4 +-
+ libs/s25main/graphicsMod/SpriteHook.cpp       |  52 ++++--
+ libs/s25main/graphicsMod/SpriteHook.h         |  18 ++
+ libs/s25main/graphicsMod/WallLight.h          |   4 +-
+ libs/s25main/graphicsMod/WorldLook.cpp        |  29 ++--
+ libs/s25main/hd/HdAssets.h                    |   2 +-
+ tests/s25Main/simple/testCastShadow.cpp       | 127 ++++++++------
+ tests/s25Main/simple/testWallLight.cpp        |   3 +-
+ 17 files changed, 432 insertions(+), 278 deletions(-)
+
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index 910a0bd0b..d47ca8960 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -927,7 +927,7 @@ namespace {
+     json::value shadowInfo()
+     {
+         namespace cs = graphicsMod::castShadow;
+-        const cs::Stats stats = cs::getStats();
++        const cs::Stats stats = graphicsMod::objectHook::getCastShadows().getStats();
+         return json::object{{"level", cs::getLevel()},
+                             {"strength", cs::getStrength()},
+                             {"length", cs::getLength()},
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index 1deedee05..255988c84 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -10,7 +10,6 @@
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/SpriteBatch.h"
+ #include "graphicsMod/core/FrameProfile.h"
+-#include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlFramebuffer.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "ogl/glSmartBitmap.h"
+@@ -24,26 +23,7 @@
+ 
+ namespace graphicsMod::castShadow::detail {
+ 
+-namespace {
+-    /// The GL context goes away: delete the objects (if it is still current) and create them again on the next use
+-    void releaseGl(bool /*contextCurrent*/)
+-    {
+-        State& s = state();
+-        s.gl = Gl{};
+-        s.active = false;
+-        s.hasReceived = false;
+-        s.quads.clear();
+-        clearReceivers(s);
+-    }
+-} // namespace
+-
+-State& state()
+-{
+-    static State s;
+-    static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
+-    (void)registered;
+-    return s;
+-}
++Scope::Scope(Renderer& shadows) : state_(*shadows.state_) {}
+ 
+ void clearReceivers(State& s)
+ {
+@@ -83,7 +63,6 @@ using detail::ReceiverDraw;
+ using detail::renderShadows;
+ using detail::spriteArrays;
+ using detail::State;
+-using detail::state;
+ 
+ namespace {
+     using Clock = std::chrono::steady_clock;
+@@ -157,10 +136,9 @@ namespace {
+ 
+     /// The first quad of the sprite whose vertex arrays are set now, false if there are none. A body (Foot::Body)
+     /// stands on the foot line of its bitmap above foot.
+-    bool makeQuad(Quad& q, const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays,
++    bool makeQuad(const State& s, Quad& q, const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays,
+                   const DrawPoint& foot, bool flat, float darkness, bool body)
+     {
+-        State& s = state();
+         const auto [vp, tp] = spriteArrays(arrays);
+         if(!vp || !tp || s.silent)
+             return false;
+@@ -205,9 +183,8 @@ namespace {
+ 
+     /// A visible sprite on the facade of a building (FacadeScope) whose foot lies behind the foot line of its body:
+     /// standing on that line with the length of the shadow of the building
+-    Quad onFacade(Quad q)
++    Quad onFacade(const State& s, Quad q)
+     {
+-        const State& s = state();
+         if(!s.facadeImage || q.body)
+             return q;
+         const std::shared_ptr<const BodyFoot> foot = bodyFoot(*s.facadeImage);
+@@ -224,42 +201,40 @@ namespace {
+ 
+     /// Collects the first quad of the sprite whose vertex arrays are set now as a silhouette (and, unless flat, as a
+     /// visible sprite that takes on the shadows of the others)
+-    void collect(const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays, const DrawPoint& foot,
+-                 bool flat, float darkness, bool body = false)
++    void collect(State& s, const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays,
++                 const DrawPoint& foot, bool flat, float darkness, bool body = false)
+     {
+-        State& s = state();
+         Quad q;
+-        if(!makeQuad(q, texture, arrays, foot, flat, darkness, body))
++        if(!makeQuad(s, q, texture, arrays, foot, flat, darkness, body))
+             return;
+         if(s.receiving && !flat)
+-            s.seen.push_back(onFacade(q));
++            s.seen.push_back(onFacade(s, q));
+         s.quads.push_back(std::move(q));
+     }
+ 
+     /// A visible sprite that casts no shadow standing on its own foot: it takes on the shadows of the others
+-    void collectSeen(const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays)
++    void collectSeen(State& s, const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays)
+     {
+-        State& s = state();
+         Quad q;
+-        if(s.receiving && makeQuad(q, texture, arrays, texture.foot, false, 0.f, false))
+-            s.seen.push_back(onFacade(std::move(q)));
++        if(s.receiving && makeQuad(s, q, texture, arrays, texture.foot, false, 0.f, false))
++            s.seen.push_back(onFacade(s, std::move(q)));
+     }
+ 
+     /// Collects the shadow bitmap drawn now of an object lying on the ground (flatShadow) flat as it is: the sheared
+     /// silhouette of a trunk that reaches up on the screen because it lies towards the back would stand like a board
+-    void collectLying(const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays, const DrawPoint& foot)
++    void collectLying(State& s, const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays,
++                      const DrawPoint& foot)
+     {
+-        collect(texture, arrays, foot, true, 0.f);
+-        State& s = state();
++        collect(s, texture, arrays, foot, true, 0.f);
+         if(!s.quads.empty() && s.quads.back().flat && s.quads.back().texture == texture.texture)
+             s.quads.back().lying = true;
+     }
+ 
+     /// Collects the shadow bitmap of a ship drawn now (Foot::Hull) as the pad at its waterline
+-    void collectPad(const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays, const DrawPoint& foot)
++    void collectPad(State& s, const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays,
++                    const DrawPoint& foot)
+     {
+-        collect(texture, arrays, foot, true, 0.f);
+-        State& s = state();
++        collect(s, texture, arrays, foot, true, 0.f);
+         if(!s.quads.empty() && s.quads.back().flat && s.quads.back().texture == texture.texture)
+             s.quads.back().pad = true;
+     }
+@@ -341,14 +316,28 @@ bool isShown(const frame::FrameContext& context)
+            && !captureMask::isActive();
+ }
+ 
+-bool isActive()
++Renderer::Renderer() : state_(std::make_unique<State>()) {}
++
++Renderer::~Renderer() = default;
++
++void Renderer::release() noexcept
++{
++    State& s = *state_;
++    s.gl = detail::Gl{};
++    s.active = false;
++    s.hasReceived = false;
++    s.quads.clear();
++    clearReceivers(s);
++}
++
++bool Renderer::isActive() const
+ {
+-    return state().active;
++    return state_->active;
+ }
+ 
+-void beginObjects(const frame::FrameContext& context)
++void Renderer::beginObjects(const frame::FrameContext& context)
+ {
+-    State& s = state();
++    State& s = *state_;
+     s.active = false;
+     s.silent = false;
+     s.quads.clear();
+@@ -373,7 +362,7 @@ void beginObjects(const frame::FrameContext& context)
+     glGetIntegerv(GL_VIEWPORT, viewport);
+     if(viewport[0] != 0 || viewport[1] != 0 || viewport[2] <= 0 || viewport[3] <= 0)
+         return;
+-    if(!ensureGl(viewport[2], viewport[3]))
++    if(!ensureGl(s.gl, viewport[2], viewport[3]))
+         return;
+     // Snapshot of the ground: terrain, water, roads and the ground decoration are drawn, no object yet
+     glBindTexture(GL_TEXTURE_2D, s.gl.ground.get());
+@@ -392,9 +381,9 @@ void beginObjects(const frame::FrameContext& context)
+     s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+ }
+ 
+-void endObjects()
++void Renderer::endObjects()
+ {
+-    State& s = state();
++    State& s = *state_;
+     if(!s.active)
+         return;
+     s.active = false;
+@@ -423,8 +412,8 @@ void endObjects()
+     clearReceivers(s);
+ }
+ 
+-Caster::Caster(const DrawPoint& foot, Foot stand)
+-    : prevOn_(state().casterOn), prevFoot_(state().casterFoot), prevStand_(state().casterStand)
++Caster::Caster(Renderer& shadows, const DrawPoint& foot, Foot stand)
++    : Scope(shadows), prevOn_(state().casterOn), prevFoot_(state().casterFoot), prevStand_(state().casterStand)
+ {
+     state().casterOn = true;
+     state().casterFoot = foot;
+@@ -438,7 +427,7 @@ Caster::~Caster()
+     state().casterStand = prevStand_;
+ }
+ 
+-OwnShadowScope::OwnShadowScope(const Foot stand)
++OwnShadowScope::OwnShadowScope(Renderer& shadows, const Foot stand) : Scope(shadows)
+ {
+     State& s = state();
+     RTTR_Assert(!s.ownShadowOn);
+@@ -468,7 +457,7 @@ OwnShadowScope::~OwnShadowScope()
+         it->needsOwnShadow = false;
+ }
+ 
+-Receiver::Receiver() : prevOn_(state().receiverOn)
++Receiver::Receiver(Renderer& shadows) : Scope(shadows), prevOn_(state().receiverOn)
+ {
+     state().receiverOn = true;
+ }
+@@ -478,7 +467,7 @@ Receiver::~Receiver()
+     state().receiverOn = prevOn_;
+ }
+ 
+-Unshaded::Unshaded() : prevOn_(state().unshadedOn)
++Unshaded::Unshaded(Renderer& shadows) : Scope(shadows), prevOn_(state().unshadedOn)
+ {
+     state().unshadedOn = true;
+ }
+@@ -488,7 +477,7 @@ Unshaded::~Unshaded()
+     state().unshadedOn = prevOn_;
+ }
+ 
+-BlendScope::BlendScope(const float share) : prevShare_(state().blendShare)
++BlendScope::BlendScope(Renderer& shadows, const float share) : Scope(shadows), prevShare_(state().blendShare)
+ {
+     RTTR_Assert(share > 0.f && share <= 1.f);
+     state().blendShare = share;
+@@ -499,9 +488,9 @@ BlendScope::~BlendScope()
+     state().blendShare = prevShare_;
+ }
+ 
+-bool isBlending()
++bool Renderer::isBlending() const
+ {
+-    const State& s = state();
++    const State& s = *state_;
+     return s.active && !s.silent && s.blendShare > 0.f;
+ }
+ 
+@@ -565,19 +554,19 @@ float getReceivedShare(const float casterLength, const float height, const float
+     return std::clamp(above / (ramp * lengthPerHeight), 0.f, 1.f);
+ }
+ 
+-GLuint getReceivedTexture()
++GLuint Renderer::getReceivedTexture() const
+ {
+-    const State& s = state();
++    const State& s = *state_;
+     return s.hasReceived ? s.gl.receivedShadow.get() : 0u;
+ }
+ 
+-const effectBatch::Cover* getEffectCover()
++const effectBatch::Cover* Renderer::getEffectCover() const
+ {
+-    const State& s = state();
+-    return s.active && !s.silent && s.hasCover ? &detail::effectCover() : nullptr;
++    const State& s = *state_;
++    return s.active && !s.silent && s.hasCover ? &s.effectCover : nullptr;
+ }
+ 
+-RockScope::RockScope() : prevLength_(state().lengthScale), prevOn_(state().rockOn)
++RockScope::RockScope(Renderer& shadows) : Scope(shadows), prevLength_(state().lengthScale), prevOn_(state().rockOn)
+ {
+     state().lengthScale = getRockLength();
+     state().rockOn = true;
+@@ -589,12 +578,12 @@ RockScope::~RockScope()
+     state().rockOn = prevOn_;
+ }
+ 
+-bool isRockScopeActive()
++bool Renderer::isRockScopeActive() const
+ {
+-    return state().rockOn;
++    return state_->rockOn;
+ }
+ 
+-DecoScope::DecoScope() : prevOn_(state().decoOn)
++DecoScope::DecoScope(Renderer& shadows) : Scope(shadows), prevOn_(state().decoOn)
+ {
+     state().decoOn = true;
+ }
+@@ -604,8 +593,8 @@ DecoScope::~DecoScope()
+     state().decoOn = prevOn_;
+ }
+ 
+-BodyScope::BodyScope(const glSmartBitmap& image, const DrawPoint& foot)
+-    : prevImage_(state().bodyImage), prevFoot_(state().bodyFoot)
++BodyScope::BodyScope(Renderer& shadows, const glSmartBitmap& image, const DrawPoint& foot)
++    : Scope(shadows), prevImage_(state().bodyImage), prevFoot_(state().bodyFoot)
+ {
+     state().bodyImage = &image;
+     state().bodyFoot = foot;
+@@ -622,8 +611,8 @@ float getFacadeFoot(const float footY, const float lineY)
+     return std::max(footY, lineY);
+ }
+ 
+-FacadeScope::FacadeScope(const glSmartBitmap& image, const DrawPoint& foot)
+-    : prevImage_(state().facadeImage), prevFoot_(state().facadeFoot)
++FacadeScope::FacadeScope(Renderer& shadows, const glSmartBitmap& image, const DrawPoint& foot)
++    : Scope(shadows), prevImage_(state().facadeImage), prevFoot_(state().facadeFoot)
+ {
+     state().facadeImage = &image;
+     state().facadeFoot = foot;
+@@ -635,10 +624,10 @@ FacadeScope::~FacadeScope()
+     state().facadeFoot = prevFoot_;
+ }
+ 
+-SpriteUse onSprite(const frame::SpriteTexture& texture, GLsizei numVertices, bool shadow,
+-                   const frame::SpriteArrays* arrays)
++SpriteUse Renderer::onSprite(const frame::SpriteTexture& texture, GLsizei numVertices, bool shadow,
++                             const frame::SpriteArrays* arrays)
+ {
+-    State& s = state();
++    State& s = *state_;
+     if(!s.active || s.unshadedOn)
+         return SpriteUse::Draw;
+     // A shadow of the original drawn on its own: the object casts its own (Caster, OwnShadowScope, baked)
+@@ -647,19 +636,19 @@ SpriteUse onSprite(const frame::SpriteTexture& texture, GLsizei numVertices, boo
+     {
+         // An object lying on the ground (HD entry "schatten_flach"): its own shadow, flat
+         if(texture.flatShadow && s.casterOn)
+-            collectLying(texture, arrays, s.casterFoot);
++            collectLying(s, texture, arrays, s.casterFoot);
+         else if(s.ownShadowOn && !s.casterOn)
+         {
+             s.ownShadowFeet.push_back(texture.foot);
+             if(s.ownShadowStand == Foot::Hull)
+-                collectPad(texture, arrays, texture.foot);
++                collectPad(s, texture, arrays, texture.foot);
+         }
+         return SpriteUse::Skip;
+     }
+     // The image of a building (BodyScope): as under a Caster on the foot of the building standing on its body
+     if(s.bodyImage && texture.smartBitmap == s.bodyImage && !s.receiverOn)
+     {
+-        collect(texture, arrays, texture.bakedShadow ? texture.foot : s.bodyFoot, false, 0.f, true);
++        collect(s, texture, arrays, texture.bakedShadow ? texture.foot : s.bodyFoot, false, 0.f, true);
+         return texture.bakedShadow ? SpriteUse::DrawBody : SpriteUse::Draw;
+     }
+     // A flat object on the ground: no shadow of its own, drawn into the ground as well
+@@ -672,41 +661,40 @@ SpriteUse onSprite(const frame::SpriteTexture& texture, GLsizei numVertices, boo
+     const bool body = s.casterOn && s.casterStand == Foot::Body;
+     if(texture.bakedShadow)
+     {
+-        collect(texture, arrays, texture.foot, false, 0.f, body);
++        collect(s, texture, arrays, texture.foot, false, 0.f, body);
+         return SpriteUse::DrawBody;
+     }
+     // (an object lying on the ground casts its shadow bitmap instead of its silhouette and takes on the others)
+-    if(s.casterOn && texture.flatShadow && !body)
+-        collectSeen(texture, arrays);
+-    else if(s.casterOn)
+-        collect(texture, arrays, s.casterFoot, false, 0.f, body);
+-    else if(s.ownShadowOn && !texture.smartBitmap)
++    const bool lying = texture.flatShadow && !body;
++    if(s.casterOn && !lying)
++        collect(s, texture, arrays, s.casterFoot, false, 0.f, body);
++    else if(!s.casterOn && s.ownShadowOn && !texture.smartBitmap)
+     {
+         // (a shadow of the original of another type, drawn with its colour: it casts like the sprites on its foot)
+         if(hasShadowColor(arrays))
+             s.ownShadowFeet.push_back(texture.foot);
+         const size_t before = s.quads.size();
+-        collect(texture, arrays, texture.foot, false, 0.f);
++        collect(s, texture, arrays, texture.foot, false, 0.f);
+         if(s.quads.size() > before)
+             s.quads.back().needsOwnShadow = true;
+     } else
+-        collectSeen(texture, arrays);
++        collectSeen(s, texture, arrays);
+     return SpriteUse::Draw;
+ }
+ 
+-void addCover(const unsigned texture, const GLsizei numVertices, const frame::SpriteArrays& arrays,
+-              const GLfloat minAlpha)
++void Renderer::addCover(const unsigned texture, const GLsizei numVertices, const frame::SpriteArrays& arrays,
++                        const GLfloat minAlpha)
+ {
+-    State& s = state();
++    State& s = *state_;
+     if(!s.active || s.silent || !s.hasCover || numVertices <= 0 || !arrays.vertices || !arrays.texCoords)
+         return;
+     s.covers.push_back(ReceiverDraw{texture, minAlpha, static_cast<GLint>(s.coverVertices.size()), numVertices});
+     spriteBatch::appendVertices(s.coverVertices, numVertices, arrays);
+ }
+ 
+-Stats getStats()
++Stats Renderer::getStats() const
+ {
+-    return state().stats;
++    return state_->stats;
+ }
+ 
+ } // namespace graphicsMod::castShadow
+diff --git a/libs/s25main/graphicsMod/CastShadow.h b/libs/s25main/graphicsMod/CastShadow.h
+index 46f547e18..add5cf464 100644
+--- a/libs/s25main/graphicsMod/CastShadow.h
++++ b/libs/s25main/graphicsMod/CastShadow.h
+@@ -10,10 +10,11 @@
+ #include <glad/glad.h>
+ #include <functional>
+ #include <limits>
++#include <memory>
+ #include <vector>
+ 
+ namespace graphicsMod::effectBatch {
+-struct Cover;
++class Cover;
+ } // namespace graphicsMod::effectBatch
+ 
+ /// Cast shadows of the objects in the world instead of the shadow bitmaps of the original (graphics mod).
+@@ -34,8 +35,29 @@ struct Cover;
+ /// Display only: no game state, nothing in the mask pass of the capture mode (the mask keeps the
+ /// shadows of the original), only while the world look is shown and the switch (setting "cast_shadow") is on. Without
+ /// it, everything is drawn as in the original.
++///
++/// The cast shadows of the world are a Renderer: its owner (the object hook of the adapter) marks the begin and the end
++/// of the objects, hands it every sprite drawn and releases it with the GL context. The scopes below set how the
++/// sprites drawn under them cast into it.
+ namespace graphicsMod::castShadow {
+ 
++class Renderer;
++
++namespace detail {
++    struct State;
++
++    /// Base of the scopes: the state of the cast shadows they set while they exist
++    class Scope
++    {
++    protected:
++        explicit Scope(Renderer& shadows);
++        State& state() const { return state_; }
++
++    private:
++        State& state_;
++    };
++} // namespace detail
++
+ /// Setting "cast_shadow": 0 the shadow bitmaps of the original, 1 subtle, 2 standard, 3 strong (presets)
+ constexpr unsigned MAX_LEVEL = 3;
+ /// Fine settings "cast_shadow_strength", "cast_shadow_length", "cast_shadow_soft": 0 the value of the preset,
+@@ -80,13 +102,6 @@ std::vector<int> getLowerEdges(unsigned width, unsigned height, int originY,
+ 
+ /// True if cast shadows are drawn now: switched on, the world look applies, not in the mask pass
+ bool isShown(const frame::FrameContext& context);
+-/// True between beginObjects and endObjects while shown: shadow bitmaps are left out and silhouettes collected
+-bool isActive();
+-
+-/// GameWorldView::Draw: after the terrain and the roads, before the objects (takes the snapshot of the ground)
+-void beginObjects(const frame::FrameContext& context);
+-/// GameWorldView::Draw: after the objects, before the world look is applied (draws the shadows of this frame)
+-void endObjects();
+ 
+ /// Where the sprites drawn under a Caster or an OwnShadowScope stand
+ enum class Foot
+@@ -140,10 +155,10 @@ inline GLubyte toByte(float value)
+ /// building sites, ship yards, trees in the fog of war): while an instance exists and cast shadows are active, every
+ /// sprite drawn casts a shadow standing on foot (sprites with a baked shadow on their own origin), the shadow bitmaps
+ /// are left out (onSprite). Without cast shadows it does nothing.
+-class Caster
++class Caster : private detail::Scope
+ {
+ public:
+-    explicit Caster(const DrawPoint& foot, Foot stand = Foot::Origin);
++    Caster(Renderer& shadows, const DrawPoint& foot, Foot stand = Foot::Origin);
+     ~Caster();
+     Caster(const Caster&) = delete;
+     Caster& operator=(const Caster&) = delete;
+@@ -160,10 +175,10 @@ private:
+ /// foot if the object draws a shadow bitmap (or a bitmap with the colour COLOR_SHADOW) on that foot as well, before or
+ /// after it. Everything else it draws casts as without the scope. Bitmaps of the type of a shadow are left out. stand:
+ /// Foot::Origin, or Foot::Hull for ships. Without cast shadows it does nothing. Instances do not nest.
+-class OwnShadowScope
++class OwnShadowScope : private detail::Scope
+ {
+ public:
+-    explicit OwnShadowScope(Foot stand = Foot::Origin);
++    explicit OwnShadowScope(Renderer& shadows, Foot stand = Foot::Origin);
+     ~OwnShadowScope();
+     OwnShadowScope(const OwnShadowScope&) = delete;
+     OwnShadowScope& operator=(const OwnShadowScope&) = delete;
+@@ -174,10 +189,10 @@ public:
+ /// put on), so the shadows of the objects around fall on it as on the terrain. It casts no shadow of its own (its
+ /// silhouette would darken itself) and its shadow bitmap of the original is left out. Without cast shadows it does
+ /// nothing.
+-class Receiver
++class Receiver : private detail::Scope
+ {
+ public:
+-    Receiver();
++    explicit Receiver(Renderer& shadows);
+     ~Receiver();
+     Receiver(const Receiver&) = delete;
+     Receiver& operator=(const Receiver&) = delete;
+@@ -188,10 +203,10 @@ private:
+ 
+ /// What is drawn over the world as a help to the player (the building qualities): while an instance exists, the sprites
+ /// drawn neither cast nor take on shadows, as in the original. Without cast shadows it does nothing.
+-class Unshaded
++class Unshaded : private detail::Scope
+ {
+ public:
+-    Unshaded();
++    explicit Unshaded(Renderer& shadows);
+     ~Unshaded();
+     Unshaded(const Unshaded&) = delete;
+     Unshaded& operator=(const Unshaded&) = delete;
+@@ -206,10 +221,10 @@ private:
+ /// (1 the frame below, up to 1/2 the one above). Without it the faint frame coming in turned a pixel from the shaded
+ /// ground into an object out of the shadow at once and its silhouette cast at full darkness. Without cast shadows it
+ /// does nothing.
+-class BlendScope
++class BlendScope : private detail::Scope
+ {
+ public:
+-    explicit BlendScope(float share);
++    BlendScope(Renderer& shadows, float share);
+     ~BlendScope();
+     BlendScope(const BlendScope&) = delete;
+     BlendScope& operator=(const BlendScope&) = delete;
+@@ -218,9 +233,6 @@ private:
+     float prevShare_;
+ };
+ 
+-/// True while a BlendScope exists and cast shadows are active: the sprites drawn put their cover into the shadows
+-bool isBlending();
+-
+ /// Share of the darkness a frame of a blend casts at its share of the blend (BlendScope): the frame coming in from 0 to
+ /// the whole at the middle of the blend, where the two frames swap, so the silhouettes of both make the shadow there
+ /// and it has no jump; the frame below casts the whole
+@@ -239,10 +251,10 @@ bool isDecoRock(unsigned file, unsigned id);
+ /// Rocks (granite and isDecoRock, set by the object hook of the adapter around it if getRockLength is above 1): while
+ /// an instance exists and cast shadows are active, the sprites drawn cast getRockLength times as long. Without cast
+ /// shadows it does nothing.
+-class RockScope
++class RockScope : private detail::Scope
+ {
+ public:
+-    RockScope();
++    explicit RockScope(Renderer& shadows);
+     ~RockScope();
+     RockScope(const RockScope&) = delete;
+     RockScope& operator=(const RockScope&) = delete;
+@@ -252,9 +264,6 @@ private:
+     bool prevOn_;
+ };
+ 
+-/// True while a RockScope exists
+-bool isRockScopeActive();
+-
+ /// Setting "cast_shadow_deco_length": length of the shadow of the low decoration (stones, bones, tufts) relative to
+ /// that of other objects, in percent (100 to 400, 100 as before). The sheared silhouette of a flat stone is a sliver
+ /// behind it and the shadow bitmap of the original is left out under cast shadows: such a stone then casts next to no
+@@ -267,10 +276,10 @@ float getDecoBoost(float height);
+ /// Decoration (Envobject, Staticobject, set by the object hook of the adapter around it if getDecoLength is above 1):
+ /// while an instance exists and cast shadows are active, the low sprites drawn cast getDecoBoost times as long. Without
+ /// cast shadows it does nothing.
+-class DecoScope
++class DecoScope : private detail::Scope
+ {
+ public:
+-    DecoScope();
++    explicit DecoScope(Renderer& shadows);
+     ~DecoScope();
+     DecoScope(const DecoScope&) = delete;
+     DecoScope& operator=(const DecoScope&) = delete;
+@@ -302,21 +311,15 @@ float getReceiveRamp();
+ /// length of its shadow per pixel of height, margin the spread of its own silhouette in the height buffer (length),
+ /// ramp as getReceiveRamp (above 0). As the receive shader computes it.
+ float getReceivedShare(float casterLength, float height, float lengthPerHeight, float margin, float ramp);
+-/// Texture of the shadow of other objects on the objects of this frame (red: darkness, green: share of the shadow,
+-/// alpha: cover of the effects drawn over them, which keep out of it), in the size of the frame; 0 if there is none
+-GLuint getReceivedTexture();
+-/// Target for the effects of the objects (effectBatch::setCover) while the objects take on the shadows of others:
+-/// their alpha into that of getReceivedTexture. nullptr if they do not.
+-const effectBatch::Cover* getEffectCover();
+ 
+ /// The image of a building at a node (noBaseBuilding::getBuildingImage, set by the object hook of the adapter around
+ /// the building): while an instance exists and cast shadows are active, the sprites of this bitmap cast as under a
+ /// Caster(foot, Foot::Body). Everything else the building draws (door, smoke, flags, animals) stays as it is, so the
+ /// building needs no Caster of its own around its image.
+-class BodyScope
++class BodyScope : private detail::Scope
+ {
+ public:
+-    BodyScope(const glSmartBitmap& image, const DrawPoint& foot);
++    BodyScope(Renderer& shadows, const glSmartBitmap& image, const DrawPoint& foot);
+     ~BodyScope();
+     BodyScope(const BodyScope&) = delete;
+     BodyScope& operator=(const BodyScope&) = delete;
+@@ -336,10 +339,10 @@ float getFacadeFoot(float footY, float lineY);
+ /// stalls) takes them on as the wall of the building does: standing on that line, with the length of the shadow of
+ /// the building. Standing on its own foot, it would lie in the shadow its own building casts behind its walls. What
+ /// it casts stays as it is. Without cast shadows it does nothing.
+-class FacadeScope
++class FacadeScope : private detail::Scope
+ {
+ public:
+-    FacadeScope(const glSmartBitmap& image, const DrawPoint& foot);
++    FacadeScope(Renderer& shadows, const glSmartBitmap& image, const DrawPoint& foot);
+     ~FacadeScope();
+     FacadeScope(const FacadeScope&) = delete;
+     FacadeScope& operator=(const FacadeScope&) = delete;
+@@ -359,18 +362,10 @@ enum class SpriteUse
+     /// Draw it without the shadow baked into its texture (alpha test, see BODY_MIN_ALPHA)
+     DrawBody
+ };
+-/// Called by spriteHook::draw with the vertex arrays of the sprite set (first quad: the body, numVertices in all).
+-/// shadow: the bitmap is a shadow of the original drawn on its own.
+-SpriteUse onSprite(const frame::SpriteTexture& texture, GLsizei numVertices, bool shadow,
+-                   const frame::SpriteArrays* arrays = nullptr);
+ /// Alpha of the pixels of a body: the shadow baked into a glSmartBitmap has alpha 0x40 (at most, in HD)
+ constexpr GLfloat BODY_MIN_ALPHA = 0x40 / 255.f + 0.02f;
+-/// The body of a tree leaning in the wind drawn now as given (DrawBody, minAlpha its alpha test): its soft edges take
+-/// the shadow on the ground behind them in their share, as behind the effects. Without them an edge pixel that the
+-/// alpha test lets through in one frame and not in the next would switch between the bright and the shaded ground.
+-void addCover(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha);
+ 
+-/// Statistics of the last frame with cast shadows (control channel)
++/// Statistics of the last frame with cast shadows
+ struct Stats
+ {
+     unsigned casters = 0;
+@@ -378,6 +373,54 @@ struct Stats
+     /// per sprite costs about a microsecond where the clock source is the HPET (TSC unstable).
+     double cpuMs = 0;
+ };
+-Stats getStats();
++
++/// The cast shadows of the objects of the images of the world: the sprites collected between beginObjects and
++/// endObjects and the GL objects of the passes for the current GL context. Its owner releases it with the GL context.
++class Renderer
++{
++public:
++    Renderer();
++    ~Renderer();
++    Renderer(const Renderer&) = delete;
++    Renderer& operator=(const Renderer&) = delete;
++
++    /// GameWorldView::Draw: after the terrain and the roads, before the objects (takes the snapshot of the ground)
++    void beginObjects(const frame::FrameContext& context);
++    /// GameWorldView::Draw: after the objects, before the world look is applied (draws the shadows of this frame)
++    void endObjects();
++    /// True between beginObjects and endObjects while shown: shadow bitmaps are left out and silhouettes collected
++    bool isActive() const;
++
++    /// Called by spriteHook::draw with the vertex arrays of the sprite set (first quad: the body, numVertices in all).
++    /// shadow: the bitmap is a shadow of the original drawn on its own.
++    SpriteUse onSprite(const frame::SpriteTexture& texture, GLsizei numVertices, bool shadow,
++                       const frame::SpriteArrays* arrays = nullptr);
++    /// The body of a tree leaning in the wind drawn now as given (DrawBody, minAlpha its alpha test): its soft edges
++    /// take the shadow on the ground behind them in their share, as behind the effects. Without them an edge pixel that
++    /// the alpha test lets through in one frame and not in the next would switch between the bright and the shaded
++    /// ground.
++    void addCover(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha);
++    /// True while a BlendScope exists and cast shadows are active: the sprites drawn put their cover into the shadows
++    bool isBlending() const;
++    /// True while a RockScope exists
++    bool isRockScopeActive() const;
++
++    /// Texture of the shadow of other objects on the objects of this frame (red: darkness, green: share of the shadow,
++    /// alpha: cover of the effects drawn over them, which keep out of it), in the size of the frame; 0 if there is none
++    GLuint getReceivedTexture() const;
++    /// Target for the effects of the objects (effectBatch::setCover) while the objects take on the shadows of others:
++    /// their alpha into that of getReceivedTexture. nullptr if they do not.
++    const effectBatch::Cover* getEffectCover() const;
++    /// Statistics of the last frame with cast shadows (control channel)
++    Stats getStats() const;
++
++    /// Deletes the GL objects (only forgets them if their context is gone) and what was collected; the next image
++    /// creates them again
++    void release() noexcept;
++
++private:
++    friend class detail::Scope;
++    std::unique_ptr<detail::State> state_;
++};
+ 
+ } // namespace graphicsMod::castShadow
+diff --git a/libs/s25main/graphicsMod/CastShadow.internal.h b/libs/s25main/graphicsMod/CastShadow.internal.h
+index 0389b5319..8e164f808 100644
+--- a/libs/s25main/graphicsMod/CastShadow.internal.h
++++ b/libs/s25main/graphicsMod/CastShadow.internal.h
+@@ -11,6 +11,7 @@
+ 
+ #include "Point.h"
+ #include "graphicsMod/CastShadow.h"
++#include "graphicsMod/EffectBatch.h"
+ #include "graphicsMod/SpriteBatch.h"
+ #include "graphicsMod/core/GlFramebuffer.h"
+ #include "graphicsMod/core/GlHandle.h"
+@@ -164,8 +165,25 @@ struct Gl
+     gl::Buffer coverBuffer;
+ };
+ 
++/// getEffectCover: the alpha of the effects into that of the snapshot of the ground (cleared when the objects began)
++class EffectCover final : public effectBatch::Cover
++{
++public:
++    explicit EffectCover(State& state) : state_(state) {}
++    void bind() const override;
++    void blend() const override;
++    void unbind() const override;
++
++private:
++    State& state_;
++};
++
+ struct State
+ {
++    State() : effectCover(*this) {}
++    State(const State&) = delete;
++    State& operator=(const State&) = delete;
++
+     bool active = false;
+     /// Share of the darkness kept in the far view of this frame (frame::FrameContext::farViewKeep); at 0 the frame
+     /// is silent: the shadows of the original stay left out, nothing is collected or drawn
+@@ -229,12 +247,11 @@ struct State
+     /// The alpha of the snapshot of the ground takes on the effects of this frame (getEffectCover)
+     bool hasCover = false;
+     GLint coverPrevFbo = 0;
++    EffectCover effectCover;
+     Gl gl;
+     Stats stats;
+ };
+ 
+-/// The state of the cast shadows; its GL objects go with the GL context
+-State& state();
+ void clearReceivers(State& s);
+ 
+ // CastShadow.cpp
+@@ -259,8 +276,6 @@ void drawSilhouettes(const State& s, const std::vector<Run>& runs, bool building
+ 
+ // CastShadowReceive.cpp: the shadows on the flat objects (Receiver) and on the objects (getReceiveRamp)
+ 
+-/// getEffectCover: the alpha of the effects into that of the snapshot of the ground (cleared when the objects began)
+-const effectBatch::Cover& effectCover();
+ /// Keeps a sprite whose vertex arrays are set now (draw.count of them) for drawReceivers
+ void collectReceiver(State& s, ReceiverDraw draw, const frame::SpriteArrays* arrays);
+ /// Draws the sprites of the flat objects into the snapshot of the ground, as they were drawn into the frame (same
+@@ -292,7 +307,7 @@ gl::Texture makeTexture(int width, int height, GLint filter);
+ gl::Framebuffer makeFramebuffer(const glFramebuffer::Functions& fb, GLuint texture);
+ /// Programs, functions and buffers of the size of the current viewport. False if the driver lacks something
+ /// (then the shadows of the original are drawn).
+-bool ensureGl(int width, int height);
++bool ensureGl(Gl& gl, int width, int height);
+ /// Clears the colour buffer of the framebuffer bound now to 0, also outside the scissor box
+ void clearBuffer(GLbitfield mask);
+ /// The shadows of the objects collected in s onto the frame bound now (endObjects; viewport: that of the frame, the
+diff --git a/libs/s25main/graphicsMod/CastShadowPasses.cpp b/libs/s25main/graphicsMod/CastShadowPasses.cpp
+index 85e801a60..c79276ef4 100644
+--- a/libs/s25main/graphicsMod/CastShadowPasses.cpp
++++ b/libs/s25main/graphicsMod/CastShadowPasses.cpp
+@@ -249,9 +249,8 @@ gl::Framebuffer makeFramebuffer(const glFramebuffer::Functions& fb, GLuint textu
+     return fbo;
+ }
+ 
+-bool ensureGl(int width, int height)
++bool ensureGl(Gl& gl, const int width, const int height)
+ {
+-    Gl& gl = state().gl;
+     if(reg::isFailed(reg::Key::cast_shadow))
+         return false;
+     try
+diff --git a/libs/s25main/graphicsMod/CastShadowReceive.cpp b/libs/s25main/graphicsMod/CastShadowReceive.cpp
+index 46800f864..f441d939a 100644
+--- a/libs/s25main/graphicsMod/CastShadowReceive.cpp
++++ b/libs/s25main/graphicsMod/CastShadowReceive.cpp
+@@ -38,22 +38,8 @@ namespace {
+     const graphicsMod::glsl::Source RECEIVE_VERTEX_SHADER("light/CastShadow.receive.vert.glsl");
+     const graphicsMod::glsl::Source RECEIVE_SHADER("light/CastShadow.receive.frag.glsl");
+ 
+-    // getEffectCover: the alpha of the effects into that of the snapshot of the ground (cleared when the objects began)
+-    void bindCover()
+-    {
+-        State& s = state();
+-        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &s.coverPrevFbo);
+-        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.groundFbo.get());
+-        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+-    }
++    /// The cover of the effects and of the trees leaning in the wind over that in the alpha of the ground
+     void blendCover() { glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
+-    void unbindCover()
+-    {
+-        const State& s = state();
+-        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(s.coverPrevFbo));
+-    }
+-    constexpr effectBatch::Cover EFFECT_COVER = {bindCover, blendCover, unbindCover};
+ 
+     /// Appends the vertices of a visible sprite for the receive pass: the rows above its foot (per strip of the foot
+     /// line of a body) with the place their sun ray meets the ground as the silhouette is sheared, the rows below it
+@@ -147,9 +133,22 @@ namespace {
+     }
+ } // namespace
+ 
+-const effectBatch::Cover& effectCover()
++void EffectCover::bind() const
++{
++    glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &state_.coverPrevFbo);
++    state_.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, state_.gl.groundFbo.get());
++    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
++}
++
++void EffectCover::blend() const
+ {
+-    return EFFECT_COVER;
++    blendCover();
++}
++
++void EffectCover::unbind() const
++{
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    state_.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(state_.coverPrevFbo));
+ }
+ 
+ void collectReceiver(State& s, ReceiverDraw draw, const frame::SpriteArrays* arrays)
+diff --git a/libs/s25main/graphicsMod/EffectBatch.cpp b/libs/s25main/graphicsMod/EffectBatch.cpp
+index aa213f189..f7dfc32a1 100644
+--- a/libs/s25main/graphicsMod/EffectBatch.cpp
++++ b/libs/s25main/graphicsMod/EffectBatch.cpp
+@@ -225,7 +225,7 @@ void flush()
+         glDisable(GL_ALPHA_TEST);
+     glVertexPointer(2, GL_FLOAT, 0, s.vertices.data());
+     glTexCoordPointer(2, GL_FLOAT, 0, s.coords.data());
+-    const auto drawRuns = [&](void (*blend)()) {
++    const auto drawRuns = [&](const Cover* cover) {
+         for(unsigned r = 0; r < numRuns; r++)
+         {
+             Kind* kind = nullptr;
+@@ -237,8 +237,8 @@ void flush()
+                 {
+                     kind = s.items[i].kind;
+                     kind->begin();
+-                    if(blend)
+-                        blend();
++                    if(cover)
++                        cover->blend();
+                 }
+                 kind->draw(s.items[i].index, static_cast<GLint>(i * 4u));
+             }
+@@ -250,7 +250,7 @@ void flush()
+     if(s.cover)
+     {
+         s.cover->bind();
+-        drawRuns(s.cover->blend);
++        drawRuns(s.cover);
+         s.cover->unbind();
+     }
+     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+diff --git a/libs/s25main/graphicsMod/EffectBatch.h b/libs/s25main/graphicsMod/EffectBatch.h
+index cc73aff34..455a7f7a9 100644
+--- a/libs/s25main/graphicsMod/EffectBatch.h
++++ b/libs/s25main/graphicsMod/EffectBatch.h
+@@ -56,13 +56,22 @@ protected:
+     Kind& operator=(const Kind&) = default;
+ };
+ 
+-/// A second target the effects are drawn into after the frame: bind makes it the target, blend sets the blending after
+-/// each kind set its own (begin), unbind makes the frame the target again
+-struct Cover
++/// A second target the effects are drawn into after the frame
++class Cover
+ {
+-    void (*bind)();
+-    void (*blend)();
+-    void (*unbind)();
++public:
++    /// Makes it the target
++    virtual void bind() const = 0;
++    /// Sets the blending after each kind set its own (Kind::begin)
++    virtual void blend() const = 0;
++    /// Makes the frame the target again
++    virtual void unbind() const = 0;
++
++protected:
++    Cover() = default;
++    ~Cover() = default;
++    Cover(const Cover&) = default;
++    Cover& operator=(const Cover&) = default;
+ };
+ /// Draws the effects into cover as well until set again (nullptr: none). cover is not owned and outlives its use.
+ void setCover(const Cover* cover);
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index f9083d7e6..62478c4c3 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -175,14 +175,29 @@ namespace {
+         fire::Renderer fireRenderer_;
+     };
+ 
+-    ObjectEffects& objectEffects()
++    /// What the hook keeps from image to image: the effects that replace sprites and the cast shadows of the objects,
++    /// released with the GL context
++    struct HookState
++    {
++        ObjectEffects effects;
++        castShadow::Renderer castShadows;
++        /// Hands the sprites drawn to the cast shadows from beginObjects to endObjects
++        std::optional<spriteHook::ShadowScope> spriteShadows;
++    };
++
++    HookState& hookState()
+     {
+-        static ObjectEffects effects;
+-        static const bool registered =
+-          (glContext::addReleaser([](bool /*contextCurrent*/) noexcept { effects.releaseGl(); }), true);
++        static HookState s;
++        static const bool registered = (glContext::addReleaser([](bool /*contextCurrent*/) noexcept {
++                                            s.effects.releaseGl();
++                                            s.castShadows.release();
++                                        }),
++                                        true);
+         (void)registered;
+-        return effects;
++        return s;
+     }
++    ObjectEffects& objectEffects() { return hookState().effects; }
++    castShadow::Renderer& castShadows() { return hookState().castShadows; }
+ 
+     /// Number of HD variants of the trees in the image drawn now (set by beginObjects), 1: none or switched off
+     unsigned numTreeVariants = 1;
+@@ -467,8 +482,10 @@ bool beginObjects(const GameWorldView& view)
+     {
+         // The objects cast their own shadows onto the ground drawn so far
+         const frameProfile::Scope profileShadow(frameProfile::Shadow);
+-        castShadow::beginObjects(frameContext());
++        castShadows().beginObjects(frameContext());
+     }
++    hookState().spriteShadows.reset();
++    hookState().spriteShadows.emplace(castShadows());
+     objectEffects().beginObjects();
+     mapLook::beginObjects(frameContext(), view.getOffset());
+     hdAssets::setVariantsShown(reg::value(reg::Key::hd_variants) != 0);
+@@ -484,7 +501,7 @@ bool beginObjects(const GameWorldView& view)
+         objectList::beginImage(key);
+         effectBatch::begin();
+         // (fire and smoke stay out of the shadows of other objects)
+-        effectBatch::setCover(castShadow::getEffectCover());
++        effectBatch::setCover(castShadows().getEffectCover());
+         // The sprites from one buffer object, with HD graphics or the look shown (the original draws them one by one)
+         if(hdAssets::isActive() || frameContext().isLookShown())
+             spriteBatch::begin();
+@@ -517,8 +534,9 @@ void endObjects()
+     objectList::endImage();
+     {
+         const frameProfile::Scope profileShadow(frameProfile::Shadow);
+-        castShadow::endObjects();
++        castShadows().endObjects();
+     }
++    hookState().spriteShadows.reset();
+     // G-buffer: the bodies of the objects (in the mask pass with the G-buffer, else nothing)
+     gbuffer::flushBodies();
+     if(treesOfImage)
+@@ -631,6 +649,11 @@ fire::Stats takeFireStats()
+     return objectEffects().takeFireStats();
+ }
+ 
++const castShadow::Renderer& getCastShadows()
++{
++    return castShadows();
++}
++
+ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPoint& pos, noBase& obj)
+     : list_(objectList::Kind::Node, &world, &obj, nullptr, pt, pos, 0.f,
+             objectList::isRecording() && drawsOtherInMask(obj)),
+@@ -684,7 +707,7 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+     // The views of the far view add their spots for the own buildings of the viewer
+     if(mapLook::isGlowing(frameContext()))
+         farView::observeObject(frameContext(), farViewHooks::getViewsState().threads, world, obj, pos);
+-    if(!castShadow::isActive())
++    if(!castShadows().isActive())
+         return;
+     // Cast shadows of the objects whose whole drawing casts with the foot of the node (their shadow bitmaps are left
+     // out); fields lie on the ground and receive the shadows around
+@@ -692,26 +715,26 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+     {
+         case GO_Type::Buildingsite:
+             // (sign, stone and wares too; the building stands on the lower edge of its body)
+-            caster_.emplace(pos, castShadow::Foot::Body);
++            caster_.emplace(castShadows(), pos, castShadow::Foot::Body);
+             return;
+         case GO_Type::Staticobject:
+         case GO_Type::Envobject:
+         {
+-            caster_.emplace(pos);
++            caster_.emplace(castShadows(), pos);
+             const auto& deco = *checkedCast<const noStaticObject*>(&obj);
+             if(castShadow::isDecoRock(deco.getItemFile(), deco.getItemID()))
+             {
+-                rock_.emplace();
++                rock_.emplace(castShadows());
+             } else if(castShadow::getDecoLength() > 1.f)
+-                deco_.emplace();
++                deco_.emplace(castShadows());
+             return;
+         }
+         case GO_Type::Sign:
+         case GO_Type::Disappearingmapenvobject:
+-        case GO_Type::Shipbuildingsite: caster_.emplace(pos); return;
++        case GO_Type::Shipbuildingsite: caster_.emplace(castShadows(), pos); return;
+         case GO_Type::Grainfield:
+-        case GO_Type::Grapefield: receiver_.emplace(); return;
+-        case GO_Type::Granite: rock_.emplace(); return;
++        case GO_Type::Grapefield: receiver_.emplace(castShadows()); return;
++        case GO_Type::Granite: rock_.emplace(castShadows()); return;
+         default: break;
+     }
+     // Buildings: their image stands on the lower edge of its body (also without a shadow bitmap of the original, the
+@@ -722,11 +745,11 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+         const auto* building = checkedCast<const noBuilding*>(&obj);
+         if(const auto* image = dynamic_cast<const glSmartBitmap*>(&building->getBuildingImage()))
+         {
+-            body_.emplace(*image, pos);
+-            facade_.emplace(*image, pos);
++            body_.emplace(castShadows(), *image, pos);
++            facade_.emplace(castShadows(), *image, pos);
+         }
+         // (the sails of a mill, the pigs of a pig farm)
+-        ownShadow_.emplace();
++        ownShadow_.emplace(castShadows());
+     }
+ }
+ 
+@@ -776,11 +799,12 @@ FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawP
+ {
+     if(farView::FightLight* fight = soldier_.getFight())
+         fightSprites_.emplace(*fight);
+-    if(castShadow::isActive())
++    if(castShadows().isActive())
+     {
+-        ownShadow_.emplace(figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
++        ownShadow_.emplace(castShadows(),
++                           figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
+         if(const glSmartBitmap* image = getBuildingImageAt(world, pt))
+-            facade_.emplace(*image, pos);
++            facade_.emplace(castShadows(), *image, pos);
+     }
+     if(figure.getGOT() == GO_Type::NofCatapultman)
+     {
+@@ -808,22 +832,24 @@ FowScope::FowScope(const FOWObject& obj, const MapPoint pt, const DrawPoint& pos
+ {
+     if(numTreeVariants > 1 && obj.getType() == FoW_Type::Tree)
+         variant_.emplace(hdAssets::chooseVariant(pt, numTreeVariants));
+-    if(!castShadow::isActive())
++    if(!castShadows().isActive())
+         return;
+     switch(obj.getType())
+     {
+         case FoW_Type::Building:
+         case FoW_Type::Buildingsite:
+             // (the building stands on the lower edge of its body; sign and stone of a site cast with it)
+-            caster_.emplace(pos, castShadow::Foot::Body);
++            caster_.emplace(castShadows(), pos, castShadow::Foot::Body);
+             break;
+-        case FoW_Type::Tree: caster_.emplace(pos); break;
++        case FoW_Type::Tree: caster_.emplace(castShadows(), pos); break;
+         default: break;
+     }
+ }
+ 
+ BorderScope::BorderScope() : maskLayer_(captureMask::Layer::Border) {}
+ 
++ConstructionAidScope::ConstructionAidScope() : shadow_(castShadows()) {}
++
+ StoneScope::StoneScope(const GameWorldBase& world, const MapPoint pt, const DrawPoint& foot, const float altitude)
+     : list_(objectList::Kind::Stone, &world, nullptr, nullptr, pt, foot, altitude),
+       gbuffer_(frameContext(), world, pt, foot, altitude)
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 9a8428998..16ed22d58 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -85,6 +85,8 @@ void drawGBufferMargin(const GameWorldView& view);
+ smoke::Stats takeSmokeStats();
+ /// Fires and plumes of the rendered fire and their CPU time since the last call (for the status)
+ fire::Stats takeFireStats();
++/// The cast shadows of the objects (owned by the hook, released with the GL context)
++const castShadow::Renderer& getCastShadows();
+ 
+ /// GameWorldView::drawObject: the object at node pt, drawn at pos. Left by an exception, the effects of the mod that
+ /// follow the object (the flames of a fire) are not drawn.
+@@ -248,7 +250,7 @@ private:
+ class ConstructionAidScope
+ {
+ public:
+-    ConstructionAidScope() = default;
++    ConstructionAidScope();
+     ConstructionAidScope(const ConstructionAidScope&) = delete;
+     ConstructionAidScope& operator=(const ConstructionAidScope&) = delete;
+ 
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index 916124d3a..a413c91f2 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -35,6 +35,7 @@ namespace {
+     constexpr unsigned WHOLE_PERCENT = 100;
+     Replacement* currentReplacement = nullptr;
+     Observer* currentObserver = nullptr;
++    castShadow::Renderer* currentShadows = nullptr;
+     std::optional<Position> currentFoot;
+     PointF currentAttachmentShift(0.f, 0.f);
+ 
+@@ -44,6 +45,27 @@ namespace {
+         return (use == castShadow::SpriteUse::DrawBody || texture.bakedShadow) ? castShadow::BODY_MIN_ALPHA : 0.f;
+     }
+ 
++    /// A sprite drawn now handed to the cast shadows of the ShadowScope (castShadow::Renderer::onSprite): how it is
++    /// drawn, as always without them. A frame of a blended sway casts and covers in its share while the instance
++    /// exists.
++    class SpriteShadows
++    {
++    public:
++        SpriteShadows(const Texture& texture, const GLsizei numVertices, const bool shadow, const Arrays* arrays)
++        {
++            if(!currentShadows)
++                return;
++            if(const std::optional<float> share = treePace::getDrawnShare())
++                blend_.emplace(*currentShadows, *share);
++            use_ = currentShadows->onSprite(texture, numVertices, shadow, arrays);
++        }
++        castShadow::SpriteUse getUse() const { return use_; }
++
++    private:
++        std::optional<castShadow::BlendScope> blend_;
++        castShadow::SpriteUse use_ = castShadow::SpriteUse::Draw;
++    };
++
+     /// The body of a collected sprite into the batch; a rock in lava draws after what is collected before it
+     void addBody(const unsigned texture, const GLsizei numVertices, const Arrays& arrays, const GLfloat minAlpha,
+                  const bool shadow)
+@@ -71,8 +93,8 @@ namespace {
+                 const bool hasLight = !strips.lightColors.empty();
+                 // Under the alpha test (cast shadows) with a soft edge, its cover into the shadows: an edge that
+                 // moves by a part of a pixel does not switch a pixel between leaf and the bright or shaded ground
+-                if(minAlpha > 0.f || castShadow::isBlending())
+-                    castShadow::addCover(texture, numStripVertices, leaning, minAlpha);
++                if(currentShadows && (minAlpha > 0.f || currentShadows->isBlending()))
++                    currentShadows->addCover(texture, numStripVertices, leaning, minAlpha);
+                 if(spriteBatch::hasSoftEdge())
+                 {
+                     spriteBatch::addSoftEdge(texture, numStripVertices, leaning,
+@@ -92,9 +114,9 @@ namespace {
+         // A frame of a blended sway: its cover into the shadows, the ground behind it takes the shadow in its share.
+         // Under the alpha test (cast shadows) with a soft edge, that tests the alpha of the texture alone: the frame
+         // coming in with its share as the alpha would appear at once where the share passes the alpha test.
+-        if(!shadow && castShadow::isBlending())
++        if(!shadow && currentShadows && currentShadows->isBlending())
+         {
+-            castShadow::addCover(texture, numVertices, arrays, minAlpha);
++            currentShadows->addCover(texture, numVertices, arrays, minAlpha);
+             if(minAlpha > 0.f && spriteBatch::hasSoftEdge())
+             {
+                 spriteBatch::addSoftEdge(texture, numVertices, arrays, nullptr, minAlpha);
+@@ -166,6 +188,16 @@ ObserveScope::~ObserveScope()
+     currentObserver = prev_;
+ }
+ 
++ShadowScope::ShadowScope(castShadow::Renderer& shadows) : prev_(currentShadows)
++{
++    currentShadows = &shadows;
++}
++
++ShadowScope::~ShadowScope()
++{
++    currentShadows = prev_;
++}
++
+ Texture getTexture(glArchivItem_BitmapBase& bmp)
+ {
+     Texture result;
+@@ -251,10 +283,8 @@ void draw(const Texture& texture, GLsizei numVertices, unsigned playerColor, boo
+         objectList::addSprite(texture, numVertices, playerColor, shadow, arrays);
+     // Cast shadows: the shadows of the original are left out, the objects cast their own (a frame of a blended sway
+     // in its share)
+-    std::optional<castShadow::BlendScope> blend;
+-    if(const std::optional<float> share = treePace::getDrawnShare())
+-        blend.emplace(*share);
+-    const castShadow::SpriteUse use = castShadow::onSprite(texture, numVertices, shadow, arrays);
++    const SpriteShadows castShadows(texture, numVertices, shadow, arrays);
++    const castShadow::SpriteUse use = castShadows.getUse();
+     if(use == castShadow::SpriteUse::Skip)
+         return;
+     if(use == castShadow::SpriteUse::DrawBody)
+@@ -295,10 +325,8 @@ bool collect(const Texture& texture, GLsizei numVertices, unsigned playerColor,
+     const bool groundShaded =
+       !shadow && texture.groundShade && frame::current().world.hdGround && spriteBatch::canShade();
+     // (a frame of a blended sway casts and covers in its share)
+-    std::optional<castShadow::BlendScope> blend;
+-    if(const std::optional<float> share = treePace::getDrawnShare())
+-        blend.emplace(*share);
+-    const castShadow::SpriteUse use = castShadow::onSprite(texture, numVertices, shadow, &arrays);
++    const SpriteShadows castShadows(texture, numVertices, shadow, &arrays);
++    const castShadow::SpriteUse use = castShadows.getUse();
+     if(use == castShadow::SpriteUse::Skip)
+         return true;
+     // (outside of the mask pass the sprite draws its quads as they are, shadows as bodies)
+diff --git a/libs/s25main/graphicsMod/SpriteHook.h b/libs/s25main/graphicsMod/SpriteHook.h
+index 63728301a..1d21af5af 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.h
++++ b/libs/s25main/graphicsMod/SpriteHook.h
+@@ -13,6 +13,9 @@
+ class glArchivItem_Bitmap;
+ class glArchivItem_BitmapBase;
+ class glSmartBitmap;
++namespace graphicsMod::castShadow {
++class Renderer;
++}
+ namespace graphicsMod::objectList {
+ struct Entry;
+ }
+@@ -127,6 +130,21 @@ private:
+     Observer* prev_;
+ };
+ 
++/// While an instance exists, draw() and collect() hand each sprite to shadows (castShadow::Renderer::onSprite: set by
++/// the object hook of the adapter from the begin to the end of the objects of an image). Without one every sprite is
++/// drawn as in the original.
++class ShadowScope
++{
++public:
++    explicit ShadowScope(castShadow::Renderer& shadows);
++    ~ShadowScope();
++    ShadowScope(const ShadowScope&) = delete;
++    ShadowScope& operator=(const ShadowScope&) = delete;
++
++private:
++    castShadow::Renderer* prev_;
++};
++
+ /// Draws the sprite from the current vertex arrays (replaces glDrawArrays(GL_QUADS, 0, numVertices)): 4 vertices for
+ /// the body, 8 with the player color layer. shadow: the bitmap is a shadow (BobType::BitmapShadow), an HD shadow has
+ /// its strength in the alpha of the texture. arrays: the vertex arrays set up for this draw (nullptr: asked from GL).
+diff --git a/libs/s25main/graphicsMod/WallLight.h b/libs/s25main/graphicsMod/WallLight.h
+index 8aea1553f..668a27def 100644
+--- a/libs/s25main/graphicsMod/WallLight.h
++++ b/libs/s25main/graphicsMod/WallLight.h
+@@ -229,8 +229,8 @@ bool takesSlopeWithoutMap(uint8_t layer);
+ 
+ /// The look (PostChain source filter): draws image * 2^(k * w) into the current framebuffer, image and mask are
+ /// textures of size width x height. receivedTexture (0: none): the shadow of other objects on the objects in this frame
+-/// (castShadow::getReceivedTexture, green the share of the shadow), the sunny side is taken back by that share. Only
+-/// call when endMask returned true.
++/// (castShadow::Renderer::getReceivedTexture, green the share of the shadow), the sunny side is taken back by that
++/// share. Only call when endMask returned true.
+ void filterImage(unsigned imageTexture, unsigned maskTexture, unsigned receivedTexture, unsigned width,
+                  unsigned height);
+ 
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index bdab7d9b9..f23619e69 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -676,20 +676,21 @@ void DrawScope::drawMask(const Mask& mask)
+             const unsigned width = mask.width, height = mask.height;
+             const float farShare = mask.farShare;
+             const MaskChannels channels = mask.groundLayers ? MaskChannels::Alpha : MaskChannels::All;
+-            chain->setSourceFilter(
+-              [recordLight, farDither, farShare, width, height, channels](unsigned image, unsigned maskTexture) {
+-                  if(recordLight)
+-                      graphicsMod::wallLight::filterImage(image, maskTexture,
+-                                                          graphicsMod::castShadow::getReceivedTexture(), width, height);
+-                  graphicsMod::PostChain* const filtered = state().chain.get();
+-                  if(farDither && filtered)
+-                  {
+-                      filtered->continueMask();
+-                      drawNeutralMask(farShare, width, height, channels);
+-                      graphicsMod::mapLook::drawObjectLayers();
+-                      filtered->endMask();
+-                  }
+-              });
++            chain->setSourceFilter([recordLight, farDither, farShare, width, height, channels](unsigned image,
++                                                                                               unsigned maskTexture) {
++                if(recordLight)
++                    graphicsMod::wallLight::filterImage(image, maskTexture,
++                                                        graphicsMod::objectHook::getCastShadows().getReceivedTexture(),
++                                                        width, height);
++                graphicsMod::PostChain* const filtered = state().chain.get();
++                if(farDither && filtered)
++                {
++                    filtered->continueMask();
++                    drawNeutralMask(farShare, width, height, channels);
++                    graphicsMod::mapLook::drawObjectLayers();
++                    filtered->endMask();
++                }
++            });
+         }
+         chain->endMask();
+     } catch(const std::exception& e)
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 4a26f6046..04102c8d7 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -278,7 +278,7 @@ struct DirectTexture
+     unsigned groundTexture = 0;
+     PointF geometryScale = PointF(1.f, 1.f);
+     /// The entry lies on the ground (field "schatten_flach"): under cast shadows it casts no silhouette, its shadow
+-    /// bitmap goes flat into the shadow buffer (castShadow::onSprite)
++    /// bitmap goes flat into the shadow buffer (castShadow::Renderer::onSprite)
+     bool flatShadow = false;
+ };
+ 
+diff --git a/tests/s25Main/simple/testCastShadow.cpp b/tests/s25Main/simple/testCastShadow.cpp
+index 1e0ab6e0b..16c68ea62 100644
+--- a/tests/s25Main/simple/testCastShadow.cpp
++++ b/tests/s25Main/simple/testCastShadow.cpp
+@@ -21,20 +21,28 @@
+ 
+ namespace cs = graphicsMod::castShadow;
+ 
++namespace {
++/// The cast shadows a test draws into (in the game the object hook owns them)
++struct ShadowsFixture
++{
++    cs::Renderer shadows;
++};
++} // namespace
++
+ BOOST_AUTO_TEST_SUITE(CastShadowSuite)
+ 
+-BOOST_AUTO_TEST_CASE(LevelAndFineValuesAreClampedAndNotShownWithoutLook)
++BOOST_FIXTURE_TEST_CASE(LevelAndFineValuesAreClampedAndNotShownWithoutLook, ShadowsFixture)
+ {
+     const unsigned level = cs::getLevel(), strength = cs::getStrength(), length = cs::getLength(),
+                    soft = cs::getSoftness();
+     cs::setLevel(9);
+     BOOST_TEST(cs::getLevel() == cs::MAX_LEVEL);
+     BOOST_TEST(!cs::isShown(graphicsMod::frame::current())); // no world look in the tests
+-    BOOST_TEST(!cs::isActive());
++    BOOST_TEST(!shadows.isActive());
+     // Without the look nothing is collected and no shadow bitmap left out
+-    cs::beginObjects(graphicsMod::frame::current());
+-    BOOST_TEST(!cs::isActive());
+-    cs::endObjects();
++    shadows.beginObjects(graphicsMod::frame::current());
++    BOOST_TEST(!shadows.isActive());
++    shadows.endObjects();
+     cs::setStrength(99);
+     cs::setLength(11);
+     cs::setSoftness(cs::MAX_FINE);
+@@ -169,27 +177,27 @@ BOOST_AUTO_TEST_CASE(ToByteRoundsAsLround)
+     BOOST_TEST(cs::toByte(std::numeric_limits<float>::quiet_NaN()) == 0);
+ }
+ 
+-BOOST_AUTO_TEST_CASE(CastersAndReceiversDrawAsAlwaysWithoutCastShadows)
++BOOST_FIXTURE_TEST_CASE(CastersAndReceiversDrawAsAlwaysWithoutCastShadows, ShadowsFixture)
+ {
+     // Without the world look (tests) the scopes of buildings and fields change nothing: every sprite, its shadow
+     // bitmap included, is drawn as in the original
+-    cs::beginObjects(graphicsMod::frame::current());
++    shadows.beginObjects(graphicsMod::frame::current());
+     graphicsMod::spriteHook::Texture baked;
+     baked.bakedShadow = true;
+     const graphicsMod::spriteHook::Texture plain;
+     {
+-        const cs::Receiver field;
+-        BOOST_TEST((cs::onSprite(baked, 4, false) == cs::SpriteUse::Draw));
+-        BOOST_TEST((cs::onSprite(plain, 4, true) == cs::SpriteUse::Draw));
+-        const cs::Caster building(DrawPoint(10, 20));
+-        BOOST_TEST((cs::onSprite(plain, 8, false) == cs::SpriteUse::Draw));
++        const cs::Receiver field(shadows);
++        BOOST_TEST((shadows.onSprite(baked, 4, false) == cs::SpriteUse::Draw));
++        BOOST_TEST((shadows.onSprite(plain, 4, true) == cs::SpriteUse::Draw));
++        const cs::Caster building(shadows, DrawPoint(10, 20));
++        BOOST_TEST((shadows.onSprite(plain, 8, false) == cs::SpriteUse::Draw));
+     }
+-    BOOST_TEST((cs::onSprite(baked, 4, false) == cs::SpriteUse::Draw));
+-    cs::endObjects();
+-    BOOST_TEST(!cs::isActive());
++    BOOST_TEST((shadows.onSprite(baked, 4, false) == cs::SpriteUse::Draw));
++    shadows.endObjects();
++    BOOST_TEST(!shadows.isActive());
+ }
+ 
+-BOOST_AUTO_TEST_CASE(ShadowOfRocksInPercentOfOthersNeverShorterAndDrawnAsAlwaysWithoutCastShadows)
++BOOST_FIXTURE_TEST_CASE(ShadowOfRocksInPercentOfOthersNeverShorterAndDrawnAsAlwaysWithoutCastShadows, ShadowsFixture)
+ {
+     namespace reg = graphicsMod::reg;
+     BOOST_TEST(reg::entry(reg::Key::cast_shadow_rock_length).defaultValue == 200);
+@@ -197,40 +205,57 @@ BOOST_AUTO_TEST_CASE(ShadowOfRocksInPercentOfOthersNeverShorterAndDrawnAsAlwaysW
+     reg::set(reg::Key::cast_shadow_rock_length, 250);
+     BOOST_TEST(cs::getRockLength() == 2.5f);
+     // Without the world look (tests) a rock under its scope is drawn as in the original, its baked shadow included
+-    cs::beginObjects(graphicsMod::frame::current());
++    shadows.beginObjects(graphicsMod::frame::current());
+     graphicsMod::spriteHook::Texture baked;
+     baked.bakedShadow = true;
+     {
+-        const cs::RockScope rock;
+-        BOOST_TEST((cs::onSprite(baked, 4, false) == cs::SpriteUse::Draw));
++        const cs::RockScope rock(shadows);
++        BOOST_TEST((shadows.onSprite(baked, 4, false) == cs::SpriteUse::Draw));
+     }
+-    cs::endObjects();
+-    BOOST_TEST(!cs::isActive());
++    shadows.endObjects();
++    BOOST_TEST(!shadows.isActive());
+     reg::set(reg::Key::cast_shadow_rock_length, 50);
+     BOOST_TEST(cs::getRockLength() == 1.f);
+     reg::set(reg::Key::cast_shadow_rock_length, before);
+ }
+ 
+-BOOST_AUTO_TEST_CASE(RockScopeMarksTheSilhouetteOfRocksAlsoWithoutLongerShadow)
++BOOST_FIXTURE_TEST_CASE(RockScopeMarksTheSilhouetteOfRocksAlsoWithoutLongerShadow, ShadowsFixture)
+ {
+     namespace reg = graphicsMod::reg;
+     const int before = reg::value(reg::Key::cast_shadow_rock_length);
+     // The edge of a rock takes the shadow (ROCK_EDGE_MARK) at the lowest length too, not only above 100 percent
+     reg::set(reg::Key::cast_shadow_rock_length, 100);
+-    BOOST_TEST(!cs::isRockScopeActive());
++    BOOST_TEST(!shadows.isRockScopeActive());
+     {
+-        const cs::RockScope rock;
+-        BOOST_TEST(cs::isRockScopeActive());
++        const cs::RockScope rock(shadows);
++        BOOST_TEST(shadows.isRockScopeActive());
+         {
+-            const cs::RockScope nested;
+-            BOOST_TEST(cs::isRockScopeActive());
++            const cs::RockScope nested(shadows);
++            BOOST_TEST(shadows.isRockScopeActive());
+         }
+-        BOOST_TEST(cs::isRockScopeActive());
++        BOOST_TEST(shadows.isRockScopeActive());
+     }
+-    BOOST_TEST(!cs::isRockScopeActive());
++    BOOST_TEST(!shadows.isRockScopeActive());
+     reg::set(reg::Key::cast_shadow_rock_length, before);
+ }
+ 
++BOOST_AUTO_TEST_CASE(EachRendererKeepsItsOwnScopesAndReleasesWithoutAContext)
++{
++    cs::Renderer shadows, other;
++    {
++        const cs::RockScope rock(shadows);
++        BOOST_TEST(shadows.isRockScopeActive());
++        BOOST_TEST(!other.isRockScopeActive());
++    }
++    BOOST_TEST(!shadows.isRockScopeActive());
++    // Without a GL context its objects are only forgotten; nothing collected, no shadow on the objects
++    shadows.release();
++    BOOST_TEST(!shadows.isActive());
++    BOOST_TEST(shadows.getReceivedTexture() == 0u);
++    BOOST_TEST(shadows.getEffectCover() == nullptr);
++    BOOST_TEST(shadows.getStats().casters == 0u);
++}
++
+ BOOST_AUTO_TEST_CASE(CompositeTellsTheEdgeOfRocksFromTheShadowOfShips)
+ {
+     namespace glsl = graphicsMod::glsl;
+@@ -273,7 +298,7 @@ BOOST_AUTO_TEST_CASE(RocksOfTheDecorationCastAsGranite)
+     BOOST_TEST(!cs::isDecoRock(0, 511));
+ }
+ 
+-BOOST_AUTO_TEST_CASE(ShadowOfBuildingsInPercentOfOthersAndOwnBlurInWorldPixels)
++BOOST_FIXTURE_TEST_CASE(ShadowOfBuildingsInPercentOfOthersAndOwnBlurInWorldPixels, ShadowsFixture)
+ {
+     namespace reg = graphicsMod::reg;
+     constexpr std::array<reg::Key, 3> keys = {reg::Key::cast_shadow_building_length,
+@@ -308,7 +333,7 @@ BOOST_AUTO_TEST_CASE(ShadowOfBuildingsInPercentOfOthersAndOwnBlurInWorldPixels)
+     BOOST_TEST(cs::getBuildingStrength() == 0.25f);
+     BOOST_TEST(cs::getBuildingBlurRadius() == 32.f);
+     // Without the world look (tests) a building is drawn as in the original, the ground shade of its HD graphic too
+-    cs::beginObjects(graphicsMod::frame::current());
++    shadows.beginObjects(graphicsMod::frame::current());
+     graphicsMod::spriteHook::Texture hd;
+     hd.hd = true;
+     hd.bakedShadow = true;
+@@ -316,11 +341,11 @@ BOOST_AUTO_TEST_CASE(ShadowOfBuildingsInPercentOfOthersAndOwnBlurInWorldPixels)
+     hd.groundShade = 2;
+     hd.groundBody = 3;
+     {
+-        const cs::Caster building(DrawPoint(10, 20), cs::Foot::Body);
+-        BOOST_TEST((cs::onSprite(hd, 4, false) == cs::SpriteUse::Draw));
++        const cs::Caster building(shadows, DrawPoint(10, 20), cs::Foot::Body);
++        BOOST_TEST((shadows.onSprite(hd, 4, false) == cs::SpriteUse::Draw));
+     }
+-    cs::endObjects();
+-    BOOST_TEST(!cs::isActive());
++    shadows.endObjects();
++    BOOST_TEST(!shadows.isActive());
+     for(size_t i = 0; i < keys.size(); ++i)
+         reg::set(keys[i], before[i]);
+ }
+@@ -338,7 +363,7 @@ BOOST_AUTO_TEST_CASE(CompositeReadsTheBufferOfTheBuildings)
+     BOOST_TEST(composite.uniforms.at("uReceived").type == "sampler2D");
+ }
+ 
+-BOOST_AUTO_TEST_CASE(ObjectsTakeOnTheShadowOfOthersOnlyBySwitch)
++BOOST_FIXTURE_TEST_CASE(ObjectsTakeOnTheShadowOfOthersOnlyBySwitch, ShadowsFixture)
+ {
+     namespace reg = graphicsMod::reg;
+     const int before = reg::value(reg::Key::cast_shadow_receive);
+@@ -350,12 +375,12 @@ BOOST_AUTO_TEST_CASE(ObjectsTakeOnTheShadowOfOthersOnlyBySwitch)
+     reg::set(reg::Key::cast_shadow_receive, 99);
+     BOOST_TEST(cs::getReceiveRamp() == 64.f);
+     // Without the world look (tests) nothing is collected and there is no shadow on the objects
+-    cs::beginObjects(graphicsMod::frame::current());
+-    BOOST_TEST(!cs::isActive());
++    shadows.beginObjects(graphicsMod::frame::current());
++    BOOST_TEST(!shadows.isActive());
+     // and the effects draw into nothing else
+-    BOOST_TEST(cs::getEffectCover() == nullptr);
+-    cs::endObjects();
+-    BOOST_TEST(cs::getReceivedTexture() == 0u);
++    BOOST_TEST(shadows.getEffectCover() == nullptr);
++    shadows.endObjects();
++    BOOST_TEST(shadows.getReceivedTexture() == 0u);
+     reg::set(reg::Key::cast_shadow_receive, before);
+ }
+ 
+@@ -385,7 +410,7 @@ BOOST_AUTO_TEST_CASE(ShadowOfOthersOnAPointByTheHeightOfTheCaster)
+     BOOST_TEST(cs::getReceivedShare(0.f, 0.f, lengthPerHeight, margin, ramp) == 0.f);
+ }
+ 
+-BOOST_AUTO_TEST_CASE(SpritesOnTheFacadeTakeOnTheShadowAsItsWall)
++BOOST_FIXTURE_TEST_CASE(SpritesOnTheFacadeTakeOnTheShadowAsItsWall, ShadowsFixture)
+ {
+     // A building with the foot line of its body at row 100 casting 1.5 times as long as the others, a sprite on its
+     // facade (a donkey in its stall) drawn at row 60 with its own foot at row 90, behind that line
+@@ -406,14 +431,14 @@ BOOST_AUTO_TEST_CASE(SpritesOnTheFacadeTakeOnTheShadowAsItsWall)
+     // A sprite in front of the line (a pig in the yard) keeps its foot
+     BOOST_TEST(cs::getFacadeFoot(line + 10.f, line) == line + 10.f);
+     // Without cast shadows the scope changes nothing
+-    cs::beginObjects(graphicsMod::frame::current());
++    shadows.beginObjects(graphicsMod::frame::current());
+     glSmartBitmap image;
+     {
+-        const cs::FacadeScope facade(image, DrawPoint(10, 20));
++        const cs::FacadeScope facade(shadows, image, DrawPoint(10, 20));
+         const graphicsMod::spriteHook::Texture plain;
+-        BOOST_TEST((cs::onSprite(plain, 4, false) == cs::SpriteUse::Draw));
++        BOOST_TEST((shadows.onSprite(plain, 4, false) == cs::SpriteUse::Draw));
+     }
+-    cs::endObjects();
++    shadows.endObjects();
+ }
+ 
+ BOOST_AUTO_TEST_CASE(ShadersOfTheShadowOnTheObjects)
+@@ -436,7 +461,7 @@ BOOST_AUTO_TEST_CASE(ShadersOfTheShadowOnTheObjects)
+                boost::test_tools::per_element());
+ }
+ 
+-BOOST_AUTO_TEST_CASE(FramesOfABlendCastWithoutAJump)
++BOOST_FIXTURE_TEST_CASE(FramesOfABlendCastWithoutAJump, ShadowsFixture)
+ {
+     // The frame below casts the whole, the one coming in nothing at first
+     BOOST_TEST(cs::getBlendCast(1.f) == 1.f);
+@@ -445,12 +470,12 @@ BOOST_AUTO_TEST_CASE(FramesOfABlendCastWithoutAJump)
+     BOOST_TEST(cs::getBlendCast(0.5f) == 1.f);
+     BOOST_TEST(cs::getBlendCast(0.25f) == 0.5f);
+     // Without cast shadows a frame of a blend puts no cover into them
+-    cs::beginObjects(graphicsMod::frame::current());
++    shadows.beginObjects(graphicsMod::frame::current());
+     {
+-        const cs::BlendScope blend(0.25f);
+-        BOOST_TEST(!cs::isBlending());
++        const cs::BlendScope blend(shadows, 0.25f);
++        BOOST_TEST(!shadows.isBlending());
+     }
+-    cs::endObjects();
++    shadows.endObjects();
+ }
+ 
+ BOOST_AUTO_TEST_CASE(LowerEdgesOfABodyWithoutItsGround)
+diff --git a/tests/s25Main/simple/testWallLight.cpp b/tests/s25Main/simple/testWallLight.cpp
+index 495ba850f..a725e1990 100644
+--- a/tests/s25Main/simple/testWallLight.cpp
++++ b/tests/s25Main/simple/testWallLight.cpp
+@@ -401,7 +401,8 @@ BOOST_AUTO_TEST_CASE(SpriteScopeRestores)
+ 
+ BOOST_AUTO_TEST_CASE(FilterTakesTheSunnySideBackInTheShadowOfOthers)
+ {
+-    // The shadow of other objects on the objects (castShadow::getReceivedTexture) as the unit filterImage binds
++    // The shadow of other objects on the objects (castShadow::Renderer::getReceivedTexture) as the unit filterImage
++    // binds
+     const glslTest::Interface filter =
+       glslTest::parse(graphicsMod::glsl::Source("light/WallLight.filter.frag.glsl").text());
+     BOOST_TEST_REQUIRE(filter.uniforms.count("received") == 1u);

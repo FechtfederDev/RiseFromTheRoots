@@ -1,0 +1,285 @@
+From 5a885220a76c01bae097afd3bae271499dc4378a Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 523/677] Water surface: the arrays per corner of the shore
+ distance come from a buffer object
+
+The shore distance, the share of swamp and the surf per triangle corner were client arrays next to the buffer objects of the terrain, the share of swamp with one component and stride 0. A Windows driver of Intel (Iris Xe) showed the swamp over all water of a map with swamp. They are now uploaded once per build of the shore distance into one buffer object, four floats per corner with the stride given, like the water layer of the coast, which that driver draws right. Same values, same image.
+---
+ libs/s25main/graphicsMod/WaterSurface.cpp     | 108 +++++++++++++++---
+ libs/s25main/graphicsMod/WaterSurface.h       |   7 +-
+ .../graphicsMod/water/ShoreDistance.cpp       |  11 +-
+ 3 files changed, 106 insertions(+), 20 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/WaterSurface.cpp b/libs/s25main/graphicsMod/WaterSurface.cpp
+index 546db2890..c980e398b 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.cpp
++++ b/libs/s25main/graphicsMod/WaterSurface.cpp
+@@ -5,6 +5,7 @@
+ #include "WaterSurface.h"
+ #include "CaptureMask.h"
+ #include "GameTime.h"
++#include "RTTR_Assert.h"
+ #include "Register.h"
+ #include "RiverFlow.h"
+ #include "ShipWake.h"
+@@ -24,6 +25,7 @@
+ #include <glad/glad.h>
+ #include <algorithm>
+ #include <cmath>
++#include <cstddef>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <map>
+@@ -87,8 +89,26 @@ namespace {
+         GLint wake = -1, wakePts = -1;
+     };
+ 
++    /// Where the arrays per triangle corner of a shore distance lie in the buffer object of bindCornerArrays: the
++    /// attributes (ShoreDistance::getCornerAttributes) from its start, then the share of swamp and the surf (offsets
++    /// in bytes, CORNER_STRIDE per corner each; 0: not there)
++    struct CornerLayout
++    {
++        std::size_t swamp = 0, surf = 0;
++    };
++    /// Floats per corner of each array in that buffer object, also of the share of swamp; as size and stride of
++    /// gl*Pointer
++    constexpr std::size_t CORNER_FLOATS = 4;
++    constexpr auto CORNER_SIZE = static_cast<GLint>(CORNER_FLOATS);
++    constexpr auto CORNER_STRIDE = static_cast<GLsizei>(CORNER_FLOATS * sizeof(float));
++    static_assert(ShoreDistance::SURF_FLOATS == CORNER_FLOATS, "the surf has as many floats per corner");
++
+     struct State
+     {
++        /// The arrays per triangle corner of the shore distance drawn last and its build (ShoreDistance::getSerial)
++        gl::Buffer cornerBuffer;
++        unsigned cornerSerial = 0;
++        CornerLayout cornerLayout;
+         /// Texture of the surf distance and the build of the shore it was uploaded for
+         gl::Texture surfTexture;
+         unsigned surfSerial = 0;
+@@ -120,6 +140,8 @@ namespace {
+     {
+         State& s = state();
+         s.progs.clear();
++        s.cornerBuffer.reset();
++        s.cornerSerial = 0;
+         s.surfTexture.reset();
+         s.riverTexture.reset();
+         s.mudNoiseTexture.reset();
+@@ -132,7 +154,7 @@ namespace {
+ 
+     gl::Program link(const char* vertexSource, const char* fragmentSource)
+     {
+-        graphicsMod::fallback::require(glCreateShader && glUseProgram && glClientActiveTexture,
++        graphicsMod::fallback::require(glCreateShader && glUseProgram && glClientActiveTexture && glBufferData,
+                                        "OpenGL shaders (2.0) are not available");
+         return graphicsMod::glProgram::build(vertexSource, fragmentSource, "water shader (vertex)",
+                                              "water shader (fragment)", "water shader (link)");
+@@ -639,12 +661,65 @@ Info getInfo()
+ namespace {
+     /// Texture unit of the surf distance (ShoreDistance::getSurfTexture)
+     constexpr GLenum SURF_TEXTURE_UNIT = GL_TEXTURE5;
+-    /// Surf per corner (ShoreDistance::getCornerSurf, SURF_FLOATS each) as an array on texture unit 4
+-    void bindSurfArrays(const float* data, unsigned stride)
++    /// The pointer for gl*Pointer of an array at this offset in the bound buffer object
++    const void* bufferOffset(std::size_t bytes) { return reinterpret_cast<const void*>(bytes); }
++    /// The surf per corner (ShoreDistance::getCornerSurf) as an array on texture unit 4, from the buffer object of
++    /// bindCornerArrays (bound)
++    void bindSurfArrays(const CornerLayout& layout)
+     {
++        RTTR_Assert(layout.surf > 0);
+         glClientActiveTexture(GL_TEXTURE4);
+         glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+-        glTexCoordPointer(4, GL_FLOAT, static_cast<GLsizei>(stride), data);
++        glTexCoordPointer(CORNER_SIZE, GL_FLOAT, CORNER_STRIDE, bufferOffset(layout.surf));
++    }
++    /// Binds GL_ARRAY_BUFFER to a buffer object holding the arrays per triangle corner of this shore distance (see
++    /// CornerLayout), uploaded again when it was built anew. The terrain draws them next to its own arrays; four
++    /// floats from a buffer object with their stride given, like the water layer of the coast: a Windows driver of
++    /// Intel read the share of swamp from client memory, one float per corner, as swamp everywhere.
++    const CornerLayout& bindCornerArrays(const ShoreDistance& shore)
++    {
++        State& s = state();
++        if(!s.cornerBuffer.isValid())
++            s.cornerBuffer.create();
++        glBindBuffer(GL_ARRAY_BUFFER, s.cornerBuffer.get());
++        if(s.cornerSerial == shore.getSerial())
++            return s.cornerLayout;
++        const std::vector<float>& attributes = shore.getCornerAttributes();
++        const std::vector<float>& swamp = shore.getCornerSwamp();
++        const std::vector<float>& surf = shore.getCornerSurf();
++        const std::size_t numCorners = attributes.size() / CORNER_FLOATS;
++        const std::size_t arrayBytes = numCorners * CORNER_FLOATS * sizeof(float);
++        RTTR_Assert(swamp.empty() || swamp.size() == numCorners);
++        CornerLayout layout;
++        std::size_t bytes = arrayBytes;
++        if(!swamp.empty())
++        {
++            layout.swamp = bytes;
++            bytes += arrayBytes;
++        }
++        if(surf.size() >= numCorners * CORNER_FLOATS)
++        {
++            layout.surf = bytes;
++            bytes += arrayBytes;
++        }
++        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STATIC_DRAW);
++        graphicsMod::streamArrays::bufferSubData(GL_ARRAY_BUFFER, 0, arrayBytes, attributes.data());
++        if(layout.swamp)
++        {
++            // (share, 0, 0, 1): what a single float per corner gives the shader
++            std::vector<float> swampCorners(numCorners * CORNER_FLOATS, 0.f);
++            for(std::size_t i = 0; i < numCorners; i++)
++            {
++                swampCorners[i * CORNER_FLOATS] = swamp[i];
++                swampCorners[i * CORNER_FLOATS + 3] = 1.f;
++            }
++            graphicsMod::streamArrays::bufferSubData(GL_ARRAY_BUFFER, layout.swamp, arrayBytes, swampCorners.data());
++        }
++        if(layout.surf)
++            graphicsMod::streamArrays::bufferSubData(GL_ARRAY_BUFFER, layout.surf, arrayBytes, surf.data());
++        s.cornerSerial = shore.getSerial();
++        s.cornerLayout = layout;
++        return s.cornerLayout;
+     }
+     /// Texture of the surf distance of this shore, uploaded again when it was built anew (a new map)
+     GLuint getSurfTexture(const ShoreDistance& shore)
+@@ -1051,32 +1126,33 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+     } else
+         glUniform4f(prog->sea, 0.f, 0.f, 0.f, 0.f);
+ 
+-    // Shore distance per triangle corner on texture unit 1, a client array (the terrain may use buffer objects for
+-    // its other arrays: their pointers are already set, so unbinding the buffer does not change them)
++    // Shore distance per triangle corner on texture unit 1 from the buffer object of bindCornerArrays (the terrain
++    // may use buffer objects for its other arrays: their pointers are already set, binding another buffer does not
++    // change them)
+     GLint prevBuffer = 0;
+     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
+-    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    const CornerLayout& corners = bindCornerArrays(shore);
+     glClientActiveTexture(GL_TEXTURE1);
+     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+-    glTexCoordPointer(4, GL_FLOAT, 0, shore.getCornerAttributes().data());
++    glTexCoordPointer(CORNER_SIZE, GL_FLOAT, CORNER_STRIDE, bufferOffset(0));
+     // Share of swamp (or of the ice floes) per corner on unit 2 (without them a constant 0)
+     swampArray_ = swamp || floeShare;
+     if(swampArray_)
+     {
++        RTTR_Assert(corners.swamp > 0);
+         glClientActiveTexture(GL_TEXTURE2);
+         glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+-        glTexCoordPointer(1, GL_FLOAT, 0, shore.getCornerSwamp().data());
++        glTexCoordPointer(CORNER_SIZE, GL_FLOAT, CORNER_STRIDE, bufferOffset(corners.swamp));
+     } else
+         glMultiTexCoord4f(GL_TEXTURE2, 0.f, 0.f, 0.f, 1.f);
+     // Surf per corner on unit 4 (only read by the shader while water_surf is on, the flow of the rivers is wanted or
+     // the mud lies below a bank)
+     const bool mudBank = profile.mud && getMudBank().on;
+-    if((surf.surf > 0.f || river || mudBank) && !shore.getSurfTexture().empty()
+-       && shore.getCornerSurf().size() * 4 >= shore.getCornerAttributes().size() * ShoreDistance::SURF_FLOATS)
++    if((surf.surf > 0.f || river || mudBank) && !shore.getSurfTexture().empty() && corners.surf > 0)
+     {
+-        surfArray_ = shore.getCornerSurf().data();
++        surfArray_ = true;
+         surfOn_ = surf.surf > 0.f;
+-        bindSurfArrays(surfArray_, ShoreDistance::SURF_FLOATS * sizeof(float));
++        bindSurfArrays(corners);
+         const GLuint texture = getSurfTexture(shore);
+         GLint unit = GL_TEXTURE0;
+         glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+@@ -1264,9 +1340,9 @@ void DrawScope::drawShoreEdgeArrays(const char* base, bool swash, const T_Draw&
+     glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+     if(surfArray_)
+     {
+-        // (the triangles of the terrain drawn afterwards read the surf of the shore distance again, a client array)
+-        glBindBuffer(GL_ARRAY_BUFFER, 0);
+-        bindSurfArrays(surfArray_, ShoreDistance::SURF_FLOATS * sizeof(float));
++        // (the triangles of the terrain drawn afterwards read the surf of the shore distance again)
++        glBindBuffer(GL_ARRAY_BUFFER, state().cornerBuffer.get());
++        bindSurfArrays(state().cornerLayout);
+     }
+     glClientActiveTexture(GL_TEXTURE2);
+     glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+diff --git a/libs/s25main/graphicsMod/WaterSurface.h b/libs/s25main/graphicsMod/WaterSurface.h
+index fe5c3dbfd..15723ab0e 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.h
++++ b/libs/s25main/graphicsMod/WaterSurface.h
+@@ -512,6 +512,8 @@ public:
+     /// (getNodeFlow) and the smoothed distance to land (getSmoothLandDistance, in UNIT_DISTANCE), 4 floats per corner,
+     /// the appended triangles with (value, 0, 0, value)
+     const std::vector<float>& getCornerAttributes() const { return attributes_; }
++    /// Changes with every build and every appendTriangles (the arrays per corner are uploaded again)
++    unsigned getSerial() const { return serial_; }
+     unsigned getWidth() const { return width_; }
+     unsigned getHeight() const { return height_; }
+     /// Flow of the rivers on this water (graphicsMod::riverFlow, built by the caller when wanted; not owned): the
+@@ -538,6 +540,7 @@ private:
+     std::vector<uint8_t> surfRock_;
+     std::array<unsigned, 2> surfTextureSize_ = {{0, 0}};
+     unsigned surfSerial_ = 0;
++    unsigned serial_ = 0;
+     void buildSurfDistance(const std::vector<bool>& isWater);
+ };
+ 
+@@ -913,7 +916,7 @@ public:
+     void drawShoreEdge(unsigned buffer, const std::vector<int>& firsts, const std::vector<int>& counts,
+                        bool swash = false) const;
+     /// The surf is on (water_surf > 0 in this landscape): the swash needs its own pass after the roads
+-    bool hasSurf() const { return surfArray_ != nullptr && surfOn_; }
++    bool hasSurf() const { return surfArray_ && surfOn_; }
+     /// What is drawn are edge textures of the water over the land (bound on unit 0): clamped while the scope is open
+     /// (see EdgeRowClamp)
+     void clampEdgeTexture();
+@@ -929,7 +932,7 @@ private:
+     bool swampArray_ = false;
+     /// The surf per corner (ShoreDistance::getCornerSurf) is bound as an array on texture unit 4, the texture of the
+     /// surf distance on unit SURF_TEXTURE_UNIT (the texture bound there before is restored)
+-    const float* surfArray_ = nullptr;
++    bool surfArray_ = false;
+     int prevSurfTexture_ = 0;
+     /// The surf is on (the arrays of the surf are also bound for the flow of the rivers alone, graphicsMod::riverFlow)
+     bool surfOn_ = false;
+diff --git a/libs/s25main/graphicsMod/water/ShoreDistance.cpp b/libs/s25main/graphicsMod/water/ShoreDistance.cpp
+index d9c5d58eb..cab3fddcb 100644
+--- a/libs/s25main/graphicsMod/water/ShoreDistance.cpp
++++ b/libs/s25main/graphicsMod/water/ShoreDistance.cpp
+@@ -18,6 +18,12 @@
+ namespace graphicsMod::waterSurface {
+ 
+ namespace {
++    /// A new serial for a build of a shore distance, unique among all of them
++    unsigned nextSerial()
++    {
++        static unsigned serial = 0;
++        return ++serial;
++    }
+ } // namespace
+ 
+ void ShoreDistance::build(unsigned width, unsigned height, const std::vector<bool>& isWater,
+@@ -274,6 +280,7 @@ void ShoreDistance::build(unsigned width, unsigned height, const std::vector<boo
+     // Surf distance: signed Euclidean distance on the ground plane to the border between water and land triangles,
+     // sampled as a texture (SURF_TEXELS per node spacing), filtered smoothly by the shader
+     buildSurfDistance(isWater);
++    serial_ = nextSerial();
+     surfCorners_.assign(static_cast<size_t>(numNodes) * 2 * 3 * SURF_FLOATS, 0.f);
+     corners_.assign(static_cast<size_t>(numNodes) * 2 * 3, 0.f);
+     attributes_.assign(static_cast<size_t>(numNodes) * 2 * 3 * 4, 0.f);
+@@ -336,6 +343,7 @@ void ShoreDistance::appendTriangles(const std::vector<float>& cornerValues, cons
+         attributes_.push_back(0.f);
+         attributes_.push_back(landValues.empty() ? cornerValues[i] : landValues[i]);
+     }
++    serial_ = nextSerial();
+ }
+ 
+ void ShoreDistance::buildSurfDistance(const std::vector<bool>& isWater)
+@@ -424,8 +432,7 @@ void ShoreDistance::buildSurfDistance(const std::vector<bool>& isWater)
+               static_cast<uint8_t>(std::lround(std::clamp(rock, 0.f, 1.f) * 255.f));
+         }
+     }
+-    static unsigned serial = 0;
+-    surfSerial_ = ++serial;
++    surfSerial_ = nextSerial();
+ }
+ 
+ float ShoreDistance::getSurfDistanceAt(const std::vector<bool>& isWater, float px, float py) const

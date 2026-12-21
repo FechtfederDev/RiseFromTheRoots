@@ -1,0 +1,3291 @@
+From 4f34b21b0d943bdee0610c210a85589b264cb478 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 035/677] Graphics mod: world look, switch hooks and the game
+ world view
+
+---
+ libs/s25main/CMakeLists.txt                   |   7 +
+ libs/s25main/graphicsMod/SwitchHooks.cpp      |  80 +++
+ libs/s25main/graphicsMod/WorldLook.cpp        | 541 ++++++++++++++++++
+ libs/s25main/graphicsMod/WorldLook.h          | 156 +++++
+ libs/s25main/graphicsMod/WorldViewHook.cpp    | 108 ++++
+ libs/s25main/graphicsMod/WorldViewHook.h      |  93 +++
+ libs/s25main/graphicsMod/frame/Pass.cpp       |  97 ++++
+ libs/s25main/graphicsMod/frame/Pass.h         |  67 +++
+ libs/s25main/graphicsMod/main/switches.inc    |   6 +
+ libs/s25main/world/GameWorldView.cpp          |  46 +-
+ tests/s25Main/UI/testColourWorldMenu.cpp      | 117 ++++
+ .../s25Main/integration/testGameWorldView.cpp |  48 ++
+ .../simple/testGraphicsModFallback.cpp        | 193 +++++++
+ .../simple/testGraphicsModMenuItems.cpp       | 264 +++++++++
+ .../simple/testGraphicsModSettings.cpp        | 468 +++++++++++++++
+ .../simple/testGraphicsModSwitches.cpp        | 281 +++++++++
+ tests/s25Main/simple/testModKeys.cpp          | 406 +++++++++++++
+ 17 files changed, 2959 insertions(+), 19 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/SwitchHooks.cpp
+ create mode 100644 libs/s25main/graphicsMod/WorldLook.cpp
+ create mode 100644 libs/s25main/graphicsMod/WorldLook.h
+ create mode 100644 libs/s25main/graphicsMod/WorldViewHook.cpp
+ create mode 100644 libs/s25main/graphicsMod/WorldViewHook.h
+ create mode 100644 libs/s25main/graphicsMod/frame/Pass.cpp
+ create mode 100644 libs/s25main/graphicsMod/frame/Pass.h
+ create mode 100644 tests/s25Main/UI/testColourWorldMenu.cpp
+ create mode 100644 tests/s25Main/simple/testGraphicsModFallback.cpp
+ create mode 100644 tests/s25Main/simple/testGraphicsModMenuItems.cpp
+ create mode 100644 tests/s25Main/simple/testGraphicsModSettings.cpp
+ create mode 100644 tests/s25Main/simple/testGraphicsModSwitches.cpp
+ create mode 100644 tests/s25Main/simple/testModKeys.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index 960f1bcec..9f1aa19b8 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -23,6 +23,10 @@ if(RTTR_HD_ASSETS)
+     find_package(ZLIB REQUIRED)
+ endif()
+ 
++# World look (--look <package>): the game world is post-processed with GLSL shaders from a look package.
++# Needs no library, only OpenGL framebuffer objects and shaders at runtime (else the world is drawn as before).
++# Off: --look reports that it is not available.
++option(RTTR_WORLD_LOOK "Build support for world look packages (--look <folder>, GLSL post-processing)" OFF)
+ 
+ # Water surface (graphicsMod/WaterSurface): water terrain drawn with a GLSL shader instead of the animated texture,
+ # shown together with the world look (needs RTTR_WORLD_LOOK to be switched on in game). Needs no library.
+@@ -146,6 +150,9 @@ target_link_libraries(s25Main PUBLIC
+ if(RTTR_CAPTURE_MODE)
+     target_link_libraries(s25Main PRIVATE ZLIB::ZLIB)
+ endif()
++if(RTTR_WORLD_LOOK)
++    target_compile_definitions(s25Main PRIVATE RTTR_WORLD_LOOK)
++endif()
+ if(RTTR_WATER_SHADER)
+     target_compile_definitions(s25Main PRIVATE RTTR_WATER_SHADER)
+ endif()
+diff --git a/libs/s25main/graphicsMod/SwitchHooks.cpp b/libs/s25main/graphicsMod/SwitchHooks.cpp
+new file mode 100644
+index 000000000..92e804b5f
+--- /dev/null
++++ b/libs/s25main/graphicsMod/SwitchHooks.cpp
+@@ -0,0 +1,80 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GraphicsModSwitches.h"
++#include "NewLook.h"
++#include "OverlayFont.h"
++#include "RiverFlow.h"
++#include "WaterSurface.h"
++#include "WorldLook.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/Glsl.h"
++#include "hd/HdAssets.h"
++
++// The functions of the switches that act on more than their value in the register (graphicsMod::switches::Hooks).
++// Part of the adapter: it knows the features, so the register, the menu and the keys of the mod need not.
++namespace graphicsMod { namespace switches {
++
++    namespace {
++        template<void (*F)(bool)>
++        void applyFlag(unsigned value)
++        {
++            F(value != 0);
++        }
++        template<bool (*F)()>
++        unsigned currentFlag()
++        {
++            return F() ? 1u : 0u;
++        }
++
++        /// Development: the GLSL files from the source folder (on) or the embedded ones (off), all shaders built anew
++        void applyGlslFromFiles(unsigned value)
++        {
++            if((value != 0) == glsl::isFromFiles())
++                return;
++            glsl::setFromFiles(value != 0);
++            glContext::rebuild();
++        }
++
++        std::string getLookProblem()
++        {
++            const worldLook::Info info = worldLook::getInfo();
++            return info.failed ? info.error : "";
++        }
++    } // namespace
++
++    const std::vector<Hooks>& getHooks()
++    {
++        using K = reg::Key;
++        static const std::vector<Hooks> hooks = {
++          {K::hd, applyFlag<hdAssets::setShown>, currentFlag<hdAssets::isShown>, hdAssets::isLoaded, nullptr, nullptr},
++          // Switched by a key the look sets its shaders up at once (needs the GL context), so the notice tells whether
++          // it is available
++          {K::look, applyFlag<worldLook::setShown>, currentFlag<worldLook::isShown>, worldLook::isAvailable,
++           worldLook::toggle, getLookProblem},
++          // Passes of the look package (color and light), for comparing in game (feature key "look_net")
++          {K::look_passes, applyFlag<worldLook::setPassesEnabled>, currentFlag<worldLook::arePassesEnabled>,
++           worldLook::isLoaded, nullptr, nullptr},
++          // Development: switching it on reads the GLSL files of the source again (also the command glsl_reload)
++          {K::glsl_reload, applyGlslFromFiles, currentFlag<glsl::isFromFiles>, glsl::hasFolder, nullptr, nullptr},
++          {K::new_look, applyFlag<newLook::setOn>, currentFlag<newLook::isOn>, newLook::isAvailable, nullptr, nullptr},
++          {K::hd_world, [](unsigned v) { hdAssets::setAreaEnabled(hdAssets::Area::World, v != 0); },
++           [] { return hdAssets::isAreaEnabled(hdAssets::Area::World) ? 1u : 0u; }, hdAssets::isLoaded, nullptr,
++           nullptr},
++          {K::hd_ui, [](unsigned v) { hdAssets::setAreaEnabled(hdAssets::Area::Ui, v != 0); },
++           [] { return hdAssets::isAreaEnabled(hdAssets::Area::Ui) ? 1u : 0u; }, hdAssets::isLoaded, nullptr, nullptr},
++          {K::hd_player_smooth, hdAssets::setPlayerSmooth, hdAssets::getPlayerSmooth, nullptr, nullptr, nullptr},
++          {K::water_river_view, applyFlag<riverFlow::setView>, currentFlag<riverFlow::isViewOn>,
++           waterSurface::isAvailable, nullptr, nullptr},
++          // Only with a look package that has moods (sub folders mood1..n). 0 to 2 are the colour world of the
++          // options menu (graphicsMod::colourWorld), 3 only here
++          {K::look_mood, worldLook::setMood, worldLook::getMood, [] { return worldLook::getNumMoods() > 0; }, nullptr,
++           nullptr},
++          {K::overlay_font_shown, applyFlag<overlayFont::setEnabled>, currentFlag<overlayFont::isEnabled>,
++           overlayFont::isLoaded, nullptr, nullptr},
++        };
++        return hooks;
++    }
++
++}} // namespace graphicsMod::switches
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+new file mode 100644
+index 000000000..71afb53ed
+--- /dev/null
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -0,0 +1,541 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "WorldLook.h"
++#include "CaptureMask.h"
++#include "GamePlayer.h"
++#include "GlobalVars.h"
++#include "Register.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/GBuffer.h"
++#include "graphicsMod/ObjectHook.h"
++#include "graphicsMod/ObjectList.h"
++#include "graphicsMod/ObjectShadow.h"
++#include "graphicsMod/SpriteHook.h"
++#include "graphicsMod/WallLight.h"
++#include "graphicsMod/WaterReflection.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/PostChain.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/frame/Pass.h"
++#include "world/GameWorldBase.h"
++#include "world/GameWorldView.h"
++#include "gameTypes/RoadBuildState.h"
++#include "gameData/WorldDescription.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <boost/filesystem.hpp>
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <utility>
++
++namespace graphicsMod::worldLook {
++namespace reg = graphicsMod::reg;
++
++namespace {
++    struct State
++    {
++        std::optional<graphicsMod::PostChainDesc> desc;
++        std::unique_ptr<graphicsMod::PostChain> chain;
++        bool passesEnabled = true;
++        std::string error;
++        /// The mask pass of this frame drew the G-buffer for the object shadows: size of the world
++        bool objectShadow = false;
++        unsigned objectShadowSize[2] = {0, 0};
++        /// Water reflections in this frame and the world position at the centre of the view
++        bool waterReflection = false;
++        PointF reflectionCenter;
++        unsigned reflectionMapHeight = 0;
++        /// Folder of the package and the mood wanted (setting); its moods (sub folders mood1..moodN) and the one shown
++        /// are in the frame context
++        std::string dir;
++        unsigned wantedMood = 0;
++
++        ~State()
++        {
++            // At exit the GL context is already gone: the driver frees the resources
++            (void)chain.release();
++        }
++    };
++    State& state()
++    {
++        static State s;
++        return s;
++    }
++    /// What the features read of the look (shown, suppressed, drawing, mood)
++    graphicsMod::frame::FrameContext& context() { return graphicsMod::frame::detail::edit(); }
++
++    /// Chain for the current GL context, created on first use. nullptr if the driver lacks something.
++    graphicsMod::PostChain* getChain()
++    {
++        State& s = state();
++        if(s.chain || reg::isFailed(reg::Key::look) || !s.desc)
++            return s.chain.get();
++        // A new GL context gets a new chain (programs, textures and framebuffers belong to the old one)
++        static const bool registered = [] {
++            graphicsMod::glContext::addReleaser([](bool contextCurrent) noexcept {
++                if(contextCurrent)
++                    state().chain.reset();
++                else
++                    (void)state().chain.release();
++            });
++            return true;
++        }();
++        (void)registered;
++        try
++        {
++            s.chain = std::make_unique<graphicsMod::PostChain>(*s.desc, graphicsMod::glContext::getProcLoader());
++            LOG.write("World look '%1%': %2% shader passes ready\n") % s.desc->name % s.desc->passes.size();
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::look, e.what());
++            s.error = e.what();
++            LOG.write("World look '%1%' is not available, drawing the original: %2%\n") % s.desc->name % s.error;
++        }
++        return s.chain.get();
++    }
++    std::string moodDir(const std::string& dir, unsigned mood)
++    {
++        return mood == 0 ? dir : (boost::filesystem::path(dir) / ("mood" + std::to_string(mood))).string();
++    }
++
++    /// Show the mood wanted (or the highest the package has): load its description, the chain is set up on first use
++    void applyMood()
++    {
++        State& s = state();
++        if(!s.desc)
++            return;
++        const unsigned target = std::min(s.wantedMood, context().numMoods);
++        if(target == context().mood)
++            return;
++        try
++        {
++            graphicsMod::PostChainDesc desc = graphicsMod::PostChainDesc::load(moodDir(s.dir, target));
++            s.chain.reset();
++            s.desc = std::move(desc);
++            // (another package: it may try again)
++            reg::clearFailure(reg::Key::look);
++            s.error.clear();
++            context().mood = target;
++            LOG.write("World look: mood %1% ('%2%')\n") % target % s.desc->name;
++        } catch(const std::exception& e)
++        {
++            LOG.write("World look: cannot load mood %1% from %2%: %3%\n") % target % moodDir(s.dir, target) % e.what();
++        }
++    }
++} // namespace
++
++bool load(const std::string& dir)
++{
++    unload();
++#ifdef RTTR_WORLD_LOOK
++    try
++    {
++        State& s = state();
++        s.desc = graphicsMod::PostChainDesc::load(dir);
++        context().lookLoaded = true;
++        context().lookOn = true;
++        s.dir = dir;
++        unsigned& numMoods = context().numMoods;
++        while(boost::filesystem::exists(boost::filesystem::path(moodDir(dir, numMoods + 1)) / "look.json"))
++            numMoods++;
++        LOG.write("World look '%1%' loaded from %2%: %3% passes%4%\n") % s.desc->name % dir % s.desc->passes.size()
++          % (s.desc->needsMask() ? ", uses the mask" : "");
++        if(numMoods)
++            LOG.write("World look: %1% mood(s) besides the package\n") % numMoods;
++        applyMood();
++        return true;
++    } catch(const std::exception& e)
++    {
++        LOG.write("World look: cannot load %1%: %2%\n") % dir % e.what();
++        return false;
++    }
++#else
++    LOG.write("World look (--look %1%) is not available: this build was configured without RTTR_WORLD_LOOK\n") % dir;
++    return false;
++#endif
++}
++
++void unload()
++{
++    State& s = state();
++    s.chain.reset();
++    s.desc.reset();
++    context().lookLoaded = context().lookOn = false;
++    reg::clearFailure(reg::Key::look);
++    s.error.clear();
++    s.dir.clear();
++    context().numMoods = context().mood = 0;
++}
++
++bool isLoaded()
++{
++    return state().desc.has_value();
++}
++
++void setShadersWithoutPackage(bool enabled)
++{
++    reg::set(reg::Key::shaders, enabled ? 1 : 0);
++}
++
++bool isShadersWithoutPackage()
++{
++    return (reg::value(reg::Key::shaders) != 0);
++}
++
++bool isAvailable()
++{
++    return context().isLookAvailable();
++}
++
++bool isShown()
++{
++    return context().isLookShown();
++}
++
++void setShown(bool shown)
++{
++    context().lookOn = shown;
++}
++
++bool toggle()
++{
++    if(!isAvailable())
++        return false;
++    setShown(!isShown());
++    const State& s = state();
++    if(!s.desc)
++    {
++        LOG.write("World shaders (without look package) switched %1%\n") % (context().lookOn ? "on" : "off");
++        return true;
++    }
++    // Set the shaders up now, so the state below (and a message in game) tells whether the look is available
++    if(isShown())
++        getChain();
++    // Make a key press without visible effect traceable in the log
++    if(reg::isFailed(reg::Key::look))
++        LOG.write("World look '%1%' switched %2%, but it is not available, drawing the original: %3%\n") % s.desc->name
++          % (context().lookOn ? "on" : "off") % s.error;
++    else
++        LOG.write("World look '%1%' switched %2%\n") % s.desc->name % (context().lookOn ? "on" : "off");
++    return true;
++}
++
++void setPassesEnabled(bool enabled)
++{
++    state().passesEnabled = enabled;
++}
++
++void setMood(unsigned mood)
++{
++    state().wantedMood = mood;
++    applyMood();
++}
++
++unsigned getMood()
++{
++    return context().mood;
++}
++
++unsigned getNumMoods()
++{
++    return context().numMoods;
++}
++
++bool arePassesEnabled()
++{
++    return state().passesEnabled;
++}
++
++Info getInfo()
++{
++    const State& s = state();
++    Info info;
++    if(!s.desc)
++        return info;
++    info.name = s.desc->name;
++    info.package = true;
++    info.numPasses = static_cast<unsigned>(s.desc->passes.size());
++    info.needsMask = s.desc->needsMask();
++    info.failed = reg::isFailed(reg::Key::look);
++    info.error = s.error;
++    info.mood = context().mood;
++    info.numMoods = context().numMoods;
++    if(s.chain)
++    {
++        info.gpuMs = s.chain->getLastGpuMs();
++        info.variant = s.chain->getVariant();
++        info.textureMB = s.chain->getTextureBytes() / (1024. * 1024.);
++    }
++    return info;
++}
++
++bool readMask(std::vector<uint8_t>& rgba, unsigned& width, unsigned& height)
++{
++    const State& s = state();
++    const unsigned texture = s.chain ? s.chain->getMaskTexture() : 0u;
++    if(!texture)
++        return false;
++    width = s.chain->getSize()[0];
++    height = s.chain->getSize()[1];
++    rgba.resize(static_cast<size_t>(width) * height * 4u);
++    VIDEODRIVER.bindTexture(texture);
++    glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
++    VIDEODRIVER.bindTexture(0);
++    return true;
++}
++
++DrawScope::DrawScope(GameWorldView& view) : view_(view), active_(false), prevViewer_(context().world.viewer)
++{
++    // The ground decoration of the terrain leaves out what the game shows on the ground in this view
++    graphicsMod::frame::FrameContext& ctx = context();
++    ctx.world.viewer = &view.getViewer();
++    // The far zoom simplification follows the zoom of this view (FrameContext::farZoomKeep)
++    ctx.world.zoom = view.getZoomFactor();
++    graphicsMod::wallLight::setFarKeep(ctx.farZoomKeep(1));
++    // The frame profiler reports the time per pass of the frame (graphicsMod::frame::getPasses)
++    static const bool profileGroups = [] {
++        graphicsMod::frame::setProfileGroups();
++        graphicsMod::frameProfile::setQuit([] { GLOBALVARS.notdone = false; });
++        return true;
++    }();
++    (void)profileGroups;
++    // Parts of the mod that draw a bitmap themselves take its texture from the sprite hook (e.g. the rubble of a fire)
++    ctx.spriteTexture = [](glArchivItem_BitmapBase& bmp) { return graphicsMod::spriteHook::getTexture(bmp); };
++    State& s = state();
++    // Without package there are no passes: the shaders of the world draw with the world (appliesToWorld)
++    if(!isShown() || !s.desc || !s.passesEnabled || ctx.lookSuppressed || ctx.lookDrawing || captureMask::isActive())
++        return;
++    GLint viewport[4];
++    glGetIntegerv(GL_VIEWPORT, viewport);
++    graphicsMod::PostChain* chain = getChain();
++    if(!chain || viewport[0] != 0 || viewport[1] != 0 || viewport[2] <= 0 || viewport[3] <= 0)
++        return;
++    // Uniform values per landscape (e.g. white balance), if the package has variants for it
++    const GameWorldBase& world = view.getWorld();
++    std::optional<graphicsMod::frameProfile::Scope> profileSetup;
++    profileSetup.emplace(graphicsMod::frameProfile::LookSetup);
++    chain->setVariant(world.getDescription().get(world.getLandscapeType()).name);
++    // Wall light: needs the mask pass, also if the look itself does not read the mask
++    const bool wallLight = graphicsMod::wallLight::isWanted();
++    // The G-buffer is drawn in the mask pass too, also for the object shadows that read it
++    const bool objectShadow = graphicsMod::objectShadow::isWanted();
++    // Water reflections only where the zoom shows them: far out neither the pass nor the figures in the G-buffer
++    const float screenPerWorld = view.getZoomFactor() * VIDEODRIVER.getDpiScale();
++    const bool waterReflection = graphicsMod::waterReflection::beginFrame(screenPerWorld);
++    const bool gbuffer = graphicsMod::gbuffer::isWanted() || objectShadow || waterReflection;
++    s.objectShadow = false;
++    s.waterReflection = false;
++    chain->setMaskWanted(wallLight || gbuffer);
++    chain->setSourceFilter(nullptr);
++    try
++    {
++        chain->begin(static_cast<unsigned>(viewport[2]), static_cast<unsigned>(viewport[3]));
++    } catch(const std::exception& e)
++    {
++        reg::fail(reg::Key::look, e.what());
++        s.error = e.what();
++        s.chain.reset();
++        LOG.write("World look is not available, drawing the original: %1%\n") % s.error;
++        return;
++    }
++    profileSetup.reset();
++    if(chain->hasMask())
++    {
++        // Mask pass after the image (finish): the image records its objects for it (graphicsMod::objectList)
++        Mask mask{wallLight,
++                  gbuffer,
++                  objectShadow,
++                  waterReflection,
++                  screenPerWorld,
++                  static_cast<unsigned>(viewport[2]),
++                  static_cast<unsigned>(viewport[3]),
++                  {},
++                  {}};
++        glGetFloatv(GL_PROJECTION_MATRIX, mask.projection.data());
++        glGetFloatv(GL_MODELVIEW_MATRIX, mask.modelview.data());
++        mask_ = mask;
++        graphicsMod::objectList::request();
++    }
++    ctx.lookDrawing = true;
++    active_ = true;
++}
++
++void DrawScope::drawMask(const Mask& mask)
++{
++    graphicsMod::frame::FrameContext& ctx = context();
++    State& s = state();
++    graphicsMod::PostChain* chain = s.chain.get();
++    GameWorldView& view = view_;
++    const GameWorldBase& world = view.getWorld();
++    // The world is drawn again from the matrices of the frame (GameWorldView::Draw has moved them for the image)
++    std::array<float, 16> projection{}, modelview{};
++    glGetFloatv(GL_PROJECTION_MATRIX, projection.data());
++    glGetFloatv(GL_MODELVIEW_MATRIX, modelview.data());
++    GLint scissor[4];
++    glGetIntegerv(GL_SCISSOR_BOX, scissor);
++    glMatrixMode(GL_PROJECTION);
++    glLoadMatrixf(mask.projection.data());
++    glMatrixMode(GL_MODELVIEW);
++    glLoadMatrixf(mask.modelview.data());
++    const auto restore = [&]() {
++        glScissor(scissor[0], scissor[1], scissor[2], scissor[3]);
++        glMatrixMode(GL_PROJECTION);
++        glLoadMatrixf(projection.data());
++        glMatrixMode(GL_MODELVIEW);
++        glLoadMatrixf(modelview.data());
++    };
++    try
++    {
++        // Mask pass: the world a second time with flat ids (layers, player colors, shadows) into the mask
++        // (the G-buffer from the same pass, see graphicsMod::gbuffer::MaskScope)
++        std::optional<graphicsMod::gbuffer::MaskScope> gbufferScope;
++        {
++            const graphicsMod::frameProfile::Scope profileClear(graphicsMod::frameProfile::MaskClear);
++            if(mask.gbuffer)
++            {
++                // Set by the terrain hook in this pass if only some figures can mirror in water
++                ctx.world.reflectingNodes = nullptr;
++                try
++                {
++                    // The water reflections stay in the view: a margin only for the object shadows (and to
++                    // look at the G-buffer)
++                    gbufferScope.emplace(mask.width, mask.height, mask.screenPerWorld, chain->getMaskTexture(),
++                                         mask.waterReflection, graphicsMod::gbuffer::isWanted() || mask.objectShadow);
++                } catch(const std::exception&)
++                {}
++            }
++            chain->bindMask();
++        }
++        std::vector<unsigned> playerColors;
++        for(unsigned i = 0; i < world.getNumPlayers(); i++)
++            playerColors.push_back(world.getPlayer(i).isUsed() ? world.getPlayer(i).color : 0u);
++        RoadBuildState road;
++        road.mode = RoadBuildMode::Disabled;
++        const bool recordLight = mask.wallLight && graphicsMod::wallLight::beginMask();
++        {
++            const MaskScope maskScope(std::move(playerColors));
++            const graphicsMod::frameProfile::Scope profileMask(graphicsMod::frameProfile::MaskPass);
++            view.draw(road, MapPoint::invalid(), false);
++            // G-buffer: the strips left of and above the view (only into the G-buffer, the mask is complete)
++            if(gbufferScope)
++            {
++                gbufferScope->drawMargin([&view]() { graphicsMod::objectHook::drawGBufferMargin(view); });
++                s.objectShadow = mask.objectShadow;
++                s.waterReflection = mask.waterReflection;
++                s.reflectionCenter = PointF(view.getOffset()) + PointF(view.getSize()) / 2.f;
++                s.reflectionMapHeight = world.getHeight();
++                s.objectShadowSize[0] = mask.width;
++                s.objectShadowSize[1] = mask.height;
++            }
++        }
++        ctx.world.reflectingNodes = nullptr;
++        if(recordLight)
++        {
++            graphicsMod::wallLight::endMask();
++            const unsigned width = mask.width, height = mask.height;
++            chain->setSourceFilter([width, height](unsigned image, unsigned maskTexture) {
++                graphicsMod::wallLight::filterImage(image, maskTexture, width, height);
++            });
++        }
++        chain->endMask();
++    } catch(const std::exception& e)
++    {
++        ctx.world.reflectingNodes = nullptr;
++        if(graphicsMod::wallLight::isRecording())
++            graphicsMod::wallLight::endMask();
++        reg::fail(reg::Key::look, e.what());
++        s.error = e.what();
++        s.chain.reset();
++        s.objectShadow = false;
++        s.waterReflection = false;
++        LOG.write("World look is not available, drawing the original: %1%\n") % s.error;
++    }
++    restore();
++}
++
++DrawScope::~DrawScope()
++{
++    finish();
++    context().world.viewer = prevViewer_;
++    context().world.zoom = 1.f;
++}
++
++void DrawScope::finish()
++{
++    if(!active_)
++        return;
++    active_ = false;
++    State& s = state();
++    if(mask_)
++    {
++        const Mask mask = *mask_;
++        mask_.reset();
++        drawMask(mask);
++    }
++    context().lookDrawing = false;
++    if(s.chain)
++    {
++        // Shadows of the objects on each other: onto the world before the passes of the look
++        if(s.objectShadow)
++        {
++            s.objectShadow = false;
++            const graphicsMod::frameProfile::Scope profileObjectShadow(graphicsMod::frameProfile::ObjectShadow);
++            graphicsMod::objectShadow::apply(s.chain->getMaskTexture(), s.objectShadowSize[0], s.objectShadowSize[1]);
++        }
++        // Reflections of the shore in the water (after the object shadows, they are part of what is mirrored)
++        if(s.waterReflection)
++        {
++            s.waterReflection = false;
++            const graphicsMod::frameProfile::Scope profileReflection(graphicsMod::frameProfile::WaterReflection);
++            graphicsMod::waterReflection::apply(s.chain->getMaskTexture(), s.objectShadowSize[0], s.objectShadowSize[1],
++                                                s.reflectionCenter, s.reflectionMapHeight);
++        }
++        s.chain->finish();
++        // The chain leaves texture 0 bound on unit 0: keep the texture cache of the video driver in sync
++        VIDEODRIVER.bindTexture(0);
++    }
++}
++
++bool appliesToWorld()
++{
++    return context().isLookActive();
++}
++
++bool isMaskPass()
++{
++    return context().isMaskPass();
++}
++
++bool isImageBeforeMaskPass()
++{
++    return context().isImageBeforeMaskPass();
++}
++
++MaskScope::MaskScope(std::vector<unsigned> playerColors)
++{
++    captureMask::begin(std::move(playerColors));
++    context().maskActive = true;
++}
++
++MaskScope::~MaskScope()
++{
++    captureMask::end();
++    context().maskActive = false;
++}
++
++Suppress::Suppress()
++{
++    context().lookSuppressed++;
++}
++
++Suppress::~Suppress()
++{
++    context().lookSuppressed--;
++}
++
++} // namespace graphicsMod::worldLook
+diff --git a/libs/s25main/graphicsMod/WorldLook.h b/libs/s25main/graphicsMod/WorldLook.h
+new file mode 100644
+index 000000000..46b48db36
+--- /dev/null
++++ b/libs/s25main/graphicsMod/WorldLook.h
+@@ -0,0 +1,156 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <vector>
++
++class GameWorldView;
++class GameWorldViewer;
++
++/// New look of the game world: after drawing the world, a chain of GLSL shaders from a look package (--look <dir>,
++/// graphicsMod::PostChainDesc) processes it on the GPU and writes the result back. Overlays of the world view
++/// (names, build marks, mouse) and the user interface are drawn afterwards, unchanged.
++///
++/// Display only: nothing in game state, savegames, replays or network changes. An own key (look_key of the graphics
++/// mod, independent of the key for HD graphics) switches instantly between new and original look. Without a package,
++/// when switched off or when the OpenGL driver lacks something (framebuffer objects, GLSL version), the world is drawn
++/// directly as before.
++namespace graphicsMod::worldLook {
++
++/// Load the package <dir>/look.json (shaders are compiled on first use). Returns false on errors.
++bool load(const std::string& dir);
++/// Drop the package and its GL resources (needs the GL context if it was used)
++void unload();
++/// True if a package is loaded
++bool isLoaded();
++/// Shaders of the world (water, terrain, coast, lava; each with its own switch) also without a package: the world
++/// pass then only draws them, without passes. Off by default, so without package nothing changes (settings key
++/// "shaders", command line --shaders). A package loaded later takes precedence.
++void setShadersWithoutPackage(bool enabled);
++bool isShadersWithoutPackage();
++/// True if the look can be shown: a package is loaded or the shaders are switched on without one
++bool isAvailable();
++/// Main switch: true if the look is available and switched on
++bool isShown();
++void setShown(bool shown);
++/// Switch the look on or off (sets the shaders up when switched on, needs the GL context). Returns false (and does
++/// nothing) if the look is not available
++bool toggle();
++/// Switch of the passes of the package (color and light), default on. Off: while the look is shown, the world is drawn
++/// without the passes, the water and terrain shaders stay (they follow isShown, see appliesToWorld). Display only, for
++/// comparing single features in game (graphicsMod::modKeys, feature "look_net").
++void setPassesEnabled(bool enabled);
++bool arePassesEnabled();
++/// Mood of the light (setting look_mood): 0 the package itself, n > 0 the package in its sub folder mood<n> (same
++/// format, e.g. the light net trained on another target). Moods are found when the package is loaded (mood1, mood2,
++/// ... as long as the folder has a look.json). A mood the package lacks falls back to the highest one it has (0
++/// without moods). The shaders of the new mood are set up on first use (needs the GL context). Display only.
++void setMood(unsigned mood);
++/// Highest mood of the setting look_mood
++constexpr unsigned MAX_MOOD = 3;
++/// Mood shown (after the fall back) and the number of moods of the package (without 0)
++unsigned getMood();
++unsigned getNumMoods();
++
++/// State for status displays
++struct Info
++{
++    /// Name of the package, empty for the shaders without package
++    std::string name;
++    /// A package is loaded (false: only the shaders of the world, see setShadersWithoutPackage)
++    bool package = false;
++    unsigned numPasses = 0;
++    bool needsMask = false;
++    /// Selected variant of the package (landscape)
++    std::string variant;
++    /// The look could not be set up with this driver (the world is drawn as before), see error
++    bool failed = false;
++    std::string error;
++    /// GPU time of the shaders in an earlier frame, negative if unknown
++    double gpuMs = -1;
++    /// Video memory of the buffers in MB
++    double textureMB = 0;
++    /// Mood shown (setMood) and number of moods of the package
++    unsigned mood = 0;
++    unsigned numMoods = 0;
++};
++Info getInfo();
++
++/// The mask of the last frame drawn with the look (control channel, diagnosis): rows bottom-up as glReadPixels, RGBA.
++/// False without mask.
++bool readMask(std::vector<uint8_t>& rgba, unsigned& width, unsigned& height);
++
++/// Brackets the drawing of the game world in GameWorldView::Draw: while the look is shown, finish() applies the
++/// shaders to what was drawn since construction (the mask, if the look needs it, is drawn in the constructor).
++/// Inactive in the mask pass of the capture mode, while suppressed and when drawn recursively. While it exists, the
++/// viewer of the view is the viewer of the frame context (graphicsMod::frame::World::viewer).
++class DrawScope
++{
++public:
++    explicit DrawScope(GameWorldView& view);
++    ~DrawScope();
++    DrawScope(const DrawScope&) = delete;
++    DrawScope& operator=(const DrawScope&) = delete;
++
++    /// Apply the look now (everything drawn afterwards is not affected). Called automatically at the end. With a
++    /// mask it first draws the mask pass of the image just drawn (objects from the object list of the image).
++    void finish();
++
++private:
++    /// The mask pass the image asked for (drawn in finish)
++    struct Mask
++    {
++        bool wallLight, gbuffer, objectShadow, waterReflection;
++        float screenPerWorld;
++        unsigned width, height;
++        /// Matrices of the frame before GameWorldView::Draw changes them (the mask pass draws the world again)
++        std::array<float, 16> projection, modelview;
++    };
++    void drawMask(const Mask& mask);
++
++    GameWorldView& view_;
++    bool active_;
++    const GameWorldViewer* prevViewer_;
++    std::optional<Mask> mask_;
++};
++
++/// True if what is drawn of the world now gets the new look: the look is shown, not suppressed and this is not a
++/// mask pass. For parts of the look drawn with the world itself (e.g. the water surface), also when its shaders
++/// are not available.
++bool appliesToWorld();
++
++/// True while the look draws the world a second time for its mask (GameWorldView must not advance its zoom then)
++bool isMaskPass();
++
++/// True while the look draws the image of the world, before its mask pass in the same frame (the mask pass may take
++/// what the image prepared for the same view, e.g. the sorted roads)
++bool isImageBeforeMaskPass();
++
++/// While an instance exists, the mask is drawn (captureMask::begin .. end, the mask pass of the look and the masks of
++/// the capture mode): nothing drawn gets the new look (graphicsMod::frame::FrameContext::maskActive)
++class MaskScope
++{
++public:
++    explicit MaskScope(std::vector<unsigned> playerColors);
++    ~MaskScope();
++    MaskScope(const MaskScope&) = delete;
++    MaskScope& operator=(const MaskScope&) = delete;
++};
++
++/// While an instance exists, the world is drawn without the look (e.g. raw images of the capture mode)
++class Suppress
++{
++public:
++    Suppress();
++    ~Suppress();
++    Suppress(const Suppress&) = delete;
++    Suppress& operator=(const Suppress&) = delete;
++};
++
++} // namespace graphicsMod::worldLook
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+new file mode 100644
+index 000000000..a4c97b0a8
+--- /dev/null
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -0,0 +1,108 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/WorldViewHook.h"
++#include "Loader.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/OverlayFont.h"
++#include "graphicsMod/ViewVisibility.h"
++#include "ogl/FontStyle.h"
++#include "ogl/glFont.h"
++#include "world/GameWorldBase.h"
++#include "world/GameWorldView.h"
++#include <algorithm>
++
++namespace graphicsMod::worldViewHook {
++
++namespace {
++    /// The lines of the atlas of the overlay font leave room above and below the glyphs: the lines of a name and its
++    /// productivity or soldiers stand closer, at this part of the height of a line
++    constexpr double OVERLAY_LINE_SPACING = 0.78;
++} // namespace
++
++DrawScope::DrawScope(GameWorldView& view)
++    : view_(view), profileWorld_(frameProfile::World), profile_(std::in_place, frameProfile::LookBegin), look_(view)
++{
++    profile_.reset();
++}
++
++DrawScope::~DrawScope()
++{
++    profile_.reset();
++}
++
++bool DrawScope::isZoomAdvancing() const
++{
++    return !worldLook::isMaskPass();
++}
++
++void DrawScope::beginTerrain()
++{
++    objectHook::observeShips(view_.getViewer(), view_.getFirstPt(), view_.getLastPt());
++}
++
++bool DrawScope::beginObjects()
++{
++    RTTR_Assert(!profile_); // once per frame, before endObjects
++    profile_.emplace(frameProfile::Objects);
++    return objectHook::beginObjects(view_);
++}
++
++void DrawScope::endObjects()
++{
++    RTTR_Assert(profile_); // after beginObjects
++    objectHook::endObjects();
++    profile_.reset();
++    profile_.emplace(frameProfile::Look);
++    look_.finish();
++    profile_.emplace(frameProfile::Gui);
++}
++
++Visibility DrawScope::getVisibility(const MapPoint pt) const
++{
++    return viewVisibility::get(view_.getViewer(), pt);
++}
++
++OverlayScope::OverlayScope(const GameWorldView& view)
++{
++    const float zoom = view.getEffectiveZoomFactor();
++    const Extent size = view.getSize();
++    const PointF shift((size.x - size.x / zoom) / 2.f, (size.y - size.y / zoom) / 2.f);
++    overlayFont::setWorldZoom(zoom, shift.x, shift.y);
++}
++
++OverlayScope::~OverlayScope()
++{
++    overlayFont::setWorldZoom(1.0);
++}
++
++void drawOverlayText(const DrawPoint& pos, const std::string& text, const unsigned color)
++{
++    if(!overlayFont::draw(pos, text, FontStyle::CENTER | FontStyle::VCENTER, color))
++        SmallFont->draw(pos, text, FontStyle::CENTER | FontStyle::VCENTER, color);
++}
++
++unsigned getOverlayLineHeight()
++{
++    const unsigned height = overlayFont::lineHeight();
++    if(!height)
++        return SmallFont->getHeight();
++    return std::max(1u, static_cast<unsigned>(height * OVERLAY_LINE_SPACING));
++}
++
++namespace {
++    float getStoneAltitude(const GameWorldBase& world, const MapPoint pt, const BorderStonePos bPos)
++    {
++        const float altitude = static_cast<float>(world.getNode(pt).altitude);
++        if(bPos == BorderStonePos::OnPoint)
++            return altitude;
++        return (altitude + world.getNode(world.getNeighbour(pt, toDirection(bPos))).altitude) / 2.f;
++    }
++} // namespace
++
++StoneScope::StoneScope(const GameWorldBase& world, const MapPoint pt, const DrawPoint& foot, const BorderStonePos bPos)
++    : scope_(world, pt, foot, getStoneAltitude(world, pt, bPos))
++{}
++
++} // namespace graphicsMod::worldViewHook
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.h b/libs/s25main/graphicsMod/WorldViewHook.h
+new file mode 100644
+index 000000000..a9d5c94b5
+--- /dev/null
++++ b/libs/s25main/graphicsMod/WorldViewHook.h
+@@ -0,0 +1,93 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "DrawPoint.h"
++#include "graphicsMod/ObjectHook.h"
++#include "graphicsMod/WorldLook.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include "hd/HdAssets.h"
++#include "gameTypes/FoWNode.h"
++#include "gameTypes/MapCoordinates.h"
++#include "gameTypes/MapTypes.h"
++#include <optional>
++#include <string>
++
++class GameWorldBase;
++class GameWorldView;
++
++/// The graphics mod in GameWorldView (adapter): the only interface the view of the world draws through. Draw opens a
++/// DrawScope and marks the terrain and the objects in it; each object it draws gets a scope of the object hook
++/// (graphicsMod::objectHook); the texts over the buildings go through the overlay font. Without the mod switched on,
++/// everything is drawn as the original.
++namespace graphicsMod::worldViewHook {
++
++/// GameWorldView::Draw from its start to its end: the frame profiler times the world and its parts, the HD graphics
++/// treat what is drawn as the game world (hdAssets::WorldScope), and the world look brackets the drawing of the world
++/// (worldLook::DrawScope; the names and the GUI after endObjects are not part of it).
++class DrawScope
++{
++public:
++    explicit DrawScope(GameWorldView& view);
++    ~DrawScope();
++    DrawScope(const DrawScope&) = delete;
++    DrawScope& operator=(const DrawScope&) = delete;
++
++    /// False while the world look draws the world a second time for its mask: the view must not advance its zoom then
++    bool isZoomAdvancing() const;
++    /// Before the terrain: the ships the player sees leave their trail for the wake, also out of the view
++    void beginTerrain();
++    /// After the terrain, before the objects. False if the view must not go through its objects: a mask whose image
++    /// recorded them draws them from its object list (objectHook::beginObjects)
++    bool beginObjects();
++    /// After the objects: the world look is applied to the world drawn so far, the GUI of the view follows
++    void endObjects();
++    /// What the viewer sees of the node in this frame (cached per frame for the terrain and the objects)
++    Visibility getVisibility(MapPoint pt) const;
++
++private:
++    GameWorldView& view_;
++    frameProfile::Scope profileWorld_;
++    hdAssets::WorldScope hdWorld_;
++    /// The part of the frame timed now
++    std::optional<frameProfile::Scope> profile_;
++    worldLook::DrawScope look_;
++};
++
++/// While the texts over the buildings are drawn: the zoom of the view scales the projection, the overlay font picks
++/// the atlas of the size really drawn
++class OverlayScope
++{
++public:
++    explicit OverlayScope(const GameWorldView& view);
++    ~OverlayScope();
++    OverlayScope(const OverlayScope&) = delete;
++    OverlayScope& operator=(const OverlayScope&) = delete;
++};
++
++/// Text over the buildings, centered at pos: with the overlay font if it is shown (overlay_font), else with the small
++/// font of the game
++void drawOverlayText(const DrawPoint& pos, const std::string& text, unsigned color);
++/// Distance of the lines of the texts over the buildings (name, then productivity or soldiers)
++unsigned getOverlayLineHeight();
++
++/// One boundary stone of node pt at its position bPos, drawn with its foot at foot (objectHook::StoneScope on the
++/// altitude of the ground there: of the node, or halfway to the neighbour the stone stands towards)
++class StoneScope
++{
++public:
++    StoneScope(const GameWorldBase& world, MapPoint pt, const DrawPoint& foot, BorderStonePos bPos);
++
++private:
++    objectHook::StoneScope scope_;
++};
++
++using objectHook::BorderScope;
++using objectHook::CatapultScope;
++using objectHook::FigureScope;
++using objectHook::FowScope;
++using objectHook::NodeScope;
++
++} // namespace graphicsMod::worldViewHook
+diff --git a/libs/s25main/graphicsMod/frame/Pass.cpp b/libs/s25main/graphicsMod/frame/Pass.cpp
+new file mode 100644
+index 000000000..a815f2b8c
+--- /dev/null
++++ b/libs/s25main/graphicsMod/frame/Pass.cpp
+@@ -0,0 +1,97 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/frame/Pass.h"
++#include <utility>
++
++namespace graphicsMod::frame {
++
++namespace {
++    using K = reg::Key;
++    namespace fp = frameProfile;
++} // namespace
++
++const std::array<Pass, NUM_PASSES>& getPasses()
++{
++    static const std::array<Pass, NUM_PASSES> passes = {{
++      // World is the rest of GameWorldView::Draw outside its sections, Clear the first use of the window buffer
++      {PassId::Begin,
++       "P0_begin",
++       0,
++       Scene,
++       {},
++       "without package no look",
++       {fp::World, fp::LookBegin, fp::LookSetup, fp::Clear}},
++      // The world a second time with flat ids; with the G-buffer also its margin and the bodies of the main pass
++      {PassId::MaskGBuffer,
++       "P1_mask",
++       0,
++       Mask | GBuffer,
++       {K::wall_light, K::gbuffer, K::object_shadow, K::water_reflection},
++       "without the mask the passes that read it are off",
++       {fp::MaskClear, fp::MaskPass, fp::MaskTerrainPrep, fp::MaskTerrainDraw, fp::MaskOverlays, fp::MaskDeco,
++        fp::MaskPlants, fp::MaskEdges, fp::MaskRoads, fp::MaskObjects, fp::MaskShadow, fp::MaskGBufferFlush,
++        fp::MaskGBufferMargin}},
++      {PassId::Terrain,
++       "P2_terrain",
++       0,
++       Scene,
++       {K::terrain, K::water, K::lava, K::deco, K::roads},
++       "a layer off draws the original triangles",
++       {fp::TerrainPrep, fp::TerrainDraw, fp::Overlays, fp::Deco, fp::Plants, fp::Edges, fp::Roads}},
++      // The snapshot and the composite share one section (measured with P5)
++      {PassId::ShadowSnapshot, "P3_shadow_snapshot", Scene, Shadow, {K::cast_shadow}, "shadows of the original", {}},
++      {PassId::Objects,
++       "P4_objects",
++       0,
++       Scene | Shadow | GBuffer,
++       {},
++       "the original texture per sprite",
++       {fp::Objects}},
++      {PassId::ShadowBlend, "P5_shadow", Shadow, Scene, {K::cast_shadow}, "shadows of the original", {fp::Shadow}},
++      {PassId::GBufferLight,
++       "P6_object_shadow",
++       GBuffer | Mask,
++       Scene,
++       {K::object_shadow},
++       "pass off",
++       {fp::ObjectShadow}},
++      {PassId::Reflection,
++       "P7_reflection",
++       GBuffer | Mask | SceneCopy,
++       Scene,
++       {K::water_reflection},
++       "pass off",
++       {fp::WaterReflection}},
++      {PassId::PostChain,
++       "P8_look",
++       SceneCopy | Mask,
++       Scene,
++       {K::look},
++       "the world without the look",
++       {fp::Look, fp::Pass0, fp::Pass1, fp::Pass2, fp::Pass3, fp::Pass4, fp::Pass5, fp::Pass6, fp::Pass7}},
++      {PassId::Overlays, "P9_overlays", 0, Scene, {K::overlay_font_shown}, "font of the original", {fp::Gui}},
++      // Other is the GPU time of the frame outside the world (windows, desktop, cursor)
++      {PassId::Ui, "P10_ui", 0, Scene, {}, "the original user interface", {fp::Other}},
++    }};
++    return passes;
++}
++
++const Pass& getPass(PassId id)
++{
++    return getPasses()[static_cast<unsigned>(id)];
++}
++
++void setProfileGroups()
++{
++    std::vector<frameProfile::Group> groups;
++    for(const Pass& pass : getPasses())
++    {
++        if(!pass.sections.empty())
++            groups.push_back({pass.name, pass.sections});
++    }
++    frameProfile::setGroups(std::move(groups));
++}
++
++} // namespace graphicsMod::frame
+diff --git a/libs/s25main/graphicsMod/frame/Pass.h b/libs/s25main/graphicsMod/frame/Pass.h
+new file mode 100644
+index 000000000..e8a3b62cf
+--- /dev/null
++++ b/libs/s25main/graphicsMod/frame/Pass.h
+@@ -0,0 +1,67 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include <array>
++#include <vector>
++
++/// The passes of a frame of the graphics mod, in the order they run: what each one reads and writes, which switches
++/// make it run, what is drawn without it and the sections of the frame profiler it is measured with. The order is
++/// fixed here (no render graph sorts it), the adapter calls the passes in this order. The frame profiler sums the
++/// times of the sections per pass (setProfileGroups), so the CPU and GPU time of every pass is known.
++namespace graphicsMod::frame {
++
++/// What a pass reads or writes (bits)
++enum Resource : unsigned
++{
++    Scene = 1u << 0,     ///< the world drawn now (window or target of the look)
++    SceneCopy = 1u << 1, ///< a copy of the world (reflections, passes of the look)
++    Mask = 1u << 2,      ///< ids of layers, player colors and shadows (mask pass)
++    GBuffer = 1u << 3,   ///< heights and bodies of the objects (mask pass)
++    Shadow = 1u << 4,    ///< the ground before the objects and the silhouettes of the cast shadows
++};
++
++enum class PassId : unsigned
++{
++    Begin,          ///< P0 start of the frame: frame context, chain of the look
++    MaskGBuffer,    ///< P1 ids into the mask, heights and bodies into the G-buffer (the world a second time)
++    Terrain,        ///< P2 ground, transitions, edges, ground decoration, roads, surf, terrain shadow
++    ShadowSnapshot, ///< P3 the ground before the objects for the cast shadows
++    Objects,        ///< P4 sprites per node
++    ShadowBlend,    ///< P5 cast shadows blurred and multiplied
++    GBufferLight,   ///< P6 shadows of the objects on each other from the G-buffer
++    Reflection,     ///< P7 reflections in the water
++    PostChain,      ///< P8 passes of the look package
++    Overlays,       ///< P9 names, productivity, construction aids
++    Ui              ///< P10 windows, menus, notice of the switches
++};
++constexpr unsigned NUM_PASSES = 11;
++
++struct Pass
++{
++    PassId id;
++    /// Name of the pass in the frame profile (p_<name>_cpu, p_<name>_gpu)
++    const char* name;
++    /// Resource bits read and written
++    unsigned reads;
++    unsigned writes;
++    /// The pass runs if one of these switches is on (empty: always)
++    std::vector<reg::Key> switches;
++    /// What is drawn if the pass does not run
++    const char* fallback;
++    /// Sections of the frame profiler the pass is measured with (empty: measured with another pass)
++    std::vector<frameProfile::Section> sections;
++};
++
++/// The passes in the order they run
++const std::array<Pass, NUM_PASSES>& getPasses();
++const Pass& getPass(PassId id);
++
++/// Reports the time of the frame per pass in the frame profiler (groups of its sections). Called by the adapter.
++void setProfileGroups();
++
++} // namespace graphicsMod::frame
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index 26a08c06d..e598e9bd3 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -10,11 +10,17 @@
+ GM_SWITCH(hd, Main, true, false, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
+           gettext_noop("Sprites"), gettext_noop("HD"), gettext_noop("HD graphics"), "",
+           gettext_noop("HD graphics (F6)"))
++GM_SWITCH(look, Main, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
++          gettext_noop("Light & shadow"), gettext_noop("Light"), gettext_noop("Shader look"), "",
++          gettext_noop("Shaders (F7)"))
+ GM_SWITCH(new_look, Main, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
+           gettext_noop("Top level"), "", gettext_noop("New look"), "", gettext_noop("New look (F5)"))
+ GM_SWITCH(shaders, Diagnosis, true, true, 0, 1, 0x03, 0, 0, Diagnosis, Diagnosis, "2026-10-24",
+           gettext_noop("Developer/diagnosis"), gettext_noop("Common"), gettext_noop("Shaders without look package"), "",
+           gettext_noop("Shaders without look package"))
++GM_SWITCH(look_passes, Diagnosis, true, false, 0, 1, 0x03, 1, 1, Diagnosis, Diagnosis, "2026-10-24",
++          gettext_noop("Developer/diagnosis"), gettext_noop("Light"), gettext_noop("Look passes"), "look",
++          gettext_noop("Look passes (light and color)"))
+ GM_SWITCH(glsl_reload, Diagnosis, true, false, 0, 1, 0x03, 0, 1, Diagnosis, Diagnosis, "2026-10-25",
+           gettext_noop("Developer/diagnosis"), gettext_noop("Common"), gettext_noop("GLSL from the source folder"), "",
+           gettext_noop("GLSL from the source folder (reload)"))
+diff --git a/libs/s25main/world/GameWorldView.cpp b/libs/s25main/world/GameWorldView.cpp
+index bf14b8c94..89fe51fbc 100644
+--- a/libs/s25main/world/GameWorldView.cpp
++++ b/libs/s25main/world/GameWorldView.cpp
+@@ -3,7 +3,6 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "world/GameWorldView.h"
+-#include "CaptureMask.h"
+ #include "CatapultStone.h"
+ #include "Cheats.h"
+ #include "FOWObjects.h"
+@@ -22,6 +21,7 @@
+ #include "buildings/nobUsual.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "figures/nofFarmhand.h"
++#include "graphicsMod/WorldViewHook.h"
+ #include "helpers/EnumArray.h"
+ #include "helpers/Range.h"
+ #include "helpers/containerUtils.h"
+@@ -138,7 +138,9 @@ struct ObjectBetweenLines
+ 
+ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool drawMouse, unsigned* water)
+ {
+-    setNextZoomFactor();
++    graphicsMod::worldViewHook::DrawScope modScope(*this);
++    if(modScope.isZoomAdvancing())
++        setNextZoomFactor();
+ 
+     const auto windowSize = VIDEODRIVER.getWindowSize();
+     const auto& guiScale = VIDEODRIVER.getGuiScale();
+@@ -169,8 +171,10 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+ 
+     glTranslatef(static_cast<GLfloat>(-offset.x), static_cast<GLfloat>(-offset.y), 0.0f);
+     const TerrainRenderer& terrainRenderer = gwv.getTerrainRenderer();
++    modScope.beginTerrain();
+     terrainRenderer.draw(getFirstPt(), getLastPt(), gwv, water);
+     glTranslatef(static_cast<GLfloat>(offset.x), static_cast<GLfloat>(offset.y), 0.0f);
++    const bool drawObjects = modScope.beginObjects();
+ 
+     const auto& world = getWorld();
+     const auto resourceRevealMode = world.getGameInterface()->GI_GetCheats().getResourceRevealMode();
+@@ -179,6 +183,8 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+     std::vector<ObjectBetweenLines> objsBetweenRows;
+     for(const int y : helpers::range(firstPt.y, lastPt.y + 1))
+     {
++        if(!drawObjects)
++            break;
+         objsBetweenRows.clear();
+         for(const int x : helpers::range(firstPt.x, lastPt.x + 1))
+         {
+@@ -195,12 +201,9 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+                 shortestDistToMouse = std::abs(mouseDist.x) + std::abs(mouseDist.y);
+             }
+ 
+-            const Visibility visibility = gwv.getVisibility(curPt);
++            const Visibility visibility = modScope.getVisibility(curPt);
+ 
+-            {
+-                const captureMask::ScopedLayer maskLayer(captureMask::Layer::Border);
+-                drawBoundaryStone(curPt, curPos, visibility);
+-            }
++            drawBoundaryStone(curPt, curPos, visibility);
+ 
+             if(visibility == Visibility::Visible)
+             {
+@@ -217,7 +220,7 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+                 const FOWObject* fowobj = gwv.getYoungestFOWObject(MapPoint(curPt));
+                 if(fowobj)
+                 {
+-                    const captureMask::ScopedLayer maskLayer(captureMask::layerOf(fowobj->getType()));
++                    const graphicsMod::worldViewHook::FowScope objectScope(*fowobj, curPos);
+                     fowobj->draw(curPos);
+                 }
+             }
+@@ -229,13 +232,18 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+         // Draw objects that are between rows now
+         for(auto& betweenLine : objsBetweenRows)
+         {
+-            const captureMask::ScopedLayer maskLayer(captureMask::layerOf(betweenLine.obj.getGOT()));
++            const graphicsMod::worldViewHook::FigureScope objectScope(world, betweenLine.obj, betweenLine.pos);
+             betweenLine.obj.draw(betweenLine.pos);
+         }
+     }
+ 
++    modScope.endObjects();
++
+     if(show_names || show_productivity)
++    {
++        const graphicsMod::worldViewHook::OverlayScope overlayScope(*this);
+         drawNameProductivityOverlay(terrainRenderer);
++    }
+ 
+     if(isBuildingRadiusEnabled_)
+     {
+@@ -252,7 +260,7 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+         if(gwv.getVisibility(catapultStone->dest_building) == Visibility::Visible
+            || gwv.getVisibility(catapultStone->dest_map) == Visibility::Visible)
+         {
+-            const captureMask::ScopedLayer maskLayer(captureMask::Layer::Other);
++            const graphicsMod::worldViewHook::CatapultScope objectScope;
+             catapultStone->draw(offset);
+         }
+     }
+@@ -424,9 +432,8 @@ void GameWorldView::drawNameProductivityOverlay(const TerrainRenderer& terrainRe
+             if(show_names)
+             {
+                 unsigned color = (no->getGOT() == GO_Type::Buildingsite) ? COLOR_GREY : COLOR_YELLOW;
+-                SmallFont->draw(curPos, _(BUILDING_NAMES[no->getBuildingType()]),
+-                                FontStyle::CENTER | FontStyle::VCENTER, color);
+-                curPos.y += SmallFont->getHeight();
++                graphicsMod::worldViewHook::drawOverlayText(curPos, _(BUILDING_NAMES[no->getBuildingType()]), color);
++                curPos.y += graphicsMod::worldViewHook::getOverlayLineHeight();
+             }
+ 
+             // Draw productivity/soldiers
+@@ -444,7 +451,7 @@ void GameWorldView::drawProductivity(const noBaseBuilding& no, const DrawPoint&
+         unsigned color = COLOR_GREY;
+ 
+         unsigned short p = static_cast<const noBuildingSite&>(no).getBuildProgress();
+-        SmallFont->draw(curPos, (boost::format("(%1% %%)") % p).str(), FontStyle::CENTER | FontStyle::VCENTER, color);
++        graphicsMod::worldViewHook::drawOverlayText(curPos, (boost::format("(%1% %%)") % p).str(), color);
+     } else if(got == GO_Type::NobUsual || got == GO_Type::NobShipyard || got == GO_Type::NobTemple)
+     {
+         const auto& n = static_cast<const nobUsual&>(no);
+@@ -470,7 +477,7 @@ void GameWorldView::drawProductivity(const noBaseBuilding& no, const DrawPoint&
+             else if(p >= 20)
+                 color = COLOR_20_PERCENT;
+         }
+-        SmallFont->draw(curPos, text, FontStyle::CENTER | FontStyle::VCENTER, color);
++        graphicsMod::worldViewHook::drawOverlayText(curPos, text, color);
+     } else if(got == GO_Type::NobMilitary)
+     {
+         // Display amount of soldiers
+@@ -481,8 +488,7 @@ void GameWorldView::drawProductivity(const noBaseBuilding& no, const DrawPoint&
+         else
+             sSoldiers = boost::str(boost::format(_("(%d soldiers)")) % soldiers_count);
+ 
+-        SmallFont->draw(curPos, sSoldiers, FontStyle::CENTER | FontStyle::VCENTER,
+-                        (soldiers_count > 0) ? COLOR_YELLOW : COLOR_RED);
++        graphicsMod::worldViewHook::drawOverlayText(curPos, sSoldiers, (soldiers_count > 0) ? COLOR_YELLOW : COLOR_RED);
+     }
+ }
+ 
+@@ -503,7 +509,7 @@ void GameWorldView::drawFigures(const MapPoint& pt, const DrawPoint& curPos,
+             objsBetweenRows.push_back(ObjectBetweenLines(figure, curPos)); // TODO: Why special handling for ships?
+         else
+         {
+-            const captureMask::ScopedLayer maskLayer(captureMask::layerOf(figure.getGOT()));
++            const graphicsMod::worldViewHook::FigureScope objectScope(getWorld(), figure, curPos, pt);
+             figure.draw(curPos); // Draw normally
+         }
+     }
+@@ -567,7 +573,7 @@ void GameWorldView::drawObject(const MapPoint& pt, const DrawPoint& curPos) cons
+     if(!obj)
+         return;
+ 
+-    const captureMask::ScopedLayer maskLayer(captureMask::layerOf(obj->getGOT()));
++    const graphicsMod::worldViewHook::NodeScope objectScope(getWorld(), pt, curPos, *obj);
+     obj->draw(curPos);
+ }
+ 
+@@ -575,6 +581,7 @@ void GameWorldView::drawBoundaryStone(const MapPoint& pt, const DrawPoint pos, V
+ {
+     if(vis == Visibility::Invisible)
+         return;
++    const graphicsMod::worldViewHook::BorderScope objectScope;
+ 
+     const bool isFoW = vis == Visibility::FogOfWar;
+ 
+@@ -602,6 +609,7 @@ void GameWorldView::drawBoundaryStone(const MapPoint& pt, const DrawPoint pos, V
+                                  / 2.0f);
+         else
+             continue;
++        const graphicsMod::worldViewHook::StoneScope stoneScope(getWorld(), pt, curPos, bPos);
+         LOADER.boundary_stone_cache[nation].draw(curPos, isFoW ? FOW_DRAW_COLOR : COLOR_WHITE, player_color);
+     }
+ }
+diff --git a/tests/s25Main/UI/testColourWorldMenu.cpp b/tests/s25Main/UI/testColourWorldMenu.cpp
+new file mode 100644
+index 000000000..00e285706
+--- /dev/null
++++ b/tests/s25Main/UI/testColourWorldMenu.cpp
+@@ -0,0 +1,117 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Settings.h"
++#include "controls/ctrlComboBox.h"
++#include "graphicsMod/ColourWorld.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/WorldLook.h"
++#include "ingameWindows/iwSettings.h"
++#include "uiHelper/uiHelpers.hpp"
++#include "rttr/test/TmpFolder.hpp"
++#include <boost/filesystem/operations.hpp>
++#include <boost/nowide/fstream.hpp>
++#include <boost/test/unit_test.hpp>
++
++using K = graphicsMod::reg::Key;
++
++namespace cw = graphicsMod::colourWorld;
++
++namespace {
++ctrlComboBox* findComboBox(Window& wnd)
++{
++    for(ctrlComboBox* cb : wnd.getCtrls<ctrlComboBox>())
++    {
++        if(cb->getNumItems() == cw::NUM_VALUES && cb->getText(0) == cw::getName(cw::Value::Original))
++            return cb;
++    }
++    return nullptr;
++}
++
++/// A look package with the moods of the contract (mood1 autumn, mood2 original, mood3 autumn 1), or without moods
++struct MoodPackage
++{
++    rttr::test::TmpFolder dir;
++    bool loaded = false;
++    unsigned prevMood;
++    explicit MoodPackage(bool withMoods) : prevMood(static_cast<unsigned>(SETTINGS.getGraphicsMod().get(K::look_mood)))
++    {
++        for(const char* sub : {"", "mood1", "mood2", "mood3"})
++        {
++            if(*sub && !withMoods)
++                break;
++            boost::filesystem::create_directories(dir / sub);
++            boost::nowide::ofstream(dir / sub / "look.json")
++              << R"({"format": "s2rtt-look", "version": 1, "name": "test)" << sub << R"(", )"
++              << R"("passes": [{"shader": "a.frag", "inputs": ["src"], "outputs": ["out"]}]})";
++            boost::nowide::ofstream(dir / sub / "a.frag") << "#version 120\nvoid main() {}\n";
++        }
++        graphicsMod::worldLook::setMood(0);
++        loaded = graphicsMod::worldLook::load(dir.get().string());
++    }
++    ~MoodPackage()
++    {
++        graphicsMod::worldLook::unload();
++        graphicsMod::worldLook::setMood(0);
++        SETTINGS.getGraphicsMod().set(K::look_mood, static_cast<int>(prevMood));
++    }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(ColourWorldMenu, uiHelper::Fixture)
++
++// Without a look package with moods the entry is there, but does nothing
++BOOST_AUTO_TEST_CASE(DisabledWithoutMoods)
++{
++    const MoodPackage package(false);
++    BOOST_TEST(!cw::isAvailable());
++    iwSettings wnd;
++    ctrlComboBox* cb = findComboBox(wnd);
++    BOOST_TEST_REQUIRE(cb);
++    BOOST_TEST(cb->isReadOnly());
++    BOOST_TEST(!cb->getSelection());
++}
++
++// The settings of the game set the mood at once and keep it in the settings (the main menu, dskOptions, has the same
++// entry, but needs the files of the game to be built)
++BOOST_AUTO_TEST_CASE(ChoiceSetsTheMood)
++{
++    const MoodPackage package(true);
++    if(!package.loaded)
++        return; // Built without RTTR_WORLD_LOOK
++    BOOST_TEST_REQUIRE(cw::isAvailable());
++    {
++        iwSettings wnd;
++        ctrlComboBox* cb = findComboBox(wnd);
++        BOOST_TEST_REQUIRE(cb);
++        BOOST_TEST(!cb->isReadOnly());
++        BOOST_TEST((cb->getSelection() == static_cast<unsigned>(cw::Value::European)));
++        // Like a click on an entry of the list: acts at once, without Apply
++        cb->msgListSelectItem(0, static_cast<int>(cw::Value::Original));
++        BOOST_TEST(graphicsMod::worldLook::getMood() == 2u);
++        BOOST_TEST(SETTINGS.getGraphicsMod().get(K::look_mood) == 2);
++        cb->msgListSelectItem(0, static_cast<int>(cw::Value::Autumn));
++        BOOST_TEST(graphicsMod::worldLook::getMood() == 1u);
++        BOOST_TEST(SETTINGS.getGraphicsMod().get(K::look_mood) == 1);
++        cb->msgListSelectItem(0, static_cast<int>(cw::Value::European));
++        BOOST_TEST(graphicsMod::worldLook::getMood() == 0u);
++        BOOST_TEST(SETTINGS.getGraphicsMod().get(K::look_mood) == 0);
++    }
++    {
++        // A new window shows the choice
++        cw::set(cw::Value::Autumn, SETTINGS.getGraphicsMod());
++        iwSettings wnd;
++        BOOST_TEST((findComboBox(wnd)->getSelection() == static_cast<unsigned>(cw::Value::Autumn)));
++    }
++    // A mood without an entry (developer setting, menu on the HD key) selects nothing
++    graphicsMod::worldLook::setMood(3);
++    BOOST_TEST(graphicsMod::worldLook::getMood() == 3u);
++    BOOST_TEST(!cw::getCurrent());
++    iwSettings wnd;
++    ctrlComboBox* cb = findComboBox(wnd);
++    BOOST_TEST_REQUIRE(cb);
++    BOOST_TEST(!cb->getSelection());
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/integration/testGameWorldView.cpp b/tests/s25Main/integration/testGameWorldView.cpp
+index 40b5d27a9..8f5d14c95 100644
+--- a/tests/s25Main/integration/testGameWorldView.cpp
++++ b/tests/s25Main/integration/testGameWorldView.cpp
+@@ -2,20 +2,32 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "CaptureMask.h"
+ #include "PointOutput.h"
++#include "graphicsMod/ObjectHook.h"
+ #include "uiHelper/uiHelpers.hpp"
+ #include "worldFixtures/CreateEmptyWorld.h"
+ #include "worldFixtures/WorldFixture.h"
+ #include "world/GameWorldView.h"
+ #include "world/GameWorldViewer.h"
++#include "nodeObjs/noTree.h"
+ #include "gameData/MapConsts.h"
+ #include "rttr/test/random.hpp"
++#include <glad/glad.h>
+ #include <boost/test/unit_test.hpp>
+ 
+ BOOST_AUTO_TEST_SUITE(GameWorldViewTests)
+ 
+ namespace {
+ using EmptyWorldFixture1P = WorldFixture<CreateEmptyWorld, 1>;
++
++// GL state calls of captureMask::end, not provided by the dummy renderer of the tests
++void APIENTRY noTexEnvi(GLenum, GLenum, GLint) {}
++void APIENTRY noTexEnvf(GLenum, GLenum, GLfloat) {}
++void APIENTRY noTexEnvfv(GLenum, GLenum, const GLfloat*) {}
++void APIENTRY noColorMask(GLboolean, GLboolean, GLboolean, GLboolean) {}
++void APIENTRY noAlphaFunc(GLenum, GLfloat) {}
++void APIENTRY noEnable(GLenum) {}
+ } // namespace
+ 
+ BOOST_FIXTURE_TEST_CASE(HasCorrectDrawCoords, EmptyWorldFixture1P)
+@@ -107,4 +119,40 @@ BOOST_FIXTURE_TEST_CASE(GetsCorrectMaxHeight, EmptyWorldFixture1P)
+     }
+ }
+ 
++BOOST_FIXTURE_TEST_CASE(TreesCountOnceWithMaskPass, EmptyWorldFixture1P)
++{
++    // The mask pass of the graphics mod (world look, capture mode) draws the objects a second time, between
++    // objectHook::beginObjects and endObjects. The trees drawn there must not count for the bird sounds (display only,
++    // nothing audible may change).
++    uiHelper::initGUITests();
++    GameWorldViewer gwv(0, world);
++    const GameWorldView view(gwv, Position(0, 0), Extent(200, 200));
++    const MapPoint pt(3, 4);
++    world.setNO(pt, new noTree(pt, 0, 3));
++    noBase& tree = *world.getNode(pt).obj;
++
++    noTree::resetDrawCounter();
++    tree.draw(DrawPoint(10, 10));
++    BOOST_TEST(noTree::queryDrawCounter() == 1u);
++
++    if(!glTexEnvi)
++    {
++        glTexEnvi = noTexEnvi;
++        glTexEnvf = noTexEnvf;
++        glTexEnvfv = noTexEnvfv;
++        glColorMask = noColorMask;
++        glAlphaFunc = noAlphaFunc;
++        glEnable = noEnable;
++    }
++    captureMask::begin({});
++    graphicsMod::objectHook::beginObjects(view);
++    tree.draw(DrawPoint(10, 10));
++    graphicsMod::objectHook::endObjects();
++    captureMask::end();
++    BOOST_TEST(noTree::queryDrawCounter() == 1u);
++
++    tree.draw(DrawPoint(10, 10));
++    BOOST_TEST(noTree::queryDrawCounter() == 2u);
++}
++
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testGraphicsModFallback.cpp b/tests/s25Main/simple/testGraphicsModFallback.cpp
+new file mode 100644
+index 000000000..10d8ee23c
+--- /dev/null
++++ b/tests/s25Main/simple/testGraphicsModFallback.cpp
+@@ -0,0 +1,193 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/SwitchNotice.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlFramebuffer.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "helpers/format.hpp"
++#include "mygettext/mygettext.h"
++#include <boost/test/unit_test.hpp>
++#include <set>
++#include <stdexcept>
++#include <string>
++
++namespace fallback = graphicsMod::fallback;
++namespace glFramebuffer = graphicsMod::glFramebuffer;
++namespace glProgram = graphicsMod::glProgram;
++namespace reg = graphicsMod::reg;
++
++namespace {
++/// No failures and no forced failures before and after a test
++struct Clean
++{
++    Clean() { clear(); }
++    ~Clean() { clear(); }
++    static void clear()
++    {
++        for(const auto step :
++            {fallback::Step::Capability, fallback::Step::Compile, fallback::Step::Link, fallback::Step::Framebuffer})
++            fallback::forceFailure(step, "");
++        fallback::reset();
++    }
++};
++
++bool tried = false;
++
++GLenum APIENTRY completeStatus(GLenum)
++{
++    return glFramebuffer::FRAMEBUFFER_COMPLETE;
++}
++
++/// What a feature does when it sets up its GL objects: on an exception it reports the failure and draws the original
++bool setUp(const std::string& feature, void (*steps)())
++{
++    if(fallback::isFailed(feature))
++        return false;
++    try
++    {
++        steps();
++        return true;
++    } catch(const std::exception& e)
++    {
++        fallback::fail(feature, e.what());
++        return false;
++    }
++}
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(GraphicsModFallback, Clean)
++
++BOOST_AUTO_TEST_CASE(NothingFailedWithoutFailure)
++{
++    BOOST_TEST(!fallback::anyFailed());
++    BOOST_TEST(!fallback::isFailed("water"));
++    BOOST_TEST(fallback::getError("water").empty());
++    BOOST_TEST(fallback::takeUnreported().empty());
++    BOOST_CHECK_NO_THROW(fallback::require(true, "OpenGL shaders (2.0) are not available"));
++    BOOST_CHECK_THROW(fallback::require(false, "OpenGL shaders (2.0) are not available"), std::runtime_error);
++}
++
++BOOST_AUTO_TEST_CASE(ForcedShaderFailureSwitchesTheFeatureOff)
++{
++    fallback::forceFailure(fallback::Step::Compile, "smoke shader");
++    // The hook fails before GL is touched (no GL context in the tests)
++    BOOST_CHECK_THROW(glProgram::compile(0x8B30, "void main() {}", "smoke shader (fragment)"), std::runtime_error);
++    BOOST_TEST(!setUp("smoke_render", [] {
++        glProgram::build("", "", "smoke shader (vertex)", "smoke shader (fragment)", "smoke link");
++    }));
++    BOOST_TEST(fallback::isFailed("smoke_render"));
++    BOOST_TEST(fallback::anyFailed());
++    BOOST_TEST(fallback::getError("smoke_render") == "smoke shader (vertex): forced failure (test)");
++    BOOST_TEST(!fallback::isFailed("fire_render"));
++    // Reported once, the first error only; a failed feature does not try again
++    fallback::fail("smoke_render", "second error");
++    const auto reported = fallback::takeUnreported();
++    BOOST_TEST_REQUIRE(reported.size() == 1u);
++    BOOST_TEST(reported[0].first == "smoke_render");
++    BOOST_TEST(reported[0].second == "smoke shader (vertex): forced failure (test)");
++    BOOST_TEST(fallback::takeUnreported().empty());
++    tried = false;
++    BOOST_TEST(!setUp("smoke_render", [] { tried = true; }));
++    BOOST_TEST(!tried);
++    // Another pattern: other features are not hit
++    BOOST_CHECK_NO_THROW(fallback::require(true, "fire"));
++    BOOST_TEST(!fallback::isForced(fallback::Step::Compile, "fire shader (flame)"));
++    BOOST_TEST(!fallback::isForced(fallback::Step::Link, "smoke shader (link)"));
++}
++
++BOOST_AUTO_TEST_CASE(ForcedLinkAndCapabilityFailures)
++{
++    fallback::forceFailure(fallback::Step::Link, "lava shader (link)");
++    BOOST_CHECK_THROW(glProgram::link({}, {}, "lava shader (link)"), std::runtime_error);
++    fallback::forceFailure(fallback::Step::Capability, "OpenGL 2.0");
++    BOOST_CHECK_THROW(fallback::require(true, "OpenGL 2.0 functions are missing"), std::runtime_error);
++    BOOST_CHECK_NO_THROW(fallback::require(true, "no framebuffer objects"));
++}
++
++BOOST_AUTO_TEST_CASE(ForcedFramebufferFailure)
++{
++    glFramebuffer::Functions fb;
++    fb.checkFramebufferStatus = completeStatus;
++    BOOST_TEST(fb.isComplete("cast shadow"));
++    fallback::forceFailure(fallback::Step::Framebuffer, "cast shadow");
++    BOOST_TEST(!fb.isComplete("cast shadow"));
++    BOOST_TEST(fb.isComplete("g-buffer"));
++    fallback::fail("cast_shadow", "cast shadow: framebuffer incomplete");
++    BOOST_TEST(fallback::isFailed("cast_shadow"));
++    fallback::forceFailure(fallback::Step::Framebuffer, "");
++    BOOST_TEST(fb.isComplete("cast shadow"));
++}
++
++BOOST_AUTO_TEST_CASE(ResetLetsEveryFeatureTryAgain)
++{
++    fallback::fail("water", "water surface shader: error");
++    fallback::fail("look", "framebuffer object is incomplete");
++    BOOST_TEST(fallback::isFailed("water"));
++    fallback::reset();
++    BOOST_TEST(!fallback::anyFailed());
++    BOOST_TEST(fallback::takeUnreported().empty());
++    // After the reset a new failure is reported again
++    fallback::fail("water", "again");
++    BOOST_TEST(fallback::takeUnreported().size() == 1u);
++}
++
++BOOST_AUTO_TEST_CASE(ClearLetsOneFeatureTryAgain)
++{
++    reg::fail(reg::Key::look, "framebuffer object is incomplete");
++    reg::fail(reg::Key::water, "x");
++    BOOST_TEST(reg::isFailed(reg::Key::look_passes));
++    // Another look package: the look tries again, the water stays off
++    reg::clearFailure(reg::Key::look);
++    BOOST_TEST(!reg::isFailed(reg::Key::look));
++    BOOST_TEST(!reg::isFailed(reg::Key::look_passes));
++    BOOST_TEST(reg::isFailed(reg::Key::water));
++}
++
++BOOST_AUTO_TEST_CASE(DependenciesOfTheRegisterHaveNoCycle)
++{
++    for(const reg::Entry& e : reg::ENTRIES)
++    {
++        BOOST_TEST_INFO(e.key);
++        std::set<const reg::Entry*> seen;
++        for(const reg::Entry* d = &e; d; d = reg::find(d->dependsOn))
++            BOOST_TEST_REQUIRE(seen.insert(d).second);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(FailureSwitchesOffWhatDependsOnIt)
++{
++    using K = reg::Key;
++    BOOST_TEST(!reg::isFailed(K::water));
++    reg::fail(K::water, "water surface shader (fragment): forced failure (test)");
++    BOOST_TEST(reg::isFailed(K::water));
++    // Directly and over a chain (water_river_lake -> water_river -> water)
++    BOOST_TEST(reg::isFailed(K::water_reflection));
++    BOOST_TEST(reg::isFailed(K::water_river_lake));
++    BOOST_TEST(reg::getError(K::water_river_lake) == "water surface shader (fragment): forced failure (test)");
++    BOOST_TEST(!reg::isFailed(K::terrain));
++    BOOST_TEST(reg::getError(K::terrain).empty());
++    // A dependent key fails alone without its parent
++    reg::fail(K::cast_shadow_strength, "x");
++    BOOST_TEST(!reg::isFailed(K::cast_shadow));
++    // The value stays (the settings keep it), only the feature is off
++    BOOST_TEST(reg::value(K::water) == reg::entry(K::water).defaultValue);
++}
++
++BOOST_AUTO_TEST_CASE(NoticeNamesTheFailedFeature)
++{
++    namespace switchNotice = graphicsMod::switchNotice;
++    BOOST_TEST(switchNotice::failureText({}).empty());
++    const std::string text = switchNotice::failureText({{"water", "water surface shader (fragment): log"}});
++    // The text of the menu row and the short reason: up to the details in parentheses
++    const reg::Entry& water = reg::entry(reg::Key::water);
++    BOOST_TEST(text == helpers::format(_("%1% not available: %2%"), _(water.text), "water surface shader"));
++    const std::string two = switchNotice::failureText({{"water", "a"}, {"lava", "b"}});
++    BOOST_TEST(two.substr(two.size() - 4) == "(+1)");
++    // A part without a key of its own is named as it is
++    BOOST_TEST(switchNotice::failureText({{"water_route", "a"}}).find("water_route") == 0u);
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testGraphicsModMenuItems.cpp b/tests/s25Main/simple/testGraphicsModMenuItems.cpp
+new file mode 100644
+index 000000000..2787d76d1
+--- /dev/null
++++ b/tests/s25Main/simple/testGraphicsModMenuItems.cpp
+@@ -0,0 +1,264 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/GraphicsModMenu.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/Register.h"
++#include "helpers/containerUtils.h"
++#include <boost/property_tree/json_parser.hpp>
++#include <boost/property_tree/ptree.hpp>
++#include <boost/test/unit_test.hpp>
++#include <map>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace menu = graphicsMod::menu;
++namespace reg = graphicsMod::reg;
++using K = reg::Key;
++
++namespace {
++const menu::Item& getItem(const std::string& name)
++{
++    for(const menu::Item& item : menu::getItems())
++    {
++        if(name == item.name)
++            return item;
++    }
++    throw std::runtime_error("No item " + name);
++}
++
++std::vector<std::string> getKeys(const std::vector<K>& keys)
++{
++    std::vector<std::string> names;
++    for(const K key : keys)
++        names.emplace_back(reg::entry(key).key);
++    return names;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(GraphicsModMenuItems)
++
++// The menu of the target picture: 24 items for the player in six groups, four for diagnosis
++BOOST_AUTO_TEST_CASE(ItemsOfTheTargetPicture)
++{
++    using Items = std::vector<std::pair<std::string, std::string>>;
++    const Items expected = {{"Top level", "New look"},
++                            {"Top level", "Colour world"},
++                            {"Sprites", "HD graphics"},
++                            {"Sprites", "HD in the world"},
++                            {"Sprites", "HD in windows and menus"},
++                            {"Sprites", "Overlay font"},
++                            {"Terrain", "Ground shader"},
++                            {"Terrain", "Ground detail"},
++                            {"Terrain", "Ground details"},
++                            {"Terrain", "Shore and swamp plants"},
++                            {"Terrain", "Tall grass"},
++                            {"Terrain", "Soft roads"},
++                            {"Water & coast", "Water"},
++                            {"Water & coast", "Water color"},
++                            {"Water & coast", "Surf"},
++                            {"Water & coast", "Water decoration"},
++                            {"Water & coast", "Reflections"},
++                            {"Mountains", "Snow"},
++                            {"Mountains", "Cobble ground"},
++                            {"Mountains", "Lava"},
++                            {"Light & shadow", "Shader look"},
++                            {"Light & shadow", "Shadows"},
++                            {"Light & shadow", "Wall light"},
++                            {"Light & shadow", "Fire and smoke"},
++                            {"Developer/diagnosis", "Shaders without look package"},
++                            {"Developer/diagnosis", "Look passes"},
++                            {"Developer/diagnosis", "GLSL from the source folder"},
++                            {"Developer/diagnosis", "River view"},
++                            {"Developer/diagnosis", "Shadow softness"}};
++    Items items;
++    for(const menu::Item& item : menu::getItems())
++        items.emplace_back(item.group, item.name);
++    BOOST_TEST_REQUIRE(items.size() == expected.size());
++    for(unsigned i = 0; i < items.size(); i++)
++        BOOST_TEST((items[i] == expected[i]),
++                   items[i].first << ": " << items[i].second << " != " << expected[i].second);
++
++    // Groups of rows
++    const std::map<std::string, std::vector<std::string>> keys = {
++      {"Ground shader", {"terrain", "terrain_variation", "terrain_blend", "terrain_desert_edge", "terrain_zoom_soft"}},
++      {"Ground details", {"deco_greenland", "deco_wasteland", "deco_winter", "deco_wasteland_look"}},
++      {"Tall grass", {"deco_grass", "deco_grass_fill", "deco_grass_free", "deco_wasteland_grass"}},
++      {"Water",
++       {"water", "water_waves", "water_depth", "water_swamp", "water_mud_shore", "water_swash_edge", "water_toxic",
++        "water_route_alpha"}},
++      {"Surf", {"water_surf", "water_swash", "water_surf_rock"}},
++      {"Water decoration", {"water_river", "water_river_lake", "water_wake", "water_fish"}},
++      {"Shadows", {"terrain_shadow", "cast_shadow", "object_shadow", "cast_shadow_strength"}},
++      {"Fire and smoke", {"smoke_render", "fire_render"}}};
++    for(const auto& it : keys)
++        BOOST_TEST((getKeys(getItem(it.first).keys) == it.second), it.first);
++    // Leads: switched off with the item; the others keep their value and act only with their lead
++    BOOST_TEST((getKeys(getItem("Ground shader").leads) == std::vector<std::string>{"terrain"}));
++    BOOST_TEST(
++      (getKeys(getItem("Tall grass").leads) == (std::vector<std::string>{"deco_grass", "deco_wasteland_grass"})));
++    BOOST_TEST((getKeys(getItem("Water decoration").leads)
++                == (std::vector<std::string>{"water_river", "water_wake", "water_fish"})));
++    BOOST_TEST((getKeys(getItem("Shadows").leads)
++                == (std::vector<std::string>{"terrain_shadow", "cast_shadow", "object_shadow"})));
++
++    // Stages: on/off; the colour world and the color of the water without "off"; the shadows off, lighter, normal,
++    // darker
++    BOOST_TEST((menu::getStages(getItem("Ground shader")) == (std::vector<unsigned>{0, 1})));
++    BOOST_TEST((menu::getStages(getItem("Colour world")) == (std::vector<unsigned>{0, 1, 2, 3})));
++    BOOST_TEST((menu::getStages(getItem("Water color")) == (std::vector<unsigned>{0, 2, 3})));
++    BOOST_TEST((menu::getStages(getItem("Shadows")) == (std::vector<unsigned>{0, 2, 3, 4})));
++    BOOST_TEST((menu::getStages(getItem("Shadow softness")) == (std::vector<unsigned>{0, 1, 2, 3, 4})));
++    BOOST_TEST((getItem("Shadows").kind == menu::Kind::Stages));
++    BOOST_TEST((getItem("Shadows").stageKey == K::cast_shadow_strength));
++
++    // No item: internal and fixed rows
++    for(const K key : {K::hd_player_smooth, K::terrain_detail_style, K::cast_shadow_length, K::terrain_mountain_meadow,
++                       K::water_wet, K::lava_rim, K::deco, K::gbuffer, K::deco_density, K::wall_light_slope})
++        BOOST_TEST(!menu::findItem(key), reg::entry(key).key);
++}
++
++// Rules of the register for the menu, so a new row cannot break it
++BOOST_AUTO_TEST_CASE(EveryRowFitsTheMenu)
++{
++    for(const reg::Entry& e : reg::ENTRIES)
++    {
++        BOOST_TEST_INFO(e.key);
++        BOOST_TEST(helpers::contains(menu::getGroups(), std::string(e.group)));
++        const bool stages = e.art == reg::Art::Stages || e.art == reg::Art::Diagnosis;
++        // Only the stage key of an item and a diagnosis show stages of their own
++        BOOST_TEST((e.menuStages != 0u) == stages);
++        if(stages)
++        {
++            BOOST_TEST(e.isMenuStage(e.defaultValue));
++            BOOST_TEST(e.isMenuStage(e.onValue));
++        }
++        if(e.art == reg::Art::Internal || e.art == reg::Art::Fixed)
++        {
++            BOOST_TEST(!e.saved);
++            BOOST_TEST(e.onValue == e.defaultValue);
++        }
++        if(e.art == reg::Art::Switch)
++            BOOST_TEST(e.defaultValue == e.onValue, "an item on by default has its rows at their value when on");
++    }
++    for(const menu::Item& item : menu::getItems())
++    {
++        BOOST_TEST_INFO(item.name);
++        if(item.kind == menu::Kind::OnOff)
++            BOOST_TEST(!item.leads.empty());
++        if(item.kind == menu::Kind::Stages && !item.leads.empty())
++            BOOST_TEST(!reg::entry(item.stageKey).isMenuStage(0), "the stage 0 is off");
++    }
++}
++
++// Switching an item sets its rows: off sets the leads to 0 and keeps the others (and the stage key) for switching on
++BOOST_AUTO_TEST_CASE(ItemSetsItsRows)
++{
++    using Rows = std::vector<std::pair<K, int>>;
++    const menu::Item& shadows = getItem("Shadows");
++    BOOST_TEST(
++      (menu::getRowValues(shadows, 0, 4)
++       == Rows{{K::terrain_shadow, 0}, {K::cast_shadow, 0}, {K::object_shadow, 0}, {K::cast_shadow_strength, 4}}));
++    BOOST_TEST(
++      (menu::getRowValues(shadows, 2, 4)
++       == Rows{{K::terrain_shadow, 2}, {K::cast_shadow, 3}, {K::object_shadow, 3}, {K::cast_shadow_strength, 2}}));
++    const menu::Item& grass = getItem("Tall grass");
++    BOOST_TEST(
++      (menu::getRowValues(grass, 0, 0)
++       == Rows{{K::deco_grass, 0}, {K::deco_grass_fill, 3}, {K::deco_grass_free, 1}, {K::deco_wasteland_grass, 0}}));
++    BOOST_TEST(
++      (menu::getRowValues(grass, 1, 0)
++       == Rows{{K::deco_grass, 3}, {K::deco_grass_fill, 3}, {K::deco_grass_free, 1}, {K::deco_wasteland_grass, 2}}));
++    BOOST_TEST((menu::getRowValues(getItem("Water color"), 0, 3) == Rows{{K::water_style, 0}}));
++
++    GraphicsModSettings settings;
++    const auto get = [&settings](K key) { return settings.get(key); };
++    BOOST_TEST(menu::getValue(shadows, get) == 3u);
++    settings.set(K::object_shadow, 0);
++    settings.set(K::cast_shadow, 0);
++    settings.set(K::terrain_shadow, 0);
++    BOOST_TEST(menu::getValue(shadows, get) == 0u);
++    settings.set(K::object_shadow, 3);
++    BOOST_TEST(menu::getValue(shadows, get) == 3u);
++}
++
++// After loading, every item has one of its stages: single keys of an old file are taken as the item
++BOOST_AUTO_TEST_CASE(LoadedSettingsGetItems)
++{
++    // The defaults are items already
++    GraphicsModSettings defaults;
++    menu::toItems(defaults);
++    for(const reg::Entry& e : reg::ENTRIES)
++        BOOST_TEST(defaults.get(reg::keyOf(e)) == e.defaultValue, e.key);
++
++    GraphicsModSettings settings;
++    // The shadows of the player: the objects off, the darkness of the preset (0)
++    settings.set(K::object_shadow, 0);
++    settings.set(K::cast_shadow_strength, 0);
++    // A part of an item off, a stage of the water color the menu does not show
++    settings.set(K::terrain_blend, 1);
++    settings.set(K::water_style, 1);
++    // Grass off by its lead
++    settings.set(K::deco_grass, 0);
++    settings.set(K::deco_wasteland_grass, 0);
++    settings.set(K::deco_grass_fill, 0);
++    menu::toItems(settings);
++    BOOST_TEST(settings.get(K::object_shadow) == 3);
++    BOOST_TEST(settings.get(K::cast_shadow_strength) == 3);
++    BOOST_TEST(settings.get(K::terrain_blend) == 2);
++    BOOST_TEST(settings.get(K::water_style) == 3);
++    BOOST_TEST(settings.get(K::deco_grass) == 0);
++    BOOST_TEST(settings.get(K::deco_wasteland_grass) == 0);
++    BOOST_TEST(settings.get(K::deco_grass_fill) == 3);
++    // Shadows off keep a darkness of the menu
++    settings.set(K::cast_shadow, 0);
++    settings.set(K::object_shadow, 0);
++    settings.set(K::terrain_shadow, 0);
++    settings.set(K::cast_shadow_strength, 4);
++    menu::toItems(settings);
++    BOOST_TEST(settings.get(K::cast_shadow) == 0);
++    BOOST_TEST(settings.get(K::cast_shadow_strength) == 4);
++    // A diagnosis keeps its value
++    settings.set(K::cast_shadow_soft, 3);
++    menu::toItems(settings);
++    BOOST_TEST(settings.get(K::cast_shadow_soft) == 3);
++}
++
++// The values a row gets from the menu (rttr/register.json "menuestufen", external tools set only these)
++BOOST_AUTO_TEST_CASE(MenuValuesOfTheRows)
++{
++    BOOST_TEST((menu::getMenuValues(K::terrain) == (std::vector<int>{0, 1})));
++    BOOST_TEST((menu::getMenuValues(K::terrain_blend) == (std::vector<int>{2})));
++    BOOST_TEST((menu::getMenuValues(K::terrain_detail) == (std::vector<int>{0, 2})));
++    BOOST_TEST((menu::getMenuValues(K::cast_shadow_strength) == (std::vector<int>{2, 3, 4})));
++    BOOST_TEST((menu::getMenuValues(K::object_shadow) == (std::vector<int>{0, 3})));
++    BOOST_TEST((menu::getMenuValues(K::water_style) == (std::vector<int>{0, 2, 3})));
++    BOOST_TEST((menu::getMenuValues(K::water_wet) == (std::vector<int>{3})));
++    BOOST_TEST((menu::getMenuValues(K::hd_player_smooth) == (std::vector<int>{2})));
++    BOOST_TEST((menu::getMenuValues(K::cast_shadow_soft) == (std::vector<int>{0, 1, 2, 3, 4})));
++    // The register for external tools carries them for every row, with the value of "on"
++    std::stringstream json;
++    menu::writeJson(json);
++    boost::property_tree::ptree tree;
++    boost::property_tree::read_json(json, tree);
++    unsigned rows = 0;
++    for(const auto& row : tree.get_child("eintraege"))
++    {
++        const reg::Entry& e = reg::ENTRIES.at(rows++);
++        BOOST_TEST_CONTEXT(e.key)
++        {
++            BOOST_TEST(row.second.get<std::string>("key") == e.key);
++            std::vector<int> values;
++            for(const auto& value : row.second.get_child("menuestufen"))
++                values.push_back(value.second.get_value<int>());
++            BOOST_TEST(values == menu::getMenuValues(reg::keyOf(e)), boost::test_tools::per_element());
++            BOOST_TEST(row.second.get<int>("wert_an") == e.onValue);
++        }
++    }
++    BOOST_TEST(rows == reg::ENTRIES.size());
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testGraphicsModSettings.cpp b/tests/s25Main/simple/testGraphicsModSettings.cpp
+new file mode 100644
+index 000000000..095088efc
+--- /dev/null
++++ b/tests/s25Main/simple/testGraphicsModSettings.cpp
+@@ -0,0 +1,468 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/GraphicsModMenu.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "libsiedler2/ArchivItem_Ini.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <string>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++namespace reg = graphicsMod::reg;
++using K = reg::Key;
++
++BOOST_AUTO_TEST_SUITE(GraphicsModSettingsSuite)
++
++namespace {
++GraphicsModSettings loadSection(const libsiedler2::ArchivItem_Ini& section)
++{
++    GraphicsModSettings settings;
++    settings.load(&section);
++    return settings;
++}
++} // namespace
++
++// Without a section every switch of the register has its default (the snapshot rttr/register.json keeps them), the
++// packages and keys theirs
++BOOST_AUTO_TEST_CASE(DefaultsWithoutSection)
++{
++    GraphicsModSettings settings;
++    for(const reg::Entry& e : reg::ENTRIES)
++        settings.set(reg::keyOf(e), e.defaultValue == e.minValue ? e.maxValue : e.minValue);
++    settings.hdPackage = "foo";
++    settings.wallLightK = 12;
++    settings.devMenu = true;
++    settings.load(nullptr);
++    for(const reg::Entry& e : reg::ENTRIES)
++        BOOST_TEST(settings.get(reg::keyOf(e)) == e.defaultValue, e.key);
++    BOOST_TEST(settings.hdPackage.empty());
++    BOOST_TEST(settings.lookPackage.empty());
++    BOOST_TEST(settings.overlayFont.empty());
++    BOOST_TEST(settings.wallLightK == 0);
++    BOOST_TEST(!settings.devMenu);
++    // Layout of the keys: F5 all effects, F6 HD graphics, F7 shaders, F4 one feature
++    BOOST_TEST((settings.allKey == KeyType::F5));
++    BOOST_TEST((settings.hdKey == KeyType::F6));
++    BOOST_TEST((settings.shaderKey == KeyType::F7));
++    BOOST_TEST((settings.featureKey == KeyType::F4));
++    BOOST_TEST(settings.featureKeyTarget == "shore");
++}
++
++// Every saved switch of the register, generic: every stage is saved under its key and loaded as it was. A switch of
++// the running game only is not saved.
++BOOST_AUTO_TEST_CASE(SaveAndLoadEverySwitch)
++{
++    for(const reg::Entry& e : reg::ENTRIES)
++    {
++        for(int value = e.minValue; value <= e.maxValue; value++)
++        {
++            GraphicsModSettings settings;
++            settings.set(reg::keyOf(e), value);
++            BOOST_TEST(settings.get(reg::keyOf(e)) == value, e.key << "=" << value);
++            libsiedler2::ArchivItem_Ini section(GraphicsModSettings::SECTION_NAME);
++            settings.save(section);
++            if(!e.saved)
++            {
++                BOOST_TEST(section.getValue(e.key, std::string("missing")) == "missing", e.key);
++                continue;
++            }
++            BOOST_TEST(section.getValue(e.key) == std::to_string(value), e.key);
++            BOOST_TEST(loadSection(section).get(reg::keyOf(e)) == value, e.key << "=" << value);
++        }
++    }
++}
++
++// A value of the settings file outside the stages: an on/off switch is on for every value other than 0 (as the bool
++// of the settings was), stages are clamped. A missing value keeps the default, values of other keys stay.
++BOOST_AUTO_TEST_CASE(LoadClampsEverySwitch)
++{
++    for(const reg::Entry& e : reg::ENTRIES)
++    {
++        if(!e.saved)
++            continue;
++        for(const int value : {e.minValue - 1, e.maxValue + 1, -100, 100, 2})
++        {
++            libsiedler2::ArchivItem_Ini section(GraphicsModSettings::SECTION_NAME);
++            section.setValue(e.key, value);
++            const int expected = e.onOff ? (value != 0 ? 1 : 0) : std::clamp(value, e.minValue, e.maxValue);
++            const GraphicsModSettings loaded = loadSection(section);
++            BOOST_TEST(loaded.get(reg::keyOf(e)) == expected, e.key << "=" << value);
++            for(const reg::Entry& other : reg::ENTRIES)
++            {
++                if(&other != &e)
++                    BOOST_TEST(loaded.get(reg::keyOf(other)) == other.defaultValue, other.key);
++            }
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(SaveAndLoadPackagesAndKeys)
++{
++    GraphicsModSettings settings;
++    settings.hdPackage = "/data/hd/test";
++    settings.lookPackage = "/data/look/farbe";
++    settings.overlayFont = "/data/font.ttf";
++    settings.wallLightK = -35;
++    settings.allKey = KeyType::F1;
++    settings.hdKey = KeyType::F4;
++    settings.shaderKey = KeyType::Invalid;
++    settings.featureKey = KeyType::F7;
++    settings.featureKeyTarget = "water";
++    settings.devMenu = true;
++    libsiedler2::ArchivItem_Ini section(GraphicsModSettings::SECTION_NAME);
++    settings.save(section);
++    BOOST_TEST(section.getValue("all_key") == "F1");
++    BOOST_TEST(section.getValue("shader_key") == "none");
++    BOOST_TEST(section.getValue("feature_key_target") == "water");
++
++    const GraphicsModSettings loaded = loadSection(section);
++    BOOST_TEST(loaded.hdPackage == "/data/hd/test");
++    BOOST_TEST(loaded.lookPackage == "/data/look/farbe");
++    BOOST_TEST(loaded.overlayFont == "/data/font.ttf");
++    BOOST_TEST(loaded.wallLightK == -35);
++    BOOST_TEST((loaded.allKey == KeyType::F1));
++    BOOST_TEST((loaded.hdKey == KeyType::F4));
++    BOOST_TEST((loaded.shaderKey == KeyType::Invalid));
++    BOOST_TEST((loaded.featureKey == KeyType::F7));
++    BOOST_TEST(loaded.featureKeyTarget == "water");
++    BOOST_TEST(loaded.devMenu);
++
++    // Outside its range wall_light_k is clamped
++    libsiedler2::ArchivItem_Ini partial(GraphicsModSettings::SECTION_NAME);
++    partial.setValue("wall_light_k", -400);
++    BOOST_TEST(loadSection(partial).wallLightK == -100);
++    partial.setValue("wall_light_k", 400);
++    BOOST_TEST(loadSection(partial).wallLightK == 100);
++}
++
++// A settings file with single keys (one key per switch, no items of the menu yet) loads as the items of the menu: the
++// saved switches as single keys load them (clamp of every key, bool != 0, lava_rim > 0), then menu::toItems. Internal
++// and fixed rows are not read: they keep their default. The expected values were written by hand,
++// not taken from the register: "shadows on" includes the shadows of the objects at the darkness "normal", the length of
++// the shadows is 2 and the ground detail calm, the wet band at the coast keeps its stage (3).
++BOOST_AUTO_TEST_CASE(OldSettingsOfTheUserLoadTheSameValues)
++{
++    // Section [graphics_mod] of a real settings file with single keys
++    const std::vector<std::pair<const char*, const char*>> USER_SECTION_20261023 = {
++      {"hd_package", ""},
++      {"hd_world", "1"},
++      {"hd_ui", "1"},
++      {"look_package", ""},
++      {"overlay_font", ""},
++      {"new_look", "1"},
++      {"look", "1"},
++      {"shaders", "0"},
++      {"water", "1"},
++      {"water_style", "0"},
++      {"water_waves", "3"},
++      {"water_depth", "2"},
++      {"water_swamp", "3"},
++      {"water_wet", "3"},
++      {"water_flecks", "1"},
++      {"water_mud_wet", "0"},
++      {"water_mud_shore", "2"},
++      {"water_surf", "4"},
++      {"water_swash", "2"},
++      {"water_surf_rock", "3"},
++      {"water_swash_edge", "2"},
++      {"water_river", "3"},
++      {"water_river_lake", "2"},
++      {"water_toxic", "5"},
++      {"water_reflection", "2"},
++      {"water_wake", "1"},
++      {"water_fish", "2"},
++      {"water_route_alpha", "1"},
++      {"water_figures", "0"},
++      {"terrain", "1"},
++      {"terrain_variation", "2"},
++      {"terrain_blend", "2"},
++      {"terrain_desert_edge", "3"},
++      {"terrain_detail", "2"},
++      {"terrain_detail_style", "1"},
++      {"terrain_zoom_soft", "2"},
++      {"look_reuse", "0"},
++      {"look_mood", "2"},
++      {"terrain_highlight", "0"},
++      {"mountain", "0"},
++      {"snow", "1"},
++      {"mountain_edge", "2"},
++      {"hd_player_smooth", "2"},
++      {"mountain_tint", "3"},
++      {"mountain_rock", "6"},
++      {"snow_material", "0"},
++      {"mountain_outcrop", "0"},
++      {"terrain_shadow", "2"},
++      {"terrain_shadow_length", "2"},
++      {"mountain_relief", "2"},
++      {"mountain_simple", "1"},
++      {"mountain_erosion", "1"},
++      {"mountain_color", "1"},
++      {"terrain_lava_ground", "2"},
++      {"terrain_winter_ground", "2"},
++      {"terrain_wasteland_ground", "0"},
++      {"terrain_mountain_meadow", "0"},
++      {"terrain_mountain_meadow_size", "2"},
++      {"lava", "1"},
++      {"lava_style", "1"},
++      {"lava_bright", "1"},
++      {"lava_rim", "4"},
++      {"lava_mountain_edge", "0"},
++      {"deco", "1"},
++      {"deco_density", "1"},
++      {"deco_wind", "1"},
++      {"deco_variation", "3"},
++      {"deco_bare", "2"},
++      {"deco_greenland", "1"},
++      {"deco_wasteland", "1"},
++      {"deco_winter", "1"},
++      {"deco_wasteland_look", "1"},
++      {"deco_wasteland_style", "1"},
++      {"deco_swamp", "1"},
++      {"deco_coast", "1"},
++      {"deco_grass", "3"},
++      {"deco_grass_fill", "3"},
++      {"deco_grass_free", "1"},
++      {"deco_wasteland_grass", "2"},
++      {"contact_shadow", "0"},
++      {"gbuffer", "1"},
++      {"object_shadow", "0"},
++      {"cast_shadow", "3"},
++      {"cast_shadow_strength", "0"},
++      {"cast_shadow_length", "0"},
++      {"cast_shadow_soft", "0"},
++      {"wall_light", "5"},
++      {"wall_light_k", "0"},
++      {"wall_light_slope", "2"},
++      {"wall_light_slope_objects", "1"},
++      {"wall_light_sun_height", "1"},
++      {"smoke_render", "3"},
++      {"fire_render", "2"},
++      {"roads", "1"},
++      {"roads_round", "2"},
++      {"roads_detail", "2"},
++      {"roads_wild", "4"},
++      {"roads_holes", "1"},
++      {"all_key", "F5"},
++      {"hd_key", "F6"},
++      {"shader_key", "F7"},
++      {"feature_key", "F4"},
++      {"feature_key_target", "shore"},
++      {"dev_menu", "1"}};
++    // Values after load and after menu::toItems, for every switch of the settings file and every internal or fixed one
++    const std::vector<std::tuple<const char*, int, int>> USER_VALUES_20261023 = {{"hd_world", 1, 1},
++                                                                                 {"hd_ui", 1, 1},
++                                                                                 {"new_look", 1, 1},
++                                                                                 {"look", 1, 1},
++                                                                                 {"shaders", 0, 0},
++                                                                                 {"water", 1, 1},
++                                                                                 {"water_style", 0, 0},
++                                                                                 {"water_waves", 3, 3},
++                                                                                 {"water_depth", 2, 2},
++                                                                                 {"water_swamp", 3, 3},
++                                                                                 {"water_wet", 3, 3},
++                                                                                 {"water_mud_shore", 2, 2},
++                                                                                 {"water_surf", 4, 4},
++                                                                                 {"water_swash", 2, 2},
++                                                                                 {"water_surf_rock", 3, 3},
++                                                                                 {"water_swash_edge", 2, 2},
++                                                                                 {"water_river", 3, 3},
++                                                                                 {"water_river_lake", 2, 2},
++                                                                                 {"water_toxic", 5, 5},
++                                                                                 {"water_reflection", 2, 2},
++                                                                                 {"water_wake", 1, 1},
++                                                                                 {"water_fish", 2, 2},
++                                                                                 {"water_route_alpha", 1, 1},
++                                                                                 {"terrain", 1, 1},
++                                                                                 {"terrain_variation", 2, 2},
++                                                                                 {"terrain_blend", 2, 2},
++                                                                                 {"terrain_desert_edge", 3, 3},
++                                                                                 {"terrain_detail", 2, 2},
++                                                                                 {"terrain_detail_style", 1, 1},
++                                                                                 {"terrain_zoom_soft", 2, 2},
++                                                                                 {"look_mood", 2, 2},
++                                                                                 {"snow", 1, 1},
++                                                                                 {"hd_player_smooth", 2, 2},
++                                                                                 {"terrain_shadow", 2, 2},
++                                                                                 {"terrain_lava_ground", 2, 2},
++                                                                                 {"terrain_mountain_meadow", 0, 0},
++                                                                                 {"terrain_mountain_meadow_size", 2, 2},
++                                                                                 {"lava", 1, 1},
++                                                                                 {"lava_style", 1, 1},
++                                                                                 {"lava_bright", 1, 1},
++                                                                                 {"lava_rim", 1, 1},
++                                                                                 {"deco", 1, 1},
++                                                                                 {"deco_density", 1, 1},
++                                                                                 {"deco_wind", 1, 1},
++                                                                                 {"deco_variation", 3, 3},
++                                                                                 {"deco_bare", 2, 2},
++                                                                                 {"deco_greenland", 1, 1},
++                                                                                 {"deco_wasteland", 1, 1},
++                                                                                 {"deco_winter", 1, 1},
++                                                                                 {"deco_wasteland_look", 1, 1},
++                                                                                 {"deco_swamp", 1, 1},
++                                                                                 {"deco_coast", 1, 1},
++                                                                                 {"deco_grass", 3, 3},
++                                                                                 {"deco_grass_fill", 3, 3},
++                                                                                 {"deco_grass_free", 1, 1},
++                                                                                 {"deco_wasteland_grass", 2, 2},
++                                                                                 {"gbuffer", 1, 1},
++                                                                                 {"object_shadow", 0, 3},
++                                                                                 {"cast_shadow", 3, 3},
++                                                                                 {"cast_shadow_strength", 0, 3},
++                                                                                 {"cast_shadow_length", 2, 2},
++                                                                                 {"cast_shadow_soft", 0, 0},
++                                                                                 {"wall_light", 5, 5},
++                                                                                 {"wall_light_slope", 2, 2},
++                                                                                 {"wall_light_slope_objects", 1, 1},
++                                                                                 {"wall_light_sun_height", 1, 1},
++                                                                                 {"smoke_render", 3, 3},
++                                                                                 {"fire_render", 2, 2},
++                                                                                 {"roads", 1, 1},
++                                                                                 {"roads_round", 2, 2},
++                                                                                 {"roads_detail", 2, 2},
++                                                                                 {"roads_wild", 4, 4},
++                                                                                 {"roads_holes", 1, 1}};
++
++    libsiedler2::ArchivItem_Ini section(GraphicsModSettings::SECTION_NAME);
++    for(const auto& it : USER_SECTION_20261023)
++        section.setValue(it.first, std::string(it.second));
++    GraphicsModSettings loaded = loadSection(section);
++    for(const auto& it : USER_VALUES_20261023)
++    {
++        BOOST_TEST_REQUIRE(reg::find(std::get<0>(it)) != nullptr, std::get<0>(it));
++        BOOST_TEST(loaded.get(reg::keyOf(*reg::find(std::get<0>(it)))) == std::get<1>(it), std::get<0>(it));
++    }
++    graphicsMod::menu::toItems(loaded);
++    for(const auto& it : USER_VALUES_20261023)
++        BOOST_TEST(loaded.get(reg::keyOf(*reg::find(std::get<0>(it)))) == std::get<2>(it), std::get<0>(it));
++    // Every switch of the settings file and every internal or fixed one is compared (not the switches of the running
++    // game only: hd, overlay_font_shown, water_river_view; not the prototypes, they are newer than this file)
++    unsigned numCompared = 0;
++    for(const reg::Entry& e : reg::ENTRIES)
++    {
++        if(e.status != reg::Status::Prototype)
++            numCompared += e.saved || e.art == reg::Art::Internal || e.art == reg::Art::Fixed ? 1u : 0u;
++    }
++    BOOST_TEST(USER_VALUES_20261023.size() == numCompared);
++    BOOST_TEST(loaded.featureKeyTarget == "shore");
++    BOOST_TEST((loaded.allKey == KeyType::F5));
++    BOOST_TEST(loaded.devMenu);
++}
++
++BOOST_AUTO_TEST_CASE(OldKeysDoNotKeepTheOldLayout)
++{
++    // Settings file of the first versions: the game saved toggle_key and look_key with their defaults
++    libsiedler2::ArchivItem_Ini old(GraphicsModSettings::SECTION_NAME);
++    old.setValue("look", 1);
++    old.setValue("toggle_key", "F4");
++    old.setValue("look_key", "F5");
++    GraphicsModSettings loaded;
++    loaded.load(&old);
++    BOOST_TEST((loaded.allKey == KeyType::F5));
++    BOOST_TEST((loaded.hdKey == KeyType::F6));
++    BOOST_TEST((loaded.shaderKey == KeyType::F7));
++    BOOST_TEST((loaded.featureKey == KeyType::F4));
++    // Also other old values are not taken over
++    old.setValue("toggle_key", "F1");
++    old.setValue("look_key", "none");
++    loaded.load(&old);
++    BOOST_TEST((loaded.hdKey == KeyType::F6));
++    BOOST_TEST((loaded.shaderKey == KeyType::F7));
++    // Saving drops them: the section is written anew
++    libsiedler2::ArchivItem_Ini saved(GraphicsModSettings::SECTION_NAME);
++    loaded.save(saved);
++    BOOST_TEST(saved.getValue("toggle_key", std::string("missing")) == "missing");
++    BOOST_TEST(saved.getValue("look_key", std::string("missing")) == "missing");
++    BOOST_TEST(saved.getValue("hd_key") == "F6");
++}
++
++BOOST_AUTO_TEST_CASE(RemovedSwitchesAreIgnored)
++{
++    // Removed switches: an old settings file keeps their keys, loading ignores them
++    // and saving drops them (the section is written anew)
++    const std::vector<std::string> removed = {"snow_material",
++                                              "lava_mountain_edge",
++                                              "terrain_shadow_length",
++                                              "mountain",
++                                              "mountain_edge",
++                                              "mountain_tint",
++                                              "mountain_rock",
++                                              "mountain_outcrop",
++                                              "mountain_relief",
++                                              "mountain_simple",
++                                              "mountain_erosion",
++                                              "mountain_color",
++                                              "terrain_highlight",
++                                              "contact_shadow",
++                                              "water_flecks",
++                                              "water_mud_wet",
++                                              "water_figures",
++                                              "deco_wasteland_style",
++                                              "terrain_wasteland_ground",
++                                              "terrain_winter_ground"};
++    libsiedler2::ArchivItem_Ini old(GraphicsModSettings::SECTION_NAME);
++    for(const std::string& key : removed)
++        old.setValue(key, 3);
++    old.setValue("snow", 1);
++    GraphicsModSettings loaded;
++    loaded.load(&old);
++    BOOST_TEST(loaded.get(K::snow) == 1);
++    libsiedler2::ArchivItem_Ini saved(GraphicsModSettings::SECTION_NAME);
++    loaded.save(saved);
++    for(const std::string& key : removed)
++        BOOST_TEST(saved.getValue(key, std::string("missing")) == "missing", key);
++    BOOST_TEST(saved.getValue("snow") == "1");
++}
++
++BOOST_AUTO_TEST_CASE(FixedAndInternalValuesAreNotRead)
++{
++    // Lava rim (only the soft border 1, fixed), length of the shadows, style of the ground detail and wet band: every
++    // old value of the settings file loads as the fixed one, and saving drops the key
++    for(const int old : {0, 1, 2, 3, 4})
++    {
++        libsiedler2::ArchivItem_Ini ini(GraphicsModSettings::SECTION_NAME);
++        for(const char* key : {"lava_rim", "cast_shadow_length", "terrain_detail_style", "water_wet", "deco_density"})
++            ini.setValue(key, old);
++        GraphicsModSettings loaded;
++        loaded.load(&ini);
++        BOOST_TEST(loaded.get(K::lava_rim) == 1, old);
++        BOOST_TEST(loaded.get(K::cast_shadow_length) == 2, old);
++        BOOST_TEST(loaded.get(K::terrain_detail_style) == 1, old);
++        BOOST_TEST(loaded.get(K::water_wet) == 3, old);
++        BOOST_TEST(loaded.get(K::deco_density) == reg::entry(K::deco_density).defaultValue, old);
++        libsiedler2::ArchivItem_Ini saved(GraphicsModSettings::SECTION_NAME);
++        loaded.save(saved);
++        BOOST_TEST(saved.getValue("lava_rim", std::string("missing")) == "missing");
++        BOOST_TEST(saved.getValue("water_wet", std::string("missing")) == "missing");
++    }
++    for(const reg::Entry& e : reg::ENTRIES)
++    {
++        if(e.art == reg::Art::Internal || e.art == reg::Art::Fixed)
++        {
++            BOOST_TEST(!e.saved, e.key);
++            BOOST_TEST(e.onValue == e.defaultValue, e.key);
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(OnlyFreeKeysToggle)
++{
++    BOOST_TEST((GraphicsModSettings::parseKeyName("F1") == KeyType::F1));
++    BOOST_TEST((GraphicsModSettings::parseKeyName("F4") == KeyType::F4));
++    BOOST_TEST((GraphicsModSettings::parseKeyName("F5") == KeyType::F5));
++    // Keys of the cheat mode: the mod keys take them while the mod is active
++    BOOST_TEST((GraphicsModSettings::parseKeyName("F6") == KeyType::F6));
++    BOOST_TEST((GraphicsModSettings::parseKeyName("F7") == KeyType::F7));
++    // Used by the game (F2, F3, F8-F12)
++    for(const char* key : {"F2", "F3", "F8", "F9", "F10", "F11", "F12", "none", "", "f4"})
++        BOOST_TEST((GraphicsModSettings::parseKeyName(key) == KeyType::Invalid), key);
++    BOOST_TEST(GraphicsModSettings::getKeyName(KeyType::F4) == "F4");
++    BOOST_TEST(GraphicsModSettings::getKeyName(KeyType::Invalid) == "none");
++    BOOST_TEST(GraphicsModSettings::getKeyName(KeyType::F2) == "none");
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testGraphicsModSwitches.cpp b/tests/s25Main/simple/testGraphicsModSwitches.cpp
+new file mode 100644
+index 000000000..da06fb65f
+--- /dev/null
++++ b/tests/s25Main/simple/testGraphicsModSwitches.cpp
+@@ -0,0 +1,281 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/GraphicsModSwitches.h"
++#include "graphicsMod/WorldLook.h"
++#include "hd/HdAssets.h"
++#include "helpers/containerUtils.h"
++#include "libsiedler2/ArchivItem_Ini.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <map>
++#include <set>
++#include <string>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++using K = graphicsMod::reg::Key;
++
++namespace switches = graphicsMod::switches;
++
++namespace {
++std::vector<std::string> getSavedKeys(const GraphicsModSettings& settings)
++{
++    libsiedler2::ArchivItem_Ini section(GraphicsModSettings::SECTION_NAME);
++    settings.save(section);
++    std::vector<std::string> keys;
++    for(unsigned i = 0; i < section.size(); i++)
++    {
++        if(const auto* item = section[i])
++            keys.push_back(item->getName());
++    }
++    return keys;
++}
++
++GraphicsModSettings loadWith(const std::string& key, int value)
++{
++    libsiedler2::ArchivItem_Ini section(GraphicsModSettings::SECTION_NAME);
++    GraphicsModSettings().save(section);
++    section.setValue(key, value);
++    GraphicsModSettings settings;
++    settings.load(&section);
++    return settings;
++}
++/// The features keep their state between the tests of other suites (they expect their own defaults): note the state
++/// of the running game and restore it afterwards
++struct KeepRunningGame
++{
++    std::vector<std::pair<const switches::Switch*, unsigned>> values;
++    KeepRunningGame()
++    {
++        for(const switches::Switch& sw : switches::getAll())
++        {
++            if(sw.available && !sw.available())
++                continue;
++            values.emplace_back(&sw, switches::getCurrent(sw, GraphicsModSettings()));
++        }
++    }
++    ~KeepRunningGame()
++    {
++        for(const auto& it : values)
++            switches::applyToGame(*it.first, it.second);
++    }
++};
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(GraphicsModSwitchesSuite)
++
++// Every key of [graphics_mod] is a switch of the menu or one of the other keys (packages, keys). A new setting without
++// a line in the table of graphicsMod::switches fails here with its key.
++BOOST_AUTO_TEST_CASE(TableHasEverySetting)
++{
++    const auto keys = getSavedKeys(GraphicsModSettings());
++    BOOST_TEST_REQUIRE(!keys.empty());
++    for(const std::string& key : keys)
++    {
++        const switches::Switch* sw = switches::find(key);
++        const bool other = helpers::contains(switches::getOtherKeys(), key);
++        BOOST_TEST((sw != nullptr || other), "[graphics_mod] " << key << " is missing in graphicsMod::switches");
++        BOOST_TEST(!(sw && other), key << " is a switch and an other key");
++        if(sw)
++            BOOST_TEST(sw->isSaved(), key << " is saved, but its switch has no field of the settings");
++    }
++    // ... and nothing more: every saved switch and other key is written by the settings
++    for(const switches::Switch& sw : switches::getAll())
++    {
++        if(sw.isSaved())
++            BOOST_TEST(helpers::contains(keys, std::string(sw.key)), sw.key << " is not saved by the settings");
++        else
++            BOOST_TEST(!helpers::contains(keys, std::string(sw.key)), sw.key << " is saved, but has no field");
++    }
++    for(const std::string& key : switches::getOtherKeys())
++        BOOST_TEST(helpers::contains(keys, key), key << " is not saved by the settings");
++}
++
++BOOST_AUTO_TEST_CASE(EntriesAreComplete)
++{
++    std::set<std::string> keys;
++    for(const switches::Switch& sw : switches::getAll())
++    {
++        BOOST_TEST(keys.insert(sw.key).second, "duplicate switch " << sw.key);
++        BOOST_TEST(!std::string(sw.label).empty());
++        BOOST_TEST(sw.minValue <= sw.maxValue);
++        BOOST_TEST(sw.maxValue - sw.minValue < 8u, sw.key << ": the menu has room for 8 stages");
++        // A switch of the running game only acts with a function of its own, every other one at least in the register
++        const bool internal =
++          sw.getEntry().art == graphicsMod::reg::Art::Internal || sw.getEntry().art == graphicsMod::reg::Art::Fixed;
++        BOOST_TEST((sw.apply != nullptr || sw.isSaved() || internal),
++                   sw.key << " cannot be applied to the running game");
++        BOOST_TEST(std::string(sw.key) == sw.getEntry().key);
++        if((sw.isSaved() && sw.isOnOff()) || (!sw.isSaved() && !internal))
++            BOOST_TEST((sw.minValue == 0u && sw.maxValue == 1u && sw.isOnOff()));
++        const unsigned def = switches::getDefault(sw);
++        BOOST_TEST((def >= sw.minValue && def <= sw.maxValue), sw.key << ": default outside the stages");
++    }
++    BOOST_TEST(switches::find("no_such_switch") == nullptr);
++}
++
++// The stages of the table are those the settings accept: a value above or below is clamped by load to them
++BOOST_AUTO_TEST_CASE(StagesMatchTheSettings)
++{
++    for(const switches::Switch& sw : switches::getAll())
++    {
++        if(!sw.isSaved())
++            continue;
++        for(unsigned value = sw.minValue; value <= sw.maxValue; value++)
++            BOOST_TEST(sw.getValue(loadWith(sw.key, static_cast<int>(value))) == value, sw.key << "=" << value);
++        if(!sw.isOnOff())
++        {
++            BOOST_TEST(sw.getValue(loadWith(sw.key, static_cast<int>(sw.maxValue) + 1)) == sw.maxValue,
++                       sw.key << ": maximum of the table differs from the settings");
++            BOOST_TEST(sw.getValue(loadWith(sw.key, static_cast<int>(sw.minValue) - 1)) == sw.minValue,
++                       sw.key << ": minimum of the table differs from the settings");
++        }
++    }
++}
++
++BOOST_FIXTURE_TEST_CASE(SetChangesSettingsAndRunningGame, KeepRunningGame)
++{
++    GraphicsModSettings settings;
++    for(const switches::Switch& sw : switches::getAll())
++    {
++        // Switches needing a package (HD, look, font) are not loaded here: only the settings change
++        if(sw.available && !sw.available())
++        {
++            if(sw.isSaved())
++            {
++                const unsigned other = sw.getValue(settings) == sw.minValue ? sw.maxValue : sw.minValue;
++                switches::set(sw, settings, other);
++                BOOST_TEST(sw.getValue(settings) == other, sw.key);
++            }
++            continue;
++        }
++        const unsigned before = switches::getCurrent(sw, settings);
++        for(unsigned value = sw.minValue; value <= sw.maxValue; value++)
++        {
++            switches::set(sw, settings, value);
++            if(sw.isSaved())
++                BOOST_TEST(sw.getValue(settings) == value, sw.key << "=" << value);
++            // The running game has the value: the table applies to and reads from the same feature
++            if(sw.current)
++                BOOST_TEST(sw.current() == value, sw.key << "=" << value << " not applied");
++        }
++        // Clamped to the stages
++        switches::set(sw, settings, sw.maxValue + 7);
++        BOOST_TEST(switches::getCurrent(sw, settings) == sw.maxValue, sw.key);
++        switches::set(sw, settings, before);
++    }
++    switches::restoreDefaults(settings);
++    const GraphicsModSettings defaults;
++    for(const switches::Switch& sw : switches::getAll())
++    {
++        if(sw.isSaved())
++            BOOST_TEST(sw.getValue(settings) == sw.getValue(defaults), sw.key);
++    }
++}
++
++// The start of the program applies every saved switch of the table:
++// after applyAtStart the running game has the value of the settings, for all at their maximum and all at their minimum
++BOOST_FIXTURE_TEST_CASE(StartAppliesEverySwitch, KeepRunningGame)
++{
++    for(const bool maximum : {true, false})
++    {
++        GraphicsModSettings settings;
++        for(const switches::Switch& sw : switches::getAll())
++        {
++            if(sw.isSaved())
++                sw.setValue(settings, maximum ? sw.maxValue : sw.minValue);
++        }
++        // The main switch of the new look stays on: off it hides HD, look and font at the start (newLook::applyAtStart)
++        settings.set(K::new_look, 1);
++        switches::applyAtStart(settings);
++        for(const switches::Switch& sw : switches::getAll())
++        {
++            const auto art = sw.getEntry().art;
++            if((art == graphicsMod::reg::Art::Internal || art == graphicsMod::reg::Art::Fixed)
++               && (!sw.available || sw.available()))
++            {
++                BOOST_TEST(switches::getCurrent(sw, GraphicsModSettings()) == switches::getDefault(sw), sw.key);
++                continue;
++            }
++            if(!sw.isSaved() || sw.regKey == K::new_look)
++                continue;
++            // The look is shown only with a package or the shaders without one, the moods only with a package
++            if(sw.available && !sw.available())
++                continue;
++            BOOST_TEST(switches::getCurrent(sw, GraphicsModSettings()) == sw.getValue(settings),
++                       sw.key << " is not applied at the start");
++        }
++    }
++    // KeepRunningGame restores what is available here; the others back to their state at the start of the program
++    hdAssets::setAreaEnabled(hdAssets::Area::World, true);
++    hdAssets::setAreaEnabled(hdAssets::Area::Ui, true);
++    graphicsMod::worldLook::setShown(false);
++    graphicsMod::worldLook::setMood(0);
++}
++
++BOOST_FIXTURE_TEST_CASE(RestoreDefaultsKeepsPackagesAndKeys, KeepRunningGame)
++{
++    GraphicsModSettings settings;
++    settings.hdPackage = "hd";
++    settings.lookPackage = "look";
++    settings.overlayFont = "font";
++    settings.hdKey = KeyType::F1;
++    settings.featureKeyTarget = "water";
++    settings.devMenu = true;
++    settings.set(K::water_toxic, 3);
++    settings.set(K::roads, 0);
++    switches::restoreDefaults(settings);
++    BOOST_TEST(settings.hdPackage == "hd");
++    BOOST_TEST(settings.lookPackage == "look");
++    BOOST_TEST(settings.overlayFont == "font");
++    BOOST_TEST((settings.hdKey == KeyType::F1));
++    BOOST_TEST(settings.featureKeyTarget == "water");
++    BOOST_TEST(settings.devMenu);
++    BOOST_TEST(settings.get(K::water_toxic) == GraphicsModSettings().get(K::water_toxic));
++    BOOST_TEST(settings.get(K::roads));
++}
++
++// The defaults of the keys that are no switches (s25client --list-switches) are those of the other keys of the menu
++BOOST_AUTO_TEST_CASE(OtherDefaultsAreTheOtherKeys)
++{
++    const auto others = GraphicsModSettings::getOtherDefaults();
++    std::set<std::string> keys;
++    for(const auto& other : others)
++        keys.insert(other.first);
++    const auto& expected = switches::getOtherKeys();
++    BOOST_TEST((keys == std::set<std::string>(expected.begin(), expected.end())));
++    BOOST_TEST(helpers::contains(others, std::make_pair(std::string("all_key"), std::string("F5"))));
++}
++
++// The control channel and the scenes set and read every switch by its key over the register: every stage is taken and
++// read back, values outside the stages, unknown keys and switches without anything loaded give an error
++BOOST_FIXTURE_TEST_CASE(SetAndGetByKey, KeepRunningGame)
++{
++    for(const switches::Switch& sw : switches::getAll())
++    {
++        BOOST_TEST_INFO(sw.key);
++        if(sw.available && !sw.available())
++        {
++            BOOST_TEST(!switches::setByKey(sw.key, static_cast<int>(sw.minValue)).empty());
++            continue;
++        }
++        for(unsigned value = sw.minValue; value <= sw.maxValue; value++)
++        {
++            BOOST_TEST_INFO(value);
++            BOOST_TEST(switches::setByKey(sw.key, static_cast<int>(value)).empty());
++            BOOST_TEST(switches::getByKey(sw.key).value_or(sw.maxValue + 1u) == value);
++        }
++        BOOST_TEST(!switches::setByKey(sw.key, static_cast<int>(sw.minValue) - 1).empty());
++        BOOST_TEST(!switches::setByKey(sw.key, static_cast<int>(sw.maxValue) + 1).empty());
++        BOOST_TEST(switches::getByKey(sw.key).value_or(sw.maxValue + 1u) == sw.maxValue);
++    }
++    BOOST_TEST(switches::setByKey("no_such_switch", 0) == "unknown key 'no_such_switch'");
++    BOOST_TEST(!switches::getByKey("no_such_switch"));
++    BOOST_TEST(switches::setByKey("water_style", 4) == "'water_style' must be 0 to 3, not 4");
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testModKeys.cpp b/tests/s25Main/simple/testModKeys.cpp
+new file mode 100644
+index 000000000..c8336d74e
+--- /dev/null
++++ b/tests/s25Main/simple/testModKeys.cpp
+@@ -0,0 +1,406 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "driver/KeyEvent.h"
++#include "graphicsMod/ColourWorld.h"
++#include "graphicsMod/GraphicsModSettings.h"
++#include "graphicsMod/ModKeys.h"
++#include "graphicsMod/NewLook.h"
++#include "graphicsMod/TerrainSurface.h"
++#include "graphicsMod/WaterSurface.h"
++#include "graphicsMod/WorldLook.h"
++#include "hd/HdAssets.h"
++#include "mygettext/mygettext.h"
++#include "rttr/test/TmpFolder.hpp"
++#include <boost/filesystem/operations.hpp>
++#include <boost/nowide/fstream.hpp>
++#include <boost/test/unit_test.hpp>
++#include <clocale>
++#include <string>
++
++using K = graphicsMod::reg::Key;
++
++namespace mk = graphicsMod::modKeys;
++
++namespace {
++KeyEvent key(KeyType kt, bool ctrl = false, bool shift = false, bool alt = false)
++{
++    KeyEvent ke(kt);
++    ke.ctrl = ctrl;
++    ke.shift = shift;
++    ke.alt = alt;
++    return ke;
++}
++
++struct English
++{
++    std::string prev;
++    English() : prev(mygettext::setlocale(LC_ALL, nullptr)) { mygettext::setlocale(LC_ALL, "en_GB"); }
++    ~English() { mygettext::setlocale(LC_ALL, prev.c_str()); }
++};
++
++/// A look package loaded (shaders are only compiled when the look is drawn or switched on by a key)
++struct LookFixture
++{
++    English english;
++    rttr::test::TmpFolder dir;
++    bool loaded;
++    LookFixture()
++    {
++        boost::nowide::ofstream(dir / "look.json")
++          << R"({"format": "s2rtt-look", "version": 1, "name": "test", )"
++          << R"("passes": [{"shader": "a.frag", "inputs": ["src"], "outputs": ["out"]}]})";
++        boost::nowide::ofstream(dir / "a.frag") << "#version 120\nvoid main() {}\n";
++        loaded = graphicsMod::worldLook::load(dir.get().string());
++    }
++    ~LookFixture()
++    {
++        graphicsMod::worldLook::unload();
++        graphicsMod::worldLook::setPassesEnabled(true);
++        graphicsMod::terrainSurface::setEnabled(true);
++        graphicsMod::terrainSurface::setBlend(graphicsMod::terrainSurface::DEFAULT_BLEND);
++        graphicsMod::waterSurface::setEnabled(true);
++    }
++};
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(ModKeysSuite)
++
++BOOST_AUTO_TEST_CASE(KeysOfTheSettings)
++{
++    GraphicsModSettings settings;
++    BOOST_TEST((mk::getAction(key(KeyType::F5), settings) == mk::Action::All));
++    BOOST_TEST((mk::getAction(key(KeyType::F6), settings) == mk::Action::Hd));
++    BOOST_TEST((mk::getAction(key(KeyType::F7), settings) == mk::Action::Shaders));
++    BOOST_TEST((mk::getAction(key(KeyType::F4), settings) == mk::Action::Feature));
++    for(KeyType kt : {KeyType::Invalid, KeyType::F1, KeyType::F2, KeyType::F3, KeyType::F8, KeyType::F12, KeyType::Char,
++                      KeyType::Return})
++        BOOST_TEST((mk::getAction(key(kt), settings) == mk::Action::None));
++    // With Ctrl or Shift the keys stay with the game: Ctrl+Shift+F6 of the cheat mode
++    BOOST_TEST((mk::getAction(key(KeyType::F6, true, true), settings) == mk::Action::None));
++    BOOST_TEST((mk::getAction(key(KeyType::F5, true), settings) == mk::Action::None));
++    BOOST_TEST((mk::getAction(key(KeyType::F4, false, true), settings) == mk::Action::None));
++    // Alt is not checked (SDL reports it for every key on some X servers)
++    BOOST_TEST((mk::getAction(key(KeyType::F7, false, false, true), settings) == mk::Action::Shaders));
++
++    // Other keys, no key, same key twice: the first of all, HD, shaders, feature
++    settings.allKey = KeyType::F1;
++    settings.hdKey = KeyType::F4;
++    settings.shaderKey = KeyType::Invalid;
++    settings.featureKey = KeyType::F4;
++    BOOST_TEST((mk::getAction(key(KeyType::F1), settings) == mk::Action::All));
++    BOOST_TEST((mk::getAction(key(KeyType::F4), settings) == mk::Action::Hd));
++    BOOST_TEST((mk::getAction(key(KeyType::F5), settings) == mk::Action::None));
++    BOOST_TEST((mk::getAction(key(KeyType::F7), settings) == mk::Action::None));
++    BOOST_TEST((mk::getAction(key(KeyType::Invalid), settings) == mk::Action::None));
++}
++
++// Developer menu (dev_menu): the HD key opens it while the mod has something to switch, otherwise as before
++BOOST_AUTO_TEST_CASE(DevMenuTakesTheHdKey)
++{
++    GraphicsModSettings settings;
++    BOOST_TEST(!settings.devMenu);
++    BOOST_TEST(!mk::opensMenu(key(KeyType::F6), settings, true));
++    settings.devMenu = true;
++    BOOST_TEST(mk::opensMenu(key(KeyType::F6), settings, true));
++    BOOST_TEST(!mk::opensMenu(key(KeyType::F6), settings, false));
++    BOOST_TEST(!mk::opensMenu(key(KeyType::F6, true), settings, true));
++    BOOST_TEST(!mk::opensMenu(key(KeyType::F6, false, true), settings, true));
++    BOOST_TEST(!mk::opensMenu(key(KeyType::F5), settings, true));
++    BOOST_TEST(!mk::opensMenu(key(KeyType::F7), settings, true));
++    settings.hdKey = KeyType::F1;
++    BOOST_TEST(mk::opensMenu(key(KeyType::F1), settings, true));
++    BOOST_TEST(!mk::opensMenu(key(KeyType::F6), settings, true));
++}
++
++BOOST_AUTO_TEST_CASE(AllKeyTarget)
++{
++    // Both on: off. Both off: on. Different: off first, the next press on.
++    BOOST_TEST(!graphicsMod::newLook::getAllTarget(true, true, true, true));
++    BOOST_TEST(graphicsMod::newLook::getAllTarget(true, false, true, false));
++    BOOST_TEST(!graphicsMod::newLook::getAllTarget(true, true, true, false));
++    BOOST_TEST(!graphicsMod::newLook::getAllTarget(true, false, true, true));
++    // Only loaded parts count
++    BOOST_TEST(!graphicsMod::newLook::getAllTarget(true, true, false, false));
++    BOOST_TEST(graphicsMod::newLook::getAllTarget(true, false, false, true));
++    BOOST_TEST(!graphicsMod::newLook::getAllTarget(false, false, true, true));
++    BOOST_TEST(graphicsMod::newLook::getAllTarget(false, true, true, false));
++    // The overlay font counts as a part: shown alone it goes off, off alone it goes on
++    BOOST_TEST(!graphicsMod::newLook::getAllTarget(false, false, false, false, true, true));
++    BOOST_TEST(graphicsMod::newLook::getAllTarget(false, false, false, false, true, false));
++    BOOST_TEST(!graphicsMod::newLook::getAllTarget(true, false, true, false, true, true));
++    BOOST_TEST(graphicsMod::newLook::getAllTarget(true, false, true, false, false, true));
++}
++
++BOOST_AUTO_TEST_CASE(FeatureNames)
++{
++    for(mk::Feature f :
++        {mk::Feature::Terrain, mk::Feature::Water, mk::Feature::Blend, mk::Feature::Shore, mk::Feature::LookNet,
++         mk::Feature::HdWorld, mk::Feature::HdUi, mk::Feature::Lava, mk::Feature::Swamp, mk::Feature::Toxic,
++         mk::Feature::Deco, mk::Feature::Roads, mk::Feature::Detail, mk::Feature::Snow, mk::Feature::Smoke,
++         mk::Feature::Fire, mk::Feature::OverlayFont})
++    {
++        const std::string name = mk::getFeatureName(f);
++        BOOST_TEST_REQUIRE(mk::parseFeatureName(name).has_value(), name);
++        BOOST_TEST((*mk::parseFeatureName(name) == f), name);
++    }
++    BOOST_TEST(mk::getFeatureName(mk::Feature::LookNet) == std::string("look_net"));
++    BOOST_TEST(mk::getFeatureName(mk::Feature::Lava) == std::string("lava"));
++    BOOST_TEST(mk::getFeatureName(mk::Feature::Deco) == std::string("deco"));
++    BOOST_TEST(mk::getFeatureName(mk::Feature::Roads) == std::string("roads"));
++    BOOST_TEST(mk::getFeatureName(mk::Feature::Detail) == std::string("detail"));
++    // (the mountain look was removed in the refactor: its name is unknown, the key then has no target)
++    BOOST_TEST(!mk::parseFeatureName("mountain").has_value());
++    BOOST_TEST(mk::getFeatureName(mk::Feature::Snow) == std::string("snow"));
++    BOOST_TEST(mk::getFeatureName(mk::Feature::Smoke) == std::string("smoke"));
++    BOOST_TEST(mk::getFeatureName(mk::Feature::Fire) == std::string("fire"));
++    BOOST_TEST(mk::getFeatureName(mk::Feature::OverlayFont) == std::string("overlay_font"));
++    BOOST_TEST(!mk::parseFeatureName("coast"));
++    BOOST_TEST(!mk::parseFeatureName(""));
++    // Default of the settings is a known feature
++    BOOST_TEST(mk::parseFeatureName(GraphicsModSettings().featureKeyTarget).has_value());
++}
++
++BOOST_AUTO_TEST_CASE(WithoutModKeysGoToTheGame)
++{
++    graphicsMod::worldLook::unload();
++    hdAssets::unload();
++    GraphicsModSettings settings;
++    for(KeyType kt : {KeyType::F4, KeyType::F5, KeyType::F6, KeyType::F7})
++        BOOST_TEST(mk::onKey(key(kt), settings).empty());
++}
++
++BOOST_AUTO_TEST_CASE(NewLookSwitchWithoutPackages)
++{
++    graphicsMod::worldLook::unload();
++    hdAssets::unload();
++    namespace nl = graphicsMod::newLook;
++    // Nothing to show: no effect, original game
++    BOOST_TEST(!nl::isAvailable());
++    BOOST_TEST(!nl::isOn());
++    {
++        English english;
++        BOOST_TEST(nl::getTitle(true) == "New look:");
++        BOOST_TEST(nl::getTitle(false) == "New look");
++        BOOST_TEST(nl::getTooltip(false) == "Needs the HD package");
++    }
++    nl::setOn(true);
++    BOOST_TEST(!nl::isOn());
++    GraphicsModSettings settings;
++    BOOST_TEST(settings.get(K::new_look));
++    nl::applyAtStart(settings);
++    settings.set(K::new_look, 0);
++    nl::applyAtStart(settings);
++    BOOST_TEST(!nl::isOn());
++}
++
++BOOST_FIXTURE_TEST_CASE(NewLookSwitchSharesTheAllKey, LookFixture)
++{
++    if(!loaded)
++        return; // Built without RTTR_WORLD_LOOK
++    namespace nl = graphicsMod::newLook;
++    GraphicsModSettings settings;
++    BOOST_TEST_REQUIRE(nl::isAvailable());
++    BOOST_TEST(nl::isOn());
++    // new_look 0: everything hidden at start, the single switches are kept
++    settings.set(K::new_look, 0);
++    nl::applyAtStart(settings);
++    BOOST_TEST(!nl::isOn());
++    BOOST_TEST(!graphicsMod::worldLook::isShown());
++    BOOST_TEST(graphicsMod::terrainSurface::isEnabled());
++    // The all key switches on, the menu switch shows the same state
++    BOOST_TEST(mk::onKey(key(KeyType::F5), settings).rfind("All effects on", 0) == 0u);
++    BOOST_TEST(nl::isOn());
++    nl::setOn(false);
++    BOOST_TEST(!graphicsMod::worldLook::isShown());
++    BOOST_TEST(mk::onKey(key(KeyType::F5), settings).rfind("All effects on", 0) == 0u);
++    nl::setOn(true);
++    BOOST_TEST(graphicsMod::worldLook::isShown());
++    BOOST_TEST(mk::onKey(key(KeyType::F5), settings) == "All effects off");
++    BOOST_TEST(!nl::isOn());
++}
++
++BOOST_FIXTURE_TEST_CASE(LookMoods, LookFixture)
++{
++    if(!loaded)
++        return; // Built without RTTR_WORLD_LOOK
++    // Without sub folders there are no moods: every mood shows the package
++    BOOST_TEST(graphicsMod::worldLook::getNumMoods() == 0u);
++    graphicsMod::worldLook::setMood(2);
++    BOOST_TEST(graphicsMod::worldLook::getMood() == 0u);
++    BOOST_TEST(graphicsMod::worldLook::getInfo().name == "test");
++    // Moods mood1, mood2 (mood4 is not found: mood3 is missing)
++    for(const char* sub : {"mood1", "mood2", "mood4"})
++    {
++        boost::filesystem::create_directories(dir / sub);
++        boost::nowide::ofstream(dir / sub / "look.json")
++          << R"({"format": "s2rtt-look", "version": 1, "name": "test-)" << sub << R"(", )"
++          << R"("passes": [{"shader": "a.frag", "inputs": ["src"], "outputs": ["out"]}]})";
++        boost::nowide::ofstream(dir / sub / "a.frag") << "#version 120\nvoid main() {}\n";
++    }
++    // The wanted mood (2) is kept across loading
++    BOOST_TEST_REQUIRE(graphicsMod::worldLook::load(dir.get().string()));
++    BOOST_TEST(graphicsMod::worldLook::getNumMoods() == 2u);
++    BOOST_TEST(graphicsMod::worldLook::getMood() == 2u);
++    BOOST_TEST(graphicsMod::worldLook::getInfo().name == "test-mood2");
++    BOOST_TEST(graphicsMod::worldLook::getInfo().mood == 2u);
++    graphicsMod::worldLook::setMood(1);
++    BOOST_TEST(graphicsMod::worldLook::getInfo().name == "test-mood1");
++    // More than the package has: the highest mood
++    graphicsMod::worldLook::setMood(3);
++    BOOST_TEST(graphicsMod::worldLook::getMood() == 2u);
++    graphicsMod::worldLook::setMood(0);
++    BOOST_TEST(graphicsMod::worldLook::getMood() == 0u);
++    BOOST_TEST(graphicsMod::worldLook::getInfo().name == "test");
++    BOOST_TEST(graphicsMod::worldLook::isShown());
++}
++
++// Colour world of the options menu: contract of the moods, the choice sets look_mood
++BOOST_FIXTURE_TEST_CASE(ColourWorldMoods, LookFixture)
++{
++    namespace cw = graphicsMod::colourWorld;
++    BOOST_TEST(cw::getMood(cw::Value::European) == 0u);
++    BOOST_TEST(cw::getMood(cw::Value::Autumn) == 1u);
++    BOOST_TEST(cw::getMood(cw::Value::Original) == 2u);
++    for(const cw::Value value : {cw::Value::Original, cw::Value::European, cw::Value::Autumn})
++        BOOST_TEST((cw::fromMood(cw::getMood(value)) == value));
++    BOOST_TEST(!cw::fromMood(3));
++    BOOST_TEST(cw::getTitle(true) == "Colour world:");
++    BOOST_TEST(cw::getName(cw::Value::Autumn) == "Autumnal");
++    BOOST_TEST(cw::getTooltip(false) == "Needs the HD package with colour worlds");
++    // Without moods: nothing to choose, the settings are kept as they are
++    BOOST_TEST(!cw::isAvailable());
++    BOOST_TEST(!cw::getCurrent());
++    if(!loaded)
++        return; // Built without RTTR_WORLD_LOOK
++    for(const char* sub : {"mood1", "mood2"})
++    {
++        boost::filesystem::create_directories(dir / sub);
++        boost::nowide::ofstream(dir / sub / "look.json")
++          << R"({"format": "s2rtt-look", "version": 1, "name": "test-)" << sub << R"(", )"
++          << R"("passes": [{"shader": "a.frag", "inputs": ["src"], "outputs": ["out"]}]})";
++        boost::nowide::ofstream(dir / sub / "a.frag") << "#version 120\nvoid main() {}\n";
++    }
++    graphicsMod::worldLook::setMood(0);
++    BOOST_TEST_REQUIRE(graphicsMod::worldLook::load(dir.get().string()));
++    BOOST_TEST(cw::isAvailable());
++    BOOST_TEST((cw::getCurrent() == cw::Value::European));
++    GraphicsModSettings settings;
++    cw::set(cw::Value::Original, settings);
++    BOOST_TEST(settings.get(K::look_mood) == 2);
++    BOOST_TEST(graphicsMod::worldLook::getInfo().name == "test-mood2");
++    BOOST_TEST((cw::getCurrent() == cw::Value::Original));
++    cw::set(cw::Value::Autumn, settings);
++    BOOST_TEST(settings.get(K::look_mood) == 1);
++    BOOST_TEST(graphicsMod::worldLook::getInfo().name == "test-mood1");
++    cw::set(cw::Value::European, settings);
++    BOOST_TEST(settings.get(K::look_mood) == 0);
++    BOOST_TEST(graphicsMod::worldLook::getInfo().name == "test");
++}
++
++BOOST_FIXTURE_TEST_CASE(KeysWithLookPackage, LookFixture)
++{
++    if(!loaded)
++        return; // Built without RTTR_WORLD_LOOK
++    BOOST_TEST_REQUIRE(graphicsMod::worldLook::isShown());
++    GraphicsModSettings settings;
++    // No HD package: the HD key goes to the game (cheat mode)
++    BOOST_TEST(mk::onKey(key(KeyType::F6), settings).empty());
++
++    if(graphicsMod::terrainSurface::isAvailable())
++    {
++        // Feature key, default: the coast (soft beaches and edge of the water)
++        BOOST_TEST_REQUIRE(graphicsMod::terrainSurface::getBlend() == graphicsMod::terrainSurface::BLEND_COAST);
++        BOOST_TEST(mk::onKey(key(KeyType::F4), settings) == "Coast off");
++        BOOST_TEST(graphicsMod::terrainSurface::getBlend() == graphicsMod::terrainSurface::BLEND_COAST - 1);
++        BOOST_TEST(mk::onKey(key(KeyType::F4), settings) == "Coast on");
++        BOOST_TEST(graphicsMod::terrainSurface::getBlend() == graphicsMod::terrainSurface::BLEND_COAST);
++
++        settings.featureKeyTarget = "blend";
++        BOOST_TEST(mk::onKey(key(KeyType::F4), settings) == "Soft transitions off");
++        BOOST_TEST(graphicsMod::terrainSurface::getBlend() == 0u);
++        BOOST_TEST(mk::onKey(key(KeyType::F4), settings) == "Soft transitions on");
++        BOOST_TEST(graphicsMod::terrainSurface::getBlend() == graphicsMod::terrainSurface::BLEND_COAST);
++
++        settings.featureKeyTarget = "terrain";
++        BOOST_TEST(mk::onKey(key(KeyType::F4), settings) == "Terrain shader off");
++        BOOST_TEST(!graphicsMod::terrainSurface::isEnabled());
++        BOOST_TEST(mk::onKey(key(KeyType::F4), settings) == "Terrain shader on");
++        BOOST_TEST(graphicsMod::terrainSurface::isEnabled());
++    }
++    if(graphicsMod::waterSurface::isAvailable())
++    {
++        settings.featureKeyTarget = "water";
++        BOOST_TEST(mk::onKey(key(KeyType::F4), settings) == "Water shader off");
++        BOOST_TEST(!graphicsMod::waterSurface::isEnabled());
++        mk::onKey(key(KeyType::F4), settings);
++        BOOST_TEST(graphicsMod::waterSurface::isEnabled());
++    }
++    settings.featureKeyTarget = "look_net";
++    BOOST_TEST(mk::onKey(key(KeyType::F4), settings) == "Light and color off");
++    BOOST_TEST(!graphicsMod::worldLook::arePassesEnabled());
++    BOOST_TEST(graphicsMod::worldLook::isShown());
++    mk::onKey(key(KeyType::F4), settings);
++    BOOST_TEST(graphicsMod::worldLook::arePassesEnabled());
++
++    // Features of the HD graphics need an HD package, unknown features do nothing
++    settings.featureKeyTarget = "hd_world";
++    BOOST_TEST(mk::onKey(key(KeyType::F4), settings).empty());
++    settings.featureKeyTarget = "coast";
++    BOOST_TEST(mk::onKey(key(KeyType::F4), settings).empty());
++
++    // All key: the shaders are on, so all go off
++    BOOST_TEST(mk::onKey(key(KeyType::F5), settings) == "All effects off");
++    BOOST_TEST(!graphicsMod::worldLook::isShown());
++    // A feature switched while the shaders are off says why it is not visible
++    settings.featureKeyTarget = "look_net";
++    BOOST_TEST(mk::onKey(key(KeyType::F4), settings) == "Light and color off (Shaders off)");
++    graphicsMod::worldLook::setPassesEnabled(true);
++    // Shader key with Ctrl: the game gets it
++    BOOST_TEST(mk::onKey(key(KeyType::F7, true), settings).empty());
++    BOOST_TEST(!graphicsMod::worldLook::isShown());
++}
++
++BOOST_AUTO_TEST_CASE(ShadersWithoutPackage)
++{
++    English english;
++    graphicsMod::worldLook::unload();
++    hdAssets::unload();
++    GraphicsModSettings settings;
++    // Default: without package nothing to show, the keys go to the game
++    graphicsMod::worldLook::setShown(true);
++    BOOST_TEST(!graphicsMod::worldLook::isAvailable());
++    BOOST_TEST(!graphicsMod::worldLook::isShown());
++    BOOST_TEST(mk::onKey(key(KeyType::F7), settings).empty());
++
++    // Switched on (--shaders): the shader key switches the shaders of the world, their features work
++    graphicsMod::worldLook::setShadersWithoutPackage(true);
++    BOOST_TEST(graphicsMod::worldLook::isAvailable());
++    BOOST_TEST(!graphicsMod::worldLook::isLoaded());
++    BOOST_TEST(graphicsMod::worldLook::isShown());
++    BOOST_TEST(!graphicsMod::worldLook::getInfo().package);
++    BOOST_TEST(!mk::onKey(key(KeyType::F7), settings).empty());
++    BOOST_TEST(!graphicsMod::worldLook::isShown());
++    BOOST_TEST(!mk::onKey(key(KeyType::F7), settings).empty());
++    BOOST_TEST(graphicsMod::worldLook::isShown());
++    if(graphicsMod::waterSurface::isAvailable())
++    {
++        settings.featureKeyTarget = "water";
++        BOOST_TEST(mk::onKey(key(KeyType::F4), settings) == "Water shader off");
++        mk::onKey(key(KeyType::F4), settings);
++        BOOST_TEST(graphicsMod::waterSurface::isEnabled());
++    }
++    // No passes without package: the light and color feature has nothing to switch
++    settings.featureKeyTarget = "look_net";
++    BOOST_TEST(mk::onKey(key(KeyType::F4), settings).empty());
++    // All key: the shaders go off (no HD package)
++    BOOST_TEST(mk::onKey(key(KeyType::F5), settings) == "All effects off");
++    BOOST_TEST(!graphicsMod::worldLook::isShown());
++
++    graphicsMod::worldLook::setShadersWithoutPackage(false);
++    graphicsMod::worldLook::setShown(true);
++    BOOST_TEST(!graphicsMod::worldLook::isShown());
++}
++
++BOOST_AUTO_TEST_SUITE_END()

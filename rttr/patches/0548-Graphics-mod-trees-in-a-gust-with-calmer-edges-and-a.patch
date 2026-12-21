@@ -1,0 +1,1121 @@
+From 23e0dd98f876a2987df1e25909b928f6516d830c Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 548/677] Graphics mod: trees in a gust with calmer edges and
+ at lower cost, only with HD graphics
+
+The soft edge keeps the alpha of the vertex colour out of its alpha test: a crown that fades in or out with the
+smooth sway does so evenly instead of losing the pixels below the test. The light of the gust is drawn in the same
+draw as the body (the colour scaled above 1 in the vertex shader), the field of the gusts is computed once per image
+(forestWind::Field), and the cover of the leaning trees is drawn sorted by texture from a vertex buffer. The wind
+only sways trees with HD graphics shown.
+---
+ libs/s25main/graphicsMod/CastShadow.cpp       |  62 +++--
+ libs/s25main/graphicsMod/ObjectHook.cpp       |   6 +-
+ libs/s25main/graphicsMod/SpriteBatch.cpp      |  82 ++++--
+ libs/s25main/graphicsMod/SpriteBatch.h        |  34 ++-
+ libs/s25main/graphicsMod/SpriteHook.cpp       |  27 +-
+ .../graphicsMod/sprites/SoftEdge.frag.glsl    |  12 +-
+ .../graphicsMod/sprites/SoftEdge.vert.glsl    |   7 +-
+ libs/s25main/graphicsMod/wind/ForestWind.cpp  | 249 +++++++++---------
+ libs/s25main/graphicsMod/wind/ForestWind.h    |  59 +++--
+ tests/s25Main/simple/testForestWind.cpp       |  38 +--
+ tests/s25Main/simple/testSpriteBatch.cpp      |  39 ++-
+ 11 files changed, 391 insertions(+), 224 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index 43089c70f..e04da7ab8 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -16,6 +16,7 @@
+ #include "graphicsMod/core/GlHandle.h"
+ #include "graphicsMod/core/GlProgram.h"
+ #include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/StreamArrays.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "ogl/glBitmapItem.h"
+ #include "ogl/glSmartBitmap.h"
+@@ -26,6 +27,7 @@
+ #include <array>
+ #include <chrono>
+ #include <cmath>
++#include <cstddef>
+ #include <cstdint>
+ #include <limits>
+ #include <memory>
+@@ -33,6 +35,7 @@
+ #include <optional>
+ #include <stdexcept>
+ #include <string>
++#include <tuple>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -189,6 +192,8 @@ namespace {
+         gl::Framebuffer receivedDepthFbo;
+         gl::Renderbuffer casterDepth;
+         int receiveWidth = 0, receiveHeight = 0;
++        /// The vertices of the cover pass (drawCover)
++        gl::Buffer coverBuffer;
+     };
+ 
+     struct State
+@@ -223,8 +228,7 @@ namespace {
+         /// The bodies of the trees leaning in the wind (addCover): their cover into the alpha of the snapshot of the
+         /// ground
+         std::vector<ReceiverDraw> covers;
+-        std::vector<GLfloat> coverPos, coverTexCoords;
+-        std::vector<GLubyte> coverColors;
++        std::vector<spriteBatch::Vertex> coverVertices, coverSorted;
+         std::vector<Quad> quads;
+         std::vector<Vertex> vertices;
+         std::vector<unsigned> order, sorted;
+@@ -273,9 +277,7 @@ namespace {
+         s.receiverColors.clear();
+         s.seen.clear();
+         s.covers.clear();
+-        s.coverPos.clear();
+-        s.coverTexCoords.clear();
+-        s.coverColors.clear();
++        s.coverVertices.clear();
+     }
+ 
+     void deleteTargets(Gl& gl)
+@@ -872,11 +874,19 @@ namespace {
+ 
+     /// The cover of the bodies of the trees leaning in the wind (addCover) into the alpha of the snapshot of the
+     /// ground, over that of the effects: the composite lays the shadow on the ground behind their soft edges as behind
+-    /// the effects. Leaves the alpha test and blending as they were.
++    /// the effects. One draw per texture: the cover of all bodies on a pixel is the same in every order. Leaves the
++    /// alpha test and blending as they were.
+     void drawCover(State& s)
+     {
+         if(s.covers.empty())
+             return;
++        std::sort(s.covers.begin(), s.covers.end(), [](const ReceiverDraw& a, const ReceiverDraw& b) {
++            return std::tie(a.texture, a.alphaMin, a.first) < std::tie(b.texture, b.alphaMin, b.first);
++        });
++        s.coverSorted.clear();
++        for(const ReceiverDraw& d : s.covers)
++            s.coverSorted.insert(s.coverSorted.end(), s.coverVertices.begin() + d.first,
++                                 s.coverVertices.begin() + d.first + d.count);
+         Gl& gl = s.gl;
+         GLint prevFbo = 0;
+         glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
+@@ -888,15 +898,30 @@ namespace {
+         glEnable(GL_ALPHA_TEST);
+         blendCover();
+         glEnableClientState(GL_COLOR_ARRAY);
+-        glVertexPointer(2, GL_FLOAT, 0, s.coverPos.data());
+-        glTexCoordPointer(2, GL_FLOAT, 0, s.coverTexCoords.data());
+-        glColorPointer(4, GL_UNSIGNED_BYTE, 0, s.coverColors.data());
+-        // (with the soft edge they are drawn with, spriteBatch::bindSoftEdge)
+-        for(const ReceiverDraw& d : s.covers)
++        // (the trees were collected by the sprite batch: there are buffer objects)
++        if(!gl.coverBuffer.isValid())
++            gl.coverBuffer.create();
++        glBindBuffer(GL_ARRAY_BUFFER, gl.coverBuffer.get());
++        streamArrays::bufferData(GL_ARRAY_BUFFER, s.coverSorted.size() * sizeof(spriteBatch::Vertex),
++                                 s.coverSorted.data(), GL_STREAM_DRAW);
++        const auto offset = [](const size_t bytes) { return reinterpret_cast<const GLvoid*>(bytes); };
++        constexpr GLsizei stride = sizeof(spriteBatch::Vertex);
++        glVertexPointer(2, GL_FLOAT, stride, offset(offsetof(spriteBatch::Vertex, x)));
++        glTexCoordPointer(2, GL_FLOAT, stride, offset(offsetof(spriteBatch::Vertex, u)));
++        glColorPointer(4, GL_UNSIGNED_BYTE, stride, offset(offsetof(spriteBatch::Vertex, color)));
++        glBindBuffer(GL_ARRAY_BUFFER, 0);
++        GLint first = 0;
++        for(auto it = s.covers.begin(); it != s.covers.end();)
+         {
++            GLsizei count = 0;
++            const ReceiverDraw& d = *it;
++            for(; it != s.covers.end() && it->texture == d.texture && it->alphaMin == d.alphaMin; ++it) //-V550
++                count += it->count;
+             glBindTexture(GL_TEXTURE_2D, d.texture);
++            // (with the soft edge they are drawn with, spriteBatch::bindSoftEdge)
+             glAlphaFunc(GL_GREATER, spriteBatch::bindSoftEdge(d.alphaMin) ? 0.f : d.alphaMin);
+-            glDrawArrays(GL_QUADS, d.first, d.count);
++            glDrawArrays(GL_QUADS, first, count);
++            first += count;
+         }
+         spriteBatch::unbindSoftEdge();
+         glDisableClientState(GL_COLOR_ARRAY);
+@@ -1990,17 +2015,8 @@ void addCover(const unsigned texture, const GLsizei numVertices, const frame::Sp
+     State& s = state();
+     if(!s.active || s.silent || !s.hasCover || numVertices <= 0 || !arrays.vertices || !arrays.texCoords)
+         return;
+-    const auto n = static_cast<size_t>(numVertices);
+-    s.covers.push_back(ReceiverDraw{texture, minAlpha, static_cast<GLint>(s.coverPos.size() / 2), numVertices});
+-    s.coverPos.insert(s.coverPos.end(), arrays.vertices, arrays.vertices + 2 * n);
+-    s.coverTexCoords.insert(s.coverTexCoords.end(), arrays.texCoords, arrays.texCoords + 2 * n);
+-    if(arrays.colors)
+-        s.coverColors.insert(s.coverColors.end(), arrays.colors, arrays.colors + 4 * n);
+-    else
+-    {
+-        for(size_t i = 0; i < n; ++i)
+-            s.coverColors.insert(s.coverColors.end(), arrays.color.begin(), arrays.color.end());
+-    }
++    s.covers.push_back(ReceiverDraw{texture, minAlpha, static_cast<GLint>(s.coverVertices.size()), numVertices});
++    spriteBatch::appendVertices(s.coverVertices, numVertices, arrays);
+ }
+ 
+ Stats getStats()
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 6d8810830..848ef292f 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -452,6 +452,8 @@ bool beginObjects(const GameWorldView& view)
+     hdAssets::setVariantsShown(reg::value(reg::Key::hd_variants) != 0);
+     numTreeVariants = countTreeVariants();
+     decoVariants = hdAssets::isActive() && hdAssets::areVariantsShown();
++    const GameWorldBase& world = view.getWorld();
++    forestWind::beginImage(hdAssets::isActive(), world.getWidth(), world.getHeight());
+     const objectList::Key key = keyOf(view);
+     if(captureMask::isActive())
+         treesOfImage = noTree::queryDrawCounter();
+@@ -619,8 +621,8 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+             && (obj.getGOT() == GO_Type::Envobject || obj.getGOT() == GO_Type::Staticobject
+                 || obj.getGOT() == GO_Type::Granite))
+         decoVariant_.emplace(pt);
+-    if(obj.getGOT() == GO_Type::Tree && forestWind::isOn())
+-        wind_.emplace(pt.x, pt.y, world.getWidth(), world.getHeight());
++    if(obj.getGOT() == GO_Type::Tree)
++        wind_.emplace(pt.x, pt.y);
+     if(obj.getGOT() == GO_Type::Tree && treePace::isOn())
+         pace_.emplace(pt);
+     if(captureMask::layerOf(obj) == captureMask::Layer::Nature)
+diff --git a/libs/s25main/graphicsMod/SpriteBatch.cpp b/libs/s25main/graphicsMod/SpriteBatch.cpp
+index 17fc9f038..657cb163c 100644
+--- a/libs/s25main/graphicsMod/SpriteBatch.cpp
++++ b/libs/s25main/graphicsMod/SpriteBatch.cpp
+@@ -18,17 +18,8 @@
+ 
+ namespace graphicsMod::spriteBatch {
+ 
+-void Batch::clear()
+-{
+-    vertices_.clear();
+-    draws_.clear();
+-    hasColor_ = false;
+-}
+-
+-void Batch::add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha, Blend blend,
+-                bool softEdge)
++void appendVertices(std::vector<Vertex>& vertices, GLsizei numVertices, const frame::SpriteArrays& arrays)
+ {
+-    const auto first = static_cast<GLint>(vertices_.size());
+     for(GLsizei i = 0; i < numVertices; i++)
+     {
+         Vertex v;
+@@ -37,14 +28,51 @@ void Batch::add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays
+         v.u = arrays.texCoords[i * 2];
+         v.v = arrays.texCoords[i * 2 + 1];
+         std::memcpy(v.color, arrays.colors ? arrays.colors + i * 4 : arrays.color.data(), 4);
+-        vertices_.push_back(v);
++        vertices.push_back(v);
++    }
++}
++
++void Batch::clear()
++{
++    vertices_.clear();
++    draws_.clear();
++    hasColor_ = false;
++}
++
++namespace {
++    /// Color of a vertex with a soft edge: the sum with the light, scaled so that SOFT_EDGE_WHITE is white
++    GLubyte toSoftEdgeColor(const GLubyte color, const GLubyte light)
++    {
++        constexpr unsigned maxColor = 255;
++        return static_cast<GLubyte>(((color + light) * SOFT_EDGE_WHITE + (maxColor / 2)) / maxColor);
++    }
++} // namespace
++
++void Batch::addSoftEdge(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays,
++                        const GLubyte* lightColors, GLfloat minAlpha)
++{
++    constexpr unsigned numColors = 3;
++    const size_t first = vertices_.size();
++    add(texture, numVertices, arrays, minAlpha);
++    draws_.back().softEdge = true;
++    for(size_t i = first; i < vertices_.size(); i++)
++    {
++        const GLubyte* const light = lightColors ? lightColors + ((i - first) * 4) : nullptr;
++        for(unsigned c = 0; c < numColors; c++)
++            vertices_[i].color[c] = toSoftEdgeColor(vertices_[i].color[c], light ? light[c] : GLubyte(0));
+     }
++}
++
++void Batch::add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha, Blend blend)
++{
++    const auto first = static_cast<GLint>(vertices_.size());
++    appendVertices(vertices_, numVertices, arrays);
+     if(!arrays.colors && blend == Blend::Normal)
+     {
+         std::copy(arrays.color.begin(), arrays.color.end(), color_);
+         hasColor_ = true;
+     }
+-    draws_.push_back(Draw{texture, minAlpha, first, numVertices, blend, softEdge});
++    draws_.push_back(Draw{texture, minAlpha, first, numVertices, blend, false});
+ }
+ 
+ size_t Batch::runEnd(size_t begin) const
+@@ -113,6 +141,7 @@ namespace {
+                                           "soft edge shader (fragment)", "soft edge shader (link)");
+             glUseProgram(s.softEdge.get());
+             glUniform1i(glGetUniformLocation(s.softEdge.get(), "uTex"), 0);
++            glUniform1f(glGetUniformLocation(s.softEdge.get(), "uColorScale"), 255.f / SOFT_EDGE_WHITE);
+             s.softEdgeMinAlpha = glGetUniformLocation(s.softEdge.get(), "uMinAlpha");
+             glUseProgram(0);
+         } catch(const std::exception& e)
+@@ -172,12 +201,24 @@ bool isCollecting()
+     return state().collecting;
+ }
+ 
+-void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha, Blend blend,
+-         bool softEdge)
++void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha, Blend blend)
+ {
+     State& s = state();
+     if(s.collecting && numVertices > 0)
+-        s.batch.add(texture, numVertices, arrays, minAlpha, blend, softEdge);
++        s.batch.add(texture, numVertices, arrays, minAlpha, blend);
++}
++
++bool hasSoftEdge()
++{
++    return ensureSoftEdge(state());
++}
++
++void addSoftEdge(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, const GLubyte* lightColors,
++                 GLfloat minAlpha)
++{
++    State& s = state();
++    if(s.collecting && numVertices > 0)
++        s.batch.addSoftEdge(texture, numVertices, arrays, lightColors, minAlpha);
+ }
+ 
+ bool bindSoftEdge(GLfloat minAlpha)
+@@ -217,7 +258,7 @@ void flush()
+     glVertexPointer(2, GL_FLOAT, sizeof(Vertex), offset(offsetof(Vertex, x)));
+     glTexCoordPointer(2, GL_FLOAT, sizeof(Vertex), offset(offsetof(Vertex, u)));
+     glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vertex), offset(offsetof(Vertex, color)));
+-    GLfloat minAlpha = 0.f;
++    GLfloat minAlpha = 0.f, softMinAlpha = 0.f;
+     Blend blend = Blend::Normal;
+     bool soft = false;
+     unsigned numDraws = 0;
+@@ -227,10 +268,13 @@ void flush()
+         const Draw& d = draws[begin];
+         VIDEODRIVER.bindTexture(d.texture);
+         // (the soft edge does the alpha test in its program)
+-        const bool softNow = d.softEdge && bindSoftEdge(d.minAlpha);
+-        if(soft && !softNow)
++        if(d.softEdge && (!soft || d.minAlpha != softMinAlpha)) //-V550
++        {
++            bindSoftEdge(d.minAlpha);
++            softMinAlpha = d.minAlpha;
++        } else if(soft && !d.softEdge)
+             unbindSoftEdge();
+-        soft = softNow;
++        soft = d.softEdge;
+         if(const GLfloat test = soft ? 0.f : d.minAlpha; test != minAlpha) //-V550
+         {
+             glAlphaFunc(GL_GREATER, test);
+diff --git a/libs/s25main/graphicsMod/SpriteBatch.h b/libs/s25main/graphicsMod/SpriteBatch.h
+index 29e3ed5bd..7d8a30420 100644
+--- a/libs/s25main/graphicsMod/SpriteBatch.h
++++ b/libs/s25main/graphicsMod/SpriteBatch.h
+@@ -32,6 +32,13 @@ struct Vertex
+     GLubyte color[4];
+ };
+ 
++/// Byte of a color of a vertex with a soft edge (Draw::softEdge) that is white: the range above holds the light added
++constexpr GLubyte SOFT_EDGE_WHITE = 127;
++
++/// Appends the vertices of a sprite (numVertices vertices from arrays: 2 floats each, colors 4 bytes each or
++/// arrays.color)
++void appendVertices(std::vector<Vertex>& vertices, GLsizei numVertices, const frame::SpriteArrays& arrays);
++
+ /// How a draw of the batch blends with what is drawn under it
+ enum class Blend
+ {
+@@ -51,7 +58,7 @@ struct Draw
+     GLint first = 0;
+     GLsizei count = 0;
+     Blend blend = Blend::Normal;
+-    /// The alpha above the alpha test rises from 0 (bindSoftEdge), the edge of a moving sprite fades in
++    /// Drawn with the program of the soft edge (bindSoftEdge)
+     bool softEdge = false;
+ };
+ 
+@@ -61,10 +68,12 @@ class Batch
+ public:
+     void clear();
+     bool empty() const { return draws_.empty(); }
+-    /// Copies a sprite (numVertices vertices from arrays: 2 floats each, colors 4 bytes each or arrays.color). A draw
+-    /// that shades leaves the current color after the batch as it is.
++    /// Copies a sprite (appendVertices). A draw that shades leaves the current color after the batch as it is.
+     void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha,
+-             Blend blend = Blend::Normal, bool softEdge = false);
++             Blend blend = Blend::Normal);
++    /// The same with a soft edge (spriteBatch::addSoftEdge)
++    void addSoftEdge(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays,
++                     const GLubyte* lightColors, GLfloat minAlpha);
+     const std::vector<Vertex>& getVertices() const { return vertices_; }
+     const std::vector<Draw>& getDraws() const { return draws_; }
+     /// Index of the draw a run of consecutive draws of the same texture, alpha test, blending and edge ends before,
+@@ -87,12 +96,19 @@ void begin();
+ void end();
+ /// True between begin and end if the batch works in this context
+ bool isCollecting();
+-/// Collects a sprite instead of drawing it (spriteHook::collect); only while collecting. softEdge: see Draw.
++/// Collects a sprite instead of drawing it (spriteHook::collect); only while collecting
+ void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha,
+-         Blend blend = Blend::Normal, bool softEdge = false);
+-/// Binds the program of the soft edge (Draw::softEdge) with the alpha test minAlpha, which it does itself: the
+-/// alpha test of the fixed function is to be off (GL_GREATER 0). False if there is no such program in this context:
+-/// then nothing is bound and the sprite draws with the alpha test.
++         Blend blend = Blend::Normal);
++/// True if sprites with a soft edge can be drawn: there is the program of it in this context
++bool hasSoftEdge();
++/// Collects a sprite with a soft edge (only if hasSoftEdge): its alpha rises from 0 above the alpha test, so the edge
++/// of a moving sprite fades in. lightColors (4 bytes per vertex, the alpha ignored; may be null) add to the colors of
++/// the sprite: a sum above 255 brightens the texture.
++void addSoftEdge(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, const GLubyte* lightColors,
++                 GLfloat minAlpha);
++/// Binds the program of the soft edge with the alpha test minAlpha, which it does itself: the alpha test of the fixed
++/// function is to be off (GL_GREATER 0). False if there is no such program in this context (hasSoftEdge): then nothing
++/// is bound and the sprite draws with the alpha test.
+ bool bindSoftEdge(GLfloat minAlpha);
+ /// Unbinds it (glUseProgram(0): the sprites draw with the fixed function)
+ void unbindSoftEdge();
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index 1d6c9337a..cfb44f748 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -53,10 +53,11 @@ namespace {
+             if(lavaFoot::draw(texture, numVertices, arrays, minAlpha))
+                 return;
+         }
+-        // A tree in a gust: its body in strips that lean, the lighter leaves added on top
++        // A tree in a gust: its body in strips that lean, with lighter leaves
+         if(!shadow && numVertices == QUAD_VERTICES && forestWind::currentSway())
+         {
+-            forestWind::Strips strips;
++            // (kept: no allocations for each tree)
++            static forestWind::Strips strips;
+             if(forestWind::shear(arrays, numVertices, strips))
+             {
+                 Arrays leaning = arrays;
+@@ -65,18 +66,24 @@ namespace {
+                 // (a constant color stays one, the batch leaves it as the current color)
+                 if(arrays.colors)
+                     leaning.colors = strips.colors.data();
++                const auto numStripVertices = static_cast<GLsizei>(strips.numVertices);
++                const bool hasLight = !strips.lightColors.empty();
+                 // Under the alpha test (cast shadows) with a soft edge, its cover into the shadows: an edge that
+                 // moves by a part of a pixel does not switch a pixel between leaf and the bright or shaded ground
+-                const bool soft = minAlpha > 0.f;
+-                spriteBatch::add(texture, static_cast<GLsizei>(strips.numVertices), leaning, minAlpha,
+-                                 spriteBatch::Blend::Normal, soft);
+-                if(soft)
+-                    castShadow::addCover(texture, static_cast<GLsizei>(strips.numVertices), leaning, minAlpha);
+-                if(!strips.lightColors.empty() && spriteBatch::canShade())
++                if(minAlpha > 0.f)
++                    castShadow::addCover(texture, numStripVertices, leaning, minAlpha);
++                if(spriteBatch::hasSoftEdge())
++                {
++                    spriteBatch::addSoftEdge(texture, numStripVertices, leaning,
++                                             hasLight ? strips.lightColors.data() : nullptr, minAlpha);
++                    return;
++                }
++                // Without the program the lighter leaves are added on top
++                spriteBatch::add(texture, numStripVertices, leaning, minAlpha);
++                if(hasLight && spriteBatch::canShade())
+                 {
+                     leaning.colors = strips.lightColors.data();
+-                    spriteBatch::add(texture, static_cast<GLsizei>(strips.numVertices), leaning, minAlpha,
+-                                     spriteBatch::Blend::add, soft);
++                    spriteBatch::add(texture, numStripVertices, leaning, minAlpha, spriteBatch::Blend::add);
+                 }
+                 return;
+             }
+diff --git a/libs/s25main/graphicsMod/sprites/SoftEdge.frag.glsl b/libs/s25main/graphicsMod/sprites/SoftEdge.frag.glsl
+index 2d72945e0..8f3f4295e 100644
+--- a/libs/s25main/graphicsMod/sprites/SoftEdge.frag.glsl
++++ b/libs/s25main/graphicsMod/sprites/SoftEdge.frag.glsl
+@@ -6,12 +6,14 @@
+ uniform sampler2D uTex;
+ // Alpha test of the sprite: what lies at or below it is left out
+ uniform float uMinAlpha;
+-// The texture times the colour as with the fixed function; above the alpha test the alpha rises from 0, so a pixel the
+-// edge of a moving sprite crosses fades in instead of appearing with the alpha of the test
++varying vec4 vColor;
++// The texture times the colour as with the fixed function; above the alpha test the alpha of the texture rises from 0,
++// so a pixel the edge of a moving sprite crosses fades in instead of appearing with the alpha of the test. The alpha of
++// the colour is kept out of the test: a sprite that fades in does so evenly from 0.
+ void main()
+ {
+-    vec4 color = texture2D(uTex, gl_TexCoord[0].st) * gl_Color;
+-    if(color.a <= uMinAlpha)
++    vec4 texel = texture2D(uTex, gl_TexCoord[0].st);
++    if(texel.a <= uMinAlpha)
+         discard;
+-    gl_FragColor = vec4(color.rgb, min((color.a - uMinAlpha) / (1.0 - uMinAlpha), 1.0));
++    gl_FragColor = vec4(texel.rgb * vColor.rgb, min((texel.a - uMinAlpha) / (1.0 - uMinAlpha), 1.0) * vColor.a);
+ }
+diff --git a/libs/s25main/graphicsMod/sprites/SoftEdge.vert.glsl b/libs/s25main/graphicsMod/sprites/SoftEdge.vert.glsl
+index 3f11f46e8..124308eaa 100644
+--- a/libs/s25main/graphicsMod/sprites/SoftEdge.vert.glsl
++++ b/libs/s25main/graphicsMod/sprites/SoftEdge.vert.glsl
+@@ -3,10 +3,13 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #version 120
+-// A sprite of the batch as the fixed function draws it (SpriteBatch.cpp, soft edge)
++// A sprite of the batch as the fixed function draws it (SpriteBatch.cpp, soft edge). Its vertex colors times
++// uColorScale: brighter than 1 where a light is added to the sprite.
++uniform float uColorScale;
++varying vec4 vColor;
+ void main()
+ {
+     gl_Position = ftransform();
+     gl_TexCoord[0] = gl_MultiTexCoord0;
+-    gl_FrontColor = gl_Color;
++    vColor = vec4(gl_Color.rgb * uColorScale, gl_Color.a);
+ }
+diff --git a/libs/s25main/graphicsMod/wind/ForestWind.cpp b/libs/s25main/graphicsMod/wind/ForestWind.cpp
+index 589b363ca..8431917f3 100644
+--- a/libs/s25main/graphicsMod/wind/ForestWind.cpp
++++ b/libs/s25main/graphicsMod/wind/ForestWind.cpp
+@@ -6,6 +6,7 @@
+ #include "RTTR_Assert.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/DevConfig.h"
++#include "graphicsMod/core/MathHelpers.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "gameData/MapConsts.h"
+ #include <algorithm>
+@@ -17,54 +18,16 @@
+ namespace graphicsMod::forestWind {
+ 
+ namespace {
+-    constexpr double PI = 3.14159265358979323846;
+-
+     /// One of the travelling waves: its turn against the wind, its wavelength in units of the gust distance, its weight
+-    struct Wave
++    struct WaveShape
+     {
+         float turnDeg, lengthFactor, weight;
+     };
+-    constexpr std::array<Wave, 3> WAVES = {{{0.f, 1.f, 1.f}, {18.f, 0.72f, 0.7f}, {-14.f, 1.4f, 0.8f}}};
+-
+-    float smoothstep(float a, float b, float x)
+-    {
+-        const float t = std::clamp((x - a) / (b - a), 0.f, 1.f);
+-        return t * t * (3.f - 2.f * t);
+-    }
++    constexpr std::array<WaveShape, 3> WAVES = {{{0.f, 1.f, 1.f}, {18.f, 0.72f, 0.7f}, {-14.f, 1.4f, 0.8f}}};
++    /// Sum of the waves in units of their weights from which a gust begins, and from which it blows in full
++    constexpr float GUST_FROM = -0.15f, GUST_FULL = 0.55f;
+ 
+-    /// Strength of the gusts at a time (0 .. 1)
+-    float getGust(const PointF& pos, const PointF& mapSize, double seconds, const Params& params)
+-    {
+-        // (wave numbers in whole turns over the map: no seam where the map wraps)
+-        const float lengthPx = 2.f * params.widthNodes * static_cast<float>(TR_W);
+-        const PointF wind = frame::WIND_DIRECTION;
+-        float sum = 0.f, weights = 0.f;
+-        for(const Wave& wave : WAVES)
+-        {
+-            const float turn = wave.turnDeg * static_cast<float>(PI) / 180.f;
+-            const float dx = wind.x * std::cos(turn) - wind.y * std::sin(turn);
+-            const float dy = wind.x * std::sin(turn) + wind.y * std::cos(turn);
+-            const float length = lengthPx * wave.lengthFactor;
+-            float nx = std::round(mapSize.x / length * dx);
+-            float ny = std::round(mapSize.y / length * dy);
+-            // (at least one turn over the map along the way of the wave)
+-            if(nx == 0.f && ny == 0.f)
+-            {
+-                if(std::abs(dx) >= std::abs(dy))
+-                    nx = dx < 0.f ? -1.f : 1.f;
+-                else
+-                    ny = dy < 0.f ? -1.f : 1.f;
+-            }
+-            const double kx = 2. * PI * nx / mapSize.x, ky = 2. * PI * ny / mapSize.y;
+-            // (the wave travels along (kx, ky) at the speed of the gusts)
+-            const double speedPx = static_cast<double>(params.speedNodesPerSec) * TR_W;
+-            const double omega = std::sqrt(kx * kx + ky * ky) * speedPx;
+-            const double phase = kx * pos.x + ky * pos.y - omega * seconds;
+-            sum += wave.weight * static_cast<float>(std::cos(phase));
+-            weights += wave.weight;
+-        }
+-        return smoothstep(-0.15f, 0.55f, sum / weights);
+-    }
++    float toRadians(const float degrees) { return degrees * math::PI / 180.f; }
+ 
+     /// Number 0 .. 1 of a slot (mixing of the bits, same on every machine)
+     float slotRandom(const std::int64_t slot, const unsigned seed)
+@@ -77,6 +40,12 @@ namespace {
+     }
+ 
+     float lerp(float a, float b, float t) { return a + (b - a) * t; }
++    GLubyte toByte(const float value) { return static_cast<GLubyte>(std::lround(value)); }
++
++    /// The wind of the image being drawn
++    std::optional<Field> imageField;
++    /// The sway of the tree being drawn
++    std::optional<Sway> current;
+ } // namespace
+ 
+ float getEnvelope(const double seconds, const float gapSeconds, const unsigned seed)
+@@ -94,9 +63,9 @@ float getEnvelope(const double seconds, const float gapSeconds, const unsigned s
+         const double x = seconds - start;
+         if(x < 0. || x > GUST_DURATION_S)
+             continue;
+-        env =
+-          std::max(env, smoothstep(0.f, static_cast<float>(GUST_FADE_S), static_cast<float>(x))
+-                          * smoothstep(0.f, static_cast<float>(GUST_FADE_S), static_cast<float>(GUST_DURATION_S - x)));
++        constexpr auto fade = static_cast<float>(GUST_FADE_S);
++        env = std::max(env, math::smoothstep(0.f, fade, static_cast<float>(x))
++                              * math::smoothstep(0.f, fade, static_cast<float>(GUST_DURATION_S - x)));
+     }
+     return env;
+ }
+@@ -141,33 +110,62 @@ PointF getGroundSize(const unsigned width, const unsigned height)
+                   static_cast<float>(height) * static_cast<float>(TR_H) * frame::GROUND_Y_SCALE);
+ }
+ 
+-Sway getSway(const PointF& groundPos, const PointF& mapSize, const double seconds, const Params& params)
++Field::Field(const PointF& mapSize, const double seconds, const Params& params)
++    : params_(params), waves_{}, envelopeNow_(getEnvelope(seconds, params.gapSeconds, getSeed())),
++      envelopeBefore_(getEnvelope(seconds - RECOIL_LAG_S, params.gapSeconds, getSeed()))
+ {
++    static_assert(WAVES.size() == NUM_WAVES);
+     RTTR_Assert(mapSize.x > 0.f && mapSize.y > 0.f);
+-    Sway sway;
+-    // (between the fronts: calm, and the field is not even computed; the envelope is the same for all trees of a frame)
+-    static double lastSeconds[2] = {-1., -1.};
+-    static float lastGap[2] = {-1.f, -1.f}, lastEnv[2] = {0.f, 0.f};
+-    static unsigned lastSeed[2] = {0, 0};
+-    const auto envelope = [&](const int i, const double t) {
+-        const unsigned seed = getSeed();
+-        if(lastSeconds[i] != t || lastGap[i] != params.gapSeconds || lastSeed[i] != seed)
++    const float lengthPx = 2.f * params.widthNodes * static_cast<float>(TR_W);
++    const double speedPx = static_cast<double>(params.speedNodesPerSec) * TR_W;
++    const PointF wind = frame::WIND_DIRECTION;
++    for(unsigned i = 0; i < NUM_WAVES; i++)
++    {
++        const float turn = toRadians(WAVES[i].turnDeg);
++        const float dx = wind.x * std::cos(turn) - wind.y * std::sin(turn);
++        const float dy = wind.x * std::sin(turn) + wind.y * std::cos(turn);
++        const float length = lengthPx * WAVES[i].lengthFactor;
++        // (wave numbers in whole turns over the map: no seam where the map wraps)
++        float nx = std::round(mapSize.x / length * dx);
++        float ny = std::round(mapSize.y / length * dy);
++        // (at least one turn over the map along the way of the wave)
++        if(nx == 0.f && ny == 0.f)
+         {
+-            lastSeconds[i] = t;
+-            lastGap[i] = params.gapSeconds;
+-            lastSeed[i] = seed;
+-            lastEnv[i] = getEnvelope(t, params.gapSeconds, seed);
++            if(std::abs(dx) >= std::abs(dy))
++                nx = dx < 0.f ? -1.f : 1.f;
++            else
++                ny = dy < 0.f ? -1.f : 1.f;
+         }
+-        return lastEnv[i];
+-    };
+-    const float envNow = envelope(0, seconds);
+-    const float envBefore = envelope(1, seconds - RECOIL_LAG_S);
+-    if(envNow <= 0.f && envBefore <= 0.f)
+-        return sway;
+-    sway.gust = envNow > 0.f ? envNow * getGust(groundPos, mapSize, seconds, params) : 0.f;
+-    const float before =
+-      envBefore > 0.f ? envBefore * getGust(groundPos, mapSize, seconds - RECOIL_LAG_S, params) : 0.f;
+-    sway.lean = sway.gust - params.recoil * before;
++        const double kx = math::TWO_PI * nx / mapSize.x, ky = math::TWO_PI * ny / mapSize.y;
++        // (the wave travels along (kx, ky) at the speed of the gusts)
++        const double omega = std::sqrt(kx * kx + ky * ky) * speedPx;
++        const auto phaseAt = [omega](const double t) {
++            return static_cast<float>(std::fmod(-omega * t, math::TWO_PI));
++        };
++        waves_[i] =
++          Wave{static_cast<float>(kx), static_cast<float>(ky), phaseAt(seconds), phaseAt(seconds - RECOIL_LAG_S)};
++    }
++}
++
++float Field::getGust(const PointF& groundPos, float Wave::*const phase) const
++{
++    float sum = 0.f, weights = 0.f;
++    for(unsigned i = 0; i < NUM_WAVES; i++)
++    {
++        const Wave& wave = waves_[i];
++        sum += WAVES[i].weight * std::cos(wave.kx * groundPos.x + wave.ky * groundPos.y + wave.*phase);
++        weights += WAVES[i].weight;
++    }
++    return math::smoothstep(GUST_FROM, GUST_FULL, sum / weights);
++}
++
++Sway Field::getSway(const PointF& groundPos) const
++{
++    Sway sway;
++    if(envelopeNow_ > 0.f)
++        sway.gust = envelopeNow_ * getGust(groundPos, &Wave::phaseNow);
++    const float before = envelopeBefore_ > 0.f ? envelopeBefore_ * getGust(groundPos, &Wave::phaseBefore) : 0.f;
++    sway.lean = sway.gust - params_.recoil * before;
+     return sway;
+ }
+ 
+@@ -179,7 +177,8 @@ float getCrownShare(const float heightShare, const float trunkShare)
+ 
+ float getBend(const float heightShare, const float trunkShare)
+ {
+-    return std::pow(getCrownShare(heightShare, trunkShare), HEIGHT_EXPONENT);
++    const float share = getCrownShare(heightShare, trunkShare);
++    return share * share;
+ }
+ 
+ bool makeStrips(const frame::SpriteArrays& in, const Sway& sway, const Params& params, const float direction,
+@@ -208,76 +207,90 @@ bool makeStrips(const frame::SpriteArrays& in, const Sway& sway, const Params& p
+     if(height < 1.f)
+         return false;
+     const float trunk = std::clamp(params.trunkShare, 0.f, MAX_TRUNK_SHARE);
+-    const float tilt = std::tan(params.tiltDeg * static_cast<float>(PI) / 180.f);
+     // (the crown leans by the lean: its top moves by the height of the crown times the tangent)
+-    const float reach = direction * height * (1.f - trunk) * tilt * sway.lean;
+-    const bool light = params.brighten * sway.gust >= MIN_BRIGHT;
++    const float reach = direction * height * (1.f - trunk) * std::tan(toRadians(params.tiltDeg)) * sway.lean;
++    const float brightening = params.brighten * sway.gust;
++    const bool hasLight = brightening > 0.f;
+ 
+-    const auto colorAt = [&in](const int idx, const int comp) {
+-        return static_cast<float>(in.colors ? in.colors[idx * 4 + comp] : in.color[static_cast<size_t>(comp)]);
++    // The boundaries of the strips from the foot up: the trunk in one, the crown in equal strips
++    struct Row
++    {
++        /// Share of the way from the corner a to b, move to the side
++        float along, move;
++        std::array<GLubyte, 3> light;
+     };
++    std::array<Row, NUM_CROWN_STRIPS + 2> rows{};
++    const bool isFromFoot = v[ia * 2 + 1] > v[ib * 2 + 1];
++    unsigned numRows = 0;
++    const auto addRow = [&](const float h) {
++        Row& row = rows[numRows++];
++        row.along = isFromFoot ? h : 1.f - h;
++        row.move = reach * getBend(h, trunk);
++        // The brightening in the color, the alpha that of the body: the light covers the pixels of the body and no
++        // others, also under the alpha test of the cast shadows (a sprite drawn translucent, e.g. the frame the
++        // smooth sway blends in, lets its light fade in with it)
++        const float light = std::clamp(brightening * getCrownShare(h, trunk), 0.f, 1.f);
++        for(unsigned c = 0; c < TINT.size(); c++)
++            row.light[c] = toByte(static_cast<float>(TINT[c]) * light);
++    };
++    if(trunk > 0.f)
++        addRow(0.f);
++    for(unsigned k = 0; k <= NUM_CROWN_STRIPS; k++)
++        addRow(trunk + (1.f - trunk) * static_cast<float>(k) / NUM_CROWN_STRIPS);
++
++    out.numVertices = 4 * (numRows - 1);
+     out.vertices.clear();
+     out.texCoords.clear();
+     out.colors.clear();
+     out.lightColors.clear();
+-    out.numVertices = 0;
+-    // The corners of a strip boundary at the height h above the foot (share of the height): on the edge a -> b and on
+-    // the edge d -> c, which run the same way
+-    const bool isFromFoot = v[ia * 2 + 1] > v[ib * 2 + 1];
+-    const auto point = [&](const int from, const int to, const float h) {
+-        const float t = isFromFoot ? h : 1.f - h;
+-        const float y = lerp(v[from * 2 + 1], v[to * 2 + 1], t);
+-        const float dx = reach * getBend(h, trunk);
+-        out.vertices.push_back(lerp(v[from * 2], v[to * 2], t) + dx);
+-        out.vertices.push_back(y);
++    // The corner of a strip on the edge of the quad from one of its corners to the other (a -> b and d -> c run the
++    // same way)
++    const auto point = [&](const int from, const int to, const Row& row) {
++        const float t = row.along;
++        out.vertices.push_back(lerp(v[from * 2], v[to * 2], t) + row.move);
++        out.vertices.push_back(lerp(v[from * 2 + 1], v[to * 2 + 1], t));
+         out.texCoords.push_back(lerp(in.texCoords[from * 2], in.texCoords[to * 2], t));
+         out.texCoords.push_back(lerp(in.texCoords[from * 2 + 1], in.texCoords[to * 2 + 1], t));
+-        for(int comp = 0; comp < 4; comp++)
+-            out.colors.push_back(static_cast<GLubyte>(std::lround(lerp(colorAt(from, comp), colorAt(to, comp), t))));
+-        if(light)
++        if(in.colors)
+         {
+-            // The brightening in the colour, the alpha that of the body: the light covers the pixels of the body and
+-            // no others, also under the alpha test of the cast shadows (a sprite drawn translucent, e.g. the frame the
+-            // smooth sway blends in, lets its light fade in with it)
+-            const float brightening = std::clamp(params.brighten * sway.gust * getCrownShare(h, trunk), 0.f, 1.f);
+-            for(const GLubyte tint : TINT)
+-                out.lightColors.push_back(static_cast<GLubyte>(std::lround(static_cast<float>(tint) * brightening)));
+-            out.lightColors.push_back(out.colors.back());
++            for(int c = 0; c < 4; c++)
++                out.colors.push_back(toByte(lerp(in.colors[from * 4 + c], in.colors[to * 4 + c], t)));
++        }
++        if(hasLight)
++        {
++            out.lightColors.insert(out.lightColors.end(), row.light.begin(), row.light.end());
++            out.lightColors.push_back(in.colors ? out.colors.back() : in.color[3]);
+         }
+     };
+-    // The boundaries of the strips from the foot up: the trunk in one, the crown in equal strips
+-    std::array<float, NUM_CROWN_STRIPS + 2> rows{};
+-    unsigned numRows = 0;
+-    if(trunk > 0.f)
+-        rows[numRows++] = 0.f;
+-    for(unsigned k = 0; k <= NUM_CROWN_STRIPS; k++)
+-        rows[numRows++] = trunk + (1.f - trunk) * static_cast<float>(k) / NUM_CROWN_STRIPS;
+     for(unsigned k = 0; k + 1 < numRows; k++)
+     {
+         // (each strip runs around the same way as the quad: first its boundary nearer to the corner a)
+-        const float nearA = isFromFoot ? rows[k] : rows[k + 1];
+-        const float farA = isFromFoot ? rows[k + 1] : rows[k];
++        const Row& nearA = isFromFoot ? rows[k] : rows[k + 1];
++        const Row& farA = isFromFoot ? rows[k + 1] : rows[k];
+         point(ia, ib, nearA);
+         point(ia, ib, farA);
+         point(id, ic, farA);
+         point(id, ic, nearA);
+-        out.numVertices += 4;
+     }
+     return true;
+ }
+ 
+-namespace {
+-    std::optional<Sway> current;
++void beginImage(const bool isHdShown, const unsigned mapWidth, const unsigned mapHeight)
++{
++    imageField.reset();
++    if(!isHdShown || !isOn())
++        return;
++    RTTR_Assert(mapWidth > 0 && mapHeight > 0);
++    imageField.emplace(getGroundSize(mapWidth, mapHeight), frame::getWindSeconds(), getParams());
++    if(imageField->isCalm())
++        imageField.reset();
+ }
+ 
+-TreeScope::TreeScope(const int nodeX, const int nodeY, const unsigned mapWidth, const unsigned mapHeight)
+-    : prev_(current)
++TreeScope::TreeScope(const int nodeX, const int nodeY) : prev_(current)
+ {
+     current.reset();
+-    if(!isOn() || mapWidth == 0 || mapHeight == 0)
+-        return;
+-    current =
+-      getSway(getGroundPos(nodeX, nodeY), getGroundSize(mapWidth, mapHeight), frame::getWindSeconds(), getParams());
++    if(imageField)
++        current = imageField->getSway(getGroundPos(nodeX, nodeY));
+ }
+ 
+ TreeScope::~TreeScope()
+@@ -292,14 +305,14 @@ const std::optional<Sway>& currentSway()
+ 
+ bool shear(const frame::SpriteArrays& in, const GLsizei numVertices, Strips& out)
+ {
+-    if(!current || numVertices != 4 || !in.vertices || !in.texCoords)
++    if(!current || !imageField || numVertices != 4 || !in.vertices || !in.texCoords)
+         return false;
+-    // (a gust and a lean that do not show: the sprite as it is)
+-    const Params params = getParams();
+-    if(std::abs(current->lean) * params.tiltDeg < 0.02f && params.brighten * current->gust < MIN_BRIGHT)
++    // (the sprite as it is only outside of a gust, not where the crown swings back through the upright: its edges
++    // would be hard for one image)
++    if(current->gust == 0.f && current->lean == 0.f)
+         return false;
+     // The wind blows towards the left on the screen (frame::WIND_DIRECTION)
+-    return makeStrips(in, *current, params, std::copysign(1.f, frame::WIND_DIRECTION.x), out);
++    return makeStrips(in, *current, imageField->getParams(), std::copysign(1.f, frame::WIND_DIRECTION.x), out);
+ }
+ 
+ } // namespace graphicsMod::forestWind
+diff --git a/libs/s25main/graphicsMod/wind/ForestWind.h b/libs/s25main/graphicsMod/wind/ForestWind.h
+index e1de6f701..522ea8670 100644
+--- a/libs/s25main/graphicsMod/wind/ForestWind.h
++++ b/libs/s25main/graphicsMod/wind/ForestWind.h
+@@ -7,10 +7,11 @@
+ #include "Point.h"
+ #include "graphicsMod/frame/SpriteDraw.h"
+ #include <glad/glad.h>
++#include <array>
+ #include <optional>
+ #include <vector>
+ 
+-/// Gusts running through the forests (graphics mod, prototype): a wide field of gusts moves over the map with the wind
++/// Gusts running through the forests (graphics mod): a wide field of gusts moves over the map with the wind
+ /// of the frame (frame::WIND_DIRECTION); the crowns of the trees lean with the wind while a gust passes, swing
+ /// back a little after it, and the leaves show their lighter underside in it. The trunks stay where they are: the
+ /// lower share of the sprite (wind_forest_trunk_percent) is rigid, the crown above it is cut into strips across and
+@@ -30,8 +31,8 @@
+ /// the time.
+ ///
+ /// Display only: the sprites of the trees keep their texture, only the corners of the quads of the body move (the mask
+-/// pass, shadows and the object list keep the sprite as the original draws it). Without the setting "wind_forest" (the
+-/// default 0) nothing changes.
++/// pass, shadows and the object list keep the sprite as the original draws it). Only with HD graphics shown: without
++/// them, or with the setting "wind_forest" off, nothing changes.
+ namespace graphicsMod::forestWind {
+ 
+ /// The values of the settings in their units
+@@ -59,10 +60,8 @@ bool isOn();
+ 
+ /// Time the swing back lags behind the gust (seconds)
+ constexpr double RECOIL_LAG_S = 0.8;
+-/// Strips the crown is cut into across (the trunk is one strip more), and the exponent of the weight of the height of
+-/// a strip above the trunk
++/// Strips the crown is cut into across (the trunk is one strip more)
+ constexpr unsigned NUM_CROWN_STRIPS = 4;
+-constexpr float HEIGHT_EXPONENT = 2.f;
+ /// Largest rigid share of the sprite: some crown is left to bend
+ constexpr float MAX_TRUNK_SHARE = 0.8f;
+ /// Time a front of gusts lasts including the fading in and out, and the time of each fade (seconds)
+@@ -73,10 +72,8 @@ float getEnvelope(double seconds, float gapSeconds, unsigned seed);
+ /// The seed of this run: fixed with reproducible frames, else from the clock at the first use
+ unsigned getSeed();
+ 
+-/// Gusts weaker than this brighten nothing
+-constexpr float MIN_BRIGHT = 0.04f;
+ /// Tint of the added light (display colour: a little yellow, the underside of leaves)
+-constexpr GLubyte TINT[3] = {255, 252, 210};
++constexpr std::array<GLubyte, 3> TINT = {255, 252, 210};
+ 
+ /// The position of a node on the ground plane in world pixels and the size of the map the same way
+ PointF getGroundPos(int nodeX, int nodeY);
+@@ -89,8 +86,33 @@ struct Sway
+     float gust = 0.f;
+     float lean = 0.f;
+ };
+-/// The field at a point of the ground plane at a time; mapSize in the same plane (period of the waves)
+-Sway getSway(const PointF& groundPos, const PointF& mapSize, double seconds, const Params& params);
++/// The field of the gusts at one time: what is the same for all trees of an image
++class Field
++{
++public:
++    /// mapSize: period of the waves on the ground plane
++    Field(const PointF& mapSize, double seconds, const Params& params);
++    /// The field at a point of the ground plane
++    Sway getSway(const PointF& groundPos) const;
++    /// Between two fronts: no tree sways
++    bool isCalm() const { return envelopeNow_ <= 0.f && envelopeBefore_ <= 0.f; }
++    const Params& getParams() const { return params_; }
++
++private:
++    /// Waves the field is the sum of
++    static constexpr unsigned NUM_WAVES = 3;
++    /// The phase of a wave at a point of the ground plane: (x, y) * (kx, ky) + its phase at the origin
++    struct Wave
++    {
++        float kx, ky, phaseNow, phaseBefore;
++    };
++    float getGust(const PointF& groundPos, float Wave::*phase) const;
++
++    Params params_;
++    std::array<Wave, NUM_WAVES> waves_;
++    /// Strength of the fronts now and the lag of the swing back before
++    float envelopeNow_, envelopeBefore_;
++};
+ 
+ /// Where a height of the sprite lies in the crown: 0 at the trunk and below it, 1 at the top, linear between
+ /// (heightShare: height above the foot in units of the height of the sprite)
+@@ -103,8 +125,9 @@ float getBend(float heightShare, float trunkShare);
+ struct Strips
+ {
+     std::vector<GLfloat> vertices, texCoords;
++    /// Empty if the sprite has a constant color
+     std::vector<GLubyte> colors;
+-    /// The same quads with the tint for the added light (alpha: brightening)
++    /// The tint of the added light (alpha: that of the sprite); empty without brightening
+     std::vector<GLubyte> lightColors;
+     unsigned numVertices = 0;
+ };
+@@ -114,12 +137,16 @@ struct Strips
+ /// and is as opaque as the sprite at each corner. direction: +1 right, -1 left.
+ bool makeStrips(const frame::SpriteArrays& in, const Sway& sway, const Params& params, float direction, Strips& out);
+ 
+-/// While an instance exists, the quads of the bodies collected (spriteHook::collect) lean in the wind of the node. Set
+-/// around trees by the object hook.
++/// Start of the objects of an image of a map of this size: the wind its trees sway in (none without HD graphics or
++/// switched off)
++void beginImage(bool isHdShown, unsigned mapWidth, unsigned mapHeight);
++
++/// While an instance exists, the quads of the bodies collected (spriteHook::collect) lean in the wind of the image
++/// (beginImage) at the node. Set around trees by the object hook.
+ class TreeScope
+ {
+ public:
+-    TreeScope(int nodeX, int nodeY, unsigned mapWidth, unsigned mapHeight);
++    TreeScope(int nodeX, int nodeY);
+     ~TreeScope();
+     TreeScope(const TreeScope&) = delete;
+     TreeScope& operator=(const TreeScope&) = delete;
+@@ -127,7 +154,7 @@ public:
+ private:
+     std::optional<Sway> prev_;
+ };
+-/// The sway of the tree being drawn (nullopt: outside a tree or switched off)
++/// The sway of the tree being drawn (nullopt: outside a tree, no wind)
+ const std::optional<Sway>& currentSway();
+ /// Strips for the sprite of the tree being drawn if it sways in this gust: its quads and the quads of the added light
+ /// (empty lightColors: no brightening). false: draw the sprite as it is.
+diff --git a/tests/s25Main/simple/testForestWind.cpp b/tests/s25Main/simple/testForestWind.cpp
+index 9bbbfa1d9..758680bba 100644
+--- a/tests/s25Main/simple/testForestWind.cpp
++++ b/tests/s25Main/simple/testForestWind.cpp
+@@ -45,20 +45,26 @@ struct Quad
+ 
+ BOOST_FIXTURE_TEST_SUITE(ForestWindSuite, Defaults)
+ 
+-BOOST_AUTO_TEST_CASE(OffByDefault)
++BOOST_AUTO_TEST_CASE(OffByDefaultAndWithHdGraphicsOnly)
+ {
+     // Default 0: no tree leans, the picture is as before
+     BOOST_TEST(reg::entry(reg::Key::wind_forest).defaultValue == 0);
+-    BOOST_TEST(!fw::isOn());
++    // (the gusts all the time: an image is never calm)
++    reg::set(reg::Key::wind_forest_gust_gap_s, 0);
++    const auto isTreeInWind = [] {
++        const fw::TreeScope scope(3, 4);
++        return fw::currentSway().has_value();
++    };
++    fw::beginImage(true, 64, 64);
++    BOOST_TEST(!isTreeInWind());
+     reg::set(reg::Key::wind_forest, 1);
+-    BOOST_TEST(fw::isOn());
+-    // Outside a scope of a tree, nothing leans
+-    BOOST_TEST(!fw::currentSway().has_value());
+-    {
+-        const fw::TreeScope scope(3, 4, 64, 64);
+-        BOOST_TEST(fw::currentSway().has_value());
+-    }
++    fw::beginImage(true, 64, 64);
++    BOOST_TEST(isTreeInWind());
++    // Outside of a tree nothing leans
+     BOOST_TEST(!fw::currentSway().has_value());
++    // The graphics of the original
++    fw::beginImage(false, 64, 64);
++    BOOST_TEST(!isTreeInWind());
+ }
+ 
+ BOOST_AUTO_TEST_CASE(ValuesInTheirUnits)
+@@ -150,7 +156,7 @@ BOOST_AUTO_TEST_CASE(CalmBetweenTheFrontsHasNoSway)
+         calmTime += 1.;
+     for(int i = 0; i < 20; i++)
+     {
+-        const fw::Sway s = fw::getSway(fw::getGroundPos(i * 5, i * 3), size, calmTime, params);
++        const fw::Sway s = fw::Field(size, calmTime, params).getSway(fw::getGroundPos(i * 5, i * 3));
+         BOOST_TEST(s.gust == 0.f);
+         BOOST_TEST(s.lean == 0.f);
+     }
+@@ -167,9 +173,9 @@ BOOST_AUTO_TEST_CASE(FieldRepeatsWithTheMapAndTravels)
+     {
+         const PointF p = fw::getGroundPos(i * 3, i * 5 % 128);
+         const double t = i * 0.37;
+-        const fw::Sway a = fw::getSway(p, size, t, params);
++        const fw::Sway a = fw::Field(size, t, params).getSway(p);
+         // Without a seam where the map wraps
+-        const fw::Sway b = fw::getSway(PointF(p.x + size.x, p.y + size.y), size, t, params);
++        const fw::Sway b = fw::Field(size, t, params).getSway(PointF(p.x + size.x, p.y + size.y));
+         BOOST_TEST(std::abs(a.gust - b.gust) < 1e-3f);
+         BOOST_TEST(a.gust >= 0.f);
+         BOOST_TEST(a.gust <= 1.f);
+@@ -185,7 +191,7 @@ BOOST_AUTO_TEST_CASE(FieldRepeatsWithTheMapAndTravels)
+     float lo = 1.f, hi = 0.f;
+     for(int i = 0; i < 400; i++)
+     {
+-        const fw::Sway s = fw::getSway(fw::getGroundPos(10, 10), size, i * 0.25, params);
++        const fw::Sway s = fw::Field(size, i * 0.25, params).getSway(fw::getGroundPos(10, 10));
+         lo = std::min(lo, s.gust);
+         hi = std::max(hi, s.gust);
+     }
+@@ -205,7 +211,8 @@ BOOST_AUTO_TEST_CASE(TrunkStaysAndCrownLeansWithTheWind)
+     BOOST_TEST(strips.numVertices == 4u * (fw::NUM_CROWN_STRIPS + 1u));
+     BOOST_TEST(strips.vertices.size() == strips.numVertices * 2u);
+     BOOST_TEST(strips.texCoords.size() == strips.numVertices * 2u);
+-    BOOST_TEST(strips.colors.size() == strips.numVertices * 4u);
++    // (the sprite has a constant color)
++    BOOST_TEST(strips.colors.empty());
+     BOOST_TEST(strips.lightColors.size() == strips.numVertices * 4u);
+     // 80 px high, the lower quarter (y 80 .. 100) is the trunk
+     const float trunkTopY = 100.f - 80.f * params.trunkShare;
+@@ -376,11 +383,10 @@ BOOST_AUTO_TEST_CASE(LightFadesWithTheSprite)
+     auto arrays = quad.arrays();
+     arrays.color = {255, 255, 255, 64};
+     BOOST_REQUIRE(fw::makeStrips(arrays, sway, params, -1.f, faded));
+-    BOOST_REQUIRE(faded.lightColors.size() == opaque.lightColors.size());
++    BOOST_REQUIRE(faded.lightColors.size() == opaque.numVertices * 4u);
+     for(unsigned i = 0; i < opaque.numVertices; i++)
+     {
+         // The light is as opaque as the sprite: the same tint, the alpha of the sprite
+-        BOOST_TEST(faded.colors[i * 4 + 3] == 64);
+         BOOST_TEST(faded.lightColors[i * 4 + 3] == 64);
+         for(unsigned c = 0; c < 3; c++)
+             BOOST_TEST(faded.lightColors[i * 4 + c] == opaque.lightColors[i * 4 + c]);
+diff --git a/tests/s25Main/simple/testSpriteBatch.cpp b/tests/s25Main/simple/testSpriteBatch.cpp
+index 891d49d19..8de3ce215 100644
+--- a/tests/s25Main/simple/testSpriteBatch.cpp
++++ b/tests/s25Main/simple/testSpriteBatch.cpp
+@@ -113,11 +113,12 @@ BOOST_AUTO_TEST_CASE(SoftEdgesRunApart)
+     graphicsMod::frame::SpriteArrays a;
+     a.vertices = v.data();
+     a.texCoords = v.data();
+-    // A body with the alpha test, the same leaning with a soft edge (a tree in a gust), its light with it
++    // A body with the alpha test, the same leaning with a soft edge (a tree in a gust), with and without light
++    const std::array<GLubyte, 16> light = {};
++    batch.add(1, 4, a, 0.3f);
++    batch.addSoftEdge(1, 4, a, nullptr, 0.3f);
++    batch.addSoftEdge(1, 4, a, light.data(), 0.3f);
+     batch.add(1, 4, a, 0.3f);
+-    batch.add(1, 4, a, 0.3f, sb::Blend::Normal, true);
+-    batch.add(1, 4, a, 0.3f, sb::Blend::Normal, true);
+-    batch.add(1, 4, a, 0.3f, sb::Blend::add, true);
+     BOOST_TEST(!batch.getDraws()[0].softEdge);
+     BOOST_TEST(batch.getDraws()[1].softEdge);
+     BOOST_TEST(batch.runEnd(0) == 1u);
+@@ -125,6 +126,35 @@ BOOST_AUTO_TEST_CASE(SoftEdgesRunApart)
+     BOOST_TEST(batch.runEnd(3) == 4u);
+ }
+ 
++BOOST_AUTO_TEST_CASE(SoftEdgesKeepTheColorOfTheSpriteAndAddTheLight)
++{
++    constexpr float scale = 255.f / sb::SOFT_EDGE_WHITE;
++    const std::array<float, 8> v = {};
++    const std::array<GLubyte, 16> colors = {255, 128, 0, 200, 255, 128, 0, 200, 255, 128, 0, 200, 255, 128, 0, 200};
++    const std::array<GLubyte, 16> light = {0, 0, 0, 7, 128, 126, 105, 7, 255, 252, 210, 7, 0, 0, 0, 7};
++    graphicsMod::frame::SpriteArrays a;
++    a.vertices = v.data();
++    a.texCoords = v.data();
++    a.colors = colors.data();
++    sb::Batch batch;
++    batch.addSoftEdge(1, 4, a, light.data(), 0.3f);
++    batch.addSoftEdge(1, 4, a, nullptr, 0.3f);
++    for(unsigned i = 0; i < 8; i++)
++    {
++        const sb::Vertex& vertex = batch.getVertices()[i];
++        for(unsigned c = 0; c < 3; c++)
++        {
++            // The program scales it back: the colour of the sprite and the light, to half a step of the byte
++            const int sum = colors[c] + (i < 4 ? light[i * 4 + c] : 0);
++            BOOST_TEST(std::abs(vertex.color[c] * scale - static_cast<float>(sum)) <= scale / 2.f + 1e-3f);
++        }
++        // The alpha stays that of the sprite
++        BOOST_TEST(vertex.color[3] == colors[3]);
++    }
++    // White without a light stays white exactly
++    BOOST_TEST(batch.getVertices()[0].color[0] * scale == 255.f);
++}
++
+ BOOST_AUTO_TEST_CASE(SoftEdgeProgramTakesTheTextureAndTheAlphaTest)
+ {
+     namespace glsl = graphicsMod::glsl;
+@@ -134,6 +164,7 @@ BOOST_AUTO_TEST_CASE(SoftEdgeProgramTakesTheTextureAndTheAlphaTest)
+                boost::test_tools::per_element());
+     BOOST_TEST(fragment.uniforms.at("uTex").type == "sampler2D");
+     BOOST_TEST(fragment.uniforms.at("uMinAlpha").type == "float");
++    BOOST_TEST(vertex.uniforms.at("uColorScale").type == "float");
+     BOOST_TEST(glslTest::getLinkErrors(vertex, fragment).empty(), boost::test_tools::per_element());
+ }
+ 

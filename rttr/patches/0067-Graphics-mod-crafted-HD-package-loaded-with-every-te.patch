@@ -1,0 +1,818 @@
+From ecb08afb78d8e37f6cd3a0e3596c349bfe527371 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 067/677] Graphics mod: crafted HD package loaded with every
+ texture pack
+
+A package whose description has "ebene": "eigenbau" holds graphics made
+for the game (models of trees, fields, decoration, animals) instead of
+graphics scaled up from the original. It is no texture pack: it is not
+listed for the choice and is loaded together with the chosen texture
+pack (the one with id "eigenbau", else the first one). hdAssets::load
+takes several folders and builds one set of entries from them, so
+nothing is loaded twice: all graphics of a unit come from the first
+package with an entry for it. A unit is a building of the archive of a
+nation with its shadow, construction site and door, else a single
+graphic with all its variants and landscapes. Without a crafted package
+nothing changes.
+
+Tests: CraftedPackageIsLoadedWithEveryTexturePack, FolderWithCraftedPackageOnly,
+CraftedPackageTakesAllVariantsOfItsGraphics, BuildingComesFromOnePackage.
+---
+ libs/s25main/hd/HdAssets.cpp      | 231 ++++++++++++++++++++----------
+ libs/s25main/hd/HdAssets.h        |  11 +-
+ libs/s25main/hd/HdPackages.cpp    |  77 ++++++++--
+ libs/s25main/hd/HdPackages.h      |  35 +++--
+ tests/s25Main/UI/testHdAssets.cpp | 150 +++++++++++++++++--
+ 5 files changed, 388 insertions(+), 116 deletions(-)
+
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 650a0b590..7404517bc 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -13,12 +13,15 @@
+ #include "ogl/glBitmapItem.h"
+ #include "ogl/glSmartBitmap.h"
+ #include "resources/ResourceId.h"
++#include "gameTypes/BuildingType.h"
++#include "gameData/NationConsts.h"
+ #include "libsiedler2/Archiv.h"
+ #include "libsiedler2/ArchivItem_Bitmap.h"
+ #include "libsiedler2/ArchivItem_Bitmap_Player.h"
+ #include "libsiedler2/ArchivItem_Bob.h"
+ #include "libsiedler2/ArchivItem_Palette.h"
+ #include "s25util/Log.h"
++#include "s25util/strAlgos.h"
+ #include <glad/glad.h>
+ #include <boost/filesystem/path.hpp>
+ #include <boost/functional/hash.hpp>
+@@ -30,6 +33,7 @@
+ #include <cmath>
+ #include <locale>
+ #include <optional>
++#include <set>
+ #include <sstream>
+ #include <stdexcept>
+ #include <string_view>
+@@ -50,6 +54,18 @@ namespace {
+     /// Landscapes of the game data (LandscapeDesc::name) and their names in the package (field "landschaft")
+     constexpr std::array<std::pair<std::string_view, std::string_view>, 3> LANDSCAPE_NAMES = {
+       {{"greenland", "gruen"}, {"wasteland", "oed"}, {"winterworld", "winter"}}};
++    constexpr const char* DESCRIPTION_FILE = "hd.json";
++    /// Graphics of the buildings in the archive of a nation (Loader::fillCaches): building type t has its image, its
++    /// shadow, the construction site, its shadow and the door at BUILDING_GRAPHICS_START + GRAPHICS_PER_BUILDING * t
++    constexpr unsigned BUILDING_GRAPHICS_START = 250;
++    constexpr unsigned GRAPHICS_PER_BUILDING = 5;
++    constexpr unsigned BUILDING_GRAPHICS_END =
++      BUILDING_GRAPHICS_START + (GRAPHICS_PER_BUILDING * helpers::NumEnumValues_v<BuildingType>);
++    /// The archive of a nation is named after the first letters of the nation (getNationResourcesSource in
++    /// Loader.cpp), the one for winter maps with a prefix
++    constexpr size_t NATION_ARCHIVE_NAME_LENGTH = 3;
++    constexpr std::string_view NATION_ARCHIVE_SUFFIX = "_z";
++    constexpr std::string_view WINTER_ARCHIVE_PREFIX = "w";
+ 
+     /// One HD layer: replaces the original bitmap archive[index]
+     struct LayerSpec
+@@ -122,8 +138,8 @@ namespace {
+ 
+         bool loaded = false;
+         bool shown = false;
+-        /// Folder of the loaded package (empty without one)
+-        std::string dir;
++        /// Folders of the loaded packages in the order of load (empty without one)
++        std::vector<std::string> dirs;
+         PerArea<bool> areaEnabled = {true, true};
+         /// Area drawn right now (WorldScope)
+         Area currentArea = Area::Ui;
+@@ -1086,51 +1102,55 @@ namespace {
+                 bind(spec);
+         }
+     }
+-} // namespace
+-
+-const char* getAreaName(Area area)
+-{
+-    return area == Area::World ? "welt" : "ui";
+-}
+ 
+-std::optional<Area> parseAreaName(const std::string& name)
+-{
+-    for(const Area area : {Area::World, Area::Ui})
++    bool isNationArchive(std::string_view archive)
+     {
+-        if(name == getAreaName(area))
+-            return area;
++        if(archive.starts_with(WINTER_ARCHIVE_PREFIX))
++            archive.remove_prefix(WINTER_ARCHIVE_PREFIX.size());
++        return helpers::containsIf(NationNames, [archive](const char* nationName) {
++            const std::string prefix = s25util::toLower(std::string(nationName, 0, NATION_ARCHIVE_NAME_LENGTH));
++            return archive == prefix + std::string(NATION_ARCHIVE_SUFFIX);
++        });
+     }
+-    return std::nullopt;
+-}
+ 
+-bool load(const std::string& dir)
+-{
+-    const boost::filesystem::path dirPath(dir);
+-    const std::string descPath = (dirPath / "hd.json").string();
+-    if(!isPngSupported())
++    /// Graphics that come from the same package when several are loaded: a building with its shadow, construction site
++    /// and door, else a single graphic with all its variants and landscapes
++    using Unit = std::pair<std::string, unsigned>;
++    Unit getUnit(const std::string& archive, const unsigned index)
+     {
+-        LOG.write("HD assets: this build cannot load PNG files (RTTR_HD_ASSETS is off)\n");
+-        return false;
++        if(index >= BUILDING_GRAPHICS_START && index < BUILDING_GRAPHICS_END && isNationArchive(archive))
++            return {archive, index - ((index - BUILDING_GRAPHICS_START) % GRAPHICS_PER_BUILDING)};
++        return {archive, index};
+     }
+-    std::vector<LayerSpec> specs;
+-    unsigned numEntries = 0, numLightMaps = 0, numHeightMaps = 0, numNormalMaps = 0, numGroundMasks = 0;
+-    unsigned numGroundColors = 0;
+-    float lightRange = DEFAULT_LIGHT_RANGE;
+-    try
++
++    struct PackageHead
++    {
++        /// Head field "licht_bereich"
++        float lightRange = DEFAULT_LIGHT_RANGE;
++        /// True if an entry taken from the package has a light map
++        bool hasLightMaps = false;
++        unsigned numTaken = 0, numLeftOut = 0;
++    };
++
++    /// Append the layers of the package in the folder to specs, without the entries of a unit in takenUnits, then add
++    /// the units of the package to takenUnits. Throws if the description is invalid.
++    PackageHead readPackage(const boost::filesystem::path& dirPath, std::set<Unit>& takenUnits,
++                            std::vector<LayerSpec>& specs)
+     {
+         boost::property_tree::ptree tree;
+-        boost::property_tree::read_json(descPath, tree);
++        boost::property_tree::read_json((dirPath / DESCRIPTION_FILE).string(), tree);
+         if(tree.get<int>("version") != 1)
+             throw std::runtime_error("unsupported version");
++        PackageHead head;
+         // Wall light: range of the light maps, a broken value keeps the default (the maps stay usable)
+         if(const auto range = tree.get_optional<std::string>("licht_bereich"))
+-            lightRange = parseLightRange(*range);
++            head.lightRange = parseLightRange(*range);
++        std::set<Unit> units;
+         // (a package may bring only other data, e.g. ground textures)
+         const boost::property_tree::ptree noEntries;
+         for(const auto& child : std::as_const(tree).get_child("eintraege", noEntries))
+         {
+             const boost::property_tree::ptree& entry = child.second;
+-            numEntries++;
+             LayerSpec spec = readLayer(entry, dirPath, "ebenen.bild");
+             spec.factor = entry.get<unsigned>("faktor");
+             if(spec.factor == 0 || spec.factor > 16)
+@@ -1157,64 +1177,114 @@ bool load(const std::string& dir)
+             }
+             if(const auto player = entry.get_optional<std::string>("ebenen.spieler"))
+                 spec.player = (dirPath / *player).string();
+-            // Wall light (optional): on the top level of the entry, not in "ebenen"
+-            if(const auto light = entry.get_optional<std::string>("licht"))
+-            {
+-                spec.light = (dirPath / *light).string();
+-                numLightMaps++;
+-            }
+-            // G-buffer (optional, independent of each other): also on the top level
+-            if(const auto height = entry.get_optional<std::string>("hoehe"))
+-            {
+-                spec.heightMap = (dirPath / *height).string();
+-                numHeightMaps++;
+-            }
+-            if(const auto normal = entry.get_optional<std::string>("normale"))
+-            {
+-                spec.normalMap = (dirPath / *normal).string();
+-                numNormalMaps++;
+-            }
+-            if(const auto ground = entry.get_optional<std::string>("bodenmaske"))
++            // Wall light and G-buffer (optional, independent of each other): on the top level of the entry
++            const auto readPath = [&entry, &dirPath](const char* field, std::string& path) {
++                if(const auto file = entry.get_optional<std::string>(field))
++                    path = (dirPath / *file).string();
++            };
++            readPath("licht", spec.light);
++            readPath("hoehe", spec.heightMap);
++            readPath("normale", spec.normalMap);
++            readPath("bodenmaske", spec.groundMap);
++            readPath("bodenfarbe", spec.groundColorMap);
++            std::optional<LayerSpec> shadow;
++            if(const auto shadowNode = entry.get_child_optional("schatten"))
+             {
+-                spec.groundMap = (dirPath / *ground).string();
+-                numGroundMasks++;
++                shadow = readLayer(*shadowNode, dirPath, "bild");
++                shadow->factor = spec.factor;
++                shadow->area = spec.area;
++                shadow->landscape = spec.landscape;
++                shadow->variant = spec.variant;
++                shadow->isShadow = true;
+             }
+-            if(const auto groundColor = entry.get_optional<std::string>("bodenfarbe"))
++            const Unit unit = getUnit(spec.archive, spec.index);
++            units.insert(unit);
++            if(takenUnits.contains(unit))
+             {
+-                spec.groundColorMap = (dirPath / *groundColor).string();
+-                numGroundColors++;
++                head.numLeftOut++;
++                continue;
+             }
++            head.numTaken++;
++            head.hasLightMaps |= !spec.light.empty();
+             // The building layer first: the shadow is resolved after it (owner)
+-            specs.push_back(spec);
+-            if(const auto shadowNode = entry.get_child_optional("schatten"))
++            specs.push_back(std::move(spec));
++            if(shadow)
+             {
+-                LayerSpec shadow = readLayer(*shadowNode, dirPath, "bild");
+-                shadow.factor = spec.factor;
+-                shadow.area = spec.area;
+-                shadow.landscape = spec.landscape;
+-                shadow.variant = spec.variant;
+-                shadow.isShadow = true;
+-                shadow.owner = static_cast<int>(specs.size()) - 1;
+-                specs.push_back(shadow);
++                shadow->owner = static_cast<int>(specs.size()) - 1;
++                specs.push_back(std::move(*shadow));
+             }
+         }
+-    } catch(const std::exception& e)
++        takenUnits.merge(units);
++        return head;
++    }
++
++    /// Number of the layers with the file
++    unsigned countWith(const std::vector<LayerSpec>& specs, std::string LayerSpec::*file)
+     {
+-        LOG.write("HD assets: cannot load %1%: %2%\n") % descPath % e.what();
++        return static_cast<unsigned>(
++          helpers::countIf(specs, [file](const LayerSpec& spec) { return !(spec.*file).empty(); }));
++    }
++} // namespace
++
++const char* getAreaName(Area area)
++{
++    return area == Area::World ? "welt" : "ui";
++}
++
++std::optional<Area> parseAreaName(const std::string& name)
++{
++    for(const Area area : {Area::World, Area::Ui})
++    {
++        if(name == getAreaName(area))
++            return area;
++    }
++    return std::nullopt;
++}
++
++bool load(const std::string& dir)
++{
++    return load(std::vector<std::string>{dir});
++}
++
++bool load(const std::vector<std::string>& dirs)
++{
++    RTTR_Assert(!dirs.empty());
++    if(!isPngSupported())
++    {
++        LOG.write("HD assets: this build cannot load PNG files (RTTR_HD_ASSETS is off)\n");
+         return false;
+     }
++    std::vector<LayerSpec> specs;
++    std::set<Unit> takenUnits;
++    std::vector<std::pair<std::string, PackageHead>> heads;
++    for(const std::string& dir : dirs)
++    {
++        const std::string descPath = (boost::filesystem::path(dir) / DESCRIPTION_FILE).string();
++        try
++        {
++            heads.emplace_back(descPath, readPackage(dir, takenUnits, specs));
++        } catch(const std::exception& e)
++        {
++            LOG.write("HD assets: cannot load %1%: %2%\n") % descPath % e.what();
++            return false;
++        }
++    }
++    // The light maps are drawn with the range of the first package with light maps, else of the first package
++    const auto itLightMaps = helpers::findIf(heads, [](const auto& head) { return head.second.hasLightMaps; });
++    const float lightRange = (itLightMaps == heads.end() ? heads.front() : *itLightMaps).second.lightRange;
+     unload();
+     State& s = state();
+     s.specs = std::move(specs);
+-    s.numEntries = numEntries;
+-    s.numLightMaps = numLightMaps;
+-    s.numHeightMaps = numHeightMaps;
+-    s.numNormalMaps = numNormalMaps;
+-    s.numGroundMasks = numGroundMasks;
+-    s.numGroundColors = numGroundColors;
++    s.numEntries =
++      static_cast<unsigned>(helpers::countIf(s.specs, [](const LayerSpec& spec) { return !spec.isShadow; }));
++    s.numLightMaps = countWith(s.specs, &LayerSpec::light);
++    s.numHeightMaps = countWith(s.specs, &LayerSpec::heightMap);
++    s.numNormalMaps = countWith(s.specs, &LayerSpec::normalMap);
++    s.numGroundMasks = countWith(s.specs, &LayerSpec::groundMap);
++    s.numGroundColors = countWith(s.specs, &LayerSpec::groundColorMap);
+     s.lightRange = lightRange;
+     s.loaded = true;
+-    s.dir = dir;
++    s.dirs = dirs;
+     s.shown = true;
+     // Archives loaded before the package (menus, or the previous game)
+     for(LayerSpec& spec : s.specs)
+@@ -1231,7 +1301,16 @@ bool load(const std::string& dir)
+             resolveSpec(spec, *archive);
+     }
+     bindSpecs();
+-    LOG.write("HD assets: %1% entries from %2%, the HD key switches HD on and off\n") % s.numEntries % descPath;
++    for(const auto& [descPath, head] : heads)
++    {
++        LOG.write("HD assets: %1% entries from %2%, the HD key switches HD on and off\n") % head.numTaken % descPath;
++        if(head.numLeftOut)
++            LOG.write("HD assets: %1% entries of %2% left out, a package before it has their graphics\n")
++              % head.numLeftOut % descPath;
++        if(head.hasLightMaps && head.lightRange != lightRange)
++            LOG.write("HD assets: the light maps of %1% are drawn with the range %2% instead of %3%\n") % descPath
++              % lightRange % head.lightRange;
++    }
+     return true;
+ }
+ 
+@@ -1252,7 +1331,7 @@ void unload()
+     s.geometryBytes = 0;
+     s.lightRange = DEFAULT_LIGHT_RANGE;
+     s.loaded = s.shown = false;
+-    s.dir.clear();
++    s.dirs.clear();
+ }
+ 
+ bool isLoaded()
+@@ -1260,9 +1339,9 @@ bool isLoaded()
+     return state().loaded;
+ }
+ 
+-const std::string& getDir()
++const std::vector<std::string>& getDirs()
+ {
+-    return state().dir;
++    return state().dirs;
+ }
+ 
+ bool isShown()
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 2f1708321..97e63c754 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -172,12 +172,17 @@ float parseLightRange(const std::optional<std::string>& value);
+ /// Load the package description <dir>/hd.json and map its entries to the graphics loaded so far.
+ /// Returns false on errors.
+ bool load(const std::string& dir);
+-/// Drop the package and all HD textures
++/// Load several packages as one, the first ones take precedence: all graphics of a unit come from the first package
++/// with an entry for one of them, the entries of the later packages for that unit are left out. A unit is a building
++/// of the archive of a nation with its shadow, construction site and door, else a single graphic with all its variants
++/// and landscapes. The light maps take the range of the first package with light maps. Returns false on errors.
++bool load(const std::vector<std::string>& dirs);
++/// Drop the packages and all HD textures
+ void unload();
+ /// True if a package is loaded
+ bool isLoaded();
+-/// Folder of the loaded package (empty without one), for data of the package beyond the graphics
+-const std::string& getDir();
++/// Folders of the loaded packages in the order of load (empty without one)
++const std::vector<std::string>& getDirs();
+ /// Main switch (HD key, graphicsMod::modKeys): true if a package is loaded and HD display is switched on
+ bool isShown();
+ void setShown(bool shown);
+diff --git a/libs/s25main/hd/HdPackages.cpp b/libs/s25main/hd/HdPackages.cpp
+index 00552604e..848deed3a 100644
+--- a/libs/s25main/hd/HdPackages.cpp
++++ b/libs/s25main/hd/HdPackages.cpp
+@@ -11,12 +11,15 @@
+ #include <boost/property_tree/ptree.hpp>
+ #include <algorithm>
+ #include <exception>
++#include <stdexcept>
+ 
+ namespace bfs = boost::filesystem;
+ 
+ namespace hdAssets {
+ namespace {
+     constexpr const char* DESCRIPTION_FILE = "hd.json";
++    /// Value of the field "ebene" of a package of crafted graphics
++    constexpr const char* CRAFTED_LAYER = "eigenbau";
+ 
+     /// Packages found by loadPackages, in the order of their ids
+     std::vector<PackageInfo> packages;
+@@ -41,6 +44,12 @@ namespace {
+             info.id = tree.get<std::string>("id", getFolderName(dir));
+             info.title = tree.get<std::string>("titel", info.id);
+             info.isExperimental = tree.get<bool>("experimentell", false);
++            if(const auto layer = tree.get_optional<std::string>("ebene"))
++            {
++                if(*layer != CRAFTED_LAYER)
++                    throw std::runtime_error(std::string("'ebene' must be '") + CRAFTED_LAYER + "'");
++                info.isCrafted = true;
++            }
+             info.dir = dir.string();
+             const auto entries = tree.get_child_optional("eintraege");
+             info.numEntries = entries ? static_cast<unsigned>(entries->size()) : 0u;
+@@ -56,14 +65,15 @@ namespace {
+ 
+     void logPackage(const PackageInfo& info)
+     {
+-        LOG.write("HD assets: package %1% \"%2%\"%3% with %4% entries and %5% ground textures in %6%\n") % info.id
+-          % info.title % (info.isExperimental ? " (experimental)" : "") % info.numEntries % info.numGroundTextures
+-          % info.dir;
++        LOG.write("HD assets: package %1% \"%2%\"%3%%4% with %5% entries and %6% ground textures in %7%\n") % info.id
++          % info.title % (info.isExperimental ? " (experimental)" : "") % (info.isCrafted ? " (crafted)" : "")
++          % info.numEntries % info.numGroundTextures % info.dir;
+     }
+ 
+-    /// The texture packs among the packages, all of them if none is one
++    /// The texture packs among the packages, all of them that are not crafted if none is one
+     std::vector<const PackageInfo*> filterTexturePacks(std::vector<const PackageInfo*> candidates)
+     {
++        helpers::eraseIf(candidates, [](const PackageInfo* info) { return info->isCrafted; });
+         if(helpers::containsIf(candidates, [](const PackageInfo* info) { return isTexturePack(*info); }))
+             helpers::eraseIf(candidates, [](const PackageInfo* info) { return !isTexturePack(*info); });
+         return candidates;
+@@ -77,11 +87,33 @@ namespace {
+             result.push_back(&info);
+         return result;
+     }
++
++    /// Folders to load with the texture pack (nullptr: none): the crafted package first, it takes precedence
++    std::vector<std::string> getDirsToLoad(const PackageInfo* texturePack)
++    {
++        std::vector<std::string> dirs;
++        if(const std::optional<unsigned> crafted = chooseCraftedPackage(packages))
++            dirs.push_back(packages[*crafted].dir);
++        if(texturePack)
++            dirs.push_back(texturePack->dir);
++        return dirs;
++    }
++
++    /// The package of the loaded ones that is crafted or not
++    const PackageInfo* findLoaded(const bool isCrafted)
++    {
++        if(!isLoaded())
++            return nullptr;
++        const auto it = helpers::findIf(packages, [isCrafted](const PackageInfo& info) {
++            return info.isCrafted == isCrafted && helpers::contains(getDirs(), info.dir);
++        });
++        return it == packages.end() ? nullptr : &*it;
++    }
+ } // namespace
+ 
+ bool isTexturePack(const PackageInfo& package)
+ {
+-    return package.numEntries > 0 || !hasGround(package);
++    return !package.isCrafted && (package.numEntries > 0 || !hasGround(package));
+ }
+ 
+ bool hasGround(const PackageInfo& package)
+@@ -149,24 +181,37 @@ std::optional<unsigned> choosePackage(const std::vector<PackageInfo>& packages,
+     return static_cast<unsigned>(candidates.front() - packages.data());
+ }
+ 
++std::optional<unsigned> chooseCraftedPackage(const std::vector<PackageInfo>& packages)
++{
++    const auto isCrafted = [](const PackageInfo& info) { return info.isCrafted; };
++    auto it = helpers::findIf(packages, [&isCrafted](const PackageInfo& info) {
++        return isCrafted(info) && info.id == DEFAULT_CRAFTED_PACKAGE_ID;
++    });
++    if(it == packages.end())
++        it = helpers::findIf(packages, isCrafted);
++    if(it == packages.end())
++        return std::nullopt;
++    return static_cast<unsigned>(it - packages.begin());
++}
++
+ bool loadPackages(const std::string& dir, const std::string& wantedId, const std::string& wantedGroundId)
+ {
+     packages = findPackages(dir);
+     groundPackageId.clear();
+     const std::optional<unsigned> chosen = choosePackage(packages, wantedId);
+-    if(!chosen)
++    if(!chosen && !chooseCraftedPackage(packages))
+     {
+         LOG.write("HD assets: no package in %1% (%2% in it or in its sub folders)\n") % dir % DESCRIPTION_FILE;
+         return false;
+     }
+     for(const PackageInfo& info : packages)
+         logPackage(info);
+-    const PackageInfo& info = packages[*chosen];
+-    if(!wantedId.empty() && info.id != wantedId)
+-        LOG.write("HD assets: no package %1%, using %2%\n") % wantedId % info.id;
++    const PackageInfo* texturePack = chosen ? &packages[*chosen] : nullptr;
++    if(!wantedId.empty() && (!texturePack || texturePack->id != wantedId))
++        LOG.write("HD assets: no package %1%, using %2%\n") % wantedId % (texturePack ? texturePack->id : "none");
+     if(!wantedGroundId.empty() && !selectGroundPackage(wantedGroundId))
+         LOG.write("HD assets: the ground stays original\n");
+-    return load(info.dir);
++    return load(getDirsToLoad(texturePack));
+ }
+ 
+ const std::vector<PackageInfo>& getPackages()
+@@ -188,10 +233,12 @@ std::vector<const PackageInfo*> getGroundPackages()
+ 
+ const PackageInfo* getActivePackage()
+ {
+-    if(!isLoaded())
+-        return nullptr;
+-    const auto it = helpers::findIf(packages, [](const PackageInfo& info) { return info.dir == getDir(); });
+-    return it == packages.end() ? nullptr : &*it;
++    return findLoaded(false);
++}
++
++const PackageInfo* getCraftedPackage()
++{
++    return findLoaded(true);
+ }
+ 
+ bool selectPackage(const std::string& id)
+@@ -208,7 +255,7 @@ bool selectPackage(const std::string& id)
+         return true;
+     const bool wasShown = isShown();
+     // Fails before it drops the active package if the description cannot be read
+-    if(!load(package.dir))
++    if(!load(getDirsToLoad(&package)))
+         return false;
+     setShown(wasShown);
+     repeatPreload();
+diff --git a/libs/s25main/hd/HdPackages.h b/libs/s25main/hd/HdPackages.h
+index c38485852..a11b59c30 100644
+--- a/libs/s25main/hd/HdPackages.h
++++ b/libs/s25main/hd/HdPackages.h
+@@ -9,15 +9,20 @@
+ #include <vector>
+ 
+ /// Several HD packages in one folder (--hd <dir>): the folder is a single package if it has a description hd.json,
+-/// else every direct sub folder with one is a package. One package is loaded at a time (hdAssets::load), another one
+-/// can replace it in the running game. A graphic the active package has no HD version of is drawn as the original,
+-/// never from another package. The ground textures of a package (block "boden", graphicsMod::hdGround) are chosen apart
+-/// from it: any package with ground textures, or none for the original ground. A package with ground textures only is
+-/// not one to choose the graphics from. Display only: nothing here touches game state, savegames, replays or network.
++/// else every direct sub folder with one is a package. One texture pack is loaded at a time, another one can replace it
++/// in the running game. A graphic the active texture pack has no HD version of is drawn as the original, never from
++/// another texture pack. Graphics made for the game instead of scaled up from the original (field "ebene" =
++/// "eigenbau": models, plants, animals) form a package of their own that is no texture pack: it is loaded with every
++/// texture pack and takes precedence over it (hdAssets::load with both). The ground textures of a package (block
++/// "boden", graphicsMod::hdGround) are chosen apart from it: any package with ground textures, or none for the original
++/// ground. A package with ground textures only is not one to choose the graphics from. Display only: nothing here
++/// touches game state, savegames, replays or network.
+ namespace hdAssets {
+ 
+ /// Id of the package chosen when no valid one is wanted
+ constexpr const char* DEFAULT_PACKAGE_ID = "oshd";
++/// Id of the package of crafted graphics loaded if there are several
++constexpr const char* DEFAULT_CRAFTED_PACKAGE_ID = "eigenbau";
+ 
+ struct PackageInfo
+ {
+@@ -27,13 +32,15 @@ struct PackageInfo
+     std::string title;
+     /// Field "experimentell": only shown, the package is loaded like any other
+     bool isExperimental = false;
++    /// Field "ebene" = "eigenbau": crafted graphics, loaded with every texture pack (chooseCraftedPackage)
++    bool isCrafted = false;
+     std::string dir;
+     unsigned numEntries = 0;
+     /// Elements of the block "boden": ground textures
+     unsigned numGroundTextures = 0;
+ };
+ 
+-/// True for a package to choose the graphics from: it has graphics or no ground textures
++/// True for a package to choose the graphics from: it is not crafted and has graphics or no ground textures
+ bool isTexturePack(const PackageInfo& package);
+ /// True for a package to choose the ground textures from
+ bool hasGround(const PackageInfo& package);
+@@ -45,10 +52,13 @@ std::vector<PackageInfo> findPackages(const std::string& dir);
+ /// experimental, else of the first one; nullopt without packages. Without texture packs the same among all packages,
+ /// so the HD key still shows and hides the ground textures.
+ std::optional<unsigned> choosePackage(const std::vector<PackageInfo>& packages, const std::string& wantedId);
++/// Index of the crafted package to load with the texture pack: the one with DEFAULT_CRAFTED_PACKAGE_ID, else the first
++/// one; nullopt without crafted packages
++std::optional<unsigned> chooseCraftedPackage(const std::vector<PackageInfo>& packages);
+ 
+-/// Find the packages of the folder, load the chosen one (choosePackage) and choose the ground package with the id
+-/// wantedGroundId (empty or unknown: none). Returns false if the folder has no package or the chosen one cannot be
+-/// loaded.
++/// Find the packages of the folder, load the chosen one (choosePackage) with the crafted one (chooseCraftedPackage)
++/// and choose the ground package with the id wantedGroundId (empty or unknown: none). Returns false if the folder has
++/// no package or the chosen ones cannot be loaded.
+ bool loadPackages(const std::string& dir, const std::string& wantedId, const std::string& wantedGroundId = "");
+ /// Packages found by the last loadPackages
+ const std::vector<PackageInfo>& getPackages();
+@@ -56,9 +66,12 @@ const std::vector<PackageInfo>& getPackages();
+ std::vector<const PackageInfo*> getTexturePacks();
+ /// Packages of getPackages with ground textures
+ std::vector<const PackageInfo*> getGroundPackages();
+-/// Package loaded now, nullptr without one
++/// Texture pack loaded now, nullptr without one
+ const PackageInfo* getActivePackage();
+-/// Load the texture pack with this id instead of the active one and create its textures (repeatPreload). HD stays shown
++/// Crafted package loaded now, nullptr without one
++const PackageInfo* getCraftedPackage();
++/// Load the texture pack with this id instead of the active one (with the crafted package) and create its textures
++/// (repeatPreload). HD stays shown
+ /// or hidden as before. Returns false and keeps the active package for an unknown id or a package that cannot be
+ /// loaded.
+ bool selectPackage(const std::string& id);
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index 7e3bbd620..28645041d 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -19,6 +19,7 @@
+ #include <boost/filesystem/operations.hpp>
+ #include <boost/nowide/fstream.hpp>
+ #include <boost/test/unit_test.hpp>
++#include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <cstdint>
+@@ -179,19 +180,28 @@ std::string entry(const std::string& archive, unsigned index, const std::string&
+     return result + "}";
+ }
+ 
+-/// Archive with an opaque 4x3 bitmap with origin (1, 2) at index 1
+-std::unique_ptr<libsiedler2::Archiv> makeArchive()
++/// Archive with an opaque 4x3 bitmap with origin (1, 2) at each of the indices
++std::unique_ptr<libsiedler2::Archiv> makeArchiveWith(const std::vector<unsigned>& indices)
+ {
+     auto archive = std::make_unique<libsiedler2::Archiv>();
+-    archive->alloc(2);
+-    auto bmp = std::make_unique<libsiedler2::ArchivItem_Bitmap_Raw>();
+-    BOOST_TEST_REQUIRE(bmp->create(PixelBufferBGRA(4, 3, ColorBGRA(0xFF102030))) == 0);
+-    bmp->setNx(1);
+-    bmp->setNy(2);
+-    archive->set(1, std::move(bmp));
++    archive->alloc(*std::max_element(indices.begin(), indices.end()) + 1);
++    for(const unsigned index : indices)
++    {
++        auto bmp = std::make_unique<libsiedler2::ArchivItem_Bitmap_Raw>();
++        BOOST_TEST_REQUIRE(bmp->create(PixelBufferBGRA(4, 3, ColorBGRA(0xFF102030))) == 0);
++        bmp->setNx(1);
++        bmp->setNy(2);
++        archive->set(index, std::move(bmp));
++    }
+     return archive;
+ }
+ 
++/// Archive with the bitmap of makeArchiveWith at index 1
++std::unique_ptr<libsiedler2::Archiv> makeArchive()
++{
++    return makeArchiveWith({1});
++}
++
+ const libsiedler2::ArchivItem_BitmapBase& getBitmap(const libsiedler2::Archiv& archive)
+ {
+     return dynamic_cast<const libsiedler2::ArchivItem_BitmapBase&>(*archive[1]);
+@@ -1104,15 +1114,22 @@ BOOST_AUTO_TEST_SUITE_END()
+ /// Several packages in one folder: each sub folder with a description is one
+ struct HdPackagesFixture : HdFixture
+ {
+-    /// Package in the sub folder with an entry for archive[1] and the given head fields
+-    bfs::path addPackage(const std::string& folder, const std::string& archive, const std::string& head)
++    /// Package in the sub folder with the entries (JSON objects, image img.png) and the given head fields
++    bfs::path addPackageWith(const std::string& folder, const std::string& entries, const std::string& head)
+     {
+         const bfs::path packageDir = dir / folder;
+         bfs::create_directories(packageDir);
+         writePng(packageDir / "img.png", PixelBufferBGRA(8, 6, ColorBGRA(0xFF808080)));
+-        writePackage(packageDir, entry(archive, 1, "img.png", 2), 1, head);
++        writePackage(packageDir, entries, 1, head);
+         return packageDir;
+     }
++    /// Package in the sub folder with an entry for archive[1] and the given head fields
++    bfs::path addPackage(const std::string& folder, const std::string& archive, const std::string& head)
++    {
++        return addPackageWith(folder, entry(archive, 1, "img.png", 2), head);
++    }
++    /// Head field of a package of crafted graphics
++    static std::string craftedField() { return "\"ebene\": \"eigenbau\", "; }
+     static std::string head(const std::string& id, const std::string& title, bool isExperimental)
+     {
+         return "\"id\": \"" + id + "\", \"titel\": \"" + title
+@@ -1359,4 +1376,115 @@ BOOST_AUTO_TEST_CASE(FolderWithGroundPackagesOnly)
+     BOOST_TEST(hdAssets::getGroundPackage()->id == "boden-a");
+ }
+ 
++BOOST_AUTO_TEST_CASE(CraftedPackageIsLoadedWithEveryTexturePack)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    addPackage("welt61", "testarch", head("oshd", "Open Source HD", false));
++    addPackage("uhd", "otherarch", head("uhd-exp", "Experimental UHD", true));
++    addPackage("models", "thirdarch", head("eigenbau", "Crafted", false) + craftedField());
++    addPackage("models-probe", "testarch", head("eigenbau-probe", "Crafted probe", true) + craftedField());
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), "uhd-exp"));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("package eigenbau \"Crafted\" (crafted) with 1 entries", false);
++    // Crafted packages are no texture packs, the one with the default id is loaded
++    BOOST_TEST(getIds(hdAssets::getTexturePacks()) == (std::vector<std::string>{"oshd", "uhd-exp"}),
++               boost::test_tools::per_element());
++    BOOST_TEST(hdAssets::getActivePackage()->id == "uhd-exp");
++    BOOST_TEST_REQUIRE(hdAssets::getCraftedPackage());
++    BOOST_TEST(hdAssets::getCraftedPackage()->id == "eigenbau");
++    BOOST_TEST(!hdAssets::selectPackage("eigenbau"));
++    BOOST_TEST(hdAssets::getNumEntries() == 2u);
++
++    const auto archive = makeArchive(), other = makeArchive(), third = makeArchive();
++    const auto loadArchives = [&]() {
++        hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++        hdAssets::onArchiveLoaded(ResourceId("otherarch"), *other);
++        hdAssets::onArchiveLoaded(ResourceId("thirdarch"), *third);
++    };
++    const auto getShown = [&]() {
++        const hdAssets::WorldScope world;
++        return std::array<bool, 3>{hdAssets::getDirectTexture(getBitmap(*archive)) != nullptr,
++                                   hdAssets::getDirectTexture(getBitmap(*other)) != nullptr,
++                                   hdAssets::getDirectTexture(getBitmap(*third)) != nullptr};
++    };
++    loadArchives();
++    BOOST_TEST((getShown() == std::array<bool, 3>{false, true, true}));
++    // The crafted graphics stay with another texture pack and are switched with HD
++    BOOST_TEST(hdAssets::selectPackage("oshd"));
++    loadArchives();
++    BOOST_TEST(hdAssets::getCraftedPackage()->id == "eigenbau");
++    BOOST_TEST((getShown() == std::array<bool, 3>{true, false, true}));
++    hdAssets::setShown(false);
++    BOOST_TEST((getShown() == std::array<bool, 3>{false, false, false}));
++}
++
++BOOST_AUTO_TEST_CASE(FolderWithCraftedPackageOnly)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    addPackage("models", "testarch", head("models", "Crafted", false) + craftedField());
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), "oshd"));
++    BOOST_TEST(!hdAssets::getActivePackage());
++    BOOST_TEST(hdAssets::getTexturePacks().empty());
++    BOOST_TEST_REQUIRE(hdAssets::getCraftedPackage());
++    BOOST_TEST(hdAssets::getCraftedPackage()->id == "models");
++    BOOST_TEST(hdAssets::getNumEntries() == 1u);
++}
++
++BOOST_AUTO_TEST_CASE(CraftedPackageTakesAllVariantsOfItsGraphics)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    // The crafted package has variant 1 of testarch[1] only, the texture pack variant 0
++    addPackageWith("models", withField(entry("testarch", 1, "img.png", 2), "variante", "1"),
++                   head("eigenbau", "Crafted", false) + craftedField());
++    addPackage("welt61", "testarch", head("oshd", "Open Source HD", false));
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), ""));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("1 entries of", false);
++    BOOST_TEST(hdAssets::getNumEntries() == 1u);
++    const auto archive = makeArchive();
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++    const hdAssets::WorldScope world;
++    BOOST_TEST(!hdAssets::getDirectTexture(getBitmap(*archive)));
++    const hdAssets::VariantScope scope(1);
++    BOOST_TEST(hdAssets::getDirectTexture(getBitmap(*archive)));
++}
++
++BOOST_AUTO_TEST_CASE(BuildingComesFromOnePackage)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    // Graphics of the first building of a nation: image, shadow, construction site, its shadow, door
++    constexpr unsigned image = 250, door = 254, nextImage = 255;
++    // The crafted package has the door of the first building of the Romans (in summer and winter) and of an archive
++    // that is no nation's; the texture pack the images of the first two buildings
++    const auto entryAt = [](const std::string& archive, unsigned index) { return entry(archive, index, "img.png", 2); };
++    addPackageWith("models", entryAt("rom_z", door) + ", " + entryAt("wrom_z", door) + ", " + entryAt("testarch", door),
++                   head("eigenbau", "Crafted", false) + craftedField());
++    addPackageWith("welt61",
++                   entryAt("rom_z", image) + ", " + entryAt("rom_z", nextImage) + ", " + entryAt("wrom_z", image) + ", "
++                     + entryAt("testarch", image),
++                   head("oshd", "Open Source HD", false));
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), ""));
++    const std::vector<unsigned> indices = {image, door, nextImage};
++    const auto summer = makeArchiveWith(indices), winter = makeArchiveWith(indices), other = makeArchiveWith(indices);
++    hdAssets::onArchiveLoaded(ResourceId("rom_z"), *summer);
++    hdAssets::onArchiveLoaded(ResourceId("wrom_z"), *winter);
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *other);
++    const auto isHd = [](const libsiedler2::Archiv& archive, unsigned index) {
++        const hdAssets::WorldScope world;
++        return hdAssets::getDirectTexture(dynamic_cast<const libsiedler2::ArchivItem_BitmapBase&>(*archive[index]))
++               != nullptr;
++    };
++    // No image of the texture pack with a door of the crafted package
++    BOOST_TEST(!isHd(*summer, image));
++    BOOST_TEST(isHd(*summer, door));
++    BOOST_TEST(isHd(*summer, nextImage));
++    BOOST_TEST(!isHd(*winter, image));
++    BOOST_TEST(isHd(*winter, door));
++    // Outside the archives of the nations every graphic is a unit
++    BOOST_TEST(isHd(*other, image));
++    BOOST_TEST(isHd(*other, door));
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

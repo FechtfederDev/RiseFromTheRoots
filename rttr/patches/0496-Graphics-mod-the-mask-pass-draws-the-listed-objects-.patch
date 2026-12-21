@@ -1,0 +1,197 @@
+From e89d1c4f0a7c2d198e7bb60d5bb77df162f9c2e9 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 496/677] Graphics mod: the mask pass draws the listed objects
+ in scopes holding only what their sprites read
+
+---
+ libs/s25main/graphicsMod/ObjectHook.cpp | 58 +++++++++++++++++++++++--
+ libs/s25main/graphicsMod/ObjectList.cpp | 13 ++++++
+ libs/s25main/graphicsMod/ObjectList.h   |  2 +
+ tests/s25Main/simple/testObjectList.cpp | 41 +++++++++++++++++
+ 4 files changed, 110 insertions(+), 4 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 3bc6395a6..2ce55a1a6 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -276,6 +276,42 @@ namespace {
+         return captureMask::layerOf(figure);
+     }
+ 
++    /// The scope of a node object in the mask pass whose sprites all come from the object list: only what the listed
++    /// sprites read (spriteHook::drawListed), the mask layer and the node of the wall light and of the G-buffer
++    class ListedNodeScope
++    {
++    public:
++        ListedNodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPoint& pos, const noBase& obj)
++            : maskLayer_(captureMask::layerOf(obj)), wallLight_(frameContext(), world, pt, static_cast<float>(pos.y)),
++              gbuffer_(world, pt, static_cast<float>(pos.y))
++        {}
++
++    private:
++        captureMask::ScopedLayer maskLayer_;
++        wallLight::NodeScope wallLight_;
++        gbuffer::NodeScope gbuffer_;
++    };
++
++    /// The scope of a figure in the mask pass whose sprites all come from the object list (as ListedNodeScope)
++    class ListedFigureScope
++    {
++    public:
++        ListedFigureScope(const GameWorldBase& world, const noBase& figure, const DrawPoint& pos, const MapPoint pt)
++            : maskLayer_(figureLayer(figure)), gbuffer_(frameContext(), world, figure, pos, pt)
++        {}
++
++    private:
++        captureMask::ScopedLayer maskLayer_;
++        gbuffer::FigureScope gbuffer_;
++    };
++
++    /// The scope of the list entry needs nothing of the object hook but what its listed sprites read: nothing in it is
++    /// drawn again, and the far view does not observe the objects (it does in the mask pass too)
++    bool drawsOnlyListed(const objectList::Entry& scope)
++    {
++        return !scope.holdsRedraw && !mapLook::isGlowing(frameContext());
++    }
++
+     /// The object list is drawn in a batch of the mask pass (captureMask::beginBatch)
+     bool listBatched = false;
+ 
+@@ -318,15 +354,29 @@ namespace {
+                 case Kind::Node:
+                 {
+                     RTTR_Assert(e.world && e.object);
+-                    const NodeScope scope(*e.world, e.pt, e.pos, *e.object);
+-                    i = drawList(list, i);
++                    if(drawsOnlyListed(e))
++                    {
++                        const ListedNodeScope scope(*e.world, e.pt, e.pos, *e.object);
++                        i = drawList(list, i);
++                    } else
++                    {
++                        const NodeScope scope(*e.world, e.pt, e.pos, *e.object);
++                        i = drawList(list, i);
++                    }
+                     break;
+                 }
+                 case Kind::Figure:
+                 {
+                     RTTR_Assert(e.world && e.object);
+-                    const FigureScope scope(*e.world, *e.object, e.pos, e.pt);
+-                    i = drawList(list, i);
++                    if(drawsOnlyListed(e))
++                    {
++                        const ListedFigureScope scope(*e.world, *e.object, e.pos, e.pt);
++                        i = drawList(list, i);
++                    } else
++                    {
++                        const FigureScope scope(*e.world, *e.object, e.pos, e.pt);
++                        i = drawList(list, i);
++                    }
+                     break;
+                 }
+                 case Kind::Fow:
+diff --git a/libs/s25main/graphicsMod/ObjectList.cpp b/libs/s25main/graphicsMod/ObjectList.cpp
+index 61baa24c8..89e2f023e 100644
+--- a/libs/s25main/graphicsMod/ObjectList.cpp
++++ b/libs/s25main/graphicsMod/ObjectList.cpp
+@@ -89,6 +89,17 @@ namespace {
+             }
+         }
+     }
++
++    /// The innermost open scope is drawn again: the listed scopes around it hold a redraw
++    void markRedrawInOpen(State& s)
++    {
++        RTTR_Assert(!s.open.empty());
++        for(auto it = s.open.begin(); it + 1 != s.open.end(); ++it)
++        {
++            if(it->index != NOT_LISTED)
++                s.entries[it->index].holdsRedraw = true;
++        }
++    }
+ } // namespace
+ 
+ void request()
+@@ -227,6 +238,7 @@ void addOtherDraw()
+     s.entries.back().kind = Kind::Redraw;
+     o.redraw = true;
+     s.redraws++;
++    markRedrawInOpen(s);
+ }
+ 
+ Scope::Scope(Kind kind, const GameWorldBase* world, noBase* object, const FOWObject* fow, MapPoint pt,
+@@ -251,6 +263,7 @@ Scope::Scope(Kind kind, const GameWorldBase* world, noBase* object, const FOWObj
+         // (drawn again: in the list whatever it draws)
+         listOpen(s);
+         s.redraws++;
++        markRedrawInOpen(s);
+     }
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/ObjectList.h b/libs/s25main/graphicsMod/ObjectList.h
+index 35ac7f465..8a469155e 100644
+--- a/libs/s25main/graphicsMod/ObjectList.h
++++ b/libs/s25main/graphicsMod/ObjectList.h
+@@ -75,6 +75,8 @@ struct Entry
+     MapPoint pt;
+     DrawPoint pos;
+     float altitude = 0.f;
++    /// Scope: an object drawn again lies in it (at any depth)
++    bool holdsRedraw = false;
+     // Sprite: as the sprite hook draws it in the mask pass
+     unsigned texture = 0;
+     bool hd = false;
+diff --git a/tests/s25Main/simple/testObjectList.cpp b/tests/s25Main/simple/testObjectList.cpp
+index 859d8e3f3..9bd3333b3 100644
+--- a/tests/s25Main/simple/testObjectList.cpp
++++ b/tests/s25Main/simple/testObjectList.cpp
+@@ -162,6 +162,47 @@ BOOST_AUTO_TEST_CASE(RedrawsObjectsDrawingOtherThings)
+     BOOST_TEST(e[2].data == 0u);
+ }
+ 
++BOOST_AUTO_TEST_CASE(ScopesAroundARedrawHoldIt)
++{
++    using ol::Kind;
++    const Sprite a(1.f, 5);
++    ol::request();
++    ol::beginImage(makeKey());
++    {
++        // All its sprites listed
++        const ol::Scope node(Kind::Node, nullptr, nullptr, nullptr, MapPoint(1, 1), DrawPoint(7, 8));
++        a.add();
++    }
++    {
++        // A figure in it drawing differently in the mask pass
++        const ol::Scope node(Kind::Node, nullptr, nullptr, nullptr, MapPoint(2, 1), DrawPoint(7, 8));
++        a.add();
++        const ol::Scope figure(Kind::Figure, nullptr, nullptr, nullptr, MapPoint(2, 1), DrawPoint(7, 8), 0.f, true);
++    }
++    {
++        // Text two scopes deep
++        const ol::Scope node(Kind::Node, nullptr, nullptr, nullptr, MapPoint(3, 1), DrawPoint(7, 8));
++        const ol::Scope figure(Kind::Figure, nullptr, nullptr, nullptr, MapPoint(3, 1), DrawPoint(7, 8));
++        a.add();
++        const ol::Scope inner(Kind::Figure, nullptr, nullptr, nullptr, MapPoint(3, 1), DrawPoint(7, 8));
++        ol::addOtherDraw();
++    }
++    ol::endImage();
++    BOOST_TEST_REQUIRE(ol::isUsable(makeKey()));
++    const auto& e = ol::entries();
++    BOOST_TEST_REQUIRE(e.size() == 13u);
++    BOOST_TEST((e[0].kind == Kind::Node));
++    BOOST_TEST(!e[0].holdsRedraw);
++    BOOST_TEST((e[3].kind == Kind::Node));
++    BOOST_TEST(e[3].holdsRedraw);
++    BOOST_TEST((e[5].kind == Kind::Redraw));
++    BOOST_TEST((e[7].kind == Kind::Node));
++    BOOST_TEST(e[7].holdsRedraw);
++    BOOST_TEST((e[8].kind == Kind::Figure));
++    BOOST_TEST(e[8].holdsRedraw);
++    BOOST_TEST((e[10].kind == Kind::Redraw));
++}
++
+ BOOST_AUTO_TEST_CASE(OtherDrawsOutsideObjectsStopTheList)
+ {
+     const Sprite a(1.f, 5);

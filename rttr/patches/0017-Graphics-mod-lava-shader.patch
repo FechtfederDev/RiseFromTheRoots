@@ -1,0 +1,2203 @@
+From e1e3f97d617bad24cb5d5d9daf157f446b733542 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 017/677] Graphics mod: lava shader
+
+---
+ libs/s25main/CMakeLists.txt                   |   7 +
+ libs/s25main/graphicsMod/LavaSurface.cpp      | 910 ++++++++++++++++++
+ libs/s25main/graphicsMod/LavaSurface.h        | 330 +++++++
+ .../graphicsMod/terrain/LavaSurface.frag.glsl | 491 ++++++++++
+ .../graphicsMod/terrain/LavaSurface.vert.glsl |  33 +
+ libs/s25main/graphicsMod/terrain/switches.inc |  10 +
+ tests/s25Main/simple/testLavaSurface.cpp      | 347 +++++++
+ 7 files changed, 2128 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/LavaSurface.cpp
+ create mode 100644 libs/s25main/graphicsMod/LavaSurface.h
+ create mode 100644 libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/terrain/LavaSurface.vert.glsl
+ create mode 100644 tests/s25Main/simple/testLavaSurface.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index 32eeb0ad1..7cbb2b5fc 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -30,6 +30,10 @@ endif()
+ # Off: terrain is always drawn with the original textures and edges.
+ option(RTTR_TERRAIN_SHADER "Build the terrain surface shader (shown with the world look)" OFF)
+ 
++# Lava surface (graphicsMod/LavaSurface): lava drawn with a GLSL shader instead of the animated texture (flowing crust
++# with glowing cracks, a charred seam on the ground), shown together with the world look. Needs no library.
++# Off: lava is always drawn with the original texture and edges.
++option(RTTR_LAVA_SHADER "Build the lava surface shader (shown with the world look)" OFF)
+ 
+ 
+ 
+@@ -133,6 +137,9 @@ endif()
+ if(RTTR_TERRAIN_SHADER)
+     target_compile_definitions(s25Main PRIVATE RTTR_TERRAIN_SHADER)
+ endif()
++if(RTTR_LAVA_SHADER)
++    target_compile_definitions(s25Main PRIVATE RTTR_LAVA_SHADER)
++endif()
+ if(RTTR_HD_ASSETS)
+     target_link_libraries(s25Main PRIVATE ZLIB::ZLIB)
+     target_compile_definitions(s25Main PRIVATE RTTR_HD_ASSETS)
+diff --git a/libs/s25main/graphicsMod/LavaSurface.cpp b/libs/s25main/graphicsMod/LavaSurface.cpp
+new file mode 100644
+index 000000000..83e6a59b7
+--- /dev/null
++++ b/libs/s25main/graphicsMod/LavaSurface.cpp
+@@ -0,0 +1,910 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "LavaSurface.h"
++#include "CaptureMask.h"
++#include "GameTime.h"
++#include "Register.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/core/TriangleBorder.h"
++#include "graphicsMod/core/WorldNoise.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <cmath>
++#include <deque>
++#include <stdexcept>
++#include <string>
++
++namespace graphicsMod::lavaSurface {
++namespace reg = graphicsMod::reg;
++
++namespace {
++    // GLSL 1.20 with the fixed function inputs, so the terrain renderer keeps its vertex arrays.
++    const graphicsMod::glsl::Source VERTEX_SHADER("terrain/LavaSurface.vert.glsl");
++
++    // Noise layers: 0 hot streams (large, drifting slowly, their derivative a slight wobble), 1 grain of charred
++    // ground, 2 still noise (phases of pulse and flow, width of the seam, its derivative warps the plates). Positions
++    // are ground pixels (y times uGroundY), all fixed to the world and wrapping with the map (graphicsMod/WorldNoise).
++    // worldNoise::getGlsl() goes after line 1
++    const graphicsMod::glsl::Source FRAGMENT_SHADER("terrain/LavaSurface.frag.glsl");
++
++    struct NoiseLayer
++    {
++        float cellSize;                ///< size of a noise cell in ground pixels
++        std::array<float, 2> motion;   ///< drift in ground pixels per second (profile speed 1)
++        std::array<float, 2> rotation; ///< rotation (p, q) of the lattice (worldNoise)
++    };
++    constexpr unsigned NUM_LAYERS = 3;
++    // BEGIN LAVA NOISE LAYERS (parsed by external benchmarks)
++    // Lattices rotated by 26.6, 33.7 and 18.4 degrees: no common axis
++    const std::array<NoiseLayer, NUM_LAYERS> LAYERS = {{
++      {230.f, {{1.6f, -0.9f}}, {{1.f, 2.f}}},
++      {9.f, {{0.f, 0.f}}, {{2.f, 3.f}}},
++      {55.f, {{0.f, 0.f}}, {{1.f, 3.f}}},
++    }};
++    /// Size of the table of random values in texels (square, RANDOM_SIZE in the shader)
++    constexpr unsigned RANDOM_SIZE = 256;
++    /// Size of the plates of the crust in ground pixels (about half a node)
++    constexpr float CRUST_PX = 34.f;
++    // END LAVA NOISE LAYERS
++    /// Flow of the lava without a rim nearby: a slow constant drift (the middle of a lake creeps too)
++    constexpr std::array<float, 2> DRIFT = {{0.26f, 0.15f}};
++
++    struct Program
++    {
++        gl::Program program;
++        GLint period = -1, base = -1, rot = -1, shift = -1, shadeScale = -1, groundY = -1, texture = -1, texel = -1;
++        GLint stones = -1, seam = -1, profile = -1, flow = -1, pulse = -1, crustCells = -1, rim = -1, rimBreaks = -1;
++        GLint seamWidth = -1, rimReach = -1, cells = -1, random = -1, ash = -1, rimLook = -1, bright = -1;
++        GLint rimSoft = -1, sear = -1, stoneTone = -1;
++    };
++    /// Texture units of the random values of the plates and of the table of random values (breaks of the rim, embers)
++    constexpr GLenum CELL_UNIT = GL_TEXTURE3;
++    constexpr GLenum RANDOM_UNIT = GL_TEXTURE4;
++
++    struct State
++    {
++        std::string error;
++        Program prog;
++        /// Texture of the random values of the cells of the plates (getCellRandom), for this many cells
++        gl::Texture cellTexture;
++        std::array<unsigned, 2> cellSize = {{0, 0}};
++        /// Table of random values (RANDOM_SIZE texels square)
++        gl::Texture randomTexture;
++    };
++    void releaseGl(bool /*contextCurrent*/);
++    State& state()
++    {
++        static State s;
++        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return s;
++    }
++    /// The GL context goes away: delete the program (if it is still current) and create it again on the next use
++    void releaseGl(bool /*contextCurrent*/)
++    {
++        State& s = state();
++        s.randomTexture.reset();
++        s.prog = Program{};
++        s.cellTexture.reset();
++        s.cellSize = {{0, 0}};
++    }
++
++    /// Program for the current GL context, created on first use. nullptr if the driver lacks something.
++    const Program* getProgram()
++    {
++        State& s = state();
++        if(s.prog.program.isValid() || reg::isFailed(reg::Key::lava))
++            return s.prog.program.isValid() ? &s.prog : nullptr;
++        try
++        {
++            graphicsMod::fallback::require(glCreateShader && glUseProgram && glClientActiveTexture,
++                                           "OpenGL shaders (2.0) are not available");
++            Program& p = s.prog;
++            p.program = graphicsMod::glProgram::build(getVertexShader(), getFragmentShader(), "lava shader (vertex)",
++                                                      "lava shader (fragment)", "lava shader (link)");
++            const GLuint program = p.program.get();
++            p.period = glGetUniformLocation(program, "uPeriod");
++            p.base = glGetUniformLocation(program, "uBase");
++            p.rot = glGetUniformLocation(program, "uRot");
++            p.shift = glGetUniformLocation(program, "uShift");
++            p.shadeScale = glGetUniformLocation(program, "uShadeScale");
++            p.groundY = glGetUniformLocation(program, "uGroundY");
++            p.texture = glGetUniformLocation(program, "uTexture");
++            p.texel = glGetUniformLocation(program, "uTexel");
++            p.stones = glGetUniformLocation(program, "uStones");
++            p.stoneTone = glGetUniformLocation(program, "uStoneTone");
++            p.seam = glGetUniformLocation(program, "uSeam");
++            p.profile = glGetUniformLocation(program, "uProfile");
++            p.flow = glGetUniformLocation(program, "uFlow");
++            p.pulse = glGetUniformLocation(program, "uPulse");
++            p.crustCells = glGetUniformLocation(program, "uCrustCells");
++            p.rim = glGetUniformLocation(program, "uRim");
++            p.rimBreaks = glGetUniformLocation(program, "uRimBreaks");
++            p.seamWidth = glGetUniformLocation(program, "uSeamWidth");
++            p.rimReach = glGetUniformLocation(program, "uRimReach");
++            p.cells = glGetUniformLocation(program, "uCells");
++            p.random = glGetUniformLocation(program, "uRandom");
++            p.ash = glGetUniformLocation(program, "uAsh");
++            p.rimLook = glGetUniformLocation(program, "uRimLook");
++            p.bright = glGetUniformLocation(program, "uBright");
++            p.rimSoft = glGetUniformLocation(program, "uRimSoft");
++            p.sear = glGetUniformLocation(program, "uSear");
++            LOG.write("Lava surface shader ready\n");
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::lava, e.what());
++            s.error = e.what();
++            LOG.write("Lava surface shader is not available, drawing the original lava: %1%\n") % s.error;
++            return nullptr;
++        }
++        return &s.prog;
++    }
++
++    /// Number of plates of the crust across the map (a whole number, so they wrap with it)
++    std::array<unsigned, 2> getCrustCells(const std::array<float, 2>& period)
++    {
++        return {{static_cast<unsigned>(std::max(1.f, std::round(period[0] / CRUST_PX))),
++                 static_cast<unsigned>(std::max(1.f, std::round(period[1] / CRUST_PX)))}};
++    }
++
++    /// Fill a texture of random values (nearest, repeated) of the given size, 4 values per texel
++    void fillRandomTexture(gl::Texture& texture, const std::array<unsigned, 2>& size, bool fourth)
++    {
++        std::vector<uint8_t> data(static_cast<size_t>(size[0]) * size[1] * 4);
++        const auto toByte = [](float v) { return static_cast<uint8_t>(std::lround(std::clamp(v, 0.f, 1.f) * 255.f)); };
++        for(unsigned y = 0; y < size[1]; y++)
++        {
++            for(unsigned x = 0; x < size[0]; x++)
++            {
++                // (the table: other cells of the same generator for independent values)
++                const std::array<float, 3> r = fourth ? getCellRandom(x, y + 300) : getCellRandom(x, y);
++                uint8_t* px = &data[(static_cast<size_t>(y) * size[0] + x) * 4];
++                for(unsigned k = 0; k < 3; k++)
++                    px[k] = toByte(r[k]);
++                px[3] = fourth ? toByte(getCellRandom(x + 300, y)[0]) : 255;
++            }
++        }
++        if(!texture.isValid())
++            texture.create();
++        GLint prev = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
++        glBindTexture(GL_TEXTURE_2D, texture.get());
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(size[0]), static_cast<GLsizei>(size[1]), 0,
++                     GL_RGBA, GL_UNSIGNED_BYTE, data.data());
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev));
++    }
++
++    /// Texture of the random values of the plates for this many cells, created when the size changes (a new map)
++    GLuint getCellTexture(const std::array<unsigned, 2>& cells)
++    {
++        State& s = state();
++        if(!s.cellTexture.isValid() || s.cellSize != cells)
++        {
++            fillRandomTexture(s.cellTexture, cells, false);
++            s.cellSize = cells;
++        }
++        return s.cellTexture.get();
++    }
++
++    /// Table of random values, created once per GL context
++    GLuint getRandomTexture()
++    {
++        State& s = state();
++        if(!s.randomTexture.isValid())
++            fillRandomTexture(s.randomTexture, {{RANDOM_SIZE, RANDOM_SIZE}}, true);
++        return s.randomTexture.get();
++    }
++
++    /// Binds a texture on a unit, returns the texture bound there before (the active unit stays)
++    GLint bindOnUnit(GLenum target, GLuint texture)
++    {
++        GLint unit = GL_TEXTURE0, prev = 0;
++        glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++        glActiveTexture(target);
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
++        glBindTexture(GL_TEXTURE_2D, texture);
++        glActiveTexture(static_cast<GLenum>(unit));
++        return prev;
++    }
++
++    /// Texel size of a texture in texture coordinates
++    std::array<float, 2> getTexel(unsigned texture)
++    {
++        GLint prevTexture = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
++        glBindTexture(GL_TEXTURE_2D, texture);
++        GLint width = 0, height = 0;
++        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
++        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTexture));
++        return {{1.f / static_cast<float>(std::max(width, 1)), 1.f / static_cast<float>(std::max(height, 1))}};
++    }
++
++    /// Wrap-around index of the neighbour node in the direction of a ray: 0 E, 1 SE, 2 SW, 3 W, 4 NW, 5 NE (RttR's
++    /// Direction turned by half a turn)
++    unsigned rayNeighbour(unsigned x, unsigned y, unsigned ray, unsigned w, unsigned h)
++    {
++        return math::neighbourIndex(x, y, (ray + 3u) % 6u, w, h);
++    }
++
++    /// The 6 triangles around node (x, y) in the order of the sectors between the directions of the rays: (node, south
++    /// east, east), (node, south west, south east), the second of the west node, the first and second of the north
++    /// west node, the first of the north east node
++    std::array<unsigned, 6> around(unsigned x, unsigned y, unsigned w, unsigned h)
++    {
++        const unsigned node = y * w + x;
++        const unsigned west = rayNeighbour(x, y, 3, w, h), nw = rayNeighbour(x, y, 4, w, h),
++                       ne = rayNeighbour(x, y, 5, w, h);
++        return {{node * 2 + 1, node * 2, west * 2 + 1, nw * 2, nw * 2 + 1, ne * 2}};
++    }
++
++    /// Corner nodes of triangle t: 2 i (node, south west, south east), 2 i + 1 (node, south east, east)
++    std::array<unsigned, 3> corners(unsigned triangle, unsigned w, unsigned h)
++    {
++        const unsigned node = triangle / 2;
++        const unsigned x = node % w, y = node / w;
++        if(triangle % 2u == 0)
++            return {{node, rayNeighbour(x, y, 2, w, h), rayNeighbour(x, y, 1, w, h)}};
++        return {{node, rayNeighbour(x, y, 1, w, h), rayNeighbour(x, y, 0, w, h)}};
++    }
++
++    std::array<float, 2> getCells(const NoiseLayer& layer, const std::array<float, 2>& period)
++    {
++        return worldNoise::getBase(layer.cellSize, layer.rotation, period);
++    }
++
++    /// Offset of a layer in base units at the given time, kept within [0, cells) with double precision
++    std::array<float, 2> getShift(const NoiseLayer& layer, const std::array<float, 2>& cells,
++                                  const std::array<float, 2>& period, double seconds)
++    {
++        std::array<float, 2> shift;
++        for(unsigned i = 0; i < 2; i++)
++        {
++            double v = std::fmod(-static_cast<double>(layer.motion[i]) * seconds / period[i] * cells[i], cells[i]);
++            if(v < 0)
++                v += cells[i];
++            shift[i] = static_cast<float>(v);
++        }
++        return shift;
++    }
++
++    /// Profile of a landscape with the factors of the current style
++    struct Effective
++    {
++        float crust, heat, glow, pulse;
++        double speed;
++    };
++    Effective getEffective(Landscape landscape)
++    {
++        const LavaProfile& p = getProfile(landscape);
++        const StyleFactors f = getStyleFactors(getStyle());
++        return {std::clamp(p.crust * f.crust, 0.f, 1.f), p.heat, p.glow * f.glow, p.pulse, p.speed * f.speed};
++    }
++
++    /// Uniforms shared by the lava and the seam
++    void setUniforms(const Program& prog, const std::array<float, 2>& periodPx, float shadeScale, Landscape landscape)
++    {
++        const std::array<float, 2> period = {{periodPx[0], periodPx[1] * frame::GROUND_Y_SCALE}};
++        const Effective e = getEffective(landscape);
++        const double seconds = getTime() * e.speed;
++        std::array<float, 2 * NUM_LAYERS> cells, rots, shifts;
++        for(unsigned k = 0; k < NUM_LAYERS; k++)
++        {
++            const auto c = getCells(LAYERS[k], period);
++            const auto sh = getShift(LAYERS[k], c, period, seconds);
++            cells[2 * k] = c[0];
++            cells[2 * k + 1] = c[1];
++            rots[2 * k] = LAYERS[k].rotation[0];
++            rots[2 * k + 1] = LAYERS[k].rotation[1];
++            shifts[2 * k] = sh[0];
++            shifts[2 * k + 1] = sh[1];
++        }
++        glUseProgram(prog.program.get());
++        glUniform2f(prog.period, period[0], period[1]);
++        glUniform2fv(prog.base, NUM_LAYERS, cells.data());
++        glUniform2fv(prog.rot, NUM_LAYERS, rots.data());
++        glUniform2fv(prog.shift, NUM_LAYERS, shifts.data());
++        glUniform1f(prog.shadeScale, shadeScale);
++        glUniform1f(prog.groundY, frame::GROUND_Y_SCALE);
++        glUniform1i(prog.texture, 0);
++        glUniform4f(prog.profile, e.crust, e.heat, e.glow, e.pulse);
++        glUniform2f(prog.flow, getPhase(seconds, FLOW_CYCLE_S), static_cast<float>(FLOW_PX * FLOW_CYCLE_S));
++        glUniform1f(prog.pulse, getPhase(seconds, PULSE_PERIOD_S));
++        const std::array<unsigned, 2> crustCells = getCrustCells(period);
++        glUniform2f(prog.crustCells, static_cast<float>(crustCells[0]), static_cast<float>(crustCells[1]));
++        glUniform1i(prog.cells, static_cast<GLint>(CELL_UNIT - GL_TEXTURE0));
++        glUniform1i(prog.random, static_cast<GLint>(RANDOM_UNIT - GL_TEXTURE0));
++        const RimLook& rim = getRimLook(landscape);
++        glUniform3f(prog.ash, rim.ash[0], rim.ash[1], rim.ash[2]);
++        glUniform4f(prog.rimLook, rim.fade, rim.wander, rim.farFade, rim.seamWidth);
++        glUniform1f(prog.rimSoft, getRim() >= RIM_SOFT ? 1.f : 0.f);
++        glUniform4f(prog.sear, rim.sear[0], rim.sear[1], rim.sear[2], rim.lip);
++        const std::array<float, 2> bright = getBrightFactors(getBright());
++        glUniform2f(prog.bright, bright[0], bright[1]);
++        glUniform2f(prog.rim, RIM_BIAS, NODE_KEEP_RADIUS);
++        std::array<float, 2 * NUM_RIM_BREAKS> breaks;
++        for(unsigned k = 0; k < NUM_RIM_BREAKS; k++)
++        {
++            breaks[2 * k] = RIM_BREAKS[k].cellPx;
++            breaks[2 * k + 1] = RIM_BREAKS[k].amp * getRimBreakScale();
++        }
++        glUniform2fv(prog.rimBreaks, NUM_RIM_BREAKS, breaks.data());
++        glUniform1f(prog.seamWidth, SEAM_NODES);
++        glUniform1f(prog.rimReach, getRimReach());
++        glUniform1f(prog.stones, 0.f);
++        glUniform1f(prog.seam, 0.f);
++    }
++} // namespace
++
++void setEnabled(bool enabled)
++{
++    reg::set(reg::Key::lava, enabled ? 1 : 0);
++}
++
++bool isEnabled()
++{
++    return (reg::value(reg::Key::lava) != 0);
++}
++
++static_assert(static_cast<int>(MAX_STYLE) == reg::entry(reg::Key::lava_style).maxValue);
++void setStyle(unsigned style)
++{
++    reg::set(reg::Key::lava_style, static_cast<int>(std::min(style, MAX_STYLE)));
++}
++
++unsigned getStyle()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::lava_style));
++}
++
++static_assert(static_cast<int>(MAX_BRIGHT) == reg::entry(reg::Key::lava_bright).maxValue);
++void setBright(unsigned bright)
++{
++    reg::set(reg::Key::lava_bright, static_cast<int>(std::min(bright, MAX_BRIGHT)));
++}
++
++unsigned getBright()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::lava_bright));
++}
++
++static_assert(static_cast<int>(MAX_RIM) == reg::entry(reg::Key::lava_rim).maxValue);
++void setRim(unsigned rim)
++{
++    reg::set(reg::Key::lava_rim, static_cast<int>(std::min(rim, MAX_RIM)));
++}
++
++unsigned getRim()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::lava_rim));
++}
++
++std::array<float, 2> getBrightFactors(unsigned bright)
++{
++    switch(std::min(bright, MAX_BRIGHT))
++    {
++        case 1: return {{1.45f, 1.1f}};
++        case 2: return {{1.9f, 1.2f}};
++        default: return {{1.f, 1.f}};
++    }
++}
++
++bool isAvailable()
++{
++#ifdef RTTR_LAVA_SHADER
++    return true;
++#else
++    return false;
++#endif
++}
++
++bool isShown(const graphicsMod::frame::FrameContext& context)
++{
++    return isAvailable() && (reg::value(reg::Key::lava) != 0) && !reg::isFailed(reg::Key::lava)
++           && context.isLookActive() && !captureMask::isActive();
++}
++
++float getBorderSignedDistance(bool secondTriangle, bool lava, const std::array<unsigned, 3>& rays,
++                              const std::array<float, 3>& bary)
++{
++    return triangleBorder::getSignedDistance(secondTriangle, lava, rays, bary, NODE_KEEP_RADIUS);
++}
++
++float getRimBreakScale()
++{
++    return getRim() >= RIM_SOFT ? RIM_SOFT_BREAK_SCALE : 1.f;
++}
++
++float getRimReach()
++{
++    float reach = RIM_BIAS;
++    for(const RimBreak& b : RIM_BREAKS)
++        reach += b.amp * getRimBreakScale();
++    // (the fine and the coarse wander of the soft border, see the shader)
++    // (the molten edge may not wander deeper into the lava than the triangles with a border nearby reach: the distance
++    // to the border is known up to about 0.87 nodes, then the cooling crust of 0.5 must still fit)
++    return reach + (getRim() >= RIM_SOFT ? 0.14f : 0.f);
++}
++
++void LavaField::build(unsigned width, unsigned height, const std::vector<Kind>& kind,
++                      const std::vector<std::array<float, 3>>& groundColor)
++{
++    if(kind.size() != 2u * width * height)
++        throw std::invalid_argument("LavaField: need 2 triangles per node");
++    if(!groundColor.empty() && groundColor.size() != kind.size())
++        throw std::invalid_argument("LavaField: need a ground color per triangle");
++    width_ = width;
++    height_ = height;
++    const unsigned numNodes = width * height;
++    std::vector<bool> isLava(kind.size()), isPlain(kind.size());
++    hasLava_ = false;
++    for(unsigned t = 0; t < kind.size(); t++)
++    {
++        isLava[t] = kind[t] == Kind::Lava || kind[t] == Kind::Stones;
++        isPlain[t] = kind[t] == Kind::Lava;
++        hasLava_ = hasLava_ || isLava[t];
++    }
++    depth_.assign(numNodes, 0.f);
++    flow_.assign(numNodes * 2, 0.f);
++    rays_.assign(numNodes, 0);
++    plainRays_.assign(numNodes, 0);
++    lavaShare_.assign(numNodes, 0.f);
++    stoneShare_.assign(numNodes, 0.f);
++    groundColor_.assign(numNodes * 4, 0.f);
++    attributes_.clear();
++    seam_.clear();
++    // (without nodes there is no lava, the size checks only make that visible to the static analyzer)
++    if(!hasLava_ || width == 0 || height == 0)
++        return;
++
++    // Shares and rays per node, depth: breadth first from the nodes touching ground
++    std::vector<unsigned> steps(numNodes, MAX_DEPTH);
++    std::deque<unsigned> front;
++    for(unsigned y = 0; y < height; y++)
++    {
++        for(unsigned x = 0; x < width; x++)
++        {
++            const unsigned i = y * width + x;
++            unsigned lava = 0, stones = 0;
++            for(const unsigned t : around(x, y, width, height))
++            {
++                lava += isLava[t] ? 1u : 0u;
++                stones += kind[t] == Kind::Stones ? 1u : 0u;
++            }
++            lavaShare_[i] = lava / 6.f;
++            if(!groundColor.empty())
++            {
++                // (mean color of the ground triangles around the node: the rim of the lava is made from it)
++                unsigned n = 0;
++                for(const unsigned t : around(x, y, width, height))
++                {
++                    // (a negative color: ground whose color is not known)
++                    if(kind[t] != Kind::Ground || groundColor[t][0] < 0.f)
++                        continue;
++                    for(unsigned c = 0; c < 3; c++)
++                        groundColor_[i * 4 + c] += groundColor[t][c];
++                    n++;
++                }
++                if(n)
++                {
++                    for(unsigned c = 0; c < 3; c++)
++                        groundColor_[i * 4 + c] /= static_cast<float>(n);
++                    groundColor_[i * 4 + 3] = 1.f;
++                }
++            }
++            stoneShare_[i] = lava ? static_cast<float>(stones) / static_cast<float>(lava) : 0.f;
++            rays_[i] = static_cast<uint8_t>(triangleBorder::getRays(width, height, isLava, x, y));
++            // (an edge is a border of plain lava where lava meets non-lava and plain lava meets anything else)
++            plainRays_[i] = static_cast<uint8_t>(rays_[i] & triangleBorder::getRays(width, height, isPlain, x, y));
++            if(lava < 6u)
++            {
++                steps[i] = 0;
++                front.push_back(i);
++            }
++        }
++    }
++    while(!front.empty())
++    {
++        const unsigned i = front.front();
++        front.pop_front();
++        if(steps[i] + 1 >= MAX_DEPTH)
++            continue;
++        for(unsigned dir = 0; dir < NUM_NODE_DIRECTIONS; dir++)
++        {
++            const unsigned n = rayNeighbour(i % width, i / width, dir, width, height);
++            if(steps[n] > steps[i] + 1)
++            {
++                steps[n] = steps[i] + 1;
++                front.push_back(n);
++            }
++        }
++    }
++    for(unsigned i = 0; i < numNodes; i++)
++        depth_[i] = static_cast<float>(steps[i]);
++    // Color of the ground into the lava: nodes without ground around them take the mean of their known neighbours,
++    // round by round (the corners of the lava triangles at the rim get the ground next to them)
++    for(unsigned round = 0; round < GROUND_ROUNDS && !groundColor.empty(); round++)
++    {
++        std::vector<float> next = groundColor_;
++        bool changed = false;
++        for(unsigned i = 0; i < numNodes; i++)
++        {
++            if(groundColor_[i * 4 + 3] > 0.f)
++                continue;
++            std::array<float, 3> sum = {{0.f, 0.f, 0.f}};
++            unsigned n = 0;
++            for(unsigned dir = 0; dir < NUM_NODE_DIRECTIONS; dir++)
++            {
++                const unsigned nb = rayNeighbour(i % width, i / width, dir, width, height);
++                if(groundColor_[nb * 4 + 3] <= 0.f)
++                    continue;
++                for(unsigned c = 0; c < 3; c++)
++                    sum[c] += groundColor_[nb * 4 + c];
++                n++;
++            }
++            if(!n)
++                continue;
++            for(unsigned c = 0; c < 3; c++)
++                next[i * 4 + c] = sum[c] / static_cast<float>(n);
++            next[i * 4 + 3] = 1.f;
++            changed = true;
++        }
++        groundColor_ = std::move(next);
++        if(!changed)
++            break;
++    }
++    // Smoothing: the corners of the hexagonal distance do not show, the rim stays 0
++    for(unsigned round = 0; round < SMOOTHING; round++)
++    {
++        std::vector<float> next = depth_;
++        for(unsigned i = 0; i < numNodes; i++)
++        {
++            if(steps[i] == 0)
++                continue;
++            float sum = depth_[i];
++            for(unsigned dir = 0; dir < NUM_NODE_DIRECTIONS; dir++)
++                sum += depth_[rayNeighbour(i % width, i / width, dir, width, height)];
++            next[i] = sum / 7.f;
++        }
++        depth_ = std::move(next);
++    }
++    // Flow along the rim: the gradient of the depth (least squares over the six neighbours on the undistorted lattice)
++    // turned by 90 degrees, full length at a gradient of half a node per node, plus the slow drift
++    constexpr float row = 0.8660254f;
++    static constexpr std::array<std::array<float, 2>, NUM_NODE_DIRECTIONS> dirs = {
++      {{{1.f, 0.f}}, {{0.5f, row}}, {{-0.5f, row}}, {{-1.f, 0.f}}, {{-0.5f, -row}}, {{0.5f, -row}}}};
++    for(unsigned i = 0; i < numNodes; i++)
++    {
++        if(lavaShare_[i] <= 0.f)
++            continue;
++        float gx = 0.f, gy = 0.f;
++        for(unsigned dir = 0; dir < NUM_NODE_DIRECTIONS; dir++)
++        {
++            const float d = depth_[rayNeighbour(i % width, i / width, dir, width, height)] - depth_[i];
++            gx += d * dirs[dir][0];
++            gy += d * dirs[dir][1];
++        }
++        gx /= 3.f;
++        gy /= 3.f;
++        const float len = std::hypot(gx, gy);
++        const float scale = 1.f / std::max(len, 0.5f);
++        float fx = -gy * scale + DRIFT[0], fy = gx * scale + DRIFT[1];
++        const float flen = std::hypot(fx, fy);
++        if(flen > 1.f)
++        {
++            fx /= flen;
++            fy /= flen;
++        }
++        flow_[i * 2] = fx;
++        flow_[i * 2 + 1] = fy;
++    }
++    // Seam: ground triangles touching the border
++    seam_.assign(kind.size(), false);
++    attributes_.assign(kind.size() * 3 * VERTEX_FLOATS, 0.f);
++    for(unsigned t = 0; t < kind.size(); t++)
++    {
++        const std::array<unsigned, 3> c = corners(t, width, height);
++        // (the ground sees only the borders of plain lava: no seam next to lava with stones)
++        const std::vector<uint8_t>& rays = isLava[t] ? rays_ : plainRays_;
++        if(kind[t] == Kind::Ground)
++            seam_[t] = rays[c[0]] || rays[c[1]] || rays[c[2]];
++        const float packed = static_cast<float>(rays[c[0]]) + 64.f * static_cast<float>(rays[c[1]])
++                             + 4096.f * static_cast<float>(rays[c[2]]);
++        const float cell = static_cast<float>(t % 2u) + (isLava[t] ? 2.f : 0.f);
++        for(unsigned k = 0; k < 3; k++)
++        {
++            float* a = &attributes_[(t * 3 + k) * VERTEX_FLOATS];
++            a[0] = depth_[c[k]];
++            a[1] = flow_[c[k] * 2];
++            a[2] = flow_[c[k] * 2 + 1];
++            a[3] = lavaShare_[c[k]];
++            a[4] = packed;
++            a[5] = cell;
++            a[6] = static_cast<float>(k);
++            a[7] = stoneShare_[c[k]];
++            std::copy_n(&groundColor_[c[k] * 4], 4, a + 8);
++        }
++    }
++}
++
++const LavaProfile& getProfile(Landscape landscape)
++{
++    switch(landscape)
++    {
++        case Landscape::Winter: return PROFILE_WINTER;
++        case Landscape::Wasteland: return PROFILE_WASTELAND;
++        default: return PROFILE_GREENLAND;
++    }
++}
++
++const RimLook& getRimLook(Landscape landscape)
++{
++    switch(landscape)
++    {
++        case Landscape::Winter: return RIM_WINTER;
++        case Landscape::Wasteland: return RIM_WASTELAND;
++        default: return RIM_GREENLAND;
++    }
++}
++
++std::optional<std::array<float, 3>> getTextureMeanColor(unsigned texture)
++{
++    if(!texture)
++        return std::nullopt;
++    GLint prevTexture = 0;
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
++    glBindTexture(GL_TEXTURE_2D, texture);
++    GLint width = 0, height = 0;
++    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
++    glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &height);
++    std::optional<std::array<float, 3>> color;
++    if(width > 0 && height > 0)
++    {
++        std::vector<unsigned char> pixels(static_cast<size_t>(width) * height * 4);
++        GLint prevAlign = 4;
++        glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlign);
++        glPixelStorei(GL_PACK_ALIGNMENT, 1);
++        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
++        glPixelStorei(GL_PACK_ALIGNMENT, prevAlign);
++        std::array<double, 3> sum = {{0, 0, 0}};
++        size_t count = 0;
++        for(size_t i = 0; i < pixels.size(); i += 4)
++        {
++            if(pixels[i + 3] == 0)
++                continue;
++            for(unsigned c = 0; c < 3; c++)
++                sum[c] += pixels[i + c];
++            count++;
++        }
++        if(count)
++            color = {{static_cast<float>(sum[0] / count / 255.), static_cast<float>(sum[1] / count / 255.),
++                      static_cast<float>(sum[2] / count / 255.)}};
++    }
++    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTexture));
++    return color;
++}
++
++std::array<float, 3> getCellRandom(unsigned x, unsigned y)
++{
++    // The hashes of the shader before the texture (hash2 for the offset, hashUnit of core/glsl/noise.glsl for the
++    // value), so the plates stay as they were
++    const float cx = static_cast<float>(x), cy = static_cast<float>(y);
++    std::array<float, 3> p = {{math::fract(cx * 0.1031f), math::fract(cy * 0.1030f), math::fract(cx * 0.0973f)}};
++    float d = p[0] * (p[1] + 33.33f) + p[1] * (p[2] + 33.33f) + p[2] * (p[0] + 33.33f);
++    for(float& v : p)
++        v += d;
++    const float ox = math::fract((p[0] + p[1]) * p[2]), oy = math::fract((p[0] + p[2]) * p[1]);
++    std::array<float, 3> q = {
++      {math::fract((cx + 17.f) * 0.1031f), math::fract((cy + 43.f) * 0.1031f), math::fract((cx + 17.f) * 0.1031f)}};
++    d = q[0] * (q[1] + 33.33f) + q[1] * (q[2] + 33.33f) + q[2] * (q[0] + 33.33f);
++    for(float& v : q)
++        v += d;
++    return {{ox, oy, math::fract((q[0] + q[1]) * q[2])}};
++}
++
++StyleFactors getStyleFactors(unsigned style)
++{
++    switch(std::min(style, MAX_STYLE))
++    {
++        case 0: return {1.3f, 0.8f, 0.7};
++        case 2: return {0.7f, 1.2f, 1.35};
++        default: return {1.f, 1.f, 1.};
++    }
++}
++
++float getPhase(double seconds, double period)
++{
++    double phase = std::fmod(seconds / period, 1.);
++    if(phase < 0)
++        phase += 1.;
++    return static_cast<float>(phase);
++}
++
++double getTime()
++{
++    return gameTime::getSeconds();
++}
++
++const char* getVertexShader()
++{
++    // The functions of the world noise go right after the #version line (the hot streams are computed per corner)
++    static graphicsMod::glsl::Joined source([] {
++        std::string s = VERTEX_SHADER.text();
++        s.insert(s.find('\n') + 1, worldNoise::getGlsl());
++        return s;
++    });
++    return source.text();
++}
++
++const char* getFragmentShader()
++{
++    // The functions of the world noise and of the triangle border go right after the #version line
++    static graphicsMod::glsl::Joined source([] {
++        std::string s = FRAGMENT_SHADER.text();
++        s.insert(s.find('\n') + 1, std::string(worldNoise::getGlsl()) + triangleBorder::getGlsl());
++        return s;
++    });
++    return source.text();
++}
++
++Info getInfo()
++{
++    const State& s = state();
++    Info info;
++    info.available = isAvailable();
++    info.enabled = isEnabled();
++    info.style = getStyle();
++    info.bright = getBright();
++    info.rim = getRim();
++    info.failed = reg::isFailed(reg::Key::lava);
++    info.error = s.error;
++    return info;
++}
++
++DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const LavaField& field,
++                     const std::array<float, 2>& periodPx, float shadeScale, Landscape landscape, unsigned stoneTexture,
++                     const std::array<float, 3>& stoneTone)
++    : active_(false)
++{
++    if(!isShown(context) || field.empty() || periodPx[0] <= 0 || periodPx[1] <= 0)
++        return;
++    const Program* prog = getProgram();
++    if(!prog)
++        return;
++    setUniforms(*prog, periodPx, shadeScale, landscape);
++    prevCells_ =
++      bindOnUnit(CELL_UNIT, getCellTexture(getCrustCells({{periodPx[0], periodPx[1] * frame::GROUND_Y_SCALE}})));
++    prevRandom_ = bindOnUnit(RANDOM_UNIT, getRandomTexture());
++    if(stoneTexture)
++    {
++        const std::array<float, 2> texel = getTexel(stoneTexture);
++        GLint prev = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
++        prevTexture_ = prev;
++        glBindTexture(GL_TEXTURE_2D, stoneTexture);
++        glUniform2f(prog->texel, texel[0], texel[1]);
++        glUniform1f(prog->stones, 1.f);
++        glUniform3fv(prog->stoneTone, 1, stoneTone.data());
++    }
++    // Attributes per vertex on texture units 1 and 2, a client array (the terrain may use buffer objects for its other
++    // arrays: their pointers are already set, so unbinding the buffer does not change them)
++    const float* attr = field.getVertexAttributes().data();
++    constexpr GLsizei stride = LavaField::VERTEX_FLOATS * sizeof(float);
++    GLint prevBuffer = 0;
++    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
++    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    glClientActiveTexture(GL_TEXTURE1);
++    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    glTexCoordPointer(4, GL_FLOAT, stride, attr);
++    glClientActiveTexture(GL_TEXTURE2);
++    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    glTexCoordPointer(4, GL_FLOAT, stride, attr + 4);
++    glClientActiveTexture(GL_TEXTURE3);
++    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    glTexCoordPointer(4, GL_FLOAT, stride, attr + 8);
++    glClientActiveTexture(GL_TEXTURE0);
++    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevBuffer));
++    active_ = true;
++}
++
++DrawScope::~DrawScope()
++{
++    if(!active_)
++        return;
++    for(const GLenum unit : {GL_TEXTURE1, GL_TEXTURE2, GL_TEXTURE3})
++    {
++        glClientActiveTexture(unit);
++        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++    }
++    glClientActiveTexture(GL_TEXTURE0);
++    if(prevTexture_ >= 0)
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTexture_));
++    bindOnUnit(CELL_UNIT, static_cast<GLuint>(prevCells_));
++    bindOnUnit(RANDOM_UNIT, static_cast<GLuint>(prevRandom_));
++    glUseProgram(0);
++}
++
++static_assert(sizeof(SeamVertex) == (5 + LavaField::VERTEX_FLOATS) * sizeof(float),
++              "SeamVertex is read as a packed client array");
++
++void appendSeam(std::vector<SeamVertex>& out, const LavaField& field, unsigned triangle,
++                const std::array<std::array<float, 2>, 3>& pos, const std::array<float, 3>& shade)
++{
++    const std::vector<float>& attr = field.getVertexAttributes();
++    for(unsigned k = 0; k < 3; k++)
++    {
++        SeamVertex v;
++        v.x = pos[k][0];
++        v.y = pos[k][1];
++        v.r = v.g = v.b = shade[k];
++        std::copy_n(attr.begin() + (triangle * 3 + k) * LavaField::VERTEX_FLOATS, LavaField::VERTEX_FLOATS,
++                    v.attr.begin());
++        out.push_back(v);
++    }
++}
++
++void drawSeam(const graphicsMod::frame::FrameContext& context, const std::vector<SeamVertex>& vertices,
++              const std::array<float, 2>& periodPx, float shadeScale, Landscape landscape)
++{
++    if(vertices.empty() || !isShown(context) || periodPx[0] <= 0 || periodPx[1] <= 0)
++        return;
++    const Program* prog = getProgram();
++    if(!prog)
++        return;
++    setUniforms(*prog, periodPx, shadeScale, landscape);
++    glUniform1f(prog->seam, 1.f);
++    const GLint prevRandom = bindOnUnit(RANDOM_UNIT, getRandomTexture());
++    GLint prevBuffer = 0;
++    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
++    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    constexpr GLsizei stride = sizeof(SeamVertex);
++    const SeamVertex& v0 = vertices.front();
++    glVertexPointer(2, GL_FLOAT, stride, &v0.x);
++    glColorPointer(3, GL_FLOAT, stride, &v0.r);
++    // (unit 0 is not read by the seam, but its array must be valid for the vertices drawn)
++    glTexCoordPointer(2, GL_FLOAT, stride, &v0.x);
++    glClientActiveTexture(GL_TEXTURE1);
++    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    glTexCoordPointer(4, GL_FLOAT, stride, v0.attr.data());
++    glClientActiveTexture(GL_TEXTURE2);
++    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    glTexCoordPointer(4, GL_FLOAT, stride, v0.attr.data() + 4);
++    glClientActiveTexture(GL_TEXTURE3);
++    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    glTexCoordPointer(4, GL_FLOAT, stride, v0.attr.data() + 8);
++    glClientActiveTexture(GL_TEXTURE0);
++    // Rim from the ground: a factor on the ground drawn (ground * (color + 1 - alpha), the alpha of the target stays);
++    // else premultiplied: the charred ground covers, the glow adds light
++    if(getRim() > 0)
++        glBlendFunc(GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA);
++    else
++        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
++    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices.size()));
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    for(const GLenum unit : {GL_TEXTURE1, GL_TEXTURE2, GL_TEXTURE3})
++    {
++        glClientActiveTexture(unit);
++        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++    }
++    glClientActiveTexture(GL_TEXTURE0);
++    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevBuffer));
++    bindOnUnit(RANDOM_UNIT, static_cast<GLuint>(prevRandom));
++    glUseProgram(0);
++}
++
++} // namespace graphicsMod::lavaSurface
+diff --git a/libs/s25main/graphicsMod/LavaSurface.h b/libs/s25main/graphicsMod/LavaSurface.h
+new file mode 100644
+index 000000000..2d209c375
+--- /dev/null
++++ b/libs/s25main/graphicsMod/LavaSurface.h
+@@ -0,0 +1,329 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "RTTR_Assert.h"
++#include "graphicsMod/core/TriangleBorder.h"
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace graphicsMod::frame {
++struct FrameContext;
++}
++
++/// Lava surface of the graphics mod: lava terrain is drawn with a GLSL shader instead of the palette-animated
++/// texture: slowly flowing molten rock under a dark crust of plates with glowing cracks, fixed to the world and
++/// animated by the game time, with a charred, glowing seam where it meets the land. Lava with stones (terrains whose
++/// texture shows stones in the lava) keeps the stones of its texture and lets the lava flow around them.
++///
++/// Display only: nothing in game state, savegames, replays or network changes. Like the water it belongs to the world
++/// look and is shown only while the world look is shown (the shader key switches both, FrameContext::isLookActive), and
++/// while its own switch (lava in the graphics mod settings) is on. Without it, when the OpenGL driver lacks shaders or
++/// when built without the CMake option RTTR_LAVA_SHADER, lava is drawn as before.
++///
++/// Game independent: the terrain renderer provides the triangles (2 per map node as in TerrainRenderer) and which of
++/// them are lava, and binds its own vertex arrays. The shader reads the vertex position (world pixels), the vertex
++/// color (shading, fog of war), the texture on unit 0 (stones) and the attributes of LavaField on units 1 and 2. It
++/// binds two small textures of its own: the random values of the plates of the crust (unit 3, one texel per plate)
++/// and a table of random values (unit 4).
++namespace graphicsMod::lavaSurface {
++
++/// Switch of the graphics mod (setting "lava"), default on
++void setEnabled(bool enabled);
++bool isEnabled();
++/// Style (setting "lava_style"): 0 calm (more crust, dimmer, slower), 1 default, 2 hot (less crust, brighter, faster)
++constexpr unsigned DEFAULT_STYLE = 1;
++constexpr unsigned MAX_STYLE = 2;
++void setStyle(unsigned style);
++unsigned getStyle();
++/// Brightness stage (setting "lava_bright"; without it the lava looks darker than the ground):
++/// 0 as before, 1 brighter, 2 brighter still (the crust and the ash more than the glow)
++constexpr unsigned DEFAULT_BRIGHT = 0;
++constexpr unsigned MAX_BRIGHT = 2;
++void setBright(unsigned bright);
++unsigned getBright();
++/// Factors of a brightness stage: rock (crust, ash), glow
++std::array<float, 2> getBrightFactors(unsigned bright);
++/// Rim of the lava (setting "lava_rim"): 0 charred crust and ash of its own (it looks alien next to the ground
++/// textures); 1 the soft border made from the neighbouring ground (its texture on the land, its mean color inside the
++/// lava triangles), scorched towards the lava (darker and warmer), larger breaks and fine noise at the molten edge, the
++/// scorched band and the lip wander with noise in the world over the border (the same on the ground and in the lava), a
++/// wider band of cooled rock, a soft glowing lip with gaps.
++constexpr unsigned DEFAULT_RIM = 1;
++constexpr unsigned MAX_RIM = 1;
++constexpr unsigned RIM_SOFT = 1;
++/// Factor on the breaks of the rim with the soft border
++constexpr float RIM_SOFT_BREAK_SCALE = 1.25f;
++/// Factor on the breaks of the rim of the current stage
++float getRimBreakScale();
++void setRim(unsigned rim);
++unsigned getRim();
++/// True if built with RTTR_LAVA_SHADER
++bool isAvailable();
++/// True if lava drawn now uses the shader: available, switched on, the world look applies and the shader did not fail
++/// so far (never in the mask pass of the capture mode, which keeps the logical terrain)
++bool isShown(const graphicsMod::frame::FrameContext& context);
++
++/// Kind of a triangle for the lava field
++enum class Kind : uint8_t
++{
++    Ground, ///< not lava, gets the charred seam next to lava
++    Other,  ///< not lava and no seam (water)
++    Lava,   ///< molten lava
++    Stones  ///< lava with stones: the stones of the texture stay, the lava flows around them
++};
++
++/// Directions from a node as for triangleBorder::getRays: east, south east, south west, west, north west, north east
++/// (60 degrees apart, y down)
++constexpr unsigned NUM_NODE_DIRECTIONS = triangleBorder::NUM_NODE_DIRECTIONS;
++/// Signed distance of a point of a triangle to the border of the lava in node spacings (positive in lava), as the
++/// shader computes it (triangleBorder::getSignedDistance, rays per corner from triangleBorder::getRays of the lava
++/// triangles). Corners on the border keep ground within NODE_KEEP_RADIUS (figures stand on the nodes).
++float getBorderSignedDistance(bool secondTriangle, bool lava, const std::array<unsigned, 3>& rays,
++                              const std::array<float, 3>& bary);
++
++/// Edge of the lava (not bound to the triangle edges, but the logical border does not move): the
++/// molten lava starts RIM_BIAS plus the breaks inside the lava triangles, so everything logically ground shows as
++/// ground; between the border and the molten lava lies a rim of cooled, charred rock glowing towards the lava. The rim
++/// breaks into angular pieces on several scales (cells fixed to the world with a random offset and tilt each, as the
++/// edge of ice of the water surface), the nodes on the border keep ground around them. All in node spacings.
++constexpr float RIM_BIAS = 0.03f;
++constexpr float NODE_KEEP_RADIUS = 0.1f;
++/// Scales of the breaks: cell size in ground pixels, largest offset of the edge
++struct RimBreak
++{
++    float cellPx;
++    float amp;
++};
++constexpr unsigned NUM_RIM_BREAKS = 3;
++// BEGIN LAVA RIM BREAKS (parsed by external benchmarks)
++constexpr std::array<RimBreak, NUM_RIM_BREAKS> RIM_BREAKS = {{{34.f, 0.06f}, {14.f, 0.035f}, {6.f, 0.015f}}};
++// END LAVA RIM BREAKS
++/// Farthest the molten lava starts off the logical border into the lava, in node spacings (bias plus all breaks)
++float getRimReach();
++/// Width of the charred ground outside the lava (seam, drawn on the land next to the lava), in node spacings; the glow
++/// on the ground fades over about the same width
++constexpr float SEAM_NODES = 0.45f;
++
++/// Distance, flow and border of the lava per map node, as vertex attributes for the shader. Map nodes are laid out as
++/// in RttR: rows of width nodes, odd rows shifted half a node to the right.
++class LavaField
++{
++public:
++    /// Depth into the lava counted up to this many nodes (the middle of a lake is hotter than its rim)
++    static constexpr unsigned MAX_DEPTH = 6;
++    /// Rounds of smoothing the depth over the neighbours
++    static constexpr unsigned SMOOTHING = 4;
++    /// Floats per vertex of getVertexAttributes: unit 1 (depth, flow x, flow y, share of lava), unit 2 (packed rays of
++    /// the three corners, cell, corner, share of stones), unit 3 (color of the ground next to the node r, g, b; 1 if
++    /// known, else 0)
++    static constexpr unsigned VERTEX_FLOATS = 12;
++    /// Rounds the color of the ground is carried into the lava from the nodes at its border
++    static constexpr unsigned GROUND_ROUNDS = MAX_DEPTH + 2;
++
++    /// kind per triangle, size 2 * width * height. groundColor: mean color of the texture per triangle (used for the
++    /// ground triangles, the rim of the lava is made from it; negative: not known), empty or of the size of kind
++    void build(unsigned width, unsigned height, const std::vector<Kind>& kind,
++               const std::vector<std::array<float, 3>>& groundColor = {});
++    /// True if there is no lava on the map (nothing to draw)
++    bool empty() const { return !hasLava_; }
++    unsigned getWidth() const { return width_; }
++    unsigned getHeight() const { return height_; }
++    /// Smoothed depth of a node into the lava in nodes: 0 at nodes touching ground, at most MAX_DEPTH
++    float getDepth(unsigned x, unsigned y) const { return depth_[index(x, y)]; }
++    /// Direction the lava flows at a node on the ground plane (x, y * frame::GROUND_Y_SCALE), length up to 1: along the
++    /// rim (the depth gradient turned by 90 degrees), so the lava circles in lakes and runs along streams
++    std::array<float, 2> getFlow(unsigned x, unsigned y) const
++    {
++        return {{flow_[index(x, y) * 2], flow_[index(x, y) * 2 + 1]}};
++    }
++    /// Border edges at a node (triangleBorder::getRays)
++    unsigned getRays(unsigned x, unsigned y) const { return rays_[index(x, y)]; }
++    /// Border edges at a node towards plain lava only (the seam is drawn there; lava with stones meets the ground as in
++    /// the original, with the edges of the terrain)
++    unsigned getPlainRays(unsigned x, unsigned y) const { return plainRays_[index(x, y)]; }
++    /// Share of lava and of lava with stones among the triangles around a node
++    float getLavaShare(unsigned x, unsigned y) const { return lavaShare_[index(x, y)]; }
++    float getStoneShare(unsigned x, unsigned y) const { return stoneShare_[index(x, y)]; }
++    /// Color of the ground at a node: mean of the ground triangles around it, inside the lava carried in from the
++    /// nearest nodes at its border; r, g, b and 1 if known, else all 0
++    std::array<float, 4> getGroundColor(unsigned x, unsigned y) const
++    {
++        const float* c = &groundColor_[index(x, y) * 4];
++        return {{c[0], c[1], c[2], c[3]}};
++    }
++    /// Attributes per vertex of the triangles of the nodes (3 vertices per triangle, 2 triangles per node, in the
++    /// order of the vertex arrays of TerrainRenderer), VERTEX_FLOATS each; empty without lava
++    const std::vector<float>& getVertexAttributes() const { return attributes_; }
++    /// True if triangle t is not lava but touches the border of plain lava (the charred seam is drawn on it)
++    bool isSeamTriangle(unsigned triangle) const { return !seam_.empty() && seam_[triangle]; }
++
++private:
++    /// Index of node (x, y) in the arrays per node
++    unsigned index(unsigned x, unsigned y) const
++    {
++        RTTR_Assert(x < width_ && y < height_);
++        return y * width_ + x;
++    }
++
++    unsigned width_ = 0, height_ = 0;
++    bool hasLava_ = false;
++    std::vector<float> depth_;
++    std::vector<float> flow_;
++    std::vector<uint8_t> rays_;
++    std::vector<uint8_t> plainRays_;
++    std::vector<float> lavaShare_;
++    std::vector<float> stoneShare_;
++    std::vector<float> groundColor_;
++    std::vector<float> attributes_;
++    std::vector<bool> seam_;
++};
++
++/// Landscape of a lava terrain: each has its own profile (the caller decides by the landscape data of the game)
++enum class Landscape
++{
++    Greenland,
++    Winter,
++    Wasteland
++};
++/// Look of the lava of a landscape: wasteland threatening (thick dark crust, deep red, slow and
++/// viscous, a strong slow pulse), greenland friendlier (warmer and brighter, more molten and orange, less crust),
++/// winter in between. One shader, only these values differ.
++struct LavaProfile
++{
++    float crust;  ///< how much of the surface is crust (0 molten, 1 all crust with thin cracks)
++    float heat;   ///< temperature of the molten lava (0 dark red, 1 yellow white)
++    float glow;   ///< strength of the glow of the molten lava and of the seam on the ground
++    float pulse;  ///< strength of the slow pulse of the glow
++    double speed; ///< speed of the flow (and of the pulse)
++};
++// BEGIN LAVA PROFILES (parsed by external benchmarks)
++constexpr LavaProfile PROFILE_GREENLAND = {0.12f, 0.74f, 1.1f, 0.12f, 1.0};
++constexpr LavaProfile PROFILE_WINTER = {0.42f, 0.56f, 1.0f, 0.15f, 0.9};
++constexpr LavaProfile PROFILE_WASTELAND = {0.62f, 0.36f, 0.95f, 0.3f, 0.7};
++// END LAVA PROFILES
++const LavaProfile& getProfile(Landscape landscape);
++/// Rim and seam of a landscape (in the greenland a black rim would not fit the light mountains, a hard edge would
++/// let the tiles show): color of the charred ground and rock, how the seam fades (exponent of its
++/// coverage, 1 soft, 0.5 dark far out), how far the edge of the molten lava wanders into the lava (nodes, still noise,
++/// hides the straight edges of the triangles; never out of the lava), how much redder and freer of crust the lava is
++/// far from its rim (0..1, like the deep water) and a factor of the width of the seam. The rim from the ground
++/// (lava_rim 1, 2) uses sear instead of ash: the factor of the color of the ground where it is scorched most, at the
++/// border (darker and warmer: less blue than red), and lip, the width of the glowing lip at the molten lava in nodes.
++struct RimLook
++{
++    std::array<float, 3> ash;
++    float fade;
++    float wander;
++    float farFade;
++    float seamWidth;
++    std::array<float, 3> sear;
++    float lip;
++};
++// BEGIN LAVA RIM LOOKS (parsed by external benchmarks)
++// (the lip is wide enough to span a few screen pixels at usual zoom levels; narrower it reads as a hard bright fringe
++// instead of a soft glow, see LavaSurface.cpp insideAA)
++constexpr RimLook RIM_GREENLAND = {{{0.27f, 0.245f, 0.215f}}, 1.0f, 0.16f, 1.0f, 1.3f, {{0.80f, 0.71f, 0.60f}}, 0.12f};
++constexpr RimLook RIM_WINTER = {{{0.19f, 0.175f, 0.16f}}, 0.75f, 0.17f, 1.0f, 1.15f, {{0.78f, 0.71f, 0.64f}}, 0.12f};
++constexpr RimLook RIM_WASTELAND = {{{0.105f, 0.088f, 0.075f}}, 0.5f, 0.12f, 1.0f, 1.0f, {{0.78f, 0.68f, 0.58f}}, 0.11f};
++// END LAVA RIM LOOKS
++const RimLook& getRimLook(Landscape landscape);
++/// Factors of a style on top of the profile (lava_style): crust, glow, speed
++struct StyleFactors
++{
++    float crust;
++    float glow;
++    double speed;
++};
++StyleFactors getStyleFactors(unsigned style);
++/// Flow: the lava moves FLOW_PX ground pixels per second at full flow and profile speed 1; a flow map with two phases
++/// of FLOW_CYCLE_S seconds each keeps the crust from stretching
++constexpr float FLOW_PX = 5.f;
++constexpr double FLOW_CYCLE_S = 12.;
++/// Slow pulse of the glow, seconds per cycle at profile speed 1 (its phase varies across the lava)
++constexpr double PULSE_PERIOD_S = 7.;
++/// Phase in [0, 1) of a cycle of the given length at the given time, with double precision
++float getPhase(double seconds, double period);
++
++/// Mean color of the opaque texels of a texture (read once from the GPU and cached), nullopt without texture
++std::optional<std::array<float, 3>> getTextureMeanColor(unsigned texture);
++
++/// Random offset (x, y in 0..1) and value of a cell of the plates of the crust (cells wrapped to the map), as the
++/// texture of the cells holds them
++std::array<float, 3> getCellRandom(unsigned x, unsigned y);
++
++/// Time of the lava animation in seconds: the game time of the graphics mod (gameTime::getSeconds), so it pauses with
++/// the game, runs faster with a faster game and two sessions at the same game frame show the same image
++double getTime();
++
++/// GLSL sources (GLSL 1.20), exposed for tests and benchmarks. The fragment shader includes the
++/// functions of worldNoise::getGlsl().
++const char* getVertexShader();
++const char* getFragmentShader();
++
++/// State for status displays
++struct Info
++{
++    bool available = false;
++    bool enabled = false;
++    unsigned style = DEFAULT_STYLE;
++    unsigned bright = DEFAULT_BRIGHT;
++    unsigned rim = DEFAULT_RIM;
++    /// The shader could not be set up with this driver (lava is drawn as before), see error
++    bool failed = false;
++    std::string error;
++};
++Info getInfo();
++
++/// While it exists, drawing lava terrain uses the shader (inactive when not shown, see above).
++/// Needs the vertex arrays of the terrain bound (position, texture coordinates, color). Binds its own program, the
++/// arrays of texture units 1 and 2, its textures on units 3 and 4 and, for lava with stones, the texture on unit 0, and
++/// restores them.
++class DrawScope
++{
++public:
++    /// periodPx: size of the map in world pixels (it wraps around), shadeScale: factor of the vertex colors as in the
++    /// fixed function path (GL_RGB_SCALE), landscape: chooses the profile. stoneTexture: lava with stones, the texture
++    /// of the terrain (first animation frame: the stones do not move, the lava in it is told by its red color), 0 plain
++    /// lava
++    /// stoneTone: factor on the color of the stones (terrainLavaGround: the cobbles of the ground at the lava get the
++    /// same tone as the ground), 1 unchanged
++    DrawScope(const graphicsMod::frame::FrameContext& context, const LavaField& field,
++              const std::array<float, 2>& periodPx, float shadeScale, Landscape landscape, unsigned stoneTexture = 0,
++              const std::array<float, 3>& stoneTone = {{1.f, 1.f, 1.f}});
++    ~DrawScope();
++    DrawScope(const DrawScope&) = delete;
++    DrawScope& operator=(const DrawScope&) = delete;
++
++    bool isActive() const { return active_; }
++
++private:
++    bool active_;
++    int prevTexture_ = -1;
++    /// Textures bound before on the units of the plates and of the table of random values
++    int prevCells_ = 0, prevRandom_ = 0;
++};
++
++/// Vertex of the seam on the ground next to the lava (interleaved client array): position in world pixels, vertex
++/// color (shading), the attributes of the triangle as LavaField::getVertexAttributes
++struct SeamVertex
++{
++    float x, y;
++    float r, g, b;
++    std::array<float, LavaField::VERTEX_FLOATS> attr;
++};
++/// Append the 3 vertices of the seam on triangle t (positions in world pixels and vertex colors per corner)
++void appendSeam(std::vector<SeamVertex>& out, const LavaField& field, unsigned triangle,
++                const std::array<std::array<float, 2>, 3>& pos, const std::array<float, 3>& shade);
++/// Draw the seam: charred ground and the glow of the lava on it, blended over what is drawn (needs blending on; sets
++/// its own client arrays: the caller sets its vertex arrays again afterwards). With the rim from the ground (lava_rim
++/// 1, 2) the seam multiplies the ground drawn (it is scorched, its texture stays) and lights it with the glow.
++void drawSeam(const graphicsMod::frame::FrameContext& context, const std::vector<SeamVertex>& vertices,
++              const std::array<float, 2>& periodPx, float shadeScale, Landscape landscape);
++
++} // namespace graphicsMod::lavaSurface
+diff --git a/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl b/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl
+new file mode 100644
+index 000000000..70893d241
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl
+@@ -0,0 +1,491 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform vec2 uPeriod;
++uniform vec2 uBase[3];
++uniform vec2 uRot[3];
++uniform vec2 uShift[3];
++uniform float uShadeScale;
++uniform sampler2D uTexture;
++uniform vec2 uTexel;
++uniform float uStones;
++// Factor on the color of the stones (cobbles of the ground at the lava, terrainLavaGround)
++uniform vec3 uStoneTone;
++uniform float uSeam;
++uniform vec4 uProfile;
++uniform vec2 uFlow;
++uniform float uPulse;
++uniform vec2 uCrustCells;
++uniform vec2 uRim;
++uniform vec2 uRimBreaks[3];
++uniform float uRimReach;
++uniform float uSeamWidth;
++uniform sampler2D uCells;
++uniform sampler2D uRandom;
++uniform vec3 uAsh;
++uniform vec4 uRimLook;
++uniform vec2 uBright;
++uniform float uRimSoft;
++uniform vec4 uSear;
++varying vec2 vGround;
++varying float vShade;
++varying vec2 vTex;
++varying vec4 vField;
++varying vec4 vGeom;
++varying vec3 vBary;
++varying vec3 vStream;
++varying vec4 vGroundColor;
++
++// The sun as on the water surface, onto the crust (a small scale model: matte rock, a little sheen)
++#include "core/glsl/sun.glsl"
++const float NODE_PX = 56.0;
++const float RANDOM_SIZE = 256.0;
++// Colors: rock of the crust (basalt), charred ground and rock at the rim
++const vec3 CRUST = vec3(0.10, 0.083, 0.074);
++const vec3 CHAR = vec3(0.105, 0.088, 0.075);
++// Value of noise layer k at g (ground pixels)
++float layer(int k, vec2 g)
++{
++    return worldNoise(g / uPeriod * uBase[k] + uShift[k], uBase[k], uRot[k]).x;
++}
++
++// The same with the derivative per base unit (yz): a smooth random vector field for warping
++vec3 layer3(int k, vec2 g)
++{
++    return worldNoise(g / uPeriod * uBase[k] + uShift[k], uBase[k], uRot[k]);
++}
++
++// Signed distance to the border of the lava in node spacings (positive in lava); nodes on the border keep ground
++// around them (lavaSurface::getBorderSignedDistance, the rays of the corners packed into one float)
++float borderSignedDistance()
++{
++    float pk = floor(vGeom.x + 0.5);
++    float r2 = floor(pk / 4096.0);
++    float r1 = floor((pk - r2 * 4096.0) / 64.0);
++    float r0 = pk - r2 * 4096.0 - r1 * 64.0;
++    return triangleBorderDistance(vec3(r0, r1, r2), floor(vGeom.y + 0.5), vBary, uRim.y);
++}
++
++// Four random values of a wrapped lattice cell c (whole numbers) from the table (RANDOM_SIZE texels, repeated), for
++// the scale "salt": cheaper than hashing
++vec4 randomCell(vec2 c, float salt)
++{
++    return texture2D(uRandom, (c + vec2(salt * 7.0, salt * 3.0) + 0.5) / RANDOM_SIZE);
++}
++
++// Random value (0..1, tilted within the cell) of the cell whose point is nearest to g (cells of about sizePx ground
++// pixels, a whole number across the map): angular pieces fixed to the world
++float breakCell(vec2 g, float sizePx)
++{
++    vec2 n = max(floor(uPeriod / sizePx + 0.5), 1.0);
++    vec2 q = g / uPeriod * n;
++    vec2 i = floor(q);
++    vec2 f = q - i;
++    float best = 9.0;
++    float value = 0.0;
++    for(int y = -1; y <= 1; y++)
++    {
++        for(int x = -1; x <= 1; x++)
++        {
++            vec2 o = vec2(float(x), float(y));
++            vec4 r = randomCell(mod(i + o, n), sizePx);
++            vec2 at = o + 0.1 + 0.8 * r.xy;
++            float dd = dot(at - f, at - f);
++            // (without branches: take this cell's value where it is the nearest so far)
++            float nearer = step(dd, best);
++            vec2 tilt = vec2(r.w, fract(r.z * 13.7)) - 0.5;
++            value = mix(value, r.z + 1.2 * dot(tilt, f - at), nearer);
++            best = min(best, dd);
++        }
++    }
++    value = clamp(value, 0.0, 1.0);
++    return value * value;
++}
++
++// Plates of the crust: cells of a jittered lattice (a whole number across the map, uCrustCells) around g. Returns the
++// distance to the nearest border between two plates (second minus first distance, in cells) and a random value of the
++// plate. The random offset and value of each cell come from a texture of uCrustCells texels (repeated: it wraps with
++// the map), cheaper than hashing nine cells.
++vec2 plates(vec2 g)
++{
++    vec2 q = g / uPeriod * uCrustCells;
++    vec2 i = floor(q);
++    vec2 f = q - i;
++    vec2 inv = 1.0 / uCrustCells;
++    float f1 = 9.0;
++    float f2 = 9.0;
++    float id = 0.0;
++    for(int y = -1; y <= 1; y++)
++    {
++        for(int x = -1; x <= 1; x++)
++        {
++            vec2 o = vec2(float(x), float(y));
++            vec3 cell = texture2D(uCells, (i + o + 0.5) * inv).rgb;
++            vec2 at = o + 0.12 + 0.76 * cell.rg - f;
++            float dd = dot(at, at);
++            // (without branches: the second nearest is the smaller of the old second and max(old first, this))
++            float nearer = step(dd, f1);
++            f2 = min(f2, max(f1, dd));
++            f1 = min(f1, dd);
++            id = mix(id, cell.b, nearer);
++        }
++    }
++    return vec2(sqrt(f2) - sqrt(f1), id);
++}
++
++// Glow color of molten rock at temperature t (0 dark red .. 1 yellow white)
++vec3 glowColor(float t)
++{
++    t = clamp(t, 0.0, 1.2);
++    vec3 c = mix(vec3(0.30, 0.015, 0.0), vec3(0.78, 0.10, 0.01), smoothstep(0.0, 0.35, t));
++    c = mix(c, vec3(1.0, 0.38, 0.04), smoothstep(0.3, 0.7, t));
++    return mix(c, vec3(1.0, 0.80, 0.38), smoothstep(0.7, 1.15, t));
++}
++
++// Ember speckles: a few tiny glowing points on charred ground near the lava (cells of 6 ground pixels, fixed to the
++// world), each with its own slow flicker
++float embers(vec2 g, float phase)
++{
++    vec2 n = max(floor(uPeriod / 6.0 + 0.5), 1.0);
++    vec2 q = g / uPeriod * n;
++    vec2 c = mod(floor(q), n);
++    vec4 r = randomCell(c, 1.0);
++    vec2 f = fract(q) - (0.25 + 0.5 * r.xy);
++    float on = step(0.86, r.z);
++    float flicker = 0.55 + 0.45 * sin(6.2831853 * (phase + r.w));
++    return on * flicker * (1.0 - smoothstep(0.06, 0.2, length(f)));
++}
++
++// Rim from the ground (soft border): factor of the ground at distance d outside the logical border (nodes, 0
++// inside the lava triangles): scorched towards the border (uSear: darker and warmer; patchy with the grain), fading out
++// over the width of the seam, and lit by the glow of the lava close to it
++vec3 searFactor(float grain)
++{
++    // (scorched darker at the border on both sides, so the lit ground and the mean color of the rim rock meet in a dark
++    // char instead of in a light step)
++    float dark = uRimSoft > 0.5 ? 0.62 : 1.0;
++    return dark * (1.0 - (1.0 - uSear.rgb) * clamp(1.0 + 0.45 * grain, 0.4, 1.5));
++}
++vec3 scorch(float d, float width, float grain, float warm, float heat)
++{
++    float burnt = 1.0 - smoothstep(0.0, width, max(d, 0.0));
++    return mix(vec3(1.0), searFactor(grain), burnt * burnt * (3.0 - 2.0 * burnt)) + glowColor(heat * 0.4 + 0.15) * warm;
++}
++
++// Soft border (no hard edges): the distance from the border is shifted by noise in the
++// world, the same on the ground side (seam) and in the lava triangles (rim), so the scorched band wanders along the
++// border and neither it nor the rock behind it follows the polygon
++float borderWander(vec2 g)
++{
++    return 0.2 * (layer(1, g * 0.9 + vec2(37.0, 11.0)) + 0.7 * layer(1, g * 2.3 + vec2(7.0, 59.0))
++                  + 0.4 * layer(1, g * 5.9 + vec2(23.0, 3.0)));
++}
++
++void main()
++{
++    float shade = vShade * uShadeScale;
++    // Glow is hardly touched by the shading of the terrain, but darkens in the fog of war and vanishes where invisible
++    float glowShade = sqrt(clamp(shade, 0.0, 1.0));
++    float foot = max(fwidth(vGround.x), 0.05) / NODE_PX;
++    // (no border at the corners: far inside or outside, skip the distance)
++    float s = vGeom.x > 0.5 ? borderSignedDistance() : (vGeom.y > 1.5 ? 2.0 : -2.0);
++    // (soft border: triangles with a border know the distance only up to about 0.87 nodes, beyond it "s" jumps to the
++    // far value of the triangles without one, which cut the rim along straight triangle edges: so it is carried to
++    // far inside smoothly over 0.55 to 0.85)
++    if(uRimSoft > 0.5 && vGeom.x > 0.5 && s > 0.0)
++        s += 2.0 * smoothstep(0.55, 0.85, s);
++    // Still noise (phases of pulse and flow, width of the seam) and its derivative (warp of the plates)
++    vec3 stillN = layer3(2, vGround);
++    float still = stillN.x;
++    float pulse = 0.5 + 0.5 * sin(6.2831853 * (uPulse + 0.35 * still));
++    float crust = uProfile.x;
++    float heat = uProfile.y;
++    float glow = uProfile.z;
++    // Charred ground and rock at the rim: its color by the landscape (light ash next to the light mountains of the
++    // greenland, dark in the wasteland), brighter with the brightness stage
++    vec3 ashColor = uAsh * (0.5 + 0.5 * uBright.x);
++    // Rim from the ground: wider scorch and lip; the glow of the lava on the ground at distance d outside
++    float seamWide = uRimSoft > 0.5 ? 1.45 : 1.0;
++    float seamWidth = uSeamWidth * uRimLook.w * seamWide;
++    float warmBase = glow * uBright.y * (0.6 + uProfile.w * (pulse - 0.5)) * 0.15;
++
++    if(uSeam > 0.5 && uRimSoft > 0.5)
++    {
++        // Seam on the ground next to the lava, made from the ground itself: a factor on what is drawn (blended with
++        // the color of the ground: its texture stays), scorched and lit by the glow, a few embers right at the border
++        float d = -s;
++        if(uRimSoft > 0.5)
++            d += borderWander(vGround);
++        if(d > 1.25 * seamWidth)
++            discard;
++        float grain = layer(1, vGround + vec2(71.0, 29.0));
++        float width = seamWidth * (0.65 + 0.45 * still + 0.2 * grain);
++        float burnt = 1.0 - smoothstep(0.0, width, d);
++        // (the warm glow near the border fades over at least a couple of screen pixels: below that its own width
++        // dips under one AA pixel and the ground would show a hard bright fringe instead of a soft glow)
++        vec3 m = scorch(d, width, grain, warmBase * exp(-d / max(0.15 * seamWidth, 2.0 * foot)), heat);
++        m += glowColor(heat * 0.8 + 0.2) * glow * embers(vGround, uPulse * 3.0) * burnt * burnt * burnt * 1.5;
++        m = clamp(m, 0.0, 2.0);
++        vec3 dm = abs(m - 1.0);
++        if(max(dm.r, max(dm.g, dm.b)) < 0.004)
++            discard;
++        // (the blending gives ground * (color + 1 - alpha): factors above 1 through alpha below 1)
++        float excess = max(max(m.r, max(m.g, m.b)) - 1.0, 0.0);
++        gl_FragColor = vec4(max(m - excess, 0.0), 1.0 - excess);
++        return;
++    }
++    if(uSeam > 0.5)
++    {
++        // Seam on the ground next to the lava: charred ash towards the border with a few embers, the glow of the lava
++        // on it. uRimLook.x: how the ash fades (1 linear and soft, 0.5 dark far out), uRimLook.w: width factor
++        float d = -s;
++        float seamWidth = uSeamWidth * uRimLook.w;
++        if(d > 1.6 * seamWidth)
++            discard;
++        float grain = layer(1, vGround + vec2(71.0, 29.0));
++        float width = seamWidth * (0.65 + 0.45 * still + 0.2 * grain);
++        float burnt = 1.0 - smoothstep(0.0, width, d);
++        float lit = 0.95 * pow(burnt, uRimLook.x);
++        float warm = glow * uBright.y * (0.6 + uProfile.w * (pulse - 0.5)) * exp(-d / (0.3 * seamWidth)) * 0.16;
++        vec3 ash = ashColor * (1.0 + 0.3 * grain) * shade;
++        vec3 ember = glowColor(heat * 0.8 + 0.2) * glow * glowShade * embers(vGround, uPulse * 3.0) * burnt * burnt;
++        vec3 color = ash * lit + glowColor(heat * 0.4) * warm * glowShade + ember;
++        if(lit + warm < 0.004)
++            discard;
++        // (premultiplied: the glow adds light, the charred ground covers)
++        gl_FragColor = vec4(color, lit);
++        return;
++    }
++
++    // Lava with stones: the stones of the texture stay, the lava (red in the texture) flows around them. Stone or lava
++    // per texel, interpolated between the texels: smooth outlines instead of texel steps. (First, so the plates are
++    // left out under the stones.)
++    float cover = 0.0;
++    float stone = 0.0;
++    float stoneTh = 0.0;
++    vec3 stoneColor = vec3(0.0);
++    if(uStones > 0.5)
++    {
++        vec2 tc2 = vTex / uTexel - 0.5;
++        vec2 ti = floor(tc2);
++        vec2 tf = tc2 - ti;
++        vec3 c00 = texture2D(uTexture, (ti + vec2(0.5, 0.5)) * uTexel).rgb;
++        vec3 c10 = texture2D(uTexture, (ti + vec2(1.5, 0.5)) * uTexel).rgb;
++        vec3 c01 = texture2D(uTexture, (ti + vec2(0.5, 1.5)) * uTexel).rgb;
++        vec3 c11 = texture2D(uTexture, (ti + vec2(1.5, 1.5)) * uTexel).rgb;
++        vec4 st4 = vec4(c00.r - max(c00.g, c00.b), c10.r - max(c10.g, c10.b), c01.r - max(c01.g, c01.b),
++                        c11.r - max(c11.g, c11.b));
++        st4 = 1.0 - smoothstep(0.06, 0.2, st4);
++        stone = mix(mix(st4.x, st4.y, tf.x), mix(st4.z, st4.w, tf.x), tf.y);
++        // Towards plain lava the stones get fewer (share of lava with stones around the corners), no straight cut
++        stoneTh = 0.5 + 0.6 * (1.0 - smoothstep(0.55, 0.95, vGeom.w));
++        float saa = max(fwidth(stone), 0.02);
++        cover = smoothstep(stoneTh - saa, stoneTh + saa, stone);
++        // (next to the ground the texture itself goes on: no rim, no seam, the edges of the terrain stay as in the
++        // original; the nodes on the border keep their stones)
++        cover = max(cover, 1.0 - smoothstep(-foot, foot, s));
++        vec3 texColor = mix(texture2D(uTexture, vTex).rgb, (c00 + c10 + c01 + c11) * 0.25, 0.4);
++        stoneColor = texColor * shade * uStoneTone;
++    }
++    // (the plates are left out only where the pixel is all stone)
++    bool lavaShows = cover < 0.999;
++
++    // Flow: the crust moves along the flow of its node (flow map with two phases a half cycle apart; the phase varies
++    // with the still noise, so the crust does not reset everywhere at once)
++    vec2 flow = vField.yz;
++    float ph0 = fract(uFlow.x + 0.6 * still);
++    float ph1 = fract(ph0 + 0.5);
++    // (each phase alone for most of its cycle, both only while one melts into the other: half the cost)
++    float w0 = smoothstep(0.38, 0.62, 1.0 - abs(2.0 * ph0 - 1.0));
++    // Hot streams drifting slowly (computed per corner); their derivative gives a slight wobble of the surface
++    vec3 streamN = vStream;
++    // The warp of the plates stays in place while they move through it: the plates deform slowly as they flow
++    vec2 warp = 16.0 * stillN.yz + 0.35 * streamN.yz;
++    vec2 g0 = vGround - flow * (ph0 - 0.5) * uFlow.y + warp;
++    vec2 g1 = vGround - flow * (ph1 - 0.5) * uFlow.y + warp + vec2(113.0, 71.0);
++    vec2 pl0 = vec2(0.0);
++    vec2 pl1 = vec2(0.0);
++    if(w0 > 0.0 && lavaShows)
++        pl0 = plates(g0);
++    if(w0 < 1.0 && lavaShows)
++        pl1 = plates(g1);
++    // (the distance fields of both phases are mixed, not the colors: the cracks melt from one pattern into the other)
++    float edge = mix(pl1.x, pl0.x, w0);
++    float plateId = w0 > 0.5 ? pl0.y : pl1.y;
++    // Surface of the crust: a little bump per plate (no noise of its own, it would have to move with the plates)
++    float fine = 1.2 * (plateId - 0.5) * smoothstep(0.0, 0.3, edge);
++
++    // Distance into the lava from its visible edge in node spacings: the logical border (s) and, to round off the steps
++    // of the triangles, the interpolated share of lava around the corners (tips of lava between ground get rim rock),
++    // both broken into angular pieces (only near the border, the breaks cost). The edge wanders up to uRimLook.y nodes
++    // further into the lava with the still noise, so the straight edges of the triangles do not show (never out of
++    // the lava: the logical border stays). Lava with stones has no rim: its stones reach the ground as in the texture.
++    float wander = uRimLook.y * clamp(0.5 + 0.6 * still + 0.4 * streamN.x, 0.0, 1.0);
++    float rimFar = uRimReach + uRimLook.y + foot;
++    // Rim from the ground: beyond the breaks "inside" goes on from the border with all of them at their
++    // largest (faded in before) instead of jumping to far inside, since the rim rock is about as light as the ground and
++    // a jump showed as a step in the crust. (The share of the corners is left out there: from 0.99 on it keeps
++    // "inside" above the width of the cooling crust anyway.) The old rim keeps the jump (bit-exact).
++    bool smoothRim = uStones < 0.5 && uRimSoft > 0.5;
++    float breaksMax = uRimReach - uRim.x;
++    float inside = smoothRim ? s - uRim.x - breaksMax - wander : 2.0;
++    if(uStones < 0.5 && (s < rimFar || vField.w < 0.99))
++    {
++        // (a scale whose offset is smaller than about half a screen pixel is left out: zoomed out it does not show)
++        float breaks = uRimBreaks[0].y * breakCell(vGround, uRimBreaks[0].x);
++        if(uRimBreaks[1].y > 0.5 * foot)
++            breaks += uRimBreaks[1].y * breakCell(vGround, uRimBreaks[1].x);
++        if(uRimBreaks[2].y > 0.5 * foot)
++            breaks += uRimBreaks[2].y * breakCell(vGround, uRimBreaks[2].x);
++        if(smoothRim)
++            breaks = mix(breaks, breaksMax, smoothstep(rimFar - 0.1, rimFar, s));
++        // (soft border: the lava share of the corners runs linearly over a triangle, so its iso-lines are straight
++        // glowing edges inside the lava: frayed by noise in the world, about +-0.2 of the share)
++        float shareFray = uRimSoft > 0.5
++                              ? 0.16 * (layer(1, vGround * 1.1 + vec2(17.0, 43.0)) + 0.7 * layer(1, vGround * 2.9 + vec2(2.0, 31.0)))
++                              : 0.0;
++        inside = min(s - uRim.x - breaks - wander, (vField.w - 0.53 + shareFray) * 1.75 - breaks - wander + 0.05 * still);
++    }
++    // Frayed edge: the molten edge wanders with fine noise in the world on top of the angular breaks (the
++    // breaks are larger with the soft border, see getRimReach), so neither the lip nor the cooled crust follows the
++    // polygon (noise layers have a mean around 0 and reach about +-1)
++    if(smoothRim)
++        inside -= 0.02 * (1.6 + layer(1, vGround * 1.9 + vec2(13.0, 5.0)) + 0.6 * layer(1, vGround * 4.3 + vec2(3.0, 41.0)));
++    // (soft border: a coarser wander of the molten edge on top, pieces of cooled rock and tongues of lava)
++    if(uRimSoft > 0.5)
++        inside -= 0.03 * (1.2 + layer(1, vGround * 0.7 + vec2(41.0, 17.0)) + 0.5 * layer(1, vGround * 1.5 + vec2(9.0, 23.0)));
++    // AA width of the rim: one AA pixel (foot) let the lip and the cooled crust collapse into a 2-3 px bright fringe
++    // (measured on captured frames), so at least 3 screen pixels, wider at
++    // the rounded corners, where the interpolated lava share of the corners (vField.w) compresses a lot of geometry
++    // into a narrow band of "inside". (Its derivative, not the one of "inside" itself: "inside" jumps between
++    // triangles with and without a border nearby, which gave light lines along the triangle edges inside the lava.)
++    float insideAA = min(max(3.0 * foot, 1.75 * fwidth(vField.w)), 12.0 * foot);
++
++    // Temperature: hotter towards the middle of the lava, hot streams drifting slowly, the pulse. Far out on wide lava
++    // (uRimLook.z: from about 2 nodes off the rim on, like the deep water) the lava is redder, with less crust.
++    float depth = vField.x;
++    float far = uRimLook.z * smoothstep(1.8, 4.2, depth);
++    float stream = streamN.x + 0.3 * still;
++    float t = heat + 0.2 * smoothstep(0.2, 2.5, depth) * (1.0 - far) - 0.1 + 0.45 * stream + uProfile.w * (pulse - 0.5);
++    t = mix(t, 0.42 + 0.25 * stream + uProfile.w * (pulse - 0.5), 0.6 * far);
++    // Thickness of the crust: thin where hot. Thick crust has hairline cracks, thin crust wide glowing channels, where
++    // it is hottest the plates melt into pools of molten rock with a few floating pieces (hot lava as in the
++    // greenland: the crust breaks up into floes).
++    // The lava cools at its edge: the crust closes towards the rim.
++    // (over half a node: no wider, since triangles without a border at their corners, at least 0.87 nodes off it, skip
++    // the distance, and "inside" would jump there while the crust still cools)
++    float coolWidth = 0.5;
++    float cool = 1.0 - smoothstep(0.0, coolWidth, inside);
++    float thickRaw = crust + 0.55 - 1.1 * t + 0.2 * (plateId - 0.5) + 0.9 * cool - 0.55 * far;
++    float thick = clamp(thickRaw, 0.0, 1.0);
++    float pool = smoothstep(-0.15, 0.25, -thickRaw);
++    float width = mix(0.34, 0.012, smoothstep(0.0, 1.0, thick)) + 0.8 * pool;
++    float aa = max(fwidth(edge), 0.004);
++    float molten = 1.0 - smoothstep(width - aa, width + aa, edge);
++    float tc = t + 0.4 * (1.0 - clamp(edge / max(width, 0.001), 0.0, 1.0)) - 0.12;
++    vec3 hot = glowColor(tc) * glow * glowShade * uBright.y;
++    // Rim, one branch for both looks (as far as the crust cools: one branch is cheaper than two, and the rim rock has
++    // no step in color where the crust still shows it). From the ground (soft border): the mean color of the
++    // ground next to the corners (carried into the lava), scorched as the seam at the border, without ground nearby
++    // (only lava and water) the ash of the landscape; up to the molten lava the scorched ground goes on (continuous
++    // with the seam at the logical border), a narrow glowing lip at the molten lava, a few embers. Gate and blend use
++    // insideAA (>= 3 AA pixels, wider at the rounded corners), so the fade is never narrower on screen than at a
++    // straight edge. The old rim (lava_rim 0, the previous look): charred crust and ash over one AA pixel.
++    vec3 rimRock = ashColor;
++    vec3 rim = vec3(0.0);
++    bool fromGround = uRimSoft > 0.5;
++    float rimAA = fromGround ? insideAA : foot;
++    if(inside < max(coolWidth, rimAA))
++    {
++        float grain = layer(1, vGround + vec2(71.0, 29.0));
++        vec3 ember = glowColor(heat * 0.8 + 0.2) * glow * glowShade * embers(vGround, uPulse * 3.0);
++        if(fromGround)
++        {
++            vec3 ground = ashColor;
++            if(vGroundColor.a > 0.01)
++            {
++                vec3 known = vGroundColor.rgb / vGroundColor.a;
++                rimRock = known * searFactor(grain);
++                ground = known * scorch(0.0, 1.0, grain, warmBase, heat);
++                if(uRimSoft > 0.5)
++                {
++                    // The same wandering scorch as on the ground side: continuous over the border, no step in color
++                    float dB = max(-s + borderWander(vGround), 0.0);
++                    float widthB = seamWidth * (0.65 + 0.45 * still + 0.2 * grain);
++                    rimRock = known * scorch(dB, widthB, grain, 0.0, heat);
++                    ground = known * scorch(dB, widthB, grain, warmBase * exp(-dB / max(0.15 * seamWidth, 2.0 * foot)), heat);
++                }
++            }
++            float lipWidth = max(uSear.w * seamWide, 2.0 * insideAA);
++            float lipBreak = 1.0;
++            if(smoothRim)
++            {
++                // Frayed lip: glowing pieces and gaps along the edge, wider and narrower with the noise, and the rock
++                // between border and lava as grainy as the ground (and a little darker the further in)
++                float n1 = layer(1, vGround * 0.45 + vec2(29.0, 7.0));
++                float n2 = layer(1, vGround * 1.3 + vec2(5.0, 17.0));
++                lipBreak = 0.2 + 0.8 * smoothstep(-0.25, 0.35, n1 + 0.3 * n2);
++                lipWidth *= 0.8 + 0.5 * clamp(n2 + 0.5, 0.0, 1.0);
++                float depthBurn = mix(1.0, 0.9, smoothstep(0.03, 0.4, s));
++                float fine = 1.0 + 0.25 * layer(1, vGround * 1.7 + vec2(61.0, 3.0)) + 0.15 * layer(1, vGround * 4.1);
++                // (a little darker right at the border, where the mean color of the ground is lighter than the ground
++                // itself next to the scorch)
++                depthBurn *= mix(0.9, 1.0, smoothstep(0.0, 0.3, s));
++                ground *= depthBurn * fine;
++                rimRock *= depthBurn * fine;
++            }
++            rim = ground * shade;
++            if(uRimSoft > 0.5)
++            {
++                // Wide soft lip: the glow fades out over several AA pixels towards the border, and wanders with the noise
++                lipWidth *= 1.8;
++                lipBreak *= smoothstep(-0.1, 0.25, s + borderWander(vGround));
++            }
++            rim += glowColor(heat * 0.6 + 0.2) * glow * glowShade * uBright.y * 0.6 * lipBreak
++                   * exp(min(inside, 0.0) / lipWidth);
++            rim += ember * 0.5;
++        } else
++        {
++            // (old rim: ash at the logical border, where the seam on the ground goes on, into cooled crust towards the
++            // lava: no band of ash along the lava)
++            rim = mix(ashColor, CRUST * uBright.x, smoothstep(0.0, 0.1 + uRimLook.y, s)) * (1.0 + 0.3 * grain) * shade;
++            rim += ember * 0.8;
++        }
++    }
++
++    // Crust: dark rock, plates a little raised and bumpy (light from the front left), warm near the glowing cracks
++    float h = smoothstep(0.0, 0.25, edge - width);
++    vec2 slope = vec2(dFdx(h), dFdy(h)) * 2.5 + 0.35 * vec2(dFdx(fine), dFdy(fine));
++    vec3 n = normalize(vec3(-slope.x, slope.y, 1.0));
++    float light = 0.72 + 0.55 * max(dot(n, normalize(SUN_LIGHT)), 0.0);
++    // (towards the edge the crust turns into the charred rock of the rim and the ground)
++    vec3 rock = mix(CRUST * uBright.x * (0.75 + 0.5 * plateId + 0.35 * fine), rimRock * (1.0 + 0.3 * fine), cool)
++                * light * shade;
++    rock += glowColor(t * 0.75) * glow * glowShade * uBright.y * 0.6 * exp(-max(edge - width, 0.0) / 0.06)
++            * (1.0 - 0.6 * thick);
++    // (thin crust glows through a little)
++    rock += glowColor(t * 0.5) * glow * glowShade * uBright.y * (0.22 * (1.0 - thick) * (1.0 - thick) + 0.3 * pool);
++    vec3 lava = mix(rock, hot, molten);
++
++    // Rim: cooled, charred rock between the logical border and the lava, glowing a little towards the lava, embers
++    vec3 color = lava;
++    if(inside < rimAA)
++        color = mix(rim, lava, smoothstep(-rimAA, rimAA, inside));
++
++    if(uStones > 0.5)
++    {
++        // Charred, glowing seam around each stone; the narrow lava between the stones is hot and molten (the stones
++        // hold no crust), with a few dark skins
++        float seam = 1.0 - smoothstep(stoneTh, stoneTh + 0.3, stone);
++        stoneColor = mix(stoneColor, CHAR * uBright.x * shade + glowColor(heat * 0.7 + 0.1) * glow * glowShade
++                                                                  * uBright.y * 0.6 * seam,
++                         0.85 * seam);
++        float skin = smoothstep(0.1, 0.3, edge) * 0.5;
++        vec3 between = mix(color, glowColor(t + 0.12 - 0.3 * skin) * glow * glowShade * uBright.y,
++                           smoothstep(0.55, 0.95, vGeom.w) * (0.35 + 0.5 * smoothstep(0.05, 0.4, stone)));
++        color = mix(between, stoneColor, cover);
++    }
++    gl_FragColor = vec4(color, 1.0);
++}
+diff --git a/libs/s25main/graphicsMod/terrain/LavaSurface.vert.glsl b/libs/s25main/graphicsMod/terrain/LavaSurface.vert.glsl
+new file mode 100644
+index 000000000..e4e696296
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/LavaSurface.vert.glsl
+@@ -0,0 +1,33 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform float uGroundY;
++uniform vec2 uPeriod;
++uniform vec2 uBase[3];
++uniform vec2 uRot[3];
++uniform vec2 uShift[3];
++varying vec2 vGround;
++varying float vShade;
++varying vec2 vTex;
++varying vec4 vField;
++varying vec4 vGeom;
++varying vec3 vBary;
++varying vec3 vStream;
++varying vec4 vGroundColor;
++void main()
++{
++    gl_Position = ftransform();
++    vTex = gl_MultiTexCoord0.xy;
++    vGround = vec2(gl_Vertex.x, gl_Vertex.y * uGroundY);
++    vShade = gl_Color.r;
++    vField = gl_MultiTexCoord1;
++    vGeom = gl_MultiTexCoord2;
++    // (color of the ground next to the corner, premultiplied by whether it is known: interpolates to the known ones)
++    vGroundColor = vec4(gl_MultiTexCoord3.rgb * gl_MultiTexCoord3.a, gl_MultiTexCoord3.a);
++    float k = gl_MultiTexCoord2.z;
++    vBary = vec3(k < 0.5 ? 1.0 : 0.0, (k > 0.5 && k < 1.5) ? 1.0 : 0.0, k > 1.5 ? 1.0 : 0.0);
++    // Hot streams (noise layer 0, cells of about 4 nodes): smooth enough to be interpolated between the corners
++    vStream = worldNoise(vGround / uPeriod * uBase[0] + uShift[0], uBase[0], uRot[0]);
++}
+diff --git a/libs/s25main/graphicsMod/terrain/switches.inc b/libs/s25main/graphicsMod/terrain/switches.inc
+index 6734b860f..40da3b5fe 100644
+--- a/libs/s25main/graphicsMod/terrain/switches.inc
++++ b/libs/s25main/graphicsMod/terrain/switches.inc
+@@ -39,3 +39,13 @@ GM_SWITCH(terrain_mountain_meadow, Terrain, false, false, 0, 3, 0, 0, 0, Fixed,
+ GM_SWITCH(terrain_mountain_meadow_size, Terrain, false, false, 0, 3, 0, 2, 2, Internal, Accepted, "2026-10-24",
+           gettext_noop("Mountains"), gettext_noop("Common"), gettext_noop("Mountain meadow: patch size"),
+           "terrain_mountain_meadow", gettext_noop("Mountain meadow: patch size (0 large)"))
++GM_SWITCH(lava, Lava, true, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
++          gettext_noop("Mountains"), gettext_noop("Lava"), gettext_noop("Lava"), "", gettext_noop("Lava shader"))
++GM_SWITCH(lava_style, Lava, false, false, 0, 2, 0, 1, 1, Internal, Accepted, "2026-10-24",
++          gettext_noop("Mountains"), gettext_noop("Lava"), gettext_noop("Lava: style and brightness"), "lava",
++          gettext_noop("Style (0 calm, 2 hot)"))
++GM_SWITCH(lava_bright, Lava, false, false, 0, 2, 0, 1, 1, Internal, Accepted, "2026-10-24",
++          gettext_noop("Mountains"), gettext_noop("Lava"), gettext_noop("Lava: style and brightness"), "lava",
++          gettext_noop("Brightness"))
++GM_SWITCH(lava_rim, Lava, false, false, 0, 1, 0, 1, 1, Fixed, Accepted, "2026-10-24",
++          gettext_noop("Mountains"), gettext_noop("Lava"), gettext_noop("Lava rim"), "lava", gettext_noop("Rim"))
+diff --git a/tests/s25Main/simple/testLavaSurface.cpp b/tests/s25Main/simple/testLavaSurface.cpp
+new file mode 100644
+index 000000000..a21d53e11
+--- /dev/null
++++ b/tests/s25Main/simple/testLavaSurface.cpp
+@@ -0,0 +1,347 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GlslInterface.h"
++#include "graphicsMod/GameTime.h"
++#include "graphicsMod/LavaSurface.h"
++#include "graphicsMod/core/TriangleBorder.h"
++#include "graphicsMod/core/WorldNoise.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include <boost/test/unit_test.hpp>
++#include <array>
++#include <cmath>
++#include <random>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++using graphicsMod::lavaSurface::Kind;
++
++BOOST_AUTO_TEST_SUITE(LavaSurfaceSuite)
++
++namespace {
++/// Map of w x h nodes: lava in the rows from firstLavaRow on (both triangles of their nodes), ground above
++std::vector<Kind> lavaBelow(unsigned w, unsigned h, unsigned firstLavaRow, Kind lava = Kind::Lava)
++{
++    std::vector<Kind> kind(2 * w * h, Kind::Ground);
++    for(unsigned y = firstLavaRow; y < h; y++)
++        for(unsigned x = 0; x < w; x++)
++            kind[(y * w + x) * 2] = kind[(y * w + x) * 2 + 1] = lava;
++    return kind;
++}
++bool isLava(Kind k)
++{
++    return k == Kind::Lava || k == Kind::Stones;
++}
++} // namespace
++
++BOOST_AUTO_TEST_CASE(EmptyWithoutLava)
++{
++    graphicsMod::lavaSurface::LavaField field;
++    field.build(8, 6, std::vector<Kind>(2 * 8 * 6, Kind::Ground));
++    BOOST_TEST(field.empty());
++    BOOST_TEST(field.getVertexAttributes().empty());
++    BOOST_TEST(!field.isSeamTriangle(0));
++    BOOST_CHECK_THROW(field.build(8, 6, std::vector<Kind>(5, Kind::Lava)), std::invalid_argument);
++}
++
++BOOST_AUTO_TEST_CASE(RaysDepthAndFlowAtAStraightBorder)
++{
++    const unsigned w = 16, h = 32;
++    graphicsMod::lavaSurface::LavaField field;
++    field.build(w, h, lavaBelow(w, h, 8));
++    BOOST_TEST(!field.empty());
++    for(unsigned x = 0; x < w; x++)
++    {
++        // Nodes of row 8 touch the ground above (triangles of row 7 are ground): border along east and west
++        BOOST_TEST(field.getRays(x, 8) == ((1u << 0) | (1u << 3)));
++        BOOST_TEST(field.getRays(x, 4) == 0u);
++        BOOST_TEST(field.getRays(x, 12) == 0u);
++        BOOST_TEST(field.getDepth(x, 8) == 0.f);
++        BOOST_TEST(field.getLavaShare(x, 8) == 0.5f);
++        BOOST_TEST(field.getLavaShare(x, 12) == 1.f);
++    }
++    // Deeper inside it gets deeper (hotter), steadily
++    float prev = 0.f;
++    for(unsigned y = 9; y < 14; y++)
++    {
++        BOOST_TEST(field.getDepth(5, y) > prev);
++        prev = field.getDepth(5, y);
++    }
++    BOOST_TEST(field.getDepth(5, 13) <= float(graphicsMod::lavaSurface::LavaField::MAX_DEPTH));
++    // Near the rim the lava flows along it (mostly along x), not towards it
++    const auto flow = field.getFlow(5, 10);
++    BOOST_TEST(std::abs(flow[0]) > 2.f * std::abs(flow[1]));
++    BOOST_TEST(std::hypot(flow[0], flow[1]) <= 1.0001f);
++}
++
++BOOST_AUTO_TEST_CASE(SeamOnlyOnGroundAtTheBorder)
++{
++    const unsigned w = 12, h = 16;
++    std::vector<Kind> kind = lavaBelow(w, h, 8);
++    // A node of water at the border: no seam on water
++    kind[(7 * w + 3) * 2] = kind[(7 * w + 3) * 2 + 1] = Kind::Other;
++    graphicsMod::lavaSurface::LavaField field;
++    field.build(w, h, kind);
++    for(unsigned t = 0; t < kind.size(); t++)
++    {
++        const unsigned y = t / 2 / w;
++        if(kind[t] != Kind::Ground)
++            BOOST_TEST(!field.isSeamTriangle(t));
++        else if(y == 7)
++            BOOST_TEST(field.isSeamTriangle(t)); // (both triangles of row 7 touch row 8)
++        else if(y >= 1 && y < 6)                 // (row 0 touches the lava of the last row: the map wraps around)
++            BOOST_TEST(!field.isSeamTriangle(t));
++    }
++}
++
++BOOST_AUTO_TEST_CASE(GroundColorIntoTheLava)
++{
++    // Ground above row 8, lava below; the ground of the left half red, of the right half blue, one terrain unknown
++    const unsigned w = 16, h = 32;
++    const std::vector<Kind> kind = lavaBelow(w, h, 8);
++    std::vector<std::array<float, 3>> colors(kind.size(), {{-1.f, -1.f, -1.f}});
++    for(unsigned t = 0; t < kind.size(); t++)
++    {
++        const unsigned x = (t / 2) % w;
++        if(x != 7)
++            colors[t] = x < 8 ? std::array<float, 3>{{0.8f, 0.2f, 0.1f}} : std::array<float, 3>{{0.1f, 0.2f, 0.9f}};
++    }
++    graphicsMod::lavaSurface::LavaField field;
++    BOOST_CHECK_THROW(field.build(w, h, kind, std::vector<std::array<float, 3>>(3)), std::invalid_argument);
++    field.build(w, h, kind, colors);
++    // At the border: the ground around the node; deep in the lava carried in, still known
++    const auto a = field.getGroundColor(3, 8);
++    BOOST_TEST(a[3] == 1.f);
++    BOOST_TEST(std::abs(a[0] - 0.8f) < 1e-5f);
++    BOOST_TEST(std::abs(field.getGroundColor(12, 8)[2] - 0.9f) < 1e-5f);
++    const auto deep = field.getGroundColor(3, 12);
++    BOOST_TEST(deep[3] == 1.f);
++    BOOST_TEST(deep[0] > deep[2]);
++    // Without colors: unknown everywhere (the shader takes the ash of the landscape)
++    field.build(w, h, kind);
++    BOOST_TEST(field.getGroundColor(3, 8)[3] == 0.f);
++    // The attributes carry it on unit 3
++    field.build(w, h, kind, colors);
++    constexpr unsigned n = graphicsMod::lavaSurface::LavaField::VERTEX_FLOATS;
++    const unsigned tri = (8 * w + 3) * 2;
++    BOOST_TEST(std::abs(field.getVertexAttributes()[tri * 3 * n + 8] - 0.8f) < 1e-5f);
++    BOOST_TEST(field.getVertexAttributes()[tri * 3 * n + 11] == 1.f);
++}
++
++BOOST_AUTO_TEST_CASE(AttributesPerVertex)
++{
++    const unsigned w = 10, h = 10;
++    std::vector<Kind> kind = lavaBelow(w, h, 5, Kind::Stones);
++    graphicsMod::lavaSurface::LavaField field;
++    field.build(w, h, kind);
++    const auto& attr = field.getVertexAttributes();
++    constexpr unsigned n = graphicsMod::lavaSurface::LavaField::VERTEX_FLOATS;
++    BOOST_TEST(attr.size() == kind.size() * 3 * n);
++    for(unsigned t = 0; t < kind.size(); t++)
++    {
++        for(unsigned k = 0; k < 3; k++)
++        {
++            const float* a = &attr[(t * 3 + k) * n];
++            // corner index, the cell (second triangle, lava) and the packed rays are the same on all three corners
++            BOOST_TEST(a[6] == float(k));
++            BOOST_TEST(a[5] == float(t % 2) + (isLava(kind[t]) ? 2.f : 0.f));
++            BOOST_TEST(a[4] == attr[t * 3 * n + 4]);
++            BOOST_TEST(a[3] >= 0.f);
++            BOOST_TEST(a[3] <= 1.f);
++        }
++    }
++    // Node (0, 0) is the first corner of triangle 0 (ground): its rays are the lowest 6 bits. The ground sees only
++    // the borders of plain lava: next to lava with stones none, no seam (the edges of the terrain stay there)
++    BOOST_TEST(field.getRays(0, 0) != 0u); // (row 0 touches the lava of the last row: the map wraps around)
++    BOOST_TEST(field.getPlainRays(0, 0) == 0u);
++    BOOST_TEST(unsigned(attr[4]) % 64u == field.getPlainRays(0, 0));
++    // (the lava itself keeps all its borders: triangle of node (0, 9), lava, first corner)
++    const unsigned lavaTri = (9 * w) * 2;
++    BOOST_TEST(unsigned(attr[lavaTri * 3 * n + 4]) % 64u == field.getRays(0, 9));
++    for(unsigned t = 0; t < kind.size(); t++)
++        BOOST_TEST(!field.isSeamTriangle(t));
++    // All lava here has stones
++    BOOST_TEST(field.getStoneShare(3, 8) == 1.f);
++}
++
++BOOST_AUTO_TEST_CASE(BorderDistanceKeepsTheLogicalBorder)
++{
++    // Random map: the signed distance is positive in lava, negative on ground, equal on both sides of every edge and
++    // 0 on the border (so the lava drawn inside its triangles starts at the logical border at the earliest)
++    const unsigned w = 12, h = 12;
++    std::mt19937 rng(7);
++    std::vector<Kind> kind(2 * w * h);
++    std::vector<bool> lava(kind.size());
++    for(unsigned t = 0; t < kind.size(); t++)
++    {
++        lava[t] = rng() % 3 == 0;
++        kind[t] = lava[t] ? Kind::Lava : Kind::Ground;
++    }
++    graphicsMod::lavaSurface::LavaField field;
++    field.build(w, h, kind);
++    const auto corner = [&](unsigned x, unsigned y, unsigned dir) {
++        // (corners of the triangles as in TerrainRenderer: 0 node, 1 south west or south east, 2 south east or east)
++        const unsigned odd = y & 1u;
++        if(dir == 0)
++            return std::array<unsigned, 2>{{x, y}};
++        if(dir == 1)
++            return std::array<unsigned, 2>{{(x + w - 1 + odd) % w, (y + 1) % h}};
++        if(dir == 2)
++            return std::array<unsigned, 2>{{(x + odd) % w, (y + 1) % h}};
++        return std::array<unsigned, 2>{{(x + 1) % w, y}};
++    };
++    for(unsigned y = 0; y < h; y++)
++    {
++        for(unsigned x = 0; x < w; x++)
++        {
++            for(unsigned second = 0; second < 2; second++)
++            {
++                const unsigned t = (y * w + x) * 2 + second;
++                std::array<unsigned, 3> rays;
++                const std::array<unsigned, 3> dirs =
++                  second ? std::array<unsigned, 3>{{0, 2, 3}} : std::array<unsigned, 3>{{0, 1, 2}};
++                for(unsigned k = 0; k < 3; k++)
++                {
++                    const auto c = corner(x, y, dirs[k]);
++                    rays[k] = field.getRays(c[0], c[1]);
++                    BOOST_TEST(rays[k] == graphicsMod::triangleBorder::getRays(w, h, lava, c[0], c[1]));
++                }
++                const float mid = graphicsMod::lavaSurface::getBorderSignedDistance(second, lava[t], rays,
++                                                                                    {{1 / 3.f, 1 / 3.f, 1 / 3.f}});
++                if(lava[t])
++                    BOOST_TEST(mid > -graphicsMod::lavaSurface::NODE_KEEP_RADIUS);
++                else
++                    BOOST_TEST(mid <= 0.f);
++                // Middle of the edge between corners 1 and 2: 0 if it is a border, same sign as the triangle otherwise
++                const float edge =
++                  graphicsMod::lavaSurface::getBorderSignedDistance(second, lava[t], rays, {{0.f, 0.5f, 0.5f}});
++                if(lava[t])
++                    BOOST_TEST(edge >= -1e-5f);
++                else
++                    BOOST_TEST(edge <= 1e-5f);
++            }
++        }
++    }
++    // The molten lava starts inside the lava: at least RIM_BIAS (the reach of rim 0 is checked below)
++    BOOST_TEST(graphicsMod::lavaSurface::RIM_BIAS > 0.f);
++    // The soft border has larger breaks and a wander, but the molten edge stays within the triangles with
++    // a border (reach plus the width of the cooling crust below the 0.87 nodes of triangles without a border); the
++    // charred rim (lava_rim 0) has neither
++    const unsigned rimBefore = graphicsMod::lavaSurface::getRim();
++    graphicsMod::lavaSurface::setRim(graphicsMod::lavaSurface::RIM_SOFT);
++    BOOST_TEST(graphicsMod::lavaSurface::getRimBreakScale() > 1.f);
++    BOOST_TEST(graphicsMod::lavaSurface::getRimReach() < 0.45f);
++    const float softReach = graphicsMod::lavaSurface::getRimReach();
++    graphicsMod::lavaSurface::setRim(0);
++    BOOST_TEST(graphicsMod::lavaSurface::getRimBreakScale() == 1.f);
++    BOOST_TEST(graphicsMod::lavaSurface::getRimReach() < softReach);
++    BOOST_TEST(graphicsMod::lavaSurface::getRimReach() < 0.25f);
++    graphicsMod::lavaSurface::setRim(rimBefore);
++}
++
++BOOST_AUTO_TEST_CASE(TimeFollowsTheGame)
++{
++    // Common clock of the surfaces (gameTime): 20 game frames at normal speed are one second, fractions interpolate,
++    // clamped to the next frame
++    BOOST_TEST(std::abs(graphicsMod::gameTime::getSeconds(20, 0.) - 1.0) < 1e-12);
++    BOOST_TEST(std::abs(graphicsMod::gameTime::getSeconds(20, 0.5) - 1.025) < 1e-12);
++    BOOST_TEST(graphicsMod::gameTime::getSeconds(20, 3.) == graphicsMod::gameTime::getSeconds(21, 0.));
++    BOOST_TEST(graphicsMod::gameTime::getSeconds(20, -1.) == graphicsMod::gameTime::getSeconds(20, 0.));
++    // Same game frame, same time: two sessions are comparable
++    BOOST_TEST(graphicsMod::gameTime::getSeconds(123456, 0.25) == graphicsMod::gameTime::getSeconds(123456, 0.25));
++    for(const double s : {0., 1.5, 7., 1e7 + 0.3, -2.})
++    {
++        const float p = graphicsMod::lavaSurface::getPhase(s, graphicsMod::lavaSurface::PULSE_PERIOD_S);
++        BOOST_TEST(p >= 0.f);
++        BOOST_TEST(p < 1.f);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(ProfilesAndSwitches)
++{
++    using graphicsMod::lavaSurface::Landscape;
++    const auto& waste = graphicsMod::lavaSurface::getProfile(Landscape::Wasteland);
++    const auto& green = graphicsMod::lavaSurface::getProfile(Landscape::Greenland);
++    // Wasteland threatening (more crust, darker, slower, stronger pulse), greenland friendlier (hotter, brighter)
++    BOOST_TEST(waste.crust > green.crust);
++    BOOST_TEST(waste.heat < green.heat);
++    BOOST_TEST(waste.speed < green.speed);
++    BOOST_TEST(waste.pulse > green.pulse);
++    BOOST_TEST(graphicsMod::lavaSurface::getStyleFactors(0).crust > graphicsMod::lavaSurface::getStyleFactors(2).crust);
++    // Rim: light ash and a soft, wider seam in the greenland, dark in the wasteland
++    const auto& greenRim = graphicsMod::lavaSurface::getRimLook(Landscape::Greenland);
++    const auto& wasteRim = graphicsMod::lavaSurface::getRimLook(Landscape::Wasteland);
++    BOOST_TEST(greenRim.ash[0] > 2.f * wasteRim.ash[0]);
++    BOOST_TEST(greenRim.fade > wasteRim.fade);
++    BOOST_TEST(greenRim.seamWidth >= wasteRim.seamWidth);
++    // Brightness stages: stage 0 unchanged, each stage brighter
++    BOOST_TEST(graphicsMod::lavaSurface::getBrightFactors(0)[0] == 1.f);
++    BOOST_TEST(graphicsMod::lavaSurface::getBrightFactors(0)[1] == 1.f);
++    BOOST_TEST(graphicsMod::lavaSurface::getBrightFactors(2)[0] > graphicsMod::lavaSurface::getBrightFactors(1)[0]);
++    BOOST_TEST(graphicsMod::lavaSurface::getBrightFactors(1)[0] > 1.f);
++    graphicsMod::lavaSurface::setBright(9);
++    BOOST_TEST(graphicsMod::lavaSurface::getInfo().bright == graphicsMod::lavaSurface::MAX_BRIGHT);
++    graphicsMod::lavaSurface::setBright(graphicsMod::lavaSurface::DEFAULT_BRIGHT);
++    // Rim from the ground: the default soft border, scorched darker and warmer (less blue than red)
++    BOOST_TEST(graphicsMod::lavaSurface::DEFAULT_RIM == graphicsMod::lavaSurface::RIM_SOFT);
++    graphicsMod::lavaSurface::setRim(9);
++    BOOST_TEST(graphicsMod::lavaSurface::getInfo().rim == graphicsMod::lavaSurface::MAX_RIM);
++    graphicsMod::lavaSurface::setRim(graphicsMod::lavaSurface::DEFAULT_RIM);
++    for(const auto* rim : {&greenRim, &wasteRim, &graphicsMod::lavaSurface::getRimLook(Landscape::Winter)})
++    {
++        BOOST_TEST(rim->sear[0] < 1.f);
++        BOOST_TEST(rim->sear[2] < rim->sear[0]);
++        BOOST_TEST(rim->lip > 0.f);
++        BOOST_TEST(rim->lip < 0.2f); // narrow, but wide enough for 3 pixels of anti-aliasing at zoom 1
++    }
++    // Random values of the plates: in [0, 1), different per cell
++    float sum = 0.f;
++    for(unsigned y = 0; y < 20; y++)
++    {
++        for(unsigned x = 0; x < 20; x++)
++        {
++            for(const float v : graphicsMod::lavaSurface::getCellRandom(x, y))
++            {
++                BOOST_TEST(v >= 0.f);
++                BOOST_TEST(v < 1.f);
++                sum += v;
++            }
++        }
++    }
++    BOOST_TEST(sum / 1200.f > 0.4f);
++    BOOST_TEST(sum / 1200.f < 0.6f);
++    BOOST_TEST(graphicsMod::lavaSurface::getCellRandom(3, 4)[0] != graphicsMod::lavaSurface::getCellRandom(4, 3)[0]);
++
++    const bool prev = graphicsMod::lavaSurface::isEnabled();
++    graphicsMod::lavaSurface::setEnabled(false);
++    BOOST_TEST(!graphicsMod::lavaSurface::getInfo().enabled);
++    graphicsMod::lavaSurface::setEnabled(prev);
++    graphicsMod::lavaSurface::setStyle(9);
++    BOOST_TEST(graphicsMod::lavaSurface::getInfo().style == graphicsMod::lavaSurface::MAX_STYLE);
++    graphicsMod::lavaSurface::setStyle(graphicsMod::lavaSurface::DEFAULT_STYLE);
++    // Without a GL context nothing is drawn: never shown in the tests (no world look)
++    BOOST_TEST(!graphicsMod::lavaSurface::isShown(graphicsMod::frame::current()));
++}
++
++BOOST_AUTO_TEST_CASE(ShadersOfTheLava)
++{
++    namespace ls = graphicsMod::lavaSurface;
++    const glslTest::Interface vs = glslTest::parse(ls::getVertexShader()),
++                              fs = glslTest::parse(ls::getFragmentShader());
++    BOOST_TEST(vs.version == glslTest::MOD_VERSION);
++    BOOST_TEST(fs.version == glslTest::MOD_VERSION);
++    BOOST_TEST(glslTest::getLinkErrors(vs, fs).empty(), boost::test_tools::per_element());
++    // Both include the world noise, the fragment shader also the distance to the triangle border shared with the edge
++    // of ice of the water
++    const glslTest::Interface noise = glslTest::parse(graphicsMod::worldNoise::getGlsl());
++    BOOST_TEST(glslTest::getMissingFunctions(vs, noise).empty(), boost::test_tools::per_element());
++    BOOST_TEST(glslTest::getMissingFunctions(fs, noise).empty(), boost::test_tools::per_element());
++    BOOST_TEST(glslTest::getMissingFunctions(fs, glslTest::parse(graphicsMod::triangleBorder::getGlsl())).empty(),
++               boost::test_tools::per_element());
++    // The breaks of the rim as the code uploads them
++    BOOST_TEST((fs.uniforms.at("uRimBreaks") == glslTest::Variable{"vec2", ls::NUM_RIM_BREAKS}));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

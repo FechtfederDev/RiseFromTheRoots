@@ -1,0 +1,4005 @@
+From 94e345ea1d0d757e62a036d5cc0444cb156612d6 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 026/677] Graphics mod: mask pass with the mask program, the
+ object list and the G-buffer
+
+---
+ libs/s25main/CaptureMask.cpp                  | 634 +++++++++++-
+ libs/s25main/CaptureMask.h                    |  93 +-
+ libs/s25main/graphicsMod/GBuffer.cpp          | 963 ++++++++++++++++++
+ libs/s25main/graphicsMod/GBuffer.h            | 252 +++++
+ libs/s25main/graphicsMod/MaskBatch.cpp        | 262 +++++
+ libs/s25main/graphicsMod/MaskBatch.h          | 143 +++
+ libs/s25main/graphicsMod/ObjectList.cpp       | 275 +++++
+ libs/s25main/graphicsMod/ObjectList.h         | 137 +++
+ .../graphicsMod/frame/GBuffer.body.frag.glsl  |  28 +
+ .../graphicsMod/frame/GBuffer.body.vert.glsl  |  16 +
+ .../frame/GBuffer.height.frag.glsl            |  12 +
+ .../frame/GBuffer.height.vert.glsl            |  13 +
+ libs/s25main/graphicsMod/light/switches.inc   |   3 +
+ libs/s25main/graphicsMod/water/switches.inc   |   3 +
+ tests/s25Main/simple/testMaskBatch.cpp        | 341 +++++++
+ tests/s25Main/simple/testObjectList.cpp       | 193 ++++
+ tests/s25Main/simple/testWallLight.cpp        | 347 +++++++
+ 17 files changed, 3682 insertions(+), 33 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/GBuffer.cpp
+ create mode 100644 libs/s25main/graphicsMod/GBuffer.h
+ create mode 100644 libs/s25main/graphicsMod/MaskBatch.cpp
+ create mode 100644 libs/s25main/graphicsMod/MaskBatch.h
+ create mode 100644 libs/s25main/graphicsMod/ObjectList.cpp
+ create mode 100644 libs/s25main/graphicsMod/ObjectList.h
+ create mode 100644 libs/s25main/graphicsMod/frame/GBuffer.body.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/frame/GBuffer.body.vert.glsl
+ create mode 100644 libs/s25main/graphicsMod/frame/GBuffer.height.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/frame/GBuffer.height.vert.glsl
+ create mode 100644 tests/s25Main/simple/testMaskBatch.cpp
+ create mode 100644 tests/s25Main/simple/testObjectList.cpp
+ create mode 100644 tests/s25Main/simple/testWallLight.cpp
+
+diff --git a/libs/s25main/CaptureMask.cpp b/libs/s25main/CaptureMask.cpp
+index 9e7e700f1..78c202d60 100644
+--- a/libs/s25main/CaptureMask.cpp
++++ b/libs/s25main/CaptureMask.cpp
+@@ -1,13 +1,27 @@
+-// Copyright (C) 2005 - 2021 Settlers Freaks (sf-team at siedler25.org)
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "CaptureMask.h"
+ #include "FoWObject.h"
++#include "WineLoader.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/GBuffer.h"
++#include "graphicsMod/MaskBatch.h"
++#include "graphicsMod/MaskProgram.h"
++#include "graphicsMod/ObjectList.h"
++#include "graphicsMod/WallLight.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/StreamArrays.h"
++#include "nodeObjs/noStaticObject.h"
+ #include "gameTypes/GO_Type.h"
+ #include "gameData/TerrainDesc.h"
++#include "s25util/Log.h"
+ #include <algorithm>
+ #include <array>
++#include <cstdint>
+ #include <utility>
+ 
+ namespace captureMask {
+@@ -19,20 +33,342 @@ namespace {
+     /// Alpha of the shadow pixels of a glSmartBitmap is 0x40, the body is opaque
+     constexpr GLfloat BODY_MIN_ALPHA = 0.5f;
+ 
+-    /// Output = constant color, alpha = texture alpha; only the channels in `mask` are written
+-    void setup(std::array<uint8_t, 3> rgb, std::array<GLboolean, 3> mask, GLfloat minAlpha)
++    using Color = std::array<GLfloat, 4>;
++    using Mask = std::array<GLboolean, 4>;
++    constexpr Mask ALL_CHANNELS = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
++
++    /// Fixed function state of a draw of the mask pass: constant color of the texture environment, write mask, alpha
++    /// test, blending
++    struct Fixed
++    {
++        Color color{};
++        Mask mask = ALL_CHANNELS;
++        GLenum alphaFunc = GL_GREATER;
++        GLfloat alphaRef = 0.f;
++        bool blend = true;
++    };
++
++    /// GL state of the mask pass. A sprite takes two or three draws with different values, a few thousand sprites per
++    /// frame at small zoom: only what changes is set (each GL call costs the driver thread time, even if it changes
++    /// nothing, and a change of the program costs the most). With GLSL all sprites are drawn with the program of the
++    /// mask pass (graphicsMod::maskProgram), which stays bound from sprite to sprite. The fixed function state the
++    /// draws would have set without it is kept in `wanted` and set for the draws with the fixed function (surfaces,
++    /// no GLSL) and before other code draws in the mask pass (restoreState). Code that changes any of the state
++    /// between two draws of the mask pass calls forgetState().
++    struct Cache
++    {
++        /// Values in GL, each valid only if known
++        Fixed gl;
++        bool color = false, mask = false, alpha = false, blend = false;
++        /// Texture environment: combine, constant RGB, texture alpha, scale 1
++        bool combiner = false;
++        /// Bound program (0: fixed function), blend equation MAX instead of ADD (only matters while blending), map on
++        /// texture unit 1 (the light of graphicsMod::wallLight). Code outside of the mask pass leaves 0, ADD and 0.
++        GLuint program = 0;
++        bool equationMax = false;
++        GLuint light = 0;
++    };
++    Cache cache;
++    /// The fixed function state as the draws so far left it, and whether one of them set the texture environment
++    Fixed wanted;
++    bool wantedCombiner = false;
++
++    constexpr Mask SHADOW_MASK = {GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE};
++    constexpr Mask PLAYER_MASK = {GL_FALSE, GL_TRUE, GL_FALSE, GL_FALSE};
++
++    /// Batch of the objects drawn from the object list (beginBatch, graphicsMod::maskBatch)
++    struct Batching
++    {
++        /// GL functions tried and missing; vertex buffer of this context
++        bool tried = false;
++        bool failed = false;
++        graphicsMod::gl::Buffer vertexBuffer;
++        /// Between beginBatch and endBatch
++        bool active = false;
++        graphicsMod::maskBatch::Batch batch;
++        /// Sprite of the object list drawn now (ListedSprite): its texture and arrays
++        unsigned texture = 0;
++        const GLfloat* vertices = nullptr;
++        const GLfloat* texCoords = nullptr;
++    };
++
++    void releaseBatching(bool /*contextCurrent*/);
++
++    Batching& batching()
++    {
++        static Batching b;
++        static const bool registered = (graphicsMod::glContext::addReleaser(releaseBatching), true);
++        (void)registered;
++        return b;
++    }
++
++    void releaseBatching(bool /*contextCurrent*/)
++    {
++        Batching& b = batching();
++        b.tried = b.failed = false;
++        b.vertexBuffer.reset();
++        b.active = false;
++        b.batch.clear();
++    }
++
++    void drawBatch();
++
++    void applyColor(const Color& c)
++    {
++        if(cache.color && cache.gl.color == c)
++            return;
++        glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, c.data());
++        cache.gl.color = c;
++        cache.color = true;
++    }
++
++    void applyMask(const Mask& m)
+     {
+-        const std::array<GLfloat, 4> color = {rgb[0] / 255.f, rgb[1] / 255.f, rgb[2] / 255.f, 1.f};
++        if(cache.mask && cache.gl.mask == m)
++            return;
++        glColorMask(m[0], m[1], m[2], m[3]);
++        cache.gl.mask = m;
++        cache.mask = true;
++    }
++
++    void applyAlpha(GLenum func, GLfloat ref)
++    {
++        if(cache.alpha && cache.gl.alphaFunc == func && cache.gl.alphaRef == ref)
++            return;
++        glAlphaFunc(func, ref);
++        cache.gl.alphaFunc = func;
++        cache.gl.alphaRef = ref;
++        cache.alpha = true;
++    }
++
++    void applyBlend(bool on)
++    {
++        if(cache.blend && cache.gl.blend == on)
++            return;
++        if(on)
++            glEnable(GL_BLEND);
++        else
++            glDisable(GL_BLEND);
++        cache.gl.blend = on;
++        cache.blend = true;
++    }
++
++    void applyCombiner()
++    {
++        if(cache.combiner)
++            return;
+         glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+         glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_REPLACE);
+         glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_CONSTANT);
+         glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
+         glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
+         glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.f);
+-        glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, color.data());
+-        glDisable(GL_BLEND);
+-        glAlphaFunc(GL_GREATER, minAlpha);
+-        glColorMask(mask[0], mask[1], mask[2], GL_FALSE);
++        cache.combiner = true;
++    }
++
++    void useProgram(GLuint program)
++    {
++        if(cache.program == program)
++            return;
++        glUseProgram(program);
++        cache.program = program;
++    }
++
++    void applyEquation(bool max)
++    {
++        if(cache.equationMax == max)
++            return;
++        glBlendEquation(max ? GL_MAX : GL_FUNC_ADD);
++        cache.equationMax = max;
++    }
++
++    void bindLight(GLuint texture)
++    {
++        if(cache.light == texture)
++            return;
++        glActiveTexture(GL_TEXTURE1);
++        glBindTexture(GL_TEXTURE_2D, texture);
++        glActiveTexture(GL_TEXTURE0);
++        cache.light = texture;
++    }
++
++    /// Program, blend equation and texture unit 1 as code outside of the mask pass expects them
++    void releaseProgram()
++    {
++        useProgram(0);
++        applyEquation(false);
++        bindLight(0);
++    }
++
++    /// Draws the batch: run by run, each with one call (graphicsMod::maskBatch)
++    void drawBatch()
++    {
++        Batching& b = batching();
++        if(b.batch.empty())
++            return;
++        const graphicsMod::frameProfile::MaskScope profile(graphicsMod::frameProfile::MaskSprites);
++        const std::vector<graphicsMod::maskBatch::Run>& runs = b.batch.getRuns();
++        const std::vector<GLfloat>& vertices = b.batch.getVertices();
++        glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
++        if(!b.vertexBuffer.isValid())
++            b.vertexBuffer.create();
++        glBindBuffer(GL_ARRAY_BUFFER, b.vertexBuffer.get());
++        graphicsMod::streamArrays::bufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(GLfloat), vertices.data(),
++                                              GL_STREAM_DRAW);
++        constexpr GLsizei stride = graphicsMod::maskBatch::FLOATS_PER_VERTEX * sizeof(GLfloat);
++        const auto at = [](unsigned floats) {
++            return reinterpret_cast<const void*>(static_cast<uintptr_t>(floats * sizeof(GLfloat))); // NOLINT
++        };
++        glEnableClientState(GL_VERTEX_ARRAY);
++        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++        glDisableClientState(GL_COLOR_ARRAY);
++        glVertexPointer(2, GL_FLOAT, stride, at(0));
++        glTexCoordPointer(2, GL_FLOAT, stride, at(2));
++        glEnableVertexAttribArray(graphicsMod::maskProgram::DRAW_ATTRIBUTE);
++        glVertexAttribPointer(graphicsMod::maskProgram::DRAW_ATTRIBUTE, 3, GL_FLOAT, GL_FALSE, stride, at(4));
++        glEnableVertexAttribArray(graphicsMod::maskProgram::LIGHT_ATTRIBUTE);
++        glVertexAttribPointer(graphicsMod::maskProgram::LIGHT_ATTRIBUTE, 3, GL_FLOAT, GL_FALSE, stride, at(7));
++        useProgram(graphicsMod::maskProgram::get());
++        applyAlpha(GL_ALWAYS, 0.f);
++        const std::vector<GLint>& firsts = b.batch.getFirsts();
++        const std::vector<GLsizei>& counts = b.batch.getCounts();
++        for(const graphicsMod::maskBatch::Run& run : runs)
++        {
++            const graphicsMod::maskBatch::Key& key = run.key;
++            // As drawProgram: shadow marks with blend MAX (a flat mark of full strength is the same then)
++            const bool shadow = key.kind == graphicsMod::maskBatch::Kind::Shadow;
++            applyMask(key.mask);
++            applyBlend(shadow);
++            if(shadow)
++                applyEquation(true);
++            VIDEODRIVER.bindTexture(key.texture);
++            if(key.light)
++                bindLight(key.light);
++            if(key.lit)
++                graphicsMod::maskProgram::setUniforms(graphicsMod::maskBatch::uniformsOf(key));
++            // A call of several draws, each the draw it was (llvmpipe rasterizes a draw of several quads other than
++            // the same quads drawn one by one, see gbuffer::flushBodies)
++            if(run.size == 1)
++                glDrawArrays(GL_QUADS, firsts[run.begin], counts[run.begin]);
++            else
++                multiDrawArrays(GL_QUADS, &firsts[run.begin], &counts[run.begin], static_cast<GLsizei>(run.size));
++        }
++        glDisableVertexAttribArray(graphicsMod::maskProgram::DRAW_ATTRIBUTE);
++        glDisableVertexAttribArray(graphicsMod::maskProgram::LIGHT_ATTRIBUTE);
++        glBindBuffer(GL_ARRAY_BUFFER, 0);
++        glPopClientAttrib();
++        // (GL leaves the values of attributes drawn from arrays undefined)
++        graphicsMod::maskProgram::forgetAttributes();
++        b.batch.clear();
++    }
++
++    /// Collects a draw of the sprite drawn now into the batch: false if it cannot be batched (then it is drawn at
++    /// once). The kind follows from the write mask: blue only is a shadow mark (with blend MAX, or a flat mark of full
++    /// strength, the same then), green only a player color, red and more a body.
++    bool collect(GLenum mode, GLint first, GLsizei count, const graphicsMod::maskProgram::Values& values,
++                 const Mask& writeMask, bool blendMax, GLuint light)
++    {
++        Batching& b = batching();
++        if(!b.active || !b.vertices || mode != GL_QUADS || count <= 0)
++            return false;
++        using graphicsMod::maskBatch::Kind;
++        Kind kind;
++        if(writeMask == SHADOW_MASK)
++        {
++            const bool full = values.mode == graphicsMod::maskProgram::Mode::Flat && values.color[2] == 1.f; //-V550
++            if(!blendMax && !full)
++                return false;
++            kind = Kind::Shadow;
++        } else if(writeMask == PLAYER_MASK && !blendMax)
++            kind = Kind::Player;
++        else if(writeMask[0] && !blendMax)
++            kind = Kind::Body;
++        else
++            return false;
++        b.batch.add(graphicsMod::maskBatch::makeKey(kind, b.texture, light, writeMask, values), values, b.vertices,
++                    b.texCoords, first, count);
++        return true;
++    }
++
++    /// Output = constant color, alpha = texture alpha where the texture alpha is above minAlpha; only the channels in
++    /// `mask` are written. Sets what the draw wants, the draw function sets it in GL.
++    void want(std::array<uint8_t, 3> rgb, std::array<GLboolean, 3> mask, GLfloat minAlpha)
++    {
++        wanted.color = {rgb[0] / 255.f, rgb[1] / 255.f, rgb[2] / 255.f, 1.f};
++        wanted.mask = {mask[0], mask[1], mask[2], GL_FALSE};
++        wanted.alphaFunc = GL_GREATER;
++        wanted.alphaRef = minAlpha;
++        wanted.blend = false;
++        wantedCombiner = true;
++    }
++
++    /// Sets the fixed function and the wanted state (writeMask: instead of the wanted one)
++    void applyFixed(const Mask& writeMask)
++    {
++        useProgram(0);
++        applyCombiner();
++        applyColor(wanted.color);
++        applyMask(writeMask);
++        applyAlpha(wanted.alphaFunc, wanted.alphaRef);
++        applyBlend(wanted.blend);
++    }
++
++    /// Draws with the fixed function and the wanted state (writeMask: instead of the wanted one)
++    void drawFixed(GLenum mode, GLint first, GLsizei count, const Mask& writeMask)
++    {
++        // Margin pass of the G-buffer: the mask is not drawn there (only the bodies are recorded)
++        if(graphicsMod::gbuffer::isMarginPass())
++            return;
++        drawBatch();
++        applyFixed(writeMask);
++        glDrawArrays(mode, first, count);
++    }
++
++    /// Draws with the program of the mask pass (the program tests the alpha itself)
++    void drawProgram(GLenum mode, GLint first, GLsizei count, GLuint program,
++                     const graphicsMod::maskProgram::Values& values, const Mask& writeMask, bool blendMax, GLuint light)
++    {
++        if(graphicsMod::gbuffer::isMarginPass())
++            return;
++        if(collect(mode, first, count, values, writeMask, blendMax, light))
++            return;
++        // Drawn now: after what the batch collected so far
++        drawBatch();
++        const Batching& b = batching();
++        if(b.active && b.vertices)
++        {
++            // (a sprite of the batch does not set its arrays and texture)
++            glVertexPointer(2, GL_FLOAT, 0, b.vertices);
++            glTexCoordPointer(2, GL_FLOAT, 0, b.texCoords);
++            VIDEODRIVER.bindTexture(b.texture);
++        }
++        useProgram(program);
++        graphicsMod::maskProgram::setUniforms(values);
++        graphicsMod::maskProgram::setAttributes(values);
++        applyMask(writeMask);
++        applyAlpha(GL_ALWAYS, 0.f);
++        applyBlend(blendMax);
++        if(blendMax)
++            applyEquation(true);
++        if(light)
++            bindLight(light);
++        glDrawArrays(mode, first, count);
++    }
++
++    /// The wanted fixed function draw, with the program of the mask pass if there is one
++    void drawFlat(GLenum mode, GLint first, GLsizei count, const Mask& writeMask)
++    {
++        const GLuint program = graphicsMod::maskProgram::get();
++        if(!program)
++        {
++            drawFixed(mode, first, count, writeMask);
++            return;
++        }
++        graphicsMod::maskProgram::Values values;
++        values.mode = graphicsMod::maskProgram::Mode::Flat;
++        values.color = {wanted.color[0], wanted.color[1], wanted.color[2]};
++        values.minAlpha = wanted.alphaRef;
++        drawProgram(mode, first, count, program, values, writeMask, wanted.blend, 0);
+     }
+ 
+     uint8_t layerValue() { return static_cast<uint8_t>(curLayer); }
+@@ -43,13 +379,87 @@ namespace {
+         return it == colors.end() ? UNKNOWN_PLAYER : static_cast<uint8_t>(it - colors.begin() + 1);
+     }
+ 
+-    void drawBody(GLenum mode, GLint first, GLsizei count)
++    /// Soft shadow of an HD texture with the given strength: only black pixels are shadow, blue = alpha * strength,
++    /// strength 255 / 0x40 for sprites (0x40 = 255 as for the originals), 1 for shadows drawn on their own (alpha is
++    /// the strength there). Soft edges of the body are colored and stay unmarked. Overlapping shadows keep the
++    /// strongest. False without GLSL.
++    bool drawSoftShadow(GLenum mode, GLint first, GLsizei count, GLfloat strength)
++    {
++        const GLuint program = graphicsMod::maskProgram::get();
++        if(!program)
++            return false;
++        const graphicsMod::frameProfile::MaskScope profile(graphicsMod::frameProfile::MaskSoftShadow);
++        want({0, 0, 255}, {GL_FALSE, GL_FALSE, GL_TRUE}, 0.f);
++        wanted.blend = true;
++        graphicsMod::maskProgram::Values values;
++        values.mode = graphicsMod::maskProgram::Mode::SoftShadow;
++        values.strength = strength;
++        drawProgram(mode, first, count, program, values, wanted.mask, true, 0);
++        return true;
++    }
++
++    /// G-buffer: the body of an object at a node a second time, only into the G-buffer (height and id), without
++    /// blending (hard edges at the alpha test of the mask)
++    void drawGBufferBody(GLenum mode, GLint first, GLsizei count, const graphicsMod::maskProgram::Values& values,
++                         GLuint light)
++    {
++        // Kept and drawn after the objects (graphicsMod::gbuffer::flushBodies)
++        if(mode == GL_QUADS)
++            graphicsMod::gbuffer::recordBody(values, light, first, count);
++    }
++
++    /// The opaque body: layer in red, green and blue cleared. With the wall light of the world look also its light in
++    /// alpha (same pixels), sprites without a map write the alpha of their texture there (no light).
++    void drawOpaque(GLenum mode, GLint first, GLsizei count)
+     {
++        const bool wallLight = graphicsMod::wallLight::isRecording();
++        const GLuint program = graphicsMod::maskProgram::get();
++        const bool gbuffer = program && graphicsMod::gbuffer::hasBody();
++        if(wallLight)
++        {
++            const graphicsMod::frameProfile::MaskScope profile(graphicsMod::frameProfile::MaskLight);
++            graphicsMod::maskProgram::Values values;
++            GLuint light = 0;
++            if(graphicsMod::wallLight::getMaskBody(layerValue(), BODY_MIN_ALPHA, values, light))
++            {
++                // Recording needs the program. As the fixed function left it: no blending, no alpha test (the alpha is
++                // the light), alpha not written
++                wanted.blend = false;
++                wanted.alphaFunc = GL_ALWAYS;
++                wanted.alphaRef = 0.f;
++                wanted.mask = {GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE};
++                drawProgram(mode, first, count, program, values, ALL_CHANNELS, false, light);
++                if(gbuffer)
++                    drawGBufferBody(mode, first, count, values, light);
++                return;
++            }
++        }
++        want({layerValue(), 0, 0}, {GL_TRUE, GL_TRUE, GL_TRUE}, BODY_MIN_ALPHA);
++        drawFlat(mode, first, count, wallLight ? ALL_CHANNELS : wanted.mask);
++        if(gbuffer)
++        {
++            graphicsMod::maskProgram::Values values;
++            values.mode = graphicsMod::maskProgram::Mode::Flat;
++            values.color = {wanted.color[0], wanted.color[1], wanted.color[2]};
++            values.minAlpha = wanted.alphaRef;
++            drawGBufferBody(mode, first, count, values, 0);
++        }
++    }
++
++    void drawBody(GLenum mode, GLint first, GLsizei count, bool softEdges)
++    {
++        if(softEdges)
++        {
++            if(drawSoftShadow(mode, first, count, 255.f / 64.f))
++            {
++                drawOpaque(mode, first, count);
++                return;
++            }
++        }
+         // Semi-transparent pixels are the shadow: mark all, then the opaque body overwrites its pixels
+-        setup({0, 0, 255}, {GL_FALSE, GL_FALSE, GL_TRUE}, 0.f);
+-        glDrawArrays(mode, first, count);
+-        setup({layerValue(), 0, 0}, {GL_TRUE, GL_TRUE, GL_TRUE}, BODY_MIN_ALPHA);
+-        glDrawArrays(mode, first, count);
++        want({0, 0, 255}, {GL_FALSE, GL_FALSE, GL_TRUE}, 0.f);
++        drawFlat(mode, first, count, wanted.mask);
++        drawOpaque(mode, first, count);
+     }
+ } // namespace
+ 
+@@ -58,8 +468,42 @@ bool isActive()
+     return active;
+ }
+ 
++void forgetState()
++{
++    // (what the batch collected comes before what other code draws)
++    drawBatch();
++    // Program, blend equation and unit 1 back to what other code expects, all else unknown
++    releaseProgram();
++    cache = Cache();
++    graphicsMod::maskProgram::forgetAttributes();
++}
++
++void restoreState()
++{
++    if(!active)
++    {
++        if(graphicsMod::objectList::isRecording())
++            graphicsMod::objectList::addOtherDraw();
++        return;
++    }
++    drawBatch();
++    releaseProgram();
++    if(wantedCombiner)
++    {
++        applyCombiner();
++        applyColor(wanted.color);
++    }
++    applyMask(wanted.mask);
++    applyAlpha(wanted.alphaFunc, wanted.alphaRef);
++    applyBlend(wanted.blend);
++}
++
+ void begin(std::vector<unsigned> playerColors)
+ {
++    forgetState();
++    // As end() leaves it
++    wanted = Fixed();
++    wantedCombiner = false;
+     active = true;
+     curLayer = Layer::Other;
+     colors = std::move(playerColors);
+@@ -67,6 +511,8 @@ void begin(std::vector<unsigned> playerColors)
+ 
+ void end()
+ {
++    forgetState();
++    batching().active = false;
+     active = false;
+     // Defaults as set by VideoDriverWrapper::Initialize and expected by TerrainRenderer (GL_COMBINE)
+     glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+@@ -82,6 +528,61 @@ void end()
+     glEnable(GL_BLEND);
+ }
+ 
++bool beginBatch()
++{
++    Batching& b = batching();
++    b.active = false;
++    if(!active || b.failed || graphicsMod::gbuffer::isMarginPass() || !graphicsMod::maskProgram::get())
++        return false;
++    if(!b.tried)
++    {
++        b.tried = true;
++        if(!glGenBuffers || !glBufferData || !glMultiDrawArrays || !glVertexAttribPointer || !glEnableVertexAttribArray
++           || !glDisableVertexAttribArray)
++        {
++            b.failed = true;
++            LOG.write("Mask pass: no batches (OpenGL functions missing), the objects are masked one by one\n");
++            return false;
++        }
++    }
++    b.active = true;
++    return true;
++}
++
++void endBatch()
++{
++    Batching& b = batching();
++    if(!b.active)
++        return;
++    drawBatch();
++    b.active = false;
++}
++
++void flushBatch()
++{
++    drawBatch();
++}
++
++ListedSprite::ListedSprite(const unsigned texture, const float* vertices, const float* texCoords)
++    : batched_(batching().active)
++{
++    if(!batched_)
++        return;
++    Batching& b = batching();
++    b.texture = texture;
++    b.vertices = vertices;
++    b.texCoords = texCoords;
++}
++
++ListedSprite::~ListedSprite()
++{
++    if(!batched_)
++        return;
++    Batching& b = batching();
++    b.texture = 0;
++    b.vertices = b.texCoords = nullptr;
++}
++
+ Layer layerOf(GO_Type got)
+ {
+     switch(got)
+@@ -98,9 +599,9 @@ Layer layerOf(GO_Type got)
+         case GO_Type::Extension: return Layer::Building;
+         case GO_Type::Flag: return Layer::Flag;
+         case GO_Type::Tree: return Layer::Tree;
+-        case GO_Type::Granite:
+         case GO_Type::Grainfield:
+-        case GO_Type::Grapefield:
++        case GO_Type::Grapefield: return Layer::Field;
++        case GO_Type::Granite:
+         case GO_Type::Envobject:
+         case GO_Type::Staticobject:
+         case GO_Type::Disappearingmapenvobject: return Layer::Nature;
+@@ -121,6 +622,24 @@ Layer layerOf(GO_Type got)
+     }
+ }
+ 
++Layer layerOf(const noBase& obj)
++{
++    if(obj.getGOT() == GO_Type::Envobject)
++    {
++        // Harvested fields: map_0_z 532 + type * 5 + 4 (noGrainfield::getHarvestMapLstID), wine bobs of
++        // noGrapefield::getHarvestID
++        const auto& env = static_cast<const noStaticObject&>(obj);
++        const unsigned id = env.getItemID();
++        if(env.getItemFile() == 0xFFFF && (id == 536 || id == 541))
++            return Layer::Field;
++        if(env.getItemFile() == 7
++           && (id == wineaddon::bobIndex[wineaddon::BobTypes::WINEGROWER_GRAPEFIELDS_ONE] + 4
++               || id == wineaddon::bobIndex[wineaddon::BobTypes::WINEGROWER_GRAPEFIELDS_TWO] + 4))
++            return Layer::Field;
++    }
++    return layerOf(obj.getGOT());
++}
++
+ Layer layerOf(FoW_Type type)
+ {
+     switch(type)
+@@ -144,6 +663,11 @@ Layer layerOf(TerrainKind kind)
+     }
+ }
+ 
++Layer getLayer()
++{
++    return curLayer;
++}
++
+ ScopedLayer::ScopedLayer(Layer layer) : prev_(curLayer)
+ {
+     curLayer = layer;
+@@ -156,31 +680,89 @@ ScopedLayer::~ScopedLayer()
+ 
+ void drawSurface(GLenum mode, GLint first, GLsizei count)
+ {
+-    if(active)
+-        setup({layerValue(), 0, 0}, {GL_TRUE, GL_TRUE, GL_TRUE}, BODY_MIN_ALPHA);
+-    glDrawArrays(mode, first, count);
++    if(!active)
++    {
++        glDrawArrays(mode, first, count);
++        return;
++    }
++    // The terrain renderer and its hooks change the texture environment and blending around their draws
++    forgetState();
++    want({layerValue(), 0, 0}, {GL_TRUE, GL_TRUE, GL_TRUE}, BODY_MIN_ALPHA);
++    drawFixed(mode, first, count, wanted.mask);
++    forgetState();
++}
++
++void multiDrawArrays(GLenum mode, const GLint* firsts, const GLsizei* counts, GLsizei drawCount)
++{
++    for(GLsizei i = 0; i < drawCount; i += MAX_MULTI_DRAWS)
++        glMultiDrawArrays(mode, firsts + i, counts + i, std::min(MAX_MULTI_DRAWS, drawCount - i));
++}
++
++void SurfaceBatch::add(GLint first, GLsizei count)
++{
++    if(!active)
++    {
++        glDrawArrays(mode_, first, count);
++        return;
++    }
++    // (a run continuing the last one draws the same triangles in the same order)
++    if(!counts_.empty() && firsts_.back() + counts_.back() == first)
++        counts_.back() += count;
++    else
++    {
++        firsts_.push_back(first);
++        counts_.push_back(count);
++    }
++}
++
++void SurfaceBatch::flush()
++{
++    if(counts_.empty())
++        return;
++    // As drawSurface for each run: the state is the same for all of them
++    forgetState();
++    want({layerValue(), 0, 0}, {GL_TRUE, GL_TRUE, GL_TRUE}, BODY_MIN_ALPHA);
++    applyFixed(wanted.mask);
++    if(counts_.size() > 1 && glMultiDrawArrays)
++        multiDrawArrays(mode_, firsts_.data(), counts_.data(), static_cast<GLsizei>(counts_.size()));
++    else
++    {
++        for(size_t i = 0; i < counts_.size(); i++)
++            glDrawArrays(mode_, firsts_[i], counts_[i]);
++    }
++    forgetState();
++    firsts_.clear();
++    counts_.clear();
+ }
+ 
+-void drawSprite(GLsizei numQuads, unsigned playerColor)
++void drawSprite(GLsizei numQuads, unsigned playerColor, bool softEdges)
+ {
+     if(!active)
+     {
+         glDrawArrays(GL_QUADS, 0, numQuads);
+         return;
+     }
+-    drawBody(GL_QUADS, 0, 4);
++    const graphicsMod::frameProfile::MaskScope profile(graphicsMod::frameProfile::MaskSprites);
++    drawBody(GL_QUADS, 0, 4, softEdges);
+     if(numQuads > 4)
+     {
+-        setup({0, playerValue(playerColor), 0}, {GL_FALSE, GL_TRUE, GL_FALSE}, BODY_MIN_ALPHA);
+-        glDrawArrays(GL_QUADS, 4, numQuads - 4);
++        want({0, playerValue(playerColor), 0}, {GL_FALSE, GL_TRUE, GL_FALSE}, BODY_MIN_ALPHA);
++        drawFlat(GL_QUADS, 4, numQuads - 4, wanted.mask);
+     }
+ }
+ 
+-void drawShadow(GLenum mode, GLint first, GLsizei count)
++void drawShadow(GLenum mode, GLint first, GLsizei count, bool softEdges)
+ {
+-    if(active)
+-        setup({0, 0, 255}, {GL_FALSE, GL_FALSE, GL_TRUE}, 0.f);
+-    glDrawArrays(mode, first, count);
++    if(!active)
++    {
++        glDrawArrays(mode, first, count);
++        return;
++    }
++    const graphicsMod::frameProfile::MaskScope profile(graphicsMod::frameProfile::MaskSprites);
++    if(softEdges && drawSoftShadow(mode, first, count, 1.f))
++        return;
++    want({0, 0, 255}, {GL_FALSE, GL_FALSE, GL_TRUE}, 0.f);
++    drawFlat(mode, first, count, wanted.mask);
+ }
+ 
+ } // namespace captureMask
+diff --git a/libs/s25main/CaptureMask.h b/libs/s25main/CaptureMask.h
+index 29cd08692..1f4c08181 100644
+--- a/libs/s25main/CaptureMask.h
++++ b/libs/s25main/CaptureMask.h
+@@ -1,4 +1,4 @@
+-// Copyright (C) 2005 - 2021 Settlers Freaks (sf-team at siedler25.org)
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+@@ -9,12 +9,18 @@
+ #include <vector>
+ 
+ enum class GO_Type : uint16_t;
++class noBase;
+ enum class FoW_Type : uint8_t;
+ enum class TerrainKind : uint8_t;
+ 
+ /// Mask pass of the capture mode: the world is drawn a second time with flat ids instead of colors.
+-/// Red = layer (see Layer), green = player (index + 1) on player color pixels, blue = 255 on shadow pixels.
++/// Red = layer (see Layer), green = player (index + 1) on player color pixels, blue = shadow strength: 255 on the
++/// shadow pixels of the original graphics (black with alpha 0x40), alpha * 4 on the black pixels of HD textures.
+ /// Outside of the mask pass all functions draw exactly as before.
++namespace graphicsMod::maskProgram {
++struct Values;
++}
++
+ namespace captureMask {
+ 
+ /// Layer ids in the red channel. External tools that read the masks depend on these values.
+@@ -29,9 +35,10 @@ enum class Layer : uint8_t
+     Flag = 6,     ///< including the wares lying at the flag
+     Figure = 7,   ///< settlers, soldiers, animals, ships
+     Tree = 8,
+-    Nature = 9, ///< granite, fields, static and environment objects
++    Nature = 9, ///< granite, static and environment objects
+     Border = 10,
+-    Other = 11 ///< fire, signs, skeletons, catapult stones, charburner piles, ...
++    Other = 11, ///< fire, signs, skeletons, catapult stones, charburner piles, ...
++    Field = 12  ///< grain and grape fields, also harvested ones (environment objects)
+ };
+ /// Green value of player color pixels whose color belongs to no player
+ constexpr uint8_t UNKNOWN_PLAYER = 255;
+@@ -43,9 +50,14 @@ void begin(std::vector<unsigned> playerColors);
+ void end();
+ 
+ Layer layerOf(GO_Type got);
++/// Like layerOf(obj.getGOT()), but harvested fields (environment objects left by farmer and winegrower) are fields
++Layer layerOf(const noBase& obj);
+ Layer layerOf(FoW_Type type);
+ Layer layerOf(TerrainKind kind);
+ 
++/// Layer of what is drawn now (also outside of the mask pass, see ScopedLayer)
++Layer getLayer();
++
+ /// Sets the layer for everything drawn in its scope
+ class ScopedLayer
+ {
+@@ -59,12 +71,79 @@ private:
+     Layer prev_;
+ };
+ 
++/// The mask pass sets only the GL state that changes from draw to draw (texture environment, color, write mask,
++/// alpha test, blending, its program). Code that changes any of it between two draws of the mask pass calls this; it
++/// unbinds the program of the mask pass.
++void forgetState();
++/// Other code draws in the mask pass (text): sets the GL state the draws of the mask pass would have left with the
++/// fixed function (no program bound). Outside of the mask pass it only tells the object list of the mask pass that
++/// something other than a sprite is drawn (graphicsMod::objectList::addOtherDraw).
++void restoreState();
++
++/// Objects of the mask pass drawn from the object list (graphicsMod::objectHook): from beginBatch to endBatch the draws
++/// of the sprites drawn in a ListedSprite are collected and then drawn in runs of the same state (kind, texture, write
++/// mask), a run with one call instead of two or three draws with their changes of state per sprite. A draw moves only
++/// past draws it cannot overlap where the order matters (graphicsMod::maskBatch): the mask is the same bit for bit.
++/// Anything else drawn in the mask pass (forgetState, restoreState, a draw outside of a ListedSprite) draws the batch
++/// first. False (nothing collected, the sprites draw one by one) without GLSL or buffer objects.
++bool beginBatch();
++void endBatch();
++/// Draws what the batch has collected so far (before other code draws in the mask pass)
++void flushBatch();
++/// The sprite of the object list drawn now (graphicsMod::spriteHook::drawListed): in a batch its draws are collected
++/// from these arrays (2 floats per vertex each) and this texture, which the sprite does not set in GL then
++class ListedSprite
++{
++public:
++    ListedSprite(unsigned texture, const float* vertices, const float* texCoords);
++    ~ListedSprite();
++    ListedSprite(const ListedSprite&) = delete;
++    ListedSprite& operator=(const ListedSprite&) = delete;
++    /// The draws are collected (else the sprite sets its arrays and texture and draws as before)
++    bool isBatched() const { return batched_; }
++
++private:
++    bool batched_;
++};
++
+ /// Opaque surface (terrain, terrain edges, roads): replaces glDrawArrays
+ void drawSurface(GLenum mode, GLint first, GLsizei count);
++
++/// Most draws of one glMultiDrawArrays call made by multiDrawArrays
++constexpr GLsizei MAX_MULTI_DRAWS = 128;
++/// glMultiDrawArrays in calls of at most MAX_MULTI_DRAWS draws. A driver reserves the space of a call in its command
++/// buffer from the number of draws; radeonsi on RDNA4 writes more per draw of a multi draw than it reserves (14 instead
++/// of 10 dwords), so a call of several hundred draws can overflow the command buffer. Draws the same as one call.
++void multiDrawArrays(GLenum mode, const GLint* firsts, const GLsizei* counts, GLsizei drawCount);
++
++/// Consecutive surface draws with the same state (the runs of one terrain texture at one offset): replaces
++/// glDrawArrays as drawSurface. Outside of the mask pass each run is drawn at once. In the mask pass the runs are
++/// collected and drawn with one call (glMultiDrawArrays) and the state is set once: at small zoom the terrain has
++/// thousands of runs per frame, each with the state of a draw of the mask pass.
++class SurfaceBatch
++{
++public:
++    explicit SurfaceBatch(GLenum mode) : mode_(mode) {}
++    ~SurfaceBatch() { flush(); }
++    SurfaceBatch(const SurfaceBatch&) = delete;
++    SurfaceBatch& operator=(const SurfaceBatch&) = delete;
++
++    void add(GLint first, GLsizei count);
++    /// Draws the collected runs. Call before anything changes the state of the draws (matrix, texture, layer).
++    void flush();
++
++private:
++    GLenum mode_;
++    std::vector<GLint> firsts_;
++    std::vector<GLsizei> counts_;
++};
+ /// Sprite of numQuads quads from the current vertex arrays. The first quad is the body, whose semi-transparent
+ /// pixels are its shadow; a second quad is the player color layer (numQuads == 8). Replaces glDrawArrays.
+-void drawSprite(GLsizei numQuads, unsigned playerColor = 0);
+-/// Sprite that is entirely a shadow. Replaces glDrawArrays.
+-void drawShadow(GLenum mode, GLint first, GLsizei count);
++/// softEdges: the texture is an HD texture with soft alpha. Then only its black pixels are shadow (soft edges of the
++/// body are not), with their alpha as strength. Needs GLSL, without it the sprite is drawn like an original.
++void drawSprite(GLsizei numQuads, unsigned playerColor = 0, bool softEdges = false);
++/// Sprite that is entirely a shadow. Replaces glDrawArrays. softEdges: HD texture whose alpha is the strength of the
++/// shadow (graphicsMod::spriteHook), blue = alpha * 255 then. Needs GLSL, without it every shadow pixel is 255.
++void drawShadow(GLenum mode, GLint first, GLsizei count, bool softEdges = false);
+ 
+ } // namespace captureMask
+diff --git a/libs/s25main/graphicsMod/GBuffer.cpp b/libs/s25main/graphicsMod/GBuffer.cpp
+new file mode 100644
+index 000000000..113fdc6d0
+--- /dev/null
++++ b/libs/s25main/graphicsMod/GBuffer.cpp
+@@ -0,0 +1,963 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/GBuffer.h"
++#include "CaptureMask.h"
++#include "MaskProgram.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "figures/noFigure.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlFramebuffer.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/StreamArrays.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "world/GameWorldBase.h"
++#include "nodeObjs/noMovable.h"
++#include "gameData/MapConsts.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <limits>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++
++namespace graphicsMod::gbuffer {
++namespace {
++    // Height of the terrain into the G-buffer (the only draw buffer then): the absolute height per vertex
++    const graphicsMod::glsl::Source HEIGHT_VERTEX_SHADER("frame/GBuffer.height.vert.glsl");
++    const graphicsMod::glsl::Source HEIGHT_FRAGMENT_SHADER("frame/GBuffer.height.frag.glsl");
++    // Bodies of the objects into the G-buffer (the only draw buffer then), all bodies with the same texture, height map
++    // and alpha test in one draw. Per vertex: ground height of the node, y of the foot, id, and the depth that keeps
++    // the order of the recording (the bodies of a draw are not in that order). The arithmetic of the height and the
++    // alpha test is that of the program of the mask pass (maskProgram, gbufferOut), bit for bit.
++    const graphicsMod::glsl::Source BODY_VERTEX_SHADER("frame/GBuffer.body.vert.glsl");
++    const graphicsMod::glsl::Source BODY_FRAGMENT_SHADER("frame/GBuffer.body.frag.glsl");
++    /// Generic attribute of the bodies (not aliased with the conventional ones on any driver)
++    constexpr GLuint BODY_ATTRIBUTE = 6;
++    constexpr GLenum DEPTH_ATTACHMENT = 0x8D00;
++    constexpr GLenum DEPTH_COMPONENT24 = 0x81A6;
++    constexpr GLenum RG = 0x8227;
++    constexpr GLenum RG16 = 0x822C;
++    /// Depth of the n-th body of a frame (window depth n / 2^20, exact in float and in 24 bits); bodies beyond keep the
++    /// last depth (and lose against earlier ones where they overlap)
++    constexpr unsigned MAX_BODIES = (1u << 20) - 1u;
++    constexpr unsigned FLOATS_PER_VERTEX = 8;
++
++    struct Gl
++    {
++        bool tried = false;
++        glFramebuffer::Functions fb;
++        /// The G-buffer with the margin (attachment 0), at least the visible size plus the margin (kept while it is
++        /// large enough, the margin changes with the zoom). The visible area is its bottom right part.
++        gl::Framebuffer stripFbo;
++        gl::Texture marginTarget;
++        int marginWidth = 0, marginHeight = 0;
++        /// GL_RG16 (GL 3 or ARB_texture_rg), else GL_RGBA16 with blue and alpha unused
++        bool rg = false;
++        /// Depth of the G-buffer: keeps the order of the bodies, which are drawn grouped (flushBodies)
++        gl::Renderbuffer depthBuffer;
++        gl::Program heightProgram;
++        gl::Program bodyProgram;
++        GLint uQuantized = -1, uMinAlpha = -1, uHasHeight = -1, uScale = -1;
++        /// Vertex buffer of the recorded bodies (flushBodies)
++        gl::Buffer bodyBuffer;
++    };
++
++    /// What the bodies of one draw share: texture, height map with its scale, alpha test
++    struct GroupKey
++    {
++        unsigned texture = 0;
++        unsigned heightTexture = 0;
++        float scaleX = 1.f, scaleY = 1.f;
++        float minAlpha = 0.f;
++        bool quantized = false;
++
++        bool operator==(const GroupKey& o) const
++        {
++            return texture == o.texture && heightTexture == o.heightTexture && scaleX == o.scaleX //-V550
++                   && scaleY == o.scaleY && minAlpha == o.minAlpha && quantized == o.quantized;   //-V550
++        }
++    };
++
++    struct GroupKeyHash
++    {
++        size_t operator()(const GroupKey& k) const
++        {
++            size_t h = std::hash<unsigned>()(k.texture);
++            const auto mix = [&h](size_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
++            mix(std::hash<unsigned>()(k.heightTexture));
++            mix(std::hash<float>()(k.scaleX));
++            mix(std::hash<float>()(k.scaleY));
++            mix(std::hash<float>()(k.minAlpha));
++            mix(k.quantized ? 1u : 0u);
++            return h;
++        }
++    };
++
++    /// Bodies recorded since the last flush with the same key, their quads (FLOATS_PER_VERTEX per vertex)
++    struct BodyGroup
++    {
++        GroupKey key;
++        std::vector<GLfloat> vertices;
++    };
++
++    /// Draw buffers of the framebuffer as set last
++    enum class Targets
++    {
++        Unknown,
++        Mask,
++        GBuffer
++    };
++
++    struct State
++    {
++        /// First error (the fallback has it, reg::isFailed)
++        std::string error;
++        /// A MaskScope draws the G-buffer (main pass), strip: its margin pass
++        bool active = false;
++        bool strip = false;
++        unsigned margin = 0;
++        float screenPerWorld = 1.f;
++        /// Visible size and the scissor rectangle of the margin pass outside of a StripScope (empty)
++        int width = 0, height = 0;
++        std::array<int, 4> scissor{};
++        /// Size of the last G-buffer with the margin (0: none)
++        int lastWidth = 0, lastHeight = 0;
++        Targets targets = Targets::Unknown;
++        /// Object at the node drawn now: ground height, y of the foot, id
++        bool node = false;
++        float ground = 0.f, footY = 0.f, id = 0.f;
++        bool passExtras = false;
++        /// Sprite drawn now: height map and scale
++        unsigned heightTexture = 0;
++        PointF heightScale = PointF(1.f, 1.f);
++        /// Sprite drawn now: texture and vertex arrays (nullptr: unknown, the body is drawn at once)
++        unsigned spriteTexture = 0;
++        const float* vertices = nullptr;
++        const float* texCoords = nullptr;
++        /// Recorded bodies, drawn by flushBodies: groups (kept with their capacity), their index by key, the groups
++        /// with bodies since the last flush (in the order of their first body) and the bodies of the frame
++        std::vector<BodyGroup> groups;
++        std::unordered_map<GroupKey, unsigned, GroupKeyHash> groupIndex;
++        std::vector<unsigned> usedGroups;
++        unsigned lastGroup = 0;
++        unsigned frameBodies = 0;
++        /// glMultiDrawArrays of the bodies: first vertex 4 * i and count 4 of quad i (grown as needed)
++        std::vector<GLint> quadFirsts;
++        std::vector<GLsizei> quadCounts;
++        /// In the margin pass (drawMargin): the mask draws are left out
++        bool marginPass = false;
++        /// Viewport of the main pass; the G-buffer was cleared in this frame
++        std::array<int, 4> viewport{};
++        bool mainCleared = false;
++        /// Bound on texture unit 2
++        unsigned boundHeight = 0;
++        Gl gl;
++    };
++
++    void releaseGl(bool /*contextCurrent*/);
++
++    State& state()
++    {
++        static State s;
++        static const bool registered = (glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return s;
++    }
++
++    void deleteTargets(Gl& gl)
++    {
++        gl.stripFbo.reset();
++        gl.marginTarget.reset();
++        gl.depthBuffer.reset();
++        gl.marginWidth = gl.marginHeight = 0;
++    }
++
++    void releaseGl(bool /*contextCurrent*/)
++    {
++        State& s = state();
++        s.gl = Gl();
++        s.lastWidth = s.lastHeight = 0;
++        s.boundHeight = 0;
++        s.groups.clear();
++        s.groupIndex.clear();
++        s.usedGroups.clear();
++    }
++
++    /// Program of the shaders; attribute: name of the generic attribute BODY_ATTRIBUTE (nullptr: none)
++    gl::Program linkProgram(const char* vertexShader, const char* fragmentShader, const char* attribute)
++    {
++        return glProgram::build(vertexShader, fragmentShader, "g-buffer shader (vertex)", "g-buffer shader (fragment)",
++                                "cannot link a program of the G-buffer", [attribute](GLuint program) {
++                                    if(attribute)
++                                        glBindAttribLocation(program, BODY_ATTRIBUTE, attribute);
++                                });
++    }
++
++    void linkPrograms(Gl& gl)
++    {
++        gl.heightProgram = linkProgram(HEIGHT_VERTEX_SHADER, HEIGHT_FRAGMENT_SHADER, nullptr);
++        gl.bodyProgram = linkProgram(BODY_VERTEX_SHADER, BODY_FRAGMENT_SHADER, "body");
++        const GLuint body = gl.bodyProgram.get();
++        glUseProgram(body);
++        glUniform1i(glGetUniformLocation(body, "tex"), 0);
++        glUniform1i(glGetUniformLocation(body, "heightTex"), 2);
++        gl.uQuantized = glGetUniformLocation(body, "quantized");
++        gl.uMinAlpha = glGetUniformLocation(body, "minAlpha");
++        gl.uHasHeight = glGetUniformLocation(body, "hasHeight");
++        gl.uScale = glGetUniformLocation(body, "gbScale");
++        glUseProgram(0);
++    }
++
++    gl::Texture createTexture(GLint format, GLenum pixelFormat, GLenum type, int width, int height)
++    {
++        gl::Texture texture;
++        texture.create();
++        glBindTexture(GL_TEXTURE_2D, texture.get());
++        glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, pixelFormat, type, nullptr);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        return texture;
++    }
++
++    bool isComplete(Gl& gl) { return gl.fb.isComplete("g-buffer"); }
++
++    /// Framebuffer of the G-buffer with the margin (the mask texture only checked: the look has one)
++    void ensureTargets(Gl& gl, int width, int height, int margin, GLuint maskTexture)
++    {
++        if(!gl.tried)
++        {
++            gl.tried = true;
++            fallback::require(glCreateShader && glUseProgram && glDrawBuffers && glActiveTexture && glGenBuffers
++                                && glVertexAttribPointer && glEnableVertexAttribArray && glMultiDrawArrays
++                                && maskProgram::get(),
++                              "OpenGL 2.0 functions or the program of the mask pass are missing");
++            fallback::require(gl.fb.load(glContext::getProcLoader()), "no framebuffer objects");
++            linkPrograms(gl);
++            const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
++            const auto* extensions = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
++            gl.rg =
++              (version && version[0] >= '3' && version[0] <= '9')
++              || (extensions && (std::string(" ") + extensions + " ").find(" GL_ARB_texture_rg ") != std::string::npos);
++        }
++        if(!gl.heightProgram.isValid() || !gl.bodyProgram.isValid())
++            throw std::runtime_error("not available");
++        if(!maskTexture)
++            throw std::runtime_error("the look has no mask");
++        const bool stripOk =
++          gl.stripFbo.isValid() && gl.marginWidth >= width + margin && gl.marginHeight >= height + margin;
++        if(stripOk)
++            return;
++        GLint prevFbo = 0, prevTexture = 0;
++        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTexture);
++        if(!gl.stripFbo.isValid())
++            gl.stripFbo.create(gl.fb);
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.stripFbo.get());
++        gl.marginTarget.reset();
++        gl.marginWidth = std::max(width + margin, gl.marginWidth);
++        gl.marginHeight = std::max(height + margin, gl.marginHeight);
++        gl.marginTarget = gl.rg ? createTexture(RG16, RG, GL_UNSIGNED_SHORT, gl.marginWidth, gl.marginHeight) :
++                                  createTexture(GL_RGBA16, GL_RGBA, GL_UNSIGNED_SHORT, gl.marginWidth, gl.marginHeight);
++        gl.fb.framebufferTexture2D(glFramebuffer::FRAMEBUFFER, glFramebuffer::COLOR_ATTACHMENT0, GL_TEXTURE_2D,
++                                   gl.marginTarget.get(), 0);
++        if(!gl.depthBuffer.isValid())
++            gl.depthBuffer.create(gl.fb);
++        gl.fb.bindRenderbuffer(glFramebuffer::RENDERBUFFER, gl.depthBuffer.get());
++        gl.fb.renderbufferStorage(glFramebuffer::RENDERBUFFER, DEPTH_COMPONENT24, gl.marginWidth, gl.marginHeight);
++        gl.fb.bindRenderbuffer(glFramebuffer::RENDERBUFFER, 0);
++        gl.fb.framebufferRenderbuffer(glFramebuffer::FRAMEBUFFER, DEPTH_ATTACHMENT, glFramebuffer::RENDERBUFFER,
++                                      gl.depthBuffer.get());
++        glDrawBuffer(glFramebuffer::COLOR_ATTACHMENT0);
++        glReadBuffer(glFramebuffer::COLOR_ATTACHMENT0);
++        const bool complete = isComplete(gl);
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTexture));
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++        if(!complete)
++        {
++            deleteTargets(gl);
++            throw std::runtime_error("framebuffer object is incomplete");
++        }
++    }
++
++    /// Draw buffers of the G-buffer framebuffer: the G-buffer (the second output of the program) or nothing (the
++    /// mask draws of the margin pass)
++    void setTargets(State& s, Targets targets)
++    {
++        if(s.targets == targets)
++            return;
++        if(targets == Targets::GBuffer)
++        {
++            const std::array<GLenum, 2> buffers = {GL_NONE, glFramebuffer::COLOR_ATTACHMENT0};
++            glDrawBuffers(2, buffers.data());
++        } else
++            glDrawBuffer(GL_NONE);
++        s.targets = targets;
++    }
++
++    void bindHeight(State& s, unsigned texture)
++    {
++        if(s.boundHeight == texture)
++            return;
++        glActiveTexture(GL_TEXTURE2);
++        glBindTexture(GL_TEXTURE_2D, texture);
++        glActiveTexture(GL_TEXTURE0);
++        s.boundHeight = texture;
++    }
++
++    /// Forgets the recorded bodies (the groups keep their capacity)
++    void clearBodies(State& s)
++    {
++        for(const unsigned i : s.usedGroups)
++            s.groups[i].vertices.clear();
++        s.usedGroups.clear();
++    }
++} // namespace
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::gbuffer).maxValue);
++void setLevel(unsigned level)
++{
++    reg::set(reg::Key::gbuffer, static_cast<int>(std::min(level, MAX_LEVEL)));
++}
++
++unsigned getLevel()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::gbuffer));
++}
++
++bool isWanted()
++{
++    return getLevel() > 0 && !reg::isFailed(reg::Key::gbuffer);
++}
++
++bool isAvailable()
++{
++    return !reg::isFailed(reg::Key::gbuffer);
++}
++
++unsigned marginFor(float screenPerWorld)
++{
++    return static_cast<unsigned>(std::ceil(static_cast<float>(MARGIN_WORLD) * std::max(screenPerWorld, 0.f)));
++}
++
++MaskScope::MaskScope(unsigned width, unsigned height, float screenPerWorld, unsigned maskTexture, bool extras,
++                     bool drawMargin)
++    : active_(false), drawMargin_(drawMargin), viewport_{}
++{
++    State& s = state();
++    // The layout keeps its margin either way: without it the view would round to other pixels at odd zooms
++    const unsigned margin = marginFor(screenPerWorld);
++    try
++    {
++        ensureTargets(s.gl, static_cast<int>(width), static_cast<int>(height), static_cast<int>(margin), maskTexture);
++    } catch(const std::exception& e)
++    {
++        reg::fail(reg::Key::gbuffer, e.what());
++        s.error = e.what();
++        LOG.write("G-buffer is not available, the mask pass draws as before: %1%\n") % s.error;
++        throw;
++    }
++    glGetIntegerv(GL_VIEWPORT, viewport_.data());
++    s.viewport = viewport_;
++    s.margin = margin;
++    s.screenPerWorld = screenPerWorld;
++    s.width = static_cast<int>(width);
++    s.height = static_cast<int>(height);
++    s.lastWidth = s.lastHeight = 0;
++    clearBodies(s);
++    s.frameBodies = 0;
++    s.mainCleared = false;
++    s.active = true;
++    s.passExtras = extras && getExtras();
++    s.strip = false;
++    s.targets = Targets::Unknown;
++    active_ = true;
++}
++
++MaskScope::~MaskScope()
++{
++    restore();
++}
++
++void MaskScope::restore()
++{
++    if(!active_)
++        return;
++    active_ = false;
++    State& s = state();
++    s.active = s.strip = s.passExtras = false;
++    clearBodies(s);
++    s.targets = Targets::Unknown;
++    bindHeight(s, 0);
++}
++
++namespace {
++    /// Binds the G-buffer framebuffer and clears it all (0: no height, no object); the caller restores the binding,
++    /// the scissor test and the clear color
++    void bindAndClear(State& s)
++    {
++        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.stripFbo.get());
++        s.targets = Targets::Unknown;
++        glDisable(GL_SCISSOR_TEST);
++        glDrawBuffer(glFramebuffer::COLOR_ATTACHMENT0);
++        glClearColor(0.f, 0.f, 0.f, 0.f);
++        // Depth 0: every body is in front of the terrain and of nothing (the depth test of the bodies is "greater")
++        glPushAttrib(GL_DEPTH_BUFFER_BIT);
++        glDepthMask(GL_TRUE);
++        glClearDepth(0.0);
++        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++        glPopAttrib();
++        glClearColor(0.f, 0.f, 0.f, 1.f);
++        glEnable(GL_SCISSOR_TEST);
++    }
++
++    /// Draws the recorded bodies: one upload, one draw per group. The depth test keeps the order of the recording
++    /// (later bodies cover earlier ones as if drawn one by one). Only the G-buffer is written; GL state as before
++    /// (the state cache of captureMask is reset).
++    void drawRecordedBodies(State& s)
++    {
++        if(s.usedGroups.empty())
++            return;
++        size_t total = 0;
++        for(const unsigned i : s.usedGroups)
++            total += s.groups[i].vertices.size();
++        glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
++        if(!s.gl.bodyBuffer.isValid())
++            s.gl.bodyBuffer.create();
++        glBindBuffer(GL_ARRAY_BUFFER, s.gl.bodyBuffer.get());
++        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(total * sizeof(GLfloat)), nullptr, GL_STREAM_DRAW);
++        size_t offset = 0;
++        for(const unsigned i : s.usedGroups)
++        {
++            const std::vector<GLfloat>& v = s.groups[i].vertices;
++            streamArrays::bufferSubData(GL_ARRAY_BUFFER, offset * sizeof(GLfloat), v.size() * sizeof(GLfloat),
++                                        v.data());
++            offset += v.size();
++        }
++        constexpr GLsizei stride = FLOATS_PER_VERTEX * sizeof(GLfloat);
++        glEnableClientState(GL_VERTEX_ARRAY);
++        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++        glDisableClientState(GL_COLOR_ARRAY);
++        glVertexPointer(2, GL_FLOAT, stride, nullptr);
++        glTexCoordPointer(2, GL_FLOAT, stride, reinterpret_cast<const void*>(2 * sizeof(GLfloat))); // NOLINT
++        glEnableVertexAttribArray(BODY_ATTRIBUTE);
++        glVertexAttribPointer(BODY_ATTRIBUTE, 4, GL_FLOAT, GL_FALSE, stride,
++                              reinterpret_cast<const void*>(4 * sizeof(GLfloat))); // NOLINT
++        glPushAttrib(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_ENABLE_BIT);
++        glDrawBuffer(glFramebuffer::COLOR_ATTACHMENT0);
++        s.targets = Targets::Unknown;
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        glDisable(GL_BLEND);
++        glDisable(GL_ALPHA_TEST);
++        glEnable(GL_DEPTH_TEST);
++        glDepthFunc(GL_GREATER);
++        glDepthMask(GL_TRUE);
++        glUseProgram(s.gl.bodyProgram.get());
++        // Other code (cast shadows) uses unit 2 between the passes: bind the first height map again
++        s.boundHeight = std::numeric_limits<unsigned>::max();
++        // First vertex and count of each quad for the multi draws
++        const size_t numQuads = total / (4 * FLOATS_PER_VERTEX);
++        for(auto q = static_cast<GLint>(s.quadFirsts.size()); q < static_cast<GLint>(numQuads); q++)
++        {
++            s.quadFirsts.push_back(4 * q);
++            s.quadCounts.push_back(4);
++        }
++        GLint first = 0;
++        for(const unsigned i : s.usedGroups)
++        {
++            BodyGroup& group = s.groups[i];
++            const GroupKey& k = group.key;
++            if(k.heightTexture)
++                bindHeight(s, k.heightTexture);
++            VIDEODRIVER.bindTexture(k.texture);
++            glUniform1f(s.gl.uQuantized, k.quantized ? 1.f : 0.f);
++            glUniform1f(s.gl.uMinAlpha, k.minAlpha);
++            glUniform1f(s.gl.uHasHeight, k.heightTexture ? 1.f : 0.f);
++            glUniform2f(s.gl.uScale, k.scaleX, k.scaleY);
++            const auto count = static_cast<GLsizei>(group.vertices.size() / FLOATS_PER_VERTEX);
++            // A quad per draw: llvmpipe rasterizes a draw of one quad other than the same quad in a draw of many (the
++            // height maps are sampled with the nearest texel, at texel borders 0.1-0.7 % of the pixels moved by 1 world
++            // pixel); a multi draw of single quads is the same bit for bit
++            const GLsizei quads = count / 4;
++            captureMask::multiDrawArrays(GL_QUADS, &s.quadFirsts[static_cast<size_t>(first / 4)], s.quadCounts.data(),
++                                         quads);
++            first += count;
++            group.vertices.clear();
++        }
++        s.usedGroups.clear();
++        glDisableVertexAttribArray(BODY_ATTRIBUTE);
++        glBindBuffer(GL_ARRAY_BUFFER, 0);
++        glPopAttrib();
++        glPopClientAttrib();
++        // The program of the mask pass and the state cache of captureMask are no longer current
++        glUseProgram(0);
++        captureMask::forgetState();
++    }
++} // namespace
++
++void MaskScope::drawMargin(const std::function<void()>& draw)
++{
++    if(!active_)
++        return;
++    const frameProfile::Scope profile(frameProfile::MaskGBufferMargin);
++    State& s = state();
++    const auto m = static_cast<int>(s.margin);
++    const int fullWidth = s.width + m, fullHeight = s.height + m;
++    // Framebuffer, scissor box and test back afterwards without asking for them (a query waits for the GL thread
++    // of the driver; the binding is known to it)
++    GLint prevFbo = 0;
++    glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++    glPushAttrib(GL_SCISSOR_BIT);
++    if(s.mainCleared)
++    {
++        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.stripFbo.get());
++        glEnable(GL_SCISSOR_TEST);
++    } else
++        bindAndClear(s);
++    s.mainCleared = true;
++    clearBodies(s);
++    // Outside of a StripScope nothing is drawn
++    s.scissor = {0, 0, 0, 0};
++    glScissor(0, 0, 0, 0);
++    s.strip = true;
++    s.targets = Targets::Unknown;
++    setTargets(s, Targets::Mask);
++    glViewport(0, 0, static_cast<GLsizei>(fullWidth), static_cast<GLsizei>(fullHeight));
++    // The projection of the video driver (0,0 top left, render size), extended by the margin in view units
++    const Extent renderSize = VIDEODRIVER.getRenderSize();
++    const double marginX = static_cast<double>(m) * renderSize.x / s.width;
++    const double marginY = static_cast<double>(m) * renderSize.y / s.height;
++    glMatrixMode(GL_PROJECTION);
++    glPushMatrix();
++    glLoadIdentity();
++    glOrtho(-marginX, renderSize.x, renderSize.y, -marginY, -100, 100);
++    glMatrixMode(GL_MODELVIEW);
++    /// Ends the margin pass and restores what it changed, also when the drawing throws
++    struct MarginPass
++    {
++        MaskScope& scope;
++        State& s;
++        GLint prevFbo;
++        MarginPass(MaskScope& scope, State& s, GLint prevFbo) : scope(scope), s(s), prevFbo(prevFbo)
++        {
++            s.marginPass = true;
++        }
++        MarginPass(const MarginPass&) = delete;
++        MarginPass& operator=(const MarginPass&) = delete;
++        ~MarginPass()
++        {
++            s.marginPass = false;
++            glMatrixMode(GL_PROJECTION);
++            glPopMatrix();
++            glMatrixMode(GL_MODELVIEW);
++            glViewport(scope.viewport_[0], scope.viewport_[1], scope.viewport_[2], scope.viewport_[3]);
++            glPopAttrib();
++            s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++            scope.restore();
++        }
++    };
++    const MarginPass pass(*this, s, prevFbo);
++    // Only passes that stay in the view read the G-buffer (water reflections): the margin stays empty
++    if(drawMargin_)
++        draw();
++    s.lastWidth = fullWidth;
++    s.lastHeight = fullHeight;
++}
++
++bool isActive()
++{
++    return state().active;
++}
++
++bool isMarginPass()
++{
++    return state().marginPass;
++}
++
++unsigned getMargin()
++{
++    return state().margin;
++}
++
++const char* getError()
++{
++    return state().error.c_str();
++}
++
++NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const float footY) : set_(state().active)
++{
++    if(!set_)
++        return;
++    State& s = state();
++    s.node = true;
++    s.ground = static_cast<float>(world.getNode(pt).altitude * HEIGHT_FACTOR);
++    s.footY = footY;
++    s.id = static_cast<float>(nodeId(pt));
++}
++
++NodeScope::~NodeScope()
++{
++    if(set_)
++        state().node = false;
++}
++
++bool getExtras()
++{
++    // Level 2 of the reflections in the water reflects the figures: they write their bodies into the G-buffer
++    return reg::value(reg::Key::water_reflection) >= 2;
++}
++
++bool hasPassExtras()
++{
++    const State& s = state();
++    return s.active && s.passExtras;
++}
++
++std::vector<bool> buildReflectingNodes(const std::vector<bool>& waterTriangles, const unsigned width,
++                                       const unsigned height)
++{
++    const size_t numNodes = static_cast<size_t>(width) * height;
++    if(!numNodes || waterTriangles.size() != numNodes * 2u)
++        return std::vector<bool>(numNodes, true);
++    // Water at a node (one of its two triangles), widened along the row, then along the columns (wrapping)
++    std::vector<bool> water(numNodes), row(numNodes), nodes(numNodes);
++    for(size_t i = 0; i < numNodes; i++)
++        water[i] = waterTriangles[2u * i] || waterTriangles[2u * i + 1u];
++    const auto w = static_cast<int>(width), h = static_cast<int>(height);
++    const auto wrap = [](int v, int n) { return ((v % n) + n) % n; };
++    const auto index = [width](int x, int y) { return static_cast<size_t>(y) * width + static_cast<size_t>(x); };
++    for(int y = 0; y < h; y++)
++    {
++        for(int x = 0; x < w; x++)
++        {
++            bool any = false;
++            for(int dx = -REFLECT_COLUMNS; dx <= REFLECT_COLUMNS && !any; dx++)
++                any = water[index(wrap(x + dx, w), y)];
++            row[index(x, y)] = any;
++        }
++    }
++    // A figure mirrors in the water in front of it (below on the screen) and a little behind its node
++    for(int y = 0; y < h; y++)
++    {
++        for(int x = 0; x < w; x++)
++        {
++            bool any = false;
++            for(int dy = -REFLECT_ROWS_ABOVE; dy <= REFLECT_ROWS_BELOW && !any; dy++)
++                any = row[index(x, wrap(y + dy, h))];
++            nodes[index(x, y)] = any;
++        }
++    }
++    return nodes;
++}
++
++namespace {
++    /// With the extras: true if a figure at pt can mirror in water (frame::World::reflectingNodes)
++    bool reflects(const frame::World& world, const MapPoint pt)
++    {
++        if(!world.reflectingNodes)
++            return true;
++        const size_t i = static_cast<size_t>(pt.y) * world.reflectingWidth + pt.x;
++        return i >= world.reflectingNodes->size() || (*world.reflectingNodes)[i];
++    }
++} // namespace
++
++FigureScope::FigureScope(const frame::FrameContext& context, const GameWorldBase& world, const noBase& figure,
++                         const DrawPoint& pos, MapPoint pt)
++    : set_(state().active && state().passExtras)
++{
++    if(!set_)
++        return;
++    if(const auto* movable = dynamic_cast<const noMovable*>(&figure))
++        pt = movable->getPos();
++    if(!pt.isValid() || !reflects(context.world, pt))
++    {
++        set_ = false;
++        return;
++    }
++    State& s = state();
++    float ground = static_cast<float>(world.getNode(pt).altitude);
++    DrawPoint foot = pos;
++    if(figure.isMoving())
++    {
++        // Drawn between pt and its neighbour in the walking direction: the screen x of the walk (not changed by the
++        // altitude) gives the share of the way, the ground height lies between the two nodes
++        const auto& movable = static_cast<const noMovable&>(figure);
++        const auto* walker = dynamic_cast<const noFigure*>(&figure);
++        const DrawPoint walked = walker ? walker->calcFigurRelative() : movable.calcWalkingRelative();
++        foot += walked;
++        const Direction dir = movable.getCurMoveDir();
++        const float stepX = (dir == Direction::West || dir == Direction::East) ? TR_W : TR_W / 2.f;
++        const float share = std::clamp(std::abs(static_cast<float>(walked.x)) / stepX, 0.f, 1.f);
++        const float next = static_cast<float>(world.getNode(world.getNeighbour(pt, dir)).altitude);
++        ground += (next - ground) * share;
++    }
++    s.node = true;
++    s.ground = ground * HEIGHT_FACTOR;
++    s.footY = static_cast<float>(foot.y);
++    s.id = static_cast<float>(figureId(pt));
++}
++
++FigureScope::FigureScope(const frame::FrameContext& context, const GameWorldBase& /*world*/, const MapPoint pt,
++                         const DrawPoint& foot, const float altitude)
++    : set_(state().active && state().passExtras && reflects(context.world, pt))
++{
++    if(!set_)
++        return;
++    State& s = state();
++    s.node = true;
++    s.ground = altitude * HEIGHT_FACTOR;
++    s.footY = static_cast<float>(foot.y);
++    s.id = static_cast<float>(figureId(pt));
++}
++
++FigureScope::~FigureScope()
++{
++    if(set_)
++        state().node = false;
++}
++
++SpriteScope::SpriteScope(const unsigned heightTexture, const PointF& scale, const unsigned texture,
++                         const float* vertices, const float* texCoords)
++    : prevTexture_(state().heightTexture), prevScale_(state().heightScale), prevSpriteTexture_(state().spriteTexture),
++      prevVertices_(state().vertices), prevTexCoords_(state().texCoords)
++{
++    State& s = state();
++    s.heightTexture = heightTexture;
++    s.heightScale = scale;
++    s.spriteTexture = texture;
++    s.vertices = vertices;
++    s.texCoords = texCoords;
++}
++
++SpriteScope::~SpriteScope()
++{
++    State& s = state();
++    s.heightTexture = prevTexture_;
++    s.heightScale = prevScale_;
++    s.spriteTexture = prevSpriteTexture_;
++    s.vertices = prevVertices_;
++    s.texCoords = prevTexCoords_;
++}
++
++bool hasBody()
++{
++    const State& s = state();
++    return s.active && s.node;
++}
++
++bool recordBody(const maskProgram::Values& values, const unsigned /*light*/, const int first, const int count)
++{
++    State& s = state();
++    if(!s.active || !s.vertices || !s.texCoords || first < 0 || count != 4)
++        return false;
++    // Only what the G-buffer depends on: texture, height map, alpha test of the mode (the light map does not count)
++    GroupKey key;
++    key.texture = s.spriteTexture;
++    key.heightTexture = s.heightTexture;
++    if(s.heightTexture)
++    {
++        key.scaleX = s.heightScale.x;
++        key.scaleY = s.heightScale.y;
++    }
++    key.minAlpha = values.minAlpha;
++    key.quantized = values.mode == maskProgram::Mode::Flat;
++    unsigned index = s.lastGroup;
++    if(index >= s.groups.size() || !(s.groups[index].key == key))
++    {
++        const auto it = s.groupIndex.find(key);
++        if(it != s.groupIndex.end())
++            index = it->second;
++        else
++        {
++            index = static_cast<unsigned>(s.groups.size());
++            s.groups.push_back({key, {}});
++            s.groupIndex.emplace(key, index);
++        }
++        s.lastGroup = index;
++    }
++    std::vector<GLfloat>& v = s.groups[index].vertices;
++    if(v.empty())
++        s.usedGroups.push_back(index);
++    // Window depth n / 2^20 for the n-th body of the frame: z in normalized device coordinates
++    s.frameBodies = std::min(s.frameBodies + 1u, MAX_BODIES);
++    const GLfloat depth = static_cast<GLfloat>(s.frameBodies) * (1.f / 524288.f) - 1.f;
++    for(int i = first; i < first + count; i++)
++    {
++        v.insert(v.end(), {s.vertices[2 * i], s.vertices[2 * i + 1], s.texCoords[2 * i], s.texCoords[2 * i + 1],
++                           s.ground, s.footY, s.id, depth});
++    }
++    return true;
++}
++
++namespace {
++    /// Main pass: draws into the visible part of the G-buffer, the bottom right of the one with the margin (window
++    /// coordinates: the margin is left and on top), with the transformation of the caller and the viewport moved by
++    /// the margin. The first call of a frame clears it. The mask framebuffer is not switched per sprite: two switches
++    /// of the draw buffers per sprite cost more than the whole mask pass.
++    void drawVisible(State& s, const std::function<void()>& draw)
++    {
++        GLint prevFbo = 0;
++        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++        glPushAttrib(GL_SCISSOR_BIT | GL_VIEWPORT_BIT);
++        if(s.mainCleared)
++            s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.stripFbo.get());
++        else
++            bindAndClear(s);
++        s.mainCleared = true;
++        s.targets = Targets::Unknown;
++        const auto m = static_cast<int>(s.margin);
++        glViewport(s.viewport[0] + m, s.viewport[1], s.viewport[2], s.viewport[3]);
++        glScissor(m, 0, s.width, s.height);
++        s.strip = true;
++        draw();
++        s.strip = false;
++        s.targets = Targets::Unknown;
++        glPopAttrib();
++        s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++    }
++} // namespace
++
++void flushBodies()
++{
++    State& s = state();
++    if(!s.active)
++        return;
++    if(s.strip)
++        drawRecordedBodies(s);
++    else if(!s.usedGroups.empty())
++    {
++        const frameProfile::Scope profile(frameProfile::MaskGBufferFlush);
++        drawVisible(s, [&s]() { drawRecordedBodies(s); });
++    }
++}
++
++void drawTerrainHeights(const float* positions, const float* heights, const std::vector<TerrainRun>& runs,
++                        const bool swamp)
++{
++    State& s = state();
++    if(!s.active || runs.empty())
++        return;
++    if(!s.strip)
++    {
++        // Main pass: now (the transformation of the terrain is not that of the objects)
++        drawVisible(s, [&]() { drawTerrainHeights(positions, heights, runs, swamp); });
++        return;
++    }
++    // Only into the G-buffer: no blending, no alpha test, all channels (red and alpha 0: no object). The attributes
++    // keep write mask, blending and alpha test of the caller.
++    glPushAttrib(GL_COLOR_BUFFER_BIT);
++    glDrawBuffer(glFramebuffer::COLOR_ATTACHMENT0);
++    s.targets = Targets::Unknown;
++    GLint prevProgram = 0;
++    glGetIntegerv(GL_CURRENT_PROGRAM, &prevProgram);
++    glUseProgram(s.gl.heightProgram.get());
++    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++    glDisable(GL_BLEND);
++    glDisable(GL_ALPHA_TEST);
++    glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT);
++    // Client arrays (after the objects a vertex buffer of other code may be bound)
++    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    glEnableClientState(GL_VERTEX_ARRAY);
++    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    glDisableClientState(GL_COLOR_ARRAY);
++    glVertexPointer(2, GL_FLOAT, 0, positions);
++    if(swamp)
++        glTexCoordPointer(2, GL_FLOAT, 0, heights);
++    else
++        glTexCoordPointer(1, GL_FLOAT, 0, heights);
++    for(const TerrainRun& run : runs)
++    {
++        glPushMatrix();
++        glTranslatef(static_cast<float>(run.offset.x), static_cast<float>(run.offset.y), 0.f);
++        glDrawArrays(GL_TRIANGLES, run.first, run.count);
++        glPopMatrix();
++    }
++    glPopClientAttrib();
++    glUseProgram(static_cast<GLuint>(prevProgram));
++    glPopAttrib();
++}
++
++std::array<int, 2> getMarginNodes()
++{
++    const State& s = state();
++    if(!s.strip)
++        return {0, 0};
++    // Sprites reach up from their foot and a little sideways: one node more
++    const float worldMargin = static_cast<float>(s.margin) / std::max(s.screenPerWorld, 1e-3f);
++    return {static_cast<int>(std::ceil(worldMargin / TR_W)) + 1, static_cast<int>(std::ceil(worldMargin / TR_H)) + 1};
++}
++
++bool getTarget(Target& target)
++{
++    const State& s = state();
++    if(!s.gl.marginTarget.isValid() || s.lastWidth <= 0 || s.lastHeight <= 0)
++        return false;
++    target.texture = s.gl.marginTarget.get();
++    target.width = s.gl.marginWidth;
++    target.height = s.gl.marginHeight;
++    target.margin = s.margin;
++    target.screenPerWorld = s.screenPerWorld;
++    return true;
++}
++
++bool read(std::vector<uint8_t>& packed, unsigned& width, unsigned& height)
++{
++    State& s = state();
++    if(!s.gl.stripFbo.isValid() || s.lastWidth <= 0 || s.lastHeight <= 0)
++        return false;
++    width = static_cast<unsigned>(s.lastWidth);
++    height = static_cast<unsigned>(s.lastHeight);
++    std::vector<uint16_t> raw(static_cast<size_t>(width) * height * 4);
++    GLint prevFbo = 0;
++    glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++    s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, s.gl.stripFbo.get());
++    glReadBuffer(glFramebuffer::COLOR_ATTACHMENT0);
++    glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    glReadPixels(0, 0, s.lastWidth, s.lastHeight, GL_RGBA, GL_UNSIGNED_SHORT, raw.data());
++    s.gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++    packed.resize(raw.size());
++    for(size_t i = 0; i < raw.size(); i += 4)
++    {
++        packed[i] = static_cast<uint8_t>(raw[i] >> 8);
++        packed[i + 1] = static_cast<uint8_t>(raw[i] & 0xFF);
++        packed[i + 2] = static_cast<uint8_t>(raw[i + 1] >> 8);
++        packed[i + 3] = static_cast<uint8_t>(raw[i + 1] & 0xFF);
++    }
++    return true;
++}
++
++StripScope::StripScope(const Strip strip) : set_(state().strip)
++{
++    if(!set_)
++        return;
++    const State& s = state();
++    const auto m = static_cast<int>(s.margin);
++    // Window coordinates of the framebuffer: the view at the bottom right, the margin left and on top. The left strip
++    // ends below the corner, the top strip has it.
++    if(strip == Strip::Left)
++        glScissor(0, 0, m, s.height);
++    else
++        glScissor(0, s.height, s.width + m, m);
++}
++
++StripScope::~StripScope()
++{
++    if(!set_)
++        return;
++    flushBodies();
++    const State& s = state();
++    glScissor(s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
++}
++
++} // namespace graphicsMod::gbuffer
+diff --git a/libs/s25main/graphicsMod/GBuffer.h b/libs/s25main/graphicsMod/GBuffer.h
+new file mode 100644
+index 000000000..7cf0155d9
+--- /dev/null
++++ b/libs/s25main/graphicsMod/GBuffer.h
+@@ -0,0 +1,252 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "DrawPoint.h"
++#include "Point.h"
++#include "gameTypes/MapCoordinates.h"
++#include <array>
++#include <cstdint>
++#include <functional>
++#include <vector>
++
++class GameWorldBase;
++class noBase;
++namespace graphicsMod::maskProgram {
++struct Values;
++}
++namespace graphicsMod::frame {
++struct FrameContext;
++} // namespace graphicsMod::frame
++
++/// G-buffer of the world (graphics mod): a second render target
++/// of the mask pass with the absolute height and an object id per pixel, as input of a later ray marched shadow pass.
++///
++/// The mask pass draws as before into the mask of the world look (the mask stays the same bit for bit). The terrain
++/// heights (after the roads) and the bodies of the objects (recorded, after the objects) go into the G-buffer, its
++/// visible area at the bottom right (same projection, viewport moved by the margin). Shadows fall to the right and
++/// downwards, so casters left of and above the visible area matter too: a margin pass afterwards draws only the terrain
++/// heights and the objects there, with a projection moved by the margin, into the rest of the G-buffer. Its pixels
++/// differ slightly from those the main pass would draw (other rounding of the projection); they only feed the shadows.
++///
++/// Display only: no game state, only in the mask pass of the world look and only while the switch
++/// (setting "gbuffer") is on. Without it, the mask pass draws as before.
++namespace graphicsMod::gbuffer {
++
++/// Setting "gbuffer": 0 off (default), 1 the mask pass draws the G-buffer
++constexpr unsigned MAX_LEVEL = 1;
++void setLevel(unsigned level);
++unsigned getLevel();
++/// True if the next mask pass draws the G-buffer (switched on, not failed)
++bool isWanted();
++/// True if the G-buffer can be drawn (not failed): passes that read it (objectShadow) switch it on with them
++bool isAvailable();
++
++/// Margin left of and above the visible area in world pixels: the longest shadow (highest caster, Roman harbour
++/// 117 pixels, times 0.55 of the sun used by the ray marching)
++constexpr unsigned MARGIN_WORLD = 65;
++/// Reach of a sprite above its foot and to the sides (world pixels), for the objects of the margin pass
++constexpr int SPRITE_UP = 140;
++constexpr int SPRITE_SIDE = 80;
++/// Margin in screen pixels for screen pixels per world pixel (zoom times DPI scale)
++unsigned marginFor(float screenPerWorld);
++
++/// G-buffer: GL_RG16 (without GL 3 or ARB_texture_rg GL_RGBA16, blue and alpha unused), red = absolute height (ground
++/// height of the node plus the height above it, world pixels at zoom 1) * HEIGHT_SCALE, green = object id (0 terrain
++/// and nothing, else nodeId). A depth buffer (24 bit) beside it keeps the order of the bodies (flushBodies).
++constexpr float HEIGHT_SCALE = 64.f;
++constexpr float HEIGHT_MAX = 1023.f;
++/// Object id of a node: locally unique (repeats every 128 columns and 256 rows), 1..32768
++inline unsigned nodeId(const MapPoint pt)
++{
++    return 1u + (pt.x & 127u) + 128u * (pt.y & 255u);
++}
++
++/// Mask pass with the G-buffer: the mask is bound and drawn as before (PostChain::bindMask). The terrain heights and
++/// the bodies of the objects (recorded, flushBodies) go into the G-buffer with the margin, its visible part at the
++/// bottom right. drawMargin() then draws the margin. Throws if the driver lacks something (the
++/// switch then fails, the mask pass draws as before). extras: the figures of this pass go into the G-buffer if the
++/// extras are switched on (getExtras; false while no water reflection is drawn in this frame, e.g. far out). margin:
++/// false if only passes read it that stay in the view (water reflections): drawMargin() then draws nothing into the
++/// margin (its layout stays, so the view lands on the same pixels as with the margin drawn).
++class MaskScope
++{
++public:
++    MaskScope(unsigned width, unsigned height, float screenPerWorld, unsigned maskTexture, bool extras = false,
++              bool margin = true);
++    ~MaskScope();
++    MaskScope(const MaskScope&) = delete;
++    MaskScope& operator=(const MaskScope&) = delete;
++    /// After the main pass: calls draw with the margin pass set up (framebuffer, viewport, projection moved by the
++    /// margin); restores them afterwards
++    void drawMargin(const std::function<void()>& draw);
++
++private:
++    void restore();
++
++    bool active_;
++    bool drawMargin_;
++    std::array<int, 4> viewport_;
++};
++
++/// True while a MaskScope draws the G-buffer (main pass and margin pass)
++bool isActive();
++/// True in the margin pass: only the G-buffer is drawn there (the mask is complete), captureMask leaves out its draws
++/// and only records the bodies
++bool isMarginPass();
++/// Margin of the current (or last) G-buffer in screen pixels
++unsigned getMargin();
++/// Last error of the G-buffer (empty: none); after an error the switch stays without effect
++const char* getError();
++
++/// Object at a node (GameWorldView::drawObject): its sprite bodies write height and id into the G-buffer. footY: y of
++/// the node point in the drawing space of the sprites (a pixel without height map is footY - its y above the foot).
++class NodeScope
++{
++public:
++    NodeScope(const GameWorldBase& world, MapPoint pt, float footY);
++    ~NodeScope();
++    NodeScope(const NodeScope&) = delete;
++    NodeScope& operator=(const NodeScope&) = delete;
++
++private:
++    bool set_;
++};
++
++/// Object ids of figures: FIGURE_ID + figureId(pt), above every node id. Only the water reflections read them, the
++/// object shadows leave them out (figures have their own shadows).
++constexpr unsigned FIGURE_ID = 32768;
++/// Object id of the terrain of the swamp drawn as water (with the extras): the water reflections mirror into it too
++constexpr unsigned SWAMP_ID = 65535;
++/// Id of a figure at a node: like nodeId, but the row repeats every 128 rows (fits into 16 bits above FIGURE_ID)
++inline unsigned figureId(const MapPoint pt)
++{
++    return FIGURE_ID + 1u + (pt.x & 127u) + 128u * (pt.y & 127u);
++}
++/// Extras for the water reflections (switch water_reflection at level 2, read from the register): figures write their
++/// bodies into the G-buffer too (FigureScope, only in a MaskScope with extras) and the swamp drawn as water gets the id
++/// SWAMP_ID. Otherwise the G-buffer stays as before.
++bool getExtras();
++/// True in a MaskScope whose figures go into the G-buffer (extras switched on and wanted by the pass)
++bool hasPassExtras();
++/// Reach of the water reflections of a figure (graphicsMod::waterReflection, march up to U_MAX world pixels above the
++/// water, sprites up to SPRITE_SIDE to the sides, the foot up to a node away while walking): the water it can mirror in
++/// lies on the triangles of the nodes from REFLECT_ROWS_ABOVE rows above to REFLECT_ROWS_BELOW rows below its node and
++/// REFLECT_COLUMNS columns to each side
++constexpr int REFLECT_ROWS_ABOVE = 2;
++constexpr int REFLECT_ROWS_BELOW = 5;
++constexpr int REFLECT_COLUMNS = 5;
++/// Nodes (index y * width + x) whose figures can mirror in water: waterTriangles has 2 triangles per node (as
++/// TerrainRenderer), true for water and what is drawn as water. Wraps like the map. All true if the sizes do not fit.
++std::vector<bool> buildReflectingNodes(const std::vector<bool>& waterTriangles, unsigned width, unsigned height);
++/// In a pass with the extras the terrain hook sets the nodes figures can mirror on (buildReflectingNodes) in the frame
++/// context (frame::World::reflectingNodes): only figures on these nodes go into the G-buffer, the others cannot mirror
++/// in water. nullptr (the adapter clears it around each MaskScope): all figures.
++/// Figure (settler, animal, ship, fight) drawn at pos, the drawing position of the node it stands on or walks from (its
++/// position, else pt): its sprite bodies write height and figure id into the G-buffer. The foot is the position the
++/// figure is drawn at while walking, its ground height lies between the two nodes. Display only, reads the figure.
++class FigureScope
++{
++public:
++    FigureScope(const frame::FrameContext& context, const GameWorldBase& world, const noBase& figure,
++                const DrawPoint& pos, MapPoint pt = MapPoint::invalid());
++    ~FigureScope();
++    /// Thing without an object (boundary stone) at node pt, drawn with its foot at foot on ground altitude altitude
++    FigureScope(const frame::FrameContext& context, const GameWorldBase& world, MapPoint pt, const DrawPoint& foot,
++                float altitude);
++    FigureScope(const FigureScope&) = delete;
++    FigureScope& operator=(const FigureScope&) = delete;
++
++private:
++    bool set_;
++};
++/// Sprite drawn now (spriteHook::draw): its height map (hdAssets, 0 none) and the scale of its texture coordinates.
++/// With its texture and vertex arrays (2 floats per vertex) its body is recorded and drawn later (recordBody).
++class SpriteScope
++{
++public:
++    SpriteScope(unsigned heightTexture, const PointF& scale, unsigned texture = 0, const float* vertices = nullptr,
++                const float* texCoords = nullptr);
++    ~SpriteScope();
++    SpriteScope(const SpriteScope&) = delete;
++    SpriteScope& operator=(const SpriteScope&) = delete;
++
++private:
++    unsigned prevTexture_;
++    PointF prevScale_;
++    unsigned prevSpriteTexture_;
++    const float* prevVertices_;
++    const float* prevTexCoords_;
++};
++
++/// For captureMask: true if the body of the sprite drawn now goes into the G-buffer too (an object at a node in a pass
++/// with the G-buffer). The mask is drawn as before; the caller then records the body (recordBody) with the uniforms of
++/// the program of the mask pass. It is drawn a second time later, only into the G-buffer (a draw into both would leave
++/// the mask no longer bit for bit the same: llvmpipe rasterizes a single 8 bit target on another path; switching the
++/// draw buffers per sprite cost more than the whole mask pass).
++bool hasBody();
++/// Keeps the body (quad first..first+3 of the sprite's vertex arrays, its texture, the alpha test of the mode and the
++/// minimum alpha of the uniforms; the light texture does not count) for flushBodies. False if it cannot be kept (no
++/// vertex arrays known, not a quad): the body is missing in the G-buffer then.
++bool recordBody(const maskProgram::Values& values, unsigned light, int first, int count);
++/// Draws the recorded bodies into the G-buffer with a program of its own: in the main pass GameWorldView after its
++/// objects (the transformation is still that of the recorded draws), in the margin pass StripScope at its end. One
++/// draw per texture, height map and alpha test; a depth per body (its number in the frame) keeps the result that of
++/// drawing them one by one in their order.
++void flushBodies();
++
++/// Terrain (TerrainHook, in the main and in the margin pass): triangles with the absolute height per vertex, only into
++/// the G-buffer. positions: 2 floats per vertex in the drawing space (offset per run), heights: 1 float per vertex, or
++/// with swamp 2 floats per vertex (height, 1 on the swamp drawn as water: id SWAMP_ID, else 0); runs: first vertex,
++/// number of vertices and offset
++struct TerrainRun
++{
++    int first;
++    int count;
++    Position offset;
++};
++void drawTerrainHeights(const float* positions, const float* heights, const std::vector<TerrainRun>& runs,
++                        bool swamp = false);
++/// Nodes beyond the view the margin needs: columns to the left, rows above (0 outside of the margin pass)
++std::array<int, 2> getMarginNodes();
++
++/// Part of the margin the scissor of a StripScope keeps: the strip left of the view (its height) or the strip above it
++/// (its full width with the corner)
++enum class Strip
++{
++    Left,
++    Top
++};
++/// In the margin pass: what is drawn is cut to the strip. Outside of it nothing happens.
++class StripScope
++{
++public:
++    explicit StripScope(Strip strip);
++    ~StripScope();
++    StripScope(const StripScope&) = delete;
++    StripScope& operator=(const StripScope&) = delete;
++
++private:
++    bool set_;
++};
++
++/// The G-buffer of the last mask pass as a texture, for the passes of the same frame that read it (objectShadow).
++/// The visible pixel (x, y) (window coordinates, bottom-up) is the texel (x + margin, y); the margin lies left of and
++/// above it. False if there is none.
++struct Target
++{
++    unsigned texture;
++    /// Size of the texture (at least the visible size plus the margin)
++    int width, height;
++    unsigned margin;
++    /// Screen pixels per world pixel (zoom times DPI scale) of the mask pass
++    float screenPerWorld;
++};
++bool getTarget(Target& target);
++/// The G-buffer of the last mask pass (control channel): rows bottom-up as glReadPixels, 4 bytes per pixel = height
++/// (red) high, low byte, id (green) high, low byte; size with the margin. False if there is none.
++bool read(std::vector<uint8_t>& packed, unsigned& width, unsigned& height);
++
++} // namespace graphicsMod::gbuffer
+diff --git a/libs/s25main/graphicsMod/MaskBatch.cpp b/libs/s25main/graphicsMod/MaskBatch.cpp
+new file mode 100644
+index 000000000..fac6fff16
+--- /dev/null
++++ b/libs/s25main/graphicsMod/MaskBatch.cpp
+@@ -0,0 +1,262 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/MaskBatch.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <limits>
++
++namespace graphicsMod::maskBatch {
++namespace {
++    static_assert((GRID_SIZE & (GRID_SIZE - 1)) == 0, "the grid wraps around with a mask");
++
++    /// static_cast<int64_t>(std::floor(v)) without the call into the library where v fits (truncated towards zero
++    /// exactly, one less if that was rounding up)
++    int64_t floorToInt(const float v)
++    {
++        // Well below 2^63: the conversion to int64_t is defined
++        constexpr float FITS_INT64 = 4e18f;
++        if(!(std::abs(v) < FITS_INT64))
++            return static_cast<int64_t>(std::floor(v));
++        const auto t = static_cast<int64_t>(v);
++        return static_cast<float>(t) > v ? t - 1 : t;
++    }
++
++    /// Cells [from, to] of an extent of the drawing space along one axis, all of them if it is longer than the grid
++    /// (or not finite). One unit more on each side: a pixel on the edge of a box counts as covered.
++    void cellRange(float lo, float hi, int64_t& from, int64_t& to)
++    {
++        lo -= 1.f;
++        hi += 1.f;
++        if(!std::isfinite(lo) || !std::isfinite(hi) || !(hi - lo < CELL_SIZE * static_cast<float>(GRID_SIZE - 1)))
++        {
++            from = 0;
++            to = GRID_SIZE - 1;
++            return;
++        }
++        from = floorToInt(lo / CELL_SIZE);
++        to = floorToInt(hi / CELL_SIZE);
++    }
++
++    unsigned wrap(int64_t c) { return static_cast<unsigned>(static_cast<uint64_t>(c) & (GRID_SIZE - 1u)); }
++} // namespace
++
++size_t KeyHash::operator()(const Key& k) const
++{
++    // 2^64 divided by the golden ratio (Fibonacci hashing): spreads the bits of each part over the hash
++    constexpr uint64_t MUL = 0x9e3779b97f4a7c15ull;
++    uint64_t h = k.texture;
++    h = h * MUL ^ k.light;
++    unsigned bits = static_cast<unsigned>(k.kind) | (k.lit ? 4u : 0u);
++    for(unsigned i = 0; i < k.mask.size(); i++)
++        bits |= (k.mask[i] ? 8u : 0u) << i;
++    h = (h * MUL ^ bits) * MUL;
++    return static_cast<size_t>(h ^ (h >> 32));
++}
++
++Key makeKey(const Kind kind, const unsigned texture, const unsigned light, const std::array<GLboolean, 4>& mask,
++            const maskProgram::Values& values)
++{
++    Key key;
++    key.kind = kind;
++    key.texture = texture;
++    key.light = light;
++    key.mask = mask;
++    key.lit = values.mode == maskProgram::Mode::Light || values.mode == maskProgram::Mode::Sun;
++    if(key.lit)
++    {
++        const bool sun = values.mode == maskProgram::Mode::Sun;
++        key.uniforms = {values.lightScale[0], values.lightScale[1], sun ? values.steps : 0.f,
++                        sun ? values.full[0] : 0.f, sun ? values.full[1] : 0.f};
++    }
++    return key;
++}
++
++maskProgram::Values uniformsOf(const Key& key)
++{
++    maskProgram::Values values;
++    values.mode = maskProgram::Mode::Sun;
++    values.lightScale = {key.uniforms[0], key.uniforms[1]};
++    values.steps = key.uniforms[2];
++    values.full = {key.uniforms[3], key.uniforms[4]};
++    return values;
++}
++
++Batch::Batch() : slots_(1024), grid_(GRID_SIZE * GRID_SIZE) {}
++
++size_t Batch::findSlot(const Key& key) const
++{
++    const size_t mask = slots_.size() - 1;
++    for(size_t i = KeyHash()(key) & mask;; i = (i + 1) & mask)
++    {
++        const Slot& s = slots_[i];
++        if(s.epoch != epoch_ || s.key == key)
++            return i;
++    }
++}
++
++void Batch::growSlots()
++{
++    std::vector<Slot> old(slots_.size() * 2);
++    old.swap(slots_);
++    for(const Slot& s : old)
++    {
++        if(s.epoch == epoch_)
++            slots_[findSlot(s.key)] = s;
++    }
++}
++
++void Batch::add(const Key& key, const maskProgram::Values& values, const GLfloat* vertices, const GLfloat* texCoords,
++                const GLint first, const GLsizei count)
++{
++    if(count <= 0)
++        return;
++    float minX = std::numeric_limits<float>::max(), minY = minX;
++    float maxX = std::numeric_limits<float>::lowest(), maxY = maxX;
++    for(GLint v = first; v < first + count; v++)
++    {
++        minX = std::min(minX, vertices[2 * v]);
++        maxX = std::max(maxX, vertices[2 * v]);
++        minY = std::min(minY, vertices[2 * v + 1]);
++        maxY = std::max(maxY, vertices[2 * v + 1]);
++    }
++    int64_t x0, x1, y0, y1;
++    cellRange(minX, maxX, x0, x1);
++    cellRange(minY, maxY, y0, y1);
++    const auto kind = static_cast<unsigned>(key.kind);
++
++    // The run to join: the last one of the key, if no later run has a draw in the cells where the order matters
++    size_t slot = findSlot(key);
++    const bool known = slots_[slot].epoch == epoch_;
++    unsigned run = known ? slots_[slot].run : 0u;
++    if(run && run != runs_.size())
++    {
++        // Stops at the first cell with a later run
++        for(int64_t y = y0; y <= y1 && run; y++)
++        {
++            const Cell* row = &grid_[wrap(y) * GRID_SIZE];
++            for(int64_t x = x0; x <= x1; x++)
++            {
++                const Cell& c = row[wrap(x)];
++                if(c.epoch != epoch_)
++                    continue;
++                const auto& last = c.last;
++                uint32_t later = 0;
++                switch(key.kind)
++                {
++                    case Kind::Body: later = std::max({last[0], last[1], last[2]}); break;
++                    case Kind::Shadow: later = last[static_cast<unsigned>(Kind::Body)]; break;
++                    case Kind::Player:
++                        later =
++                          std::max(last[static_cast<unsigned>(Kind::Body)], last[static_cast<unsigned>(Kind::Player)]);
++                        break;
++                }
++                if(later > run)
++                {
++                    run = 0;
++                    break;
++                }
++            }
++        }
++    }
++    if(!run)
++    {
++        runs_.push_back(Run{key, 0, 0});
++        run = static_cast<unsigned>(runs_.size());
++        if(!known)
++        {
++            if(2 * (numKeys_ + 1) > slots_.size())
++            {
++                growSlots();
++                slot = findSlot(key);
++            }
++            slots_[slot] = Slot{epoch_, run, key};
++            numKeys_++;
++        } else
++            slots_[slot].run = run;
++    }
++    runs_[run - 1].size++;
++    for(int64_t y = y0; y <= y1; y++)
++    {
++        Cell* row = &grid_[wrap(y) * GRID_SIZE];
++        for(int64_t x = x0; x <= x1; x++)
++        {
++            Cell& c = row[wrap(x)];
++            if(c.epoch != epoch_)
++            {
++                c.epoch = epoch_;
++                c.last = {};
++            }
++            c.last[kind] = std::max(c.last[kind], run);
++        }
++    }
++
++    draws_.push_back(Draw{run, static_cast<GLint>(vertices_.size() / FLOATS_PER_VERTEX), count});
++    const maskProgram::DrawAttribute draw = maskProgram::drawAttribute(values);
++    const maskProgram::LightAttribute light = maskProgram::lightAttribute(values);
++    // In pieces through a buffer (resizing the vertices would clear them first)
++    constexpr GLint PIECE = 8;
++    std::array<GLfloat, PIECE * FLOATS_PER_VERTEX> piece;
++    for(GLint v = first; v < first + count;)
++    {
++        const GLint end = std::min(v + PIECE, first + count);
++        GLfloat* out = piece.data();
++        for(; v < end; v++, out += FLOATS_PER_VERTEX)
++        {
++            out[0] = vertices[2 * v];
++            out[1] = vertices[2 * v + 1];
++            out[2] = texCoords[2 * v];
++            out[3] = texCoords[2 * v + 1];
++            out[4] = draw[0];
++            out[5] = draw[1];
++            out[6] = draw[2];
++            out[7] = light[0];
++            out[8] = light[1];
++            out[9] = light[2];
++        }
++        vertices_.insert(vertices_.end(), piece.data(), out);
++    }
++}
++
++const std::vector<Run>& Batch::getRuns()
++{
++    size_t begin = 0;
++    for(Run& r : runs_)
++    {
++        r.begin = begin;
++        begin += r.size;
++    }
++    firsts_.resize(draws_.size());
++    counts_.resize(draws_.size());
++    // Each draw at the next place of its run (the draws of a run keep their order)
++    cursor_.resize(runs_.size());
++    for(size_t i = 0; i < runs_.size(); i++)
++        cursor_[i] = runs_[i].begin;
++    for(const Draw& d : draws_)
++    {
++        const size_t at = cursor_[d.run - 1]++;
++        firsts_[at] = d.first;
++        counts_[at] = d.count;
++    }
++    return runs_;
++}
++
++void Batch::clear()
++{
++    vertices_.clear();
++    draws_.clear();
++    runs_.clear();
++    numKeys_ = 0;
++    firsts_.clear();
++    counts_.clear();
++    if(++epoch_ == 0)
++    {
++        std::fill(grid_.begin(), grid_.end(), Cell());
++        std::fill(slots_.begin(), slots_.end(), Slot());
++        epoch_ = 1;
++    }
++}
++
++} // namespace graphicsMod::maskBatch
+diff --git a/libs/s25main/graphicsMod/MaskBatch.h b/libs/s25main/graphicsMod/MaskBatch.h
+new file mode 100644
+index 000000000..bad12c912
+--- /dev/null
++++ b/libs/s25main/graphicsMod/MaskBatch.h
+@@ -0,0 +1,143 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/MaskProgram.h"
++#include <glad/glad.h>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++/// Batch of the mask pass (captureMask::beginBatch): the sprite draws of the objects drawn from the object list are
++/// collected into runs of draws that share their state (kind, texture, map, write mask), a run is drawn with one call.
++/// A draw joins the last run of its state only if no draw between them may cover the same pixels where their order
++/// matters, so every pixel ends as the draws one by one left it:
++///
++/// - a body (red = layer, green and blue cleared, alpha = light or not written) keeps its place against every draw,
++/// - a shadow mark (blue only, blend MAX: the strongest shadow) only against bodies (the maximum of the marks does not
++///   depend on their order, player colors write green only),
++/// - a player color (green only) against bodies and player colors.
++///
++/// Where draws may cover the same pixels follows from their bounding boxes on a coarse grid of the drawing space (the
++/// cells wrap around, so a far away draw may count as near: never wrong, only joined less). No depth buffer for the
++/// order: with one attached llvmpipe rasterizes the edges of the quads differently (0.01-0.07 % of the mask pixels at
++/// zoom 0.5-1.5).
++///
++/// Only the data: no GL here (captureMask draws it). Display only, nothing of the game changes.
++namespace graphicsMod::maskBatch {
++
++enum class Kind : uint8_t
++{
++    Body,
++    Shadow,
++    Player
++};
++constexpr unsigned NUM_KINDS = 3;
++
++/// What the draws of a run share
++struct Key
++{
++    Kind kind = Kind::Body;
++    /// Texture on unit 0 and map on unit 1 (wall light, 0: none)
++    unsigned texture = 0;
++    unsigned light = 0;
++    /// Write mask of the draws (red, green, blue, alpha)
++    std::array<GLboolean, 4> mask{};
++    /// Draws of the light or the sun (wall light) with their uniforms (maskProgram::setUniforms: map scale, steps,
++    /// full shadow), else none
++    bool lit = false;
++    std::array<GLfloat, 5> uniforms{};
++
++    bool operator==(const Key& o) const
++    {
++        return kind == o.kind && texture == o.texture && light == o.light && mask == o.mask && lit == o.lit
++               && uniforms == o.uniforms; //-V550
++    }
++};
++
++/// Hash of a key, equal for equal keys (the uniforms do not count: +0 and -0 are equal)
++struct KeyHash
++{
++    size_t operator()(const Key& k) const;
++};
++
++/// Key of a draw with the values of the mask program
++Key makeKey(Kind kind, unsigned texture, unsigned light, const std::array<GLboolean, 4>& mask,
++            const maskProgram::Values& values);
++/// The uniforms of a lit key as values of the mask program (all of them set, mode Sun)
++maskProgram::Values uniformsOf(const Key& key);
++
++/// Vertex: position (2), texture coordinate (2), maskProgram::DrawAttribute (3), maskProgram::LightAttribute (3)
++constexpr unsigned FLOATS_PER_VERTEX = 10;
++/// Edge of a cell of the grid in units of the drawing space, and cells per side (wrapping around)
++constexpr float CELL_SIZE = 32.f;
++constexpr unsigned GRID_SIZE = 128;
++
++/// Draws of one key drawn with one call: first vertex and count of each in the vertices of the batch are
++/// Batch::getFirsts() and getCounts() from begin on, size of them
++struct Run
++{
++    Key key;
++    size_t begin = 0;
++    size_t size = 0;
++};
++
++class Batch
++{
++public:
++    Batch();
++    /// Adds a draw of count vertices from vertex first of the arrays (2 floats per vertex each) with the values of the
++    /// mask program
++    void add(const Key& key, const maskProgram::Values& values, const GLfloat* vertices, const GLfloat* texCoords,
++             GLint first, GLsizei count);
++    bool empty() const { return draws_.empty(); }
++    size_t getNumDraws() const { return draws_.size(); }
++    /// The vertices of all draws in the order they were added
++    const std::vector<GLfloat>& getVertices() const { return vertices_; }
++    /// The runs in the order to draw them, with the first vertices and counts of their draws (computed by getRuns)
++    const std::vector<Run>& getRuns();
++    const std::vector<GLint>& getFirsts() const { return firsts_; }
++    const std::vector<GLsizei>& getCounts() const { return counts_; }
++    /// Empties the batch (keeping its memory)
++    void clear();
++
++private:
++    struct Draw
++    {
++        unsigned run;
++        GLint first;
++        GLsizei count;
++    };
++    /// Per cell: the last run of each kind with a draw there (1-based, 0: none), valid in the batch `epoch` only
++    struct Cell
++    {
++        uint32_t epoch = 0;
++        std::array<uint32_t, NUM_KINDS> last{};
++    };
++    std::vector<GLfloat> vertices_;
++    std::vector<Draw> draws_;
++    std::vector<Run> runs_;
++    /// Per key the last run of it (1-based), open addressing over a power of two slots, valid in the batch `epoch`
++    /// only. A key that is not equal to itself (NaN in the uniforms) is never found, it starts a run each time.
++    struct Slot
++    {
++        uint32_t epoch = 0;
++        unsigned run = 0;
++        Key key;
++    };
++    std::vector<Slot> slots_;
++    size_t numKeys_ = 0;
++    /// The slot of key, or the free slot to put it in
++    size_t findSlot(const Key& key) const;
++    void growSlots();
++    std::vector<Cell> grid_;
++    uint32_t epoch_ = 1;
++    std::vector<GLint> firsts_;
++    std::vector<GLsizei> counts_;
++    std::vector<size_t> cursor_;
++};
++
++} // namespace graphicsMod::maskBatch
+diff --git a/libs/s25main/graphicsMod/ObjectList.cpp b/libs/s25main/graphicsMod/ObjectList.cpp
+new file mode 100644
+index 000000000..ed904f06b
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ObjectList.cpp
+@@ -0,0 +1,275 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/ObjectList.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/StreamArrays.h"
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++namespace graphicsMod::objectList {
++namespace {
++    constexpr size_t NOT_LISTED = std::numeric_limits<size_t>::max();
++
++    /// A scope open while recording. It goes into the list only when something is drawn in it: index NOT_LISTED until
++    /// then.
++    struct Open
++    {
++        Entry entry;
++        size_t index;
++        /// Size of the vertex data when it was opened
++        size_t data;
++        bool redraw;
++    };
++
++    struct State
++    {
++        bool requested = false;
++        bool recording = false;
++        /// Recorded completely (endImage) and usable
++        bool complete = false;
++        Key key;
++        std::vector<Entry> entries;
++        std::vector<GLfloat> data;
++        std::vector<Open> open;
++        /// Number of open scopes drawn again: what they draw is not recorded
++        unsigned redraws = 0;
++        /// Buffer object with the vertex data of the list (none yet: invalid), holding the list recorded last if
++        /// uploaded
++        gl::Buffer buffer;
++        bool uploaded = false;
++        /// The vertex data are bound from the buffer object (else from client arrays)
++        bool bound = false;
++    };
++
++    void releaseGl(bool /*contextCurrent*/);
++
++    State& state()
++    {
++        static State s;
++        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return s;
++    }
++
++    void releaseGl(bool /*contextCurrent*/)
++    {
++        State& s = state();
++        s.buffer.reset();
++        s.uploaded = false;
++        s.bound = false;
++    }
++
++    void stop(State& s)
++    {
++        s.recording = false;
++        s.complete = false;
++        s.uploaded = false;
++        s.entries.clear();
++        s.data.clear();
++        s.open.clear();
++        s.redraws = 0;
++    }
++
++    /// Something is drawn: the open scopes not yet in the list go into it, outermost first
++    void listOpen(State& s)
++    {
++        for(Open& o : s.open)
++        {
++            if(o.index == NOT_LISTED)
++            {
++                o.index = s.entries.size();
++                s.entries.push_back(o.entry);
++            }
++        }
++    }
++} // namespace
++
++void request()
++{
++    state().requested = true;
++}
++
++void beginImage(const Key& key)
++{
++    State& s = state();
++    stop(s);
++    if(!s.requested)
++        return;
++    s.requested = false;
++    s.recording = true;
++    s.key = key;
++}
++
++void endImage()
++{
++    State& s = state();
++    if(!s.recording)
++        return;
++    s.recording = false;
++    s.complete = s.open.empty();
++    s.open.clear();
++    s.redraws = 0;
++}
++
++bool isRecording()
++{
++    const State& s = state();
++    return s.recording && !s.redraws;
++}
++
++bool isUsable(const Key& key)
++{
++    const State& s = state();
++    return s.complete && s.key == key;
++}
++
++const std::vector<Entry>& entries()
++{
++    return state().entries;
++}
++
++const GLfloat* data(const Entry& sprite)
++{
++    const State& s = state();
++    // (vertices and texture coordinates, 2 floats each per vertex)
++    RTTR_Assert(sprite.kind == Kind::Sprite);
++    RTTR_Assert(sprite.data + static_cast<size_t>(sprite.numVertices) * 4u <= s.data.size());
++    return s.data.data() + sprite.data;
++}
++
++void bindData()
++{
++    State& s = state();
++    s.bound = false;
++    if(!glGenBuffers || !glBufferData || s.data.empty())
++        return;
++    if(!s.buffer.isValid())
++        s.buffer.create();
++    glBindBuffer(GL_ARRAY_BUFFER, s.buffer.get());
++    if(!s.uploaded)
++    {
++        streamArrays::bufferData(GL_ARRAY_BUFFER, s.data.size() * sizeof(GLfloat), s.data.data(), GL_STREAM_DRAW);
++        s.uploaded = true;
++    }
++    s.bound = true;
++}
++
++void unbindData()
++{
++    State& s = state();
++    if(s.bound)
++        glBindBuffer(GL_ARRAY_BUFFER, 0);
++    s.bound = false;
++}
++
++const GLfloat* glData(const Entry& sprite)
++{
++    const State& s = state();
++    if(!s.bound)
++        return data(sprite);
++    return reinterpret_cast<const GLfloat*>(static_cast<uintptr_t>(sprite.data) * sizeof(GLfloat));
++}
++
++void addSprite(const frame::SpriteTexture& texture, GLsizei numVertices, unsigned playerColor, bool shadow,
++               const frame::SpriteArrays* arrays)
++{
++    if(!isRecording())
++        return;
++    State& s = state();
++    if(!arrays || !arrays->vertices || !arrays->texCoords || numVertices <= 0)
++    {
++        stop(s);
++        return;
++    }
++    listOpen(s);
++    Entry e;
++    e.kind = Kind::Sprite;
++    e.texture = texture.texture;
++    e.hd = texture.hd;
++    e.shadow = shadow;
++    e.layer = captureMask::getLayer();
++    e.numVertices = numVertices;
++    e.playerColor = playerColor;
++    e.light = texture.light;
++    e.lightScale = texture.lightScale;
++    e.height = texture.height;
++    e.geometryScale = texture.geometryScale;
++    e.data = static_cast<uint32_t>(s.data.size());
++    const auto n = static_cast<size_t>(numVertices) * 2u;
++    s.data.insert(s.data.end(), arrays->vertices, arrays->vertices + n);
++    s.data.insert(s.data.end(), arrays->texCoords, arrays->texCoords + n);
++    s.entries.push_back(e);
++}
++
++void addOtherDraw()
++{
++    State& s = state();
++    if(!s.recording || s.redraws)
++        return;
++    // The innermost scope with an object of its own is drawn again; a boundary stone has none (GameWorldView draws it)
++    if(s.open.empty() || s.open.back().entry.kind == Kind::Stone)
++    {
++        stop(s);
++        return;
++    }
++    listOpen(s);
++    Open& o = s.open.back();
++    s.entries.resize(o.index + 1);
++    s.data.resize(o.data);
++    s.entries.back().kind = Kind::Redraw;
++    o.redraw = true;
++    s.redraws++;
++}
++
++Scope::Scope(Kind kind, const GameWorldBase* world, noBase* object, const FOWObject* fow, MapPoint pt,
++             const DrawPoint& pos, float altitude, bool redraw)
++    : open_(isRecording())
++{
++    if(!open_)
++        return;
++    State& s = state();
++    Entry e;
++    e.kind = redraw ? Kind::Redraw : kind;
++    e.scope = kind;
++    e.world = world;
++    e.object = object;
++    e.fow = fow;
++    e.pt = pt;
++    e.pos = pos;
++    e.altitude = altitude;
++    s.open.push_back(Open{e, NOT_LISTED, s.data.size(), redraw});
++    if(redraw)
++    {
++        // (drawn again: in the list whatever it draws)
++        listOpen(s);
++        s.redraws++;
++    }
++}
++
++Scope::~Scope()
++{
++    if(!open_)
++        return;
++    State& s = state();
++    // (stopped in between: nothing open any more)
++    if(!s.recording || s.open.empty())
++        return;
++    const bool redraw = s.open.back().redraw;
++    const bool listed = s.open.back().index != NOT_LISTED;
++    s.open.pop_back();
++    if(redraw)
++        s.redraws--;
++    else if(listed)
++    {
++        Entry e;
++        e.kind = Kind::End;
++        s.entries.push_back(e);
++    }
++}
++
++} // namespace graphicsMod::objectList
+diff --git a/libs/s25main/graphicsMod/ObjectList.h b/libs/s25main/graphicsMod/ObjectList.h
+new file mode 100644
+index 000000000..e6c784630
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ObjectList.h
+@@ -0,0 +1,137 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "CaptureMask.h"
++#include "DrawPoint.h"
++#include "Point.h"
++#include "graphicsMod/frame/SpriteDraw.h"
++#include "gameTypes/MapCoordinates.h"
++#include <glad/glad.h>
++#include <cstdint>
++#include <vector>
++
++class FOWObject;
++class GameWorldBase;
++class noBase;
++
++/// Object list of the mask pass (adapter): the image of the world records the objects it draws,
++/// sprite by sprite, and the mask pass that follows in the same frame draws this list with flat ids instead of going
++/// through the objects of the world a second time.
++///
++/// - Recorded: the scopes of the object hook (graphicsMod::objectHook, node objects, figures, objects in the fog of
++///   war, boundary stones) and every sprite drawn in them through the sprite hook, with its texture, vertex arrays,
++///   player color and mask layer, before the cast shadows leave out the shadow bitmaps of the original.
++/// - Drawn again instead: objects that draw differently in the mask pass (smoke and fire from a shader in the image,
++///   their sprites in the mask) and objects that draw something other than sprites (text). The mask pass draws them
++///   as before, in their scope at their place in the list.
++/// - Not usable (the mask pass goes through the objects as before): something other than sprites drawn outside of an
++///   object or in a boundary stone, a sprite without vertex arrays, or another view, offset, zoom or game frame than
++///   recorded.
++///
++/// Recorded only on request (request(), by the world look before its image and by the capture mode before an image
++/// with mask): without a mask pass nothing is recorded. Display only, nothing of the game changes.
++namespace graphicsMod::objectList {
++
++enum class Kind : uint8_t
++{
++    Node,   ///< scope of a node object (objectHook::NodeScope), up to its End
++    Figure, ///< scope of a figure (objectHook::FigureScope), up to its End
++    Fow,    ///< scope of an object in the fog of war (objectHook::FowScope), up to its End
++    Stone,  ///< scope of one boundary stone (objectHook::StoneScope), up to its End
++    End,    ///< end of the innermost open scope
++    Sprite, ///< a sprite (spriteHook::draw)
++    Redraw  ///< a node object, figure or fog object drawn again in its scope (no End)
++};
++
++/// View, camera and game frame of a list: it is drawn only for the same
++struct Key
++{
++    const void* view = nullptr;
++    DrawPoint offset;
++    Position firstPt, lastPt;
++    Extent size;
++    float zoom = 0.f;
++    unsigned gf = 0;
++    bool operator==(const Key& other) const
++    {
++        return view == other.view && offset == other.offset && firstPt == other.firstPt && lastPt == other.lastPt
++               && size == other.size && zoom == other.zoom && gf == other.gf; //-V550
++    }
++};
++
++/// One entry of the list. Scopes and redraws use the object fields, sprites the sprite fields.
++struct Entry
++{
++    Kind kind;
++    /// Scope and redraw: the kind of scope (a redraw keeps it)
++    Kind scope = Kind::Node;
++    // Scope: what the scope was opened with
++    const GameWorldBase* world = nullptr;
++    noBase* object = nullptr;
++    const FOWObject* fow = nullptr;
++    MapPoint pt;
++    DrawPoint pos;
++    float altitude = 0.f;
++    // Sprite: as the sprite hook draws it in the mask pass
++    unsigned texture = 0;
++    bool hd = false;
++    bool shadow = false;
++    captureMask::Layer layer = captureMask::Layer::Other;
++    GLsizei numVertices = 0;
++    unsigned playerColor = 0;
++    unsigned light = 0;
++    PointF lightScale = PointF(1.f, 1.f);
++    unsigned height = 0;
++    PointF geometryScale = PointF(1.f, 1.f);
++    /// Index of the vertices (2 floats per vertex) in data(), the texture coordinates follow
++    uint32_t data = 0;
++};
++
++/// The next image of the world (objects drawn outside of a mask) records its objects
++void request();
++/// Begin of the objects of an image of the world (objectHook::beginObjects outside of a mask): records if requested,
++/// else the list is no longer valid
++void beginImage(const Key& key);
++/// End of the objects (objectHook::endObjects)
++void endImage();
++/// True while the objects of an image are recorded (and not inside an object drawn again)
++bool isRecording();
++/// The list is complete and recorded for key
++bool isUsable(const Key& key);
++const std::vector<Entry>& entries();
++/// Vertex arrays of a sprite: vertices (2 floats per vertex), then the texture coordinates
++const GLfloat* data(const Entry& sprite);
++/// Mask pass: binds the vertex arrays of the list to GL_ARRAY_BUFFER (a buffer object, uploaded once per list; without
++/// buffer objects nothing, they are drawn from client arrays). With a threaded GL driver client arrays cost a copy per
++/// pointer and draw. Unbind before anything else draws (unbindData).
++void bindData();
++void unbindData();
++/// The vertex arrays of a sprite for gl*Pointer while bound (bindData), else as data()
++const GLfloat* glData(const Entry& sprite);
++
++/// Records a sprite drawn now (spriteHook::draw). Without vertex arrays the list is not usable.
++void addSprite(const frame::SpriteTexture& texture, GLsizei numVertices, unsigned playerColor, bool shadow,
++               const frame::SpriteArrays* arrays);
++/// Something other than a sprite is drawn now (text, captureMask::restoreState): the object drawn now is drawn again
++/// in the mask pass; outside of an object or in a boundary stone the list is not usable
++void addOtherDraw();
++
++/// Scope of the object hook in the list: begins it (or a redraw, if the object draws differently in the mask pass) and
++/// ends it. Does nothing while not recording.
++class Scope
++{
++public:
++    Scope(Kind kind, const GameWorldBase* world, noBase* object, const FOWObject* fow, MapPoint pt,
++          const DrawPoint& pos, float altitude = 0.f, bool redraw = false);
++    ~Scope();
++    Scope(const Scope&) = delete;
++    Scope& operator=(const Scope&) = delete;
++
++private:
++    bool open_;
++};
++
++} // namespace graphicsMod::objectList
+diff --git a/libs/s25main/graphicsMod/frame/GBuffer.body.frag.glsl b/libs/s25main/graphicsMod/frame/GBuffer.body.frag.glsl
+new file mode 100644
+index 000000000..438fa3870
+--- /dev/null
++++ b/libs/s25main/graphicsMod/frame/GBuffer.body.frag.glsl
+@@ -0,0 +1,28 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform sampler2D tex;
++uniform sampler2D heightTex;
++// Alpha test: 1 that of the fixed function on 8 bits (maskProgram mode flat), 0 alpha above minAlpha (light, sun)
++uniform float quantized;
++uniform float minAlpha;
++// 1 with height map (its texture coordinate = that of the image * gbScale)
++uniform float hasHeight;
++uniform vec2 gbScale;
++varying vec3 node;
++varying float objY;
++void main()
++{
++    vec4 t = texture2D(tex, gl_TexCoord[0].st);
++    if(quantized > 0.5)
++    {
++        if(floor(t.a * 255.0 + 0.5) <= floor(minAlpha * 255.0 + 0.5))
++            discard;
++    } else if(t.a <= minAlpha)
++        discard;
++    // Height map: 8 bit, 0.5 world pixels per step (hdAssets GBUFFER_HEIGHT_STEP), else the height above the foot
++    float h = hasHeight > 0.5 ? texture2D(heightTex, gl_TexCoord[0].st * gbScale).r * 127.5 : max(node.y - objY, 0.0);
++    gl_FragData[0] = vec4(floor(clamp(node.x + h, 0.0, 1023.0) * 64.0 + 0.5) / 65535.0, node.z / 65535.0, 0.0, 0.0);
++}
+diff --git a/libs/s25main/graphicsMod/frame/GBuffer.body.vert.glsl b/libs/s25main/graphicsMod/frame/GBuffer.body.vert.glsl
+new file mode 100644
+index 000000000..de9f76e9d
+--- /dev/null
++++ b/libs/s25main/graphicsMod/frame/GBuffer.body.vert.glsl
+@@ -0,0 +1,16 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++attribute vec4 body;
++varying vec3 node;
++varying float objY;
++void main()
++{
++    gl_Position = ftransform();
++    gl_Position.z = body.w * gl_Position.w;
++    gl_TexCoord[0] = gl_TextureMatrix[0] * gl_MultiTexCoord0;
++    node = body.xyz;
++    objY = gl_Vertex.y;
++}
+diff --git a/libs/s25main/graphicsMod/frame/GBuffer.height.frag.glsl b/libs/s25main/graphicsMod/frame/GBuffer.height.frag.glsl
+new file mode 100644
+index 000000000..7c9f14709
+--- /dev/null
++++ b/libs/s25main/graphicsMod/frame/GBuffer.height.frag.glsl
+@@ -0,0 +1,12 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++varying float height;
++varying float swamp;
++void main()
++{
++    // Green: 0 (no object), the swamp drawn as water 1 (id 65535, only with the extras of the water reflections)
++    gl_FragData[0] = vec4(floor(clamp(height, 0.0, 1023.0) * 64.0 + 0.5) / 65535.0, step(0.5, swamp), 0.0, 0.0);
++}
+diff --git a/libs/s25main/graphicsMod/frame/GBuffer.height.vert.glsl b/libs/s25main/graphicsMod/frame/GBuffer.height.vert.glsl
+new file mode 100644
+index 000000000..843a8ee1a
+--- /dev/null
++++ b/libs/s25main/graphicsMod/frame/GBuffer.height.vert.glsl
+@@ -0,0 +1,13 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++varying float height;
++varying float swamp;
++void main()
++{
++    gl_Position = ftransform();
++    height = gl_MultiTexCoord0.x;
++    swamp = gl_MultiTexCoord0.y;
++}
+diff --git a/libs/s25main/graphicsMod/light/switches.inc b/libs/s25main/graphicsMod/light/switches.inc
+index 66874f8de..2d6254ad3 100644
+--- a/libs/s25main/graphicsMod/light/switches.inc
++++ b/libs/s25main/graphicsMod/light/switches.inc
+@@ -18,3 +18,6 @@ GM_SWITCH(wall_light_slope_objects, Light, false, false, 0, 1, 0, 1, 1, Internal
+ GM_SWITCH(wall_light_sun_height, Light, false, false, 0, 3, 0, 1, 1, Internal, Accepted, "2026-10-24",
+           gettext_noop("Light & shadow"), gettext_noop("Light"), gettext_noop("Wall light: fine values"), "wall_light",
+           gettext_noop("Wall light: objects in the mountain shadow by height (0 off, 1 soft, 2/3 steps)"))
++GM_SWITCH(gbuffer, Diagnosis, false, false, 0, 1, 0, 1, 1, Fixed, Accepted, "2026-10-24",
++          gettext_noop("Light & shadow"), gettext_noop("Shadows"), gettext_noop("G-buffer"), "",
++          gettext_noop("G-buffer in the mask pass"))
+diff --git a/libs/s25main/graphicsMod/water/switches.inc b/libs/s25main/graphicsMod/water/switches.inc
+index c6fd545a1..d08cc85cd 100644
+--- a/libs/s25main/graphicsMod/water/switches.inc
++++ b/libs/s25main/graphicsMod/water/switches.inc
+@@ -51,6 +51,9 @@ GM_SWITCH(water_river_view, Water, true, false, 0, 1, 0x03, 1, 1, Diagnosis, Dia
+ GM_SWITCH(water_toxic, Water, false, true, 0, 5, 0, 5, 5, Switch, Accepted, "2026-10-24",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Water"), "water",
+           gettext_noop("Toxic mud"))
++GM_SWITCH(water_reflection, Water, false, true, 0, 2, 0, 2, 2, Switch, Accepted, "2026-10-24",
++          gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Reflections"), "water",
++          gettext_noop("Reflections in the water"))
+ GM_SWITCH(water_wake, Water, false, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Water decoration"), "water",
+           gettext_noop("Wake behind ships"))
+diff --git a/tests/s25Main/simple/testMaskBatch.cpp b/tests/s25Main/simple/testMaskBatch.cpp
+new file mode 100644
+index 000000000..0bc90aabe
+--- /dev/null
++++ b/tests/s25Main/simple/testMaskBatch.cpp
+@@ -0,0 +1,341 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/MaskBatch.h"
++#include "graphicsMod/MaskProgram.h"
++#include <boost/test/unit_test.hpp>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <ostream>
++#include <vector>
++
++namespace mb = graphicsMod::maskBatch;
++namespace mp = graphicsMod::maskProgram;
++
++namespace {
++constexpr std::array<GLboolean, 4> BODY = {GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE};
++constexpr std::array<GLboolean, 4> SHADOW = {GL_FALSE, GL_FALSE, GL_TRUE, GL_FALSE};
++constexpr std::array<GLboolean, 4> PLAYER = {GL_FALSE, GL_TRUE, GL_FALSE, GL_FALSE};
++
++mp::Values flat(std::array<GLfloat, 3> color, GLfloat minAlpha = 0.5f)
++{
++    mp::Values v;
++    v.mode = mp::Mode::Flat;
++    v.color = color;
++    v.minAlpha = minAlpha;
++    return v;
++}
++
++/// A sprite of two quads (8 vertices) of 10 x 10 units each at (x, y), texture coordinate (i / 8, 1 - i / 8)
++struct Sprite
++{
++    std::array<GLfloat, 16> vertices{}, texCoords{};
++    Sprite(float x, float y)
++    {
++        const std::array<float, 8> corners = {0.f, 0.f, 10.f, 0.f, 10.f, 10.f, 0.f, 10.f};
++        for(unsigned i = 0; i < 8; i++)
++        {
++            vertices[i * 2] = x + corners[(i % 4) * 2];
++            vertices[i * 2 + 1] = y + corners[(i % 4) * 2 + 1];
++            texCoords[i * 2] = static_cast<float>(i) / 8.f;
++            texCoords[i * 2 + 1] = 1.f - static_cast<float>(i) / 8.f;
++        }
++    }
++};
++
++mb::Key body(unsigned texture)
++{
++    return mb::makeKey(mb::Kind::Body, texture, 0, BODY, flat({}));
++}
++mb::Key shadow(unsigned texture)
++{
++    return mb::makeKey(mb::Kind::Shadow, texture, 0, SHADOW, flat({0.f, 0.f, 1.f}, 0.f));
++}
++mb::Key player(unsigned texture)
++{
++    return mb::makeKey(mb::Kind::Player, texture, 0, PLAYER, flat({}));
++}
++
++/// Adds the first quad of a sprite at (x, y)
++void add(mb::Batch& batch, const mb::Key& key, float x, float y = 0.f)
++{
++    const Sprite s(x, y);
++    batch.add(key, flat({}), s.vertices.data(), s.texCoords.data(), 0, 4);
++}
++
++/// Per run its texture and the first vertices of its draws (vertex 4 n = the n-th draw added)
++struct RunOf
++{
++    unsigned texture;
++    std::vector<GLint> firsts;
++    bool operator==(const RunOf& o) const { return texture == o.texture && firsts == o.firsts; }
++};
++std::ostream& operator<<(std::ostream& os, const RunOf& r)
++{
++    os << "tex " << r.texture << ":";
++    for(const GLint f : r.firsts)
++        os << " " << f / 4;
++    return os;
++}
++std::vector<RunOf> runsOf(mb::Batch& batch)
++{
++    std::vector<RunOf> result;
++    for(const mb::Run& r : batch.getRuns())
++    {
++        RunOf run{r.key.texture, {}};
++        for(size_t i = r.begin; i < r.begin + r.size; i++)
++        {
++            run.firsts.push_back(batch.getFirsts()[i]);
++            BOOST_TEST(batch.getCounts()[i] == 4);
++        }
++        result.push_back(run);
++    }
++    return result;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(MaskBatch)
++
++BOOST_AUTO_TEST_CASE(DrawAttributeCodes)
++{
++    // Flat: color code r * 65536 + g * 256 + b of the 8 bit channels, exact in float
++    const mp::DrawAttribute bodyValues = mp::drawAttribute(flat({3.f / 255.f, 0.f, 0.f}, 0.5f));
++    BOOST_TEST(bodyValues[0] == 0.f);
++    BOOST_TEST(bodyValues[1] == 0.5f);
++    BOOST_TEST(bodyValues[2] == 3.f * 65536.f);
++    BOOST_TEST(mp::drawAttribute(flat({1.f, 1.f, 1.f}))[2] == 16777215.f);
++    BOOST_TEST(mp::drawAttribute(flat({0.f, 7.f / 255.f, 0.f}))[2] == 7.f * 256.f);
++    // Soft shadow: the strength; light and sun: the layer code
++    mp::Values soft;
++    soft.mode = mp::Mode::SoftShadow;
++    soft.strength = 255.f / 64.f;
++    BOOST_TEST(mp::drawAttribute(soft)[0] == 1.f);
++    BOOST_TEST(mp::drawAttribute(soft)[2] == 255.f / 64.f);
++    mp::Values sun;
++    sun.mode = mp::Mode::Sun;
++    sun.layer = 5.f / 255.f;
++    sun.foot = 12.f;
++    sun.shadow = {3.f, 4.f};
++    BOOST_TEST(mp::drawAttribute(sun)[0] == 3.f);
++    BOOST_TEST(mp::drawAttribute(sun)[2] == 5.f);
++    const mp::LightAttribute sunLight = mp::lightAttribute(sun);
++    BOOST_TEST(sunLight[0] == 12.f);
++    BOOST_TEST(sunLight[1] == 3.f);
++    BOOST_TEST(sunLight[2] == 4.f);
++    mp::Values light;
++    light.mode = mp::Mode::Light;
++    light.slope = {2.f, -1.f};
++    const mp::LightAttribute slope = mp::lightAttribute(light);
++    BOOST_TEST(slope[0] == 2.f);
++    BOOST_TEST(slope[1] == -1.f);
++    BOOST_TEST(slope[2] == 0.f);
++    BOOST_TEST(mp::lightAttribute(flat({0.f, 0.f, 0.f}))[0] == 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(RoundHalfAwayAsLround)
++{
++    // Both are monotonic step functions with their steps at the halves: equal at each half and the float before it
++    // means equal in between (here [-1024, 1024], the codes are in [0, 255])
++    for(int k = -1024; k < 1024; k++)
++    {
++        const float half = static_cast<float>(k) + 0.5f;
++        for(const float v : {half, std::nextafter(half, -2048.f), std::nextafter(half, 2048.f)})
++            BOOST_TEST(mp::roundHalfAway(v) == std::lround(v));
++    }
++    // A sweep over the floats in [0, 256), the colors and layers as codes
++    unsigned differ = 0;
++    const auto fromBits = [](uint32_t bits) {
++        float f;
++        std::memcpy(&f, &bits, sizeof(f));
++        return f;
++    };
++    for(uint32_t bits = 0; fromBits(bits) < 256.f; bits += 997)
++        differ += mp::roundHalfAway(fromBits(bits)) != std::lround(fromBits(bits)) ? 1u : 0u;
++    BOOST_TEST(differ == 0u);
++    for(const float v : {0.f, -0.f, 0.49999997f, -0.49999997f, 8388607.5f, 16777216.f, -16777216.f, 1e12f, -1e12f})
++        BOOST_TEST(mp::roundHalfAway(v) == std::lround(v));
++}
++
++BOOST_AUTO_TEST_CASE(KeysOfDraws)
++{
++    // Unlit draws: the uniforms do not count, the texture, map, kind and mask do
++    const mb::Key a = mb::makeKey(mb::Kind::Body, 3, 0, BODY, flat({1.f / 255.f, 0.f, 0.f}));
++    const mb::Key b = mb::makeKey(mb::Kind::Body, 3, 0, BODY, flat({2.f / 255.f, 0.f, 0.f}, 0.f));
++    BOOST_TEST((a == b));
++    BOOST_TEST(mb::KeyHash()(a) == mb::KeyHash()(b));
++    BOOST_TEST(!(a == mb::makeKey(mb::Kind::Body, 4, 0, BODY, flat({}))));
++    BOOST_TEST(!(a == mb::makeKey(mb::Kind::Body, 3, 9, BODY, flat({}))));
++    BOOST_TEST(!(a == mb::makeKey(mb::Kind::Player, 3, 0, BODY, flat({}))));
++    BOOST_TEST(!(a == mb::makeKey(mb::Kind::Body, 3, 0, {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE}, flat({}))));
++    // Lit draws: their uniforms are part of the key, the attributes are not
++    mp::Values sun;
++    sun.mode = mp::Mode::Sun;
++    sun.lightScale = {0.5f, 0.25f};
++    sun.steps = 4.f;
++    sun.full = {0.75f, -2.f};
++    sun.foot = 10.f;
++    const mb::Key lit = mb::makeKey(mb::Kind::Body, 3, 9, BODY, sun);
++    BOOST_TEST(lit.lit);
++    mp::Values sun2 = sun;
++    sun2.foot = 20.f;
++    sun2.layer = 7.f / 255.f;
++    BOOST_TEST((lit == mb::makeKey(mb::Kind::Body, 3, 9, BODY, sun2)));
++    sun2.steps = 2.f;
++    BOOST_TEST(!(lit == mb::makeKey(mb::Kind::Body, 3, 9, BODY, sun2)));
++    const mp::Values back = mb::uniformsOf(lit);
++    BOOST_TEST((back.mode == mp::Mode::Sun));
++    BOOST_TEST(back.lightScale[0] == 0.5f);
++    BOOST_TEST(back.lightScale[1] == 0.25f);
++    BOOST_TEST(back.steps == 4.f);
++    BOOST_TEST(back.full[0] == 0.75f);
++    BOOST_TEST(back.full[1] == -2.f);
++    // Light: steps and full shadow do not count
++    mp::Values light = sun;
++    light.mode = mp::Mode::Light;
++    mp::Values light2 = light;
++    light2.steps = 1.f;
++    light2.full = {};
++    BOOST_TEST((mb::makeKey(mb::Kind::Body, 3, 9, BODY, light) == mb::makeKey(mb::Kind::Body, 3, 9, BODY, light2)));
++    BOOST_TEST(!(mb::makeKey(mb::Kind::Body, 3, 9, BODY, light) == lit));
++}
++
++BOOST_AUTO_TEST_CASE(BodiesKeepTheirOrderWhereTheyOverlap)
++{
++    mb::Batch batch;
++    BOOST_TEST(batch.empty());
++    // Far apart: the third joins the first, past the second
++    add(batch, body(1), 0.f);
++    add(batch, body(2), 1000.f);
++    add(batch, body(1), 2000.f);
++    BOOST_TEST(batch.getNumDraws() == 3u);
++    BOOST_TEST(runsOf(batch) == (std::vector<RunOf>{{1, {0, 8}}, {2, {4}}}), boost::test_tools::per_element());
++    batch.clear();
++    BOOST_TEST(batch.empty());
++    BOOST_TEST(batch.getVertices().empty());
++    // Overlapping (or near, in the same cell): drawn in their order
++    add(batch, body(1), 0.f);
++    add(batch, body(2), 5.f);
++    add(batch, body(1), 0.f);
++    add(batch, body(2), 10.5f, 10.5f);
++    BOOST_TEST(runsOf(batch) == (std::vector<RunOf>{{1, {0}}, {2, {4}}, {1, {8}}, {2, {12}}}),
++               boost::test_tools::per_element());
++    batch.clear();
++    // The same key one after the other joins, overlapping or not
++    add(batch, body(1), 0.f);
++    add(batch, body(1), 0.f);
++    add(batch, body(1), 3000.f);
++    BOOST_TEST(runsOf(batch) == (std::vector<RunOf>{{1, {0, 4, 8}}}), boost::test_tools::per_element());
++    batch.clear();
++    // A body past a shadow mark or a player color it overlaps: no
++    add(batch, body(1), 0.f);
++    add(batch, shadow(5), 0.f);
++    add(batch, body(1), 0.f);
++    add(batch, player(1), 100.f);
++    add(batch, body(1), 100.f);
++    BOOST_TEST(runsOf(batch) == (std::vector<RunOf>{{1, {0}}, {5, {4}}, {1, {8}}, {1, {12}}, {1, {16}}}),
++               boost::test_tools::per_element());
++    // (the cells wrap around: a draw a whole grid away counts as near)
++    batch.clear();
++    const float grid = mb::CELL_SIZE * static_cast<float>(mb::GRID_SIZE);
++    add(batch, body(1), 0.f);
++    add(batch, body(2), grid);
++    add(batch, body(1), 0.f, grid);
++    BOOST_TEST(runsOf(batch).size() == 3u);
++}
++
++BOOST_AUTO_TEST_CASE(ShadowsAndPlayerColorsCommute)
++{
++    mb::Batch batch;
++    // Shadow marks pass shadow marks and player colors, not bodies
++    add(batch, shadow(5), 0.f);
++    add(batch, shadow(6), 0.f);
++    add(batch, player(1), 0.f);
++    add(batch, shadow(5), 0.f);
++    add(batch, body(2), 0.f);
++    add(batch, shadow(6), 0.f);
++    BOOST_TEST(runsOf(batch) == (std::vector<RunOf>{{5, {0, 12}}, {6, {4}}, {1, {8}}, {2, {16}}, {6, {20}}}),
++               boost::test_tools::per_element());
++    batch.clear();
++    // Player colors pass shadow marks, not other player colors or bodies
++    add(batch, player(1), 0.f);
++    add(batch, shadow(5), 0.f);
++    add(batch, player(1), 0.f);
++    add(batch, player(2), 0.f);
++    add(batch, player(1), 0.f);
++    BOOST_TEST(runsOf(batch) == (std::vector<RunOf>{{1, {0, 8}}, {5, {4}}, {2, {12}}, {1, {16}}}),
++               boost::test_tools::per_element());
++    // A draw joins only the last run of its key
++    batch.clear();
++    add(batch, body(1), 0.f);
++    add(batch, body(2), 0.f);
++    add(batch, body(1), 0.f);
++    add(batch, body(3), 500.f);
++    add(batch, body(1), 1000.f);
++    BOOST_TEST(runsOf(batch) == (std::vector<RunOf>{{1, {0}}, {2, {4}}, {1, {8, 16}}, {3, {12}}}),
++               boost::test_tools::per_element());
++}
++
++BOOST_AUTO_TEST_CASE(ManyKeys)
++{
++    // More keys than the batch has slots at first: each is found again after it grew, also after a clear
++    mb::Batch batch;
++    constexpr unsigned NUM = 3000;
++    for(unsigned round = 0; round < 2; round++)
++    {
++        for(unsigned pass = 0; pass < 2; pass++)
++        {
++            for(unsigned t = 1; t <= NUM; t++)
++                add(batch, shadow(t), 0.f);
++        }
++        const std::vector<mb::Run>& runs = batch.getRuns();
++        BOOST_TEST_REQUIRE(runs.size() == NUM);
++        for(unsigned t = 1; t <= NUM; t++)
++        {
++            BOOST_TEST(runs[t - 1].key.texture == t);
++            BOOST_TEST(runs[t - 1].size == 2u);
++            BOOST_TEST(batch.getFirsts()[runs[t - 1].begin + 1] == static_cast<GLint>(4 * (NUM + t - 1)));
++        }
++        batch.clear();
++    }
++}
++
++BOOST_AUTO_TEST_CASE(Vertices)
++{
++    mb::Batch batch;
++    const Sprite s(10.f, 20.f);
++    // The second quad of a sprite, a player color
++    batch.add(player(1), flat({0.f, 2.f / 255.f, 0.f}), s.vertices.data(), s.texCoords.data(), 4, 4);
++    mp::Values sun;
++    sun.mode = mp::Mode::Sun;
++    sun.layer = 5.f / 255.f;
++    sun.minAlpha = 0.25f;
++    sun.foot = 12.f;
++    sun.shadow = {3.f, 4.f};
++    batch.add(mb::makeKey(mb::Kind::Body, 1, 9, BODY, sun), sun, s.vertices.data(), s.texCoords.data(), 0, 8);
++    BOOST_TEST(batch.getNumDraws() == 2u);
++    // Position, texture coordinate, draw values, light values, in the order added
++    const std::vector<GLfloat>& v = batch.getVertices();
++    BOOST_TEST_REQUIRE(v.size() == 12u * mb::FLOATS_PER_VERTEX);
++    const std::vector<GLfloat> first(v.begin(), v.begin() + mb::FLOATS_PER_VERTEX);
++    BOOST_TEST(first
++                 == (std::vector<GLfloat>{s.vertices[8], s.vertices[9], s.texCoords[8], s.texCoords[9], 0.f, 0.5f,
++                                          512.f, 0.f, 0.f, 0.f}),
++               boost::test_tools::per_element());
++    const size_t lit = 4u * mb::FLOATS_PER_VERTEX;
++    const std::vector<GLfloat> second(v.begin() + lit, v.begin() + lit + mb::FLOATS_PER_VERTEX);
++    BOOST_TEST(second
++                 == (std::vector<GLfloat>{s.vertices[0], s.vertices[1], s.texCoords[0], s.texCoords[1], 3.f, 0.25f, 5.f,
++                                          12.f, 3.f, 4.f}),
++               boost::test_tools::per_element());
++    BOOST_TEST(v[11u * mb::FLOATS_PER_VERTEX + 1] == s.vertices[15]);
++    // A draw of 8 vertices
++    const std::vector<mb::Run>& runs = batch.getRuns();
++    BOOST_TEST_REQUIRE(runs.size() == 2u);
++    BOOST_TEST(batch.getFirsts()[runs[1].begin] == 4);
++    BOOST_TEST(batch.getCounts()[runs[1].begin] == 8);
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testObjectList.cpp b/tests/s25Main/simple/testObjectList.cpp
+new file mode 100644
+index 000000000..859d8e3f3
+--- /dev/null
++++ b/tests/s25Main/simple/testObjectList.cpp
+@@ -0,0 +1,193 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/ObjectList.h"
++#include <boost/test/unit_test.hpp>
++#include <array>
++
++namespace ol = graphicsMod::objectList;
++
++namespace {
++ol::Key makeKey(unsigned gf = 7)
++{
++    ol::Key key;
++    static const int view = 0;
++    key.view = &view;
++    key.offset = DrawPoint(10, 20);
++    key.firstPt = Position(-1, -2);
++    key.lastPt = Position(30, 40);
++    key.size = Extent(800, 600);
++    key.zoom = 1.f;
++    key.gf = gf;
++    return key;
++}
++
++/// A sprite of 4 vertices: vertex i at (base + i, base - i), texture coordinate (i / 4, 1 - i / 4)
++struct Sprite
++{
++    std::array<GLfloat, 8> vertices{}, texCoords{};
++    graphicsMod::frame::SpriteArrays arrays;
++    graphicsMod::frame::SpriteTexture texture;
++    explicit Sprite(float base, unsigned tex)
++    {
++        for(unsigned i = 0; i < 4; i++)
++        {
++            vertices[i * 2] = base + static_cast<float>(i);
++            vertices[i * 2 + 1] = base - static_cast<float>(i);
++            texCoords[i * 2] = static_cast<float>(i) / 4.f;
++            texCoords[i * 2 + 1] = 1.f - static_cast<float>(i) / 4.f;
++        }
++        arrays.vertices = vertices.data();
++        arrays.texCoords = texCoords.data();
++        texture.texture = tex;
++    }
++    void add() const { ol::addSprite(texture, 4, 0, false, &arrays); }
++};
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(ObjectListSuite)
++
++BOOST_AUTO_TEST_CASE(RecordsOnlyOnRequest)
++{
++    const Sprite sprite(1.f, 5);
++    ol::beginImage(makeKey());
++    BOOST_TEST(!ol::isRecording());
++    ol::endImage();
++    BOOST_TEST(!ol::isUsable(makeKey()));
++
++    ol::request();
++    ol::beginImage(makeKey());
++    BOOST_TEST(ol::isRecording());
++    sprite.add();
++    ol::endImage();
++    BOOST_TEST(!ol::isRecording());
++    BOOST_TEST(ol::isUsable(makeKey()));
++    // Another frame of the game or another camera: not usable
++    BOOST_TEST(!ol::isUsable(makeKey(8)));
++    // The next image without a request ends it
++    ol::beginImage(makeKey());
++    ol::endImage();
++    BOOST_TEST(!ol::isUsable(makeKey()));
++}
++
++BOOST_AUTO_TEST_CASE(KeepsScopesSpritesAndArrays)
++{
++    const Sprite a(1.f, 5), b(100.f, 6);
++    ol::request();
++    ol::beginImage(makeKey());
++    {
++        const ol::Scope stone(ol::Kind::Stone, nullptr, nullptr, nullptr, MapPoint(2, 3), DrawPoint(4, 5), 1.5f);
++        a.add();
++    }
++    {
++        const captureMask::ScopedLayer layer(captureMask::Layer::Tree);
++        const ol::Scope node(ol::Kind::Node, nullptr, nullptr, nullptr, MapPoint(1, 1), DrawPoint(7, 8));
++        b.add();
++    }
++    ol::endImage();
++    BOOST_TEST_REQUIRE(ol::isUsable(makeKey()));
++    const auto& e = ol::entries();
++    BOOST_TEST_REQUIRE(e.size() == 6u);
++    BOOST_TEST((e[0].kind == ol::Kind::Stone));
++    BOOST_TEST((e[0].pt == MapPoint(2, 3)));
++    BOOST_TEST(e[0].altitude == 1.5f);
++    BOOST_TEST((e[1].kind == ol::Kind::Sprite));
++    BOOST_TEST((e[2].kind == ol::Kind::End));
++    BOOST_TEST((e[3].kind == ol::Kind::Node));
++    BOOST_TEST((e[4].kind == ol::Kind::Sprite));
++    BOOST_TEST((e[4].layer == captureMask::Layer::Tree));
++    BOOST_TEST(e[4].texture == 6u);
++    BOOST_TEST((e[5].kind == ol::Kind::End));
++    const GLfloat* data = ol::data(e[4]);
++    for(unsigned i = 0; i < 8; i++)
++    {
++        BOOST_TEST(data[i] == b.vertices[i]);
++        BOOST_TEST(data[8 + i] == b.texCoords[i]);
++    }
++    BOOST_TEST(ol::data(e[1])[0] == 1.f);
++}
++
++BOOST_AUTO_TEST_CASE(DropsEmptyScopes)
++{
++    const Sprite a(1.f, 5);
++    ol::request();
++    ol::beginImage(makeKey());
++    {
++        // A figure drawing nothing: nothing for the mask pass
++        const ol::Scope figure(ol::Kind::Figure, nullptr, nullptr, nullptr, MapPoint(1, 2), DrawPoint(0, 0));
++    }
++    {
++        const ol::Scope node(ol::Kind::Node, nullptr, nullptr, nullptr, MapPoint(1, 1), DrawPoint(7, 8));
++        a.add();
++    }
++    ol::endImage();
++    BOOST_TEST_REQUIRE(ol::isUsable(makeKey()));
++    const auto& e = ol::entries();
++    BOOST_TEST_REQUIRE(e.size() == 3u);
++    BOOST_TEST((e[0].kind == ol::Kind::Node));
++    BOOST_TEST((e[2].kind == ol::Kind::End));
++}
++
++BOOST_AUTO_TEST_CASE(RedrawsObjectsDrawingOtherThings)
++{
++    const Sprite a(1.f, 5);
++    ol::request();
++    ol::beginImage(makeKey());
++    {
++        // Smoke from a shader: drawn again, its sprites are not kept
++        const ol::Scope node(ol::Kind::Node, nullptr, nullptr, nullptr, MapPoint(1, 1), DrawPoint(7, 8), 0.f, true);
++        BOOST_TEST(!ol::isRecording());
++        a.add();
++    }
++    {
++        // Text in a figure (armor): the figure is drawn again, its sprites so far are dropped
++        const ol::Scope figure(ol::Kind::Figure, nullptr, nullptr, nullptr, MapPoint(2, 2), DrawPoint(9, 9));
++        a.add();
++        ol::addOtherDraw();
++        BOOST_TEST(!ol::isRecording());
++        a.add();
++    }
++    BOOST_TEST(ol::isRecording());
++    a.add();
++    ol::endImage();
++    BOOST_TEST_REQUIRE(ol::isUsable(makeKey()));
++    const auto& e = ol::entries();
++    BOOST_TEST_REQUIRE(e.size() == 3u);
++    BOOST_TEST((e[0].kind == ol::Kind::Redraw));
++    BOOST_TEST((e[0].scope == ol::Kind::Node));
++    BOOST_TEST((e[1].kind == ol::Kind::Redraw));
++    BOOST_TEST((e[1].scope == ol::Kind::Figure));
++    BOOST_TEST((e[2].kind == ol::Kind::Sprite));
++    BOOST_TEST(e[2].data == 0u);
++}
++
++BOOST_AUTO_TEST_CASE(OtherDrawsOutsideObjectsStopTheList)
++{
++    const Sprite a(1.f, 5);
++    // Outside of an object
++    ol::request();
++    ol::beginImage(makeKey());
++    a.add();
++    ol::addOtherDraw();
++    BOOST_TEST(!ol::isRecording());
++    ol::endImage();
++    BOOST_TEST(!ol::isUsable(makeKey()));
++    // In a boundary stone (drawn by the view, not by an object)
++    ol::request();
++    ol::beginImage(makeKey());
++    {
++        const ol::Scope stone(ol::Kind::Stone, nullptr, nullptr, nullptr, MapPoint(2, 3), DrawPoint(4, 5), 1.5f);
++        ol::addOtherDraw();
++    }
++    ol::endImage();
++    BOOST_TEST(!ol::isUsable(makeKey()));
++    // A sprite without arrays
++    ol::request();
++    ol::beginImage(makeKey());
++    ol::addSprite(a.texture, 4, 0, false, nullptr);
++    ol::endImage();
++    BOOST_TEST(!ol::isUsable(makeKey()));
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testWallLight.cpp b/tests/s25Main/simple/testWallLight.cpp
+new file mode 100644
+index 000000000..46d445e1f
+--- /dev/null
++++ b/tests/s25Main/simple/testWallLight.cpp
+@@ -0,0 +1,347 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "CaptureMask.h"
++#include "graphicsMod/TerrainShadow.h"
++#include "graphicsMod/WallLight.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "hd/HdAssets.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <cmath>
++
++namespace wl = graphicsMod::wallLight;
++
++BOOST_AUTO_TEST_SUITE(WallLightSuite)
++
++BOOST_AUTO_TEST_CASE(LevelAndKAreClamped)
++{
++    const unsigned level = wl::getLevel();
++    const int k = wl::getK();
++    wl::setLevel(9);
++    BOOST_TEST(wl::getLevel() == wl::MAX_LEVEL);
++    wl::setK(250);
++    BOOST_TEST(wl::getK() == wl::MAX_K);
++    wl::setK(-250);
++    BOOST_TEST(wl::getK() == -wl::MAX_K);
++    wl::setLevel(level);
++    wl::setK(k);
++}
++
++BOOST_AUTO_TEST_CASE(KOfTheLevels)
++{
++    // Level 0 is off whatever k says
++    BOOST_TEST(wl::getK(0, 0) == 0.f);
++    BOOST_TEST(wl::getK(0, 80) == 0.f);
++    BOOST_TEST(wl::getK(1, 0) == 0.35f);
++    BOOST_TEST(wl::getK(2, 0) == 0.7f);
++    BOOST_TEST(wl::getK(3, 0) == 1.f);
++    // Level 4 makes the sides flatter
++    BOOST_TEST(wl::getK(4, 0) < 0.f);
++    // Stronger with the level
++    BOOST_TEST(wl::getK(1, 0) < wl::getK(2, 0));
++    BOOST_TEST(wl::getK(2, 0) < wl::getK(3, 0));
++    // An own k replaces that of the level
++    BOOST_TEST(wl::getK(1, -25) == -0.25f);
++    BOOST_TEST(wl::getK(3, 50) == 0.5f);
++    BOOST_TEST(wl::getK(2, 400) == 1.f);
++}
++
++BOOST_AUTO_TEST_CASE(CurvesOfTheLevels)
++{
++    // Levels 1..4 are symmetric without a shoulder
++    for(unsigned level = 1; level <= 4; level++)
++    {
++        const wl::Curve curve = wl::getCurve(level, 0);
++        BOOST_TEST(curve.dark == curve.bright);
++        BOOST_TEST(curve.shoulder == 0.f);
++    }
++    // Level 2.5 and its variants: shadow side stronger than the sunny side, soft shoulder, between levels 2 and 3
++    for(unsigned level = 5; level <= wl::MAX_LEVEL; level++)
++    {
++        const wl::Curve curve = wl::getCurve(level, 0);
++        BOOST_TEST(curve.dark > curve.bright);
++        BOOST_TEST(curve.bright > 0.f);
++        BOOST_TEST(curve.shoulder > 0.f);
++        BOOST_TEST(curve.shoulder <= 1.f);
++    }
++    BOOST_TEST(wl::getK(5, 0) > wl::getK(2, 0));
++    BOOST_TEST(wl::getCurve(5, 0).bright < wl::getK(3, 0));
++    // 6 weaker, 7 stronger than 5
++    BOOST_TEST(wl::getCurve(6, 0).dark < wl::getCurve(5, 0).dark);
++    BOOST_TEST(wl::getCurve(6, 0).bright < wl::getCurve(5, 0).bright);
++    BOOST_TEST(wl::getCurve(7, 0).dark > wl::getCurve(5, 0).dark);
++    BOOST_TEST(wl::getCurve(7, 0).bright > wl::getCurve(5, 0).bright);
++    // An own k sets both sides and keeps the shoulder of the level
++    const wl::Curve own = wl::getCurve(5, 40);
++    BOOST_TEST(own.dark == 0.4f);
++    BOOST_TEST(own.bright == 0.4f);
++    BOOST_TEST(own.shoulder == wl::getCurve(5, 0).shoulder);
++    // Level 0 is off
++    BOOST_TEST(wl::getCurve(0, 40).dark == 0.f);
++    BOOST_TEST(wl::getCurve(0, 40).bright == 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(SlopeIsClamped)
++{
++    const unsigned slope = wl::getSlope();
++    wl::setSlope(9);
++    BOOST_TEST(wl::getSlope() == wl::MAX_SLOPE);
++    wl::setSlope(slope);
++}
++
++BOOST_AUTO_TEST_CASE(SlopeOfObjectsWithoutMap)
++{
++    const unsigned objects = wl::getSlopeObjects();
++    wl::setSlopeObjects(9);
++    BOOST_TEST(wl::getSlopeObjects() == wl::MAX_SLOPE_OBJECTS);
++    // On: all objects, but no figures and flags
++    BOOST_TEST(wl::takesSlopeWithoutMap(static_cast<uint8_t>(captureMask::Layer::Nature)));
++    BOOST_TEST(wl::takesSlopeWithoutMap(static_cast<uint8_t>(captureMask::Layer::Other)));
++    BOOST_TEST(wl::takesSlopeWithoutMap(static_cast<uint8_t>(captureMask::Layer::Field)));
++    BOOST_TEST(wl::takesSlopeWithoutMap(static_cast<uint8_t>(captureMask::Layer::Building)));
++    BOOST_TEST(!wl::takesSlopeWithoutMap(static_cast<uint8_t>(captureMask::Layer::Figure)));
++    BOOST_TEST(!wl::takesSlopeWithoutMap(static_cast<uint8_t>(captureMask::Layer::Flag)));
++    // Off: none
++    wl::setSlopeObjects(0);
++    BOOST_TEST(!wl::takesSlopeWithoutMap(static_cast<uint8_t>(captureMask::Layer::Nature)));
++    wl::setSlopeObjects(objects);
++}
++
++BOOST_AUTO_TEST_CASE(GroundOfTheSlope)
++{
++    // Flat ground (shadow 64) is the reference, the shaded side of a slope is darker, the sunny side brighter
++    BOOST_TEST(wl::groundShade(64) == 1.f);
++    BOOST_TEST(wl::groundShade(30) < 1.f);
++    BOOST_TEST(wl::groundShade(0) < wl::groundShade(30));
++    BOOST_TEST(wl::groundShade(100) > 1.f);
++    // Beyond 128 the terrain clamps
++    BOOST_TEST(wl::groundShade(200) == wl::groundShade(128));
++    // Only the shade counts, in stops of linear light
++    BOOST_TEST(wl::groundStops(1.f) == 0.f);
++    BOOST_TEST(wl::groundStops(1.2f) == 0.f);
++    BOOST_TEST(wl::groundStops(0.5f) == -2.2f, boost::test_tools::tolerance(0.001f));
++    BOOST_TEST(std::isfinite(wl::groundStops(0.f)));
++}
++
++BOOST_AUTO_TEST_CASE(EffectOfTheSlope)
++{
++    // Off, flat ground and sunny slopes change nothing
++    for(unsigned level = 0; level <= wl::MAX_SLOPE; level++)
++    {
++        const wl::SlopeEffect flat = wl::getSlopeEffect(0.f, level);
++        BOOST_TEST(flat.sunScale == 1.f);
++        BOOST_TEST(flat.offset == 0.f);
++        const wl::SlopeEffect sunny = wl::getSlopeEffect(0.5f, level);
++        BOOST_TEST(sunny.sunScale == 1.f);
++        BOOST_TEST(sunny.offset == 0.f);
++    }
++    const wl::SlopeEffect off = wl::getSlopeEffect(-1.f, 0);
++    BOOST_TEST(off.sunScale == 1.f);
++    BOOST_TEST(off.offset == 0.f);
++    // On a shaded slope the building gets darker and its sunny side weaker, more with the level
++    float lastOffset = 0.f, lastScale = 1.f;
++    for(unsigned level = 1; level <= wl::MAX_SLOPE; level++)
++    {
++        const wl::SlopeEffect e = wl::getSlopeEffect(-1.f, level);
++        BOOST_TEST(e.offset < lastOffset);
++        BOOST_TEST(e.sunScale < lastScale);
++        BOOST_TEST(e.sunScale >= 0.f);
++        BOOST_TEST(e.offset == -wl::SLOPE_STRENGTH[level]);
++        lastOffset = e.offset;
++        lastScale = e.sunScale;
++    }
++    // A very dark slope takes away all sun, never less
++    BOOST_TEST(wl::getSlopeEffect(-5.f, wl::MAX_SLOPE).sunScale == 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(SunHeightIsClampedAndWantsTheField)
++{
++    namespace ts = graphicsMod::terrainShadow;
++    const unsigned sun = wl::getSunHeight();
++    const unsigned shadow = ts::getLevel();
++    ts::setLevel(0);
++    wl::setSunHeight(9);
++    BOOST_TEST(wl::getSunHeight() == wl::MAX_SUN_HEIGHT);
++    // The objects need the shadow heights also without the shadow on the ground
++    BOOST_TEST(ts::isFieldWanted(graphicsMod::frame::current()));
++    wl::setSunHeight(0);
++    BOOST_TEST(!ts::isFieldWanted(graphicsMod::frame::current()));
++    wl::setSunHeight(sun);
++    ts::setLevel(shadow);
++}
++
++BOOST_AUTO_TEST_CASE(ObjectLitByHeightAboveTheFoot)
++{
++    namespace ts = graphicsMod::terrainShadow;
++    // The terrain hides the sun up to 20 px above the foot, soft edge 6 px: the ground there is fully lit from 23 px
++    ts::NodeShadow shadow;
++    shadow.height = 20.f;
++    shadow.soft = 6.f;
++    const float top = shadow.height + shadow.soft / 2.f;
++    // Level 0: the old behaviour, all in the sun (the slope decides)
++    for(const float h : {-10.f, 0.f, 20.f, 100.f})
++        BOOST_TEST(wl::getObjectLit(h, shadow, 0) == 1.f);
++    for(unsigned level = 1; level <= wl::MAX_SUN_HEIGHT; level++)
++    {
++        const float ramp = wl::getSunRamp(shadow, level);
++        BOOST_TEST(ramp == wl::SUN_RAMP[level]);
++        // The ramp ends where the ground is fully lit and reaches down from there by its width
++        const float center = wl::getSunCenter(shadow, level);
++        BOOST_TEST(center == top - ramp / 2.f);
++        BOOST_TEST(wl::getObjectLit(top - ramp, shadow, level) == 0.f);
++        BOOST_TEST(wl::getObjectLit(top, shadow, level) == 1.f);
++        BOOST_TEST(wl::getObjectLit(0.f, shadow, level) == 0.f);
++        // Below the foot as at the foot
++        BOOST_TEST(wl::getObjectLit(-10.f, shadow, level) == wl::getObjectLit(0.f, shadow, level));
++        // Monotone: higher pixels never darker
++        float last = 0.f;
++        for(float h = -20.f; h <= 80.f; h += 0.25f)
++        {
++            const float lit = wl::getObjectLit(h, shadow, level);
++            BOOST_TEST(lit >= last);
++            BOOST_TEST(lit >= 0.f);
++            BOOST_TEST(lit <= 1.f);
++            last = lit;
++        }
++    }
++    // Level 1 soft: linear over the ramp
++    BOOST_TEST(wl::getObjectLit(top - 8.f, shadow, 1) == 0.5f);
++    BOOST_TEST(wl::getObjectLit(top - 4.f, shadow, 1) == 0.75f);
++    // Levels 2 and 3: only 4 and 3 values of brightness
++    for(unsigned level = 2; level <= 3; level++)
++    {
++        const float n = static_cast<float>(wl::SUN_STEPS[level] - 1);
++        for(float h = -20.f; h <= 80.f; h += 0.25f)
++        {
++            const float lit = wl::getObjectLit(h, shadow, level);
++            BOOST_TEST(std::abs(lit * n - std::round(lit * n)) < 1e-5f);
++        }
++    }
++    BOOST_TEST(wl::getObjectLit(top - 24.f + 0.6f * 24.f, shadow, 2) == 2.f / 3.f, boost::test_tools::tolerance(1e-6f));
++    BOOST_TEST(wl::getObjectLit(top - 24.f + 0.6f * 24.f, shadow, 3) == 0.5f);
++    // A wide soft edge of the node widens the ramp
++    shadow.soft = 40.f;
++    BOOST_TEST(wl::getSunRamp(shadow, 1) == 40.f);
++    BOOST_TEST(wl::getSunCenter(shadow, 1) == shadow.height);
++    // No terrain blocks the sun (default): all lit
++    BOOST_TEST(wl::getObjectLit(0.f, ts::NodeShadow(), 2) == 1.f);
++}
++
++BOOST_AUTO_TEST_CASE(ObjectInTheSunOnOpenGround)
++{
++    namespace ts = graphicsMod::terrainShadow;
++    // Flat ground and a sunny slope: the ground is fully lit, so is every pixel of an object standing there, also the
++    // ones below its foot (the front of the sprite). Before, the wider ramp of the objects was centered on the shadow
++    // height a few pixels below the ground, and every building had a dark base in the full sun.
++    constexpr unsigned W = 16, H = 16;
++    std::vector<float> flat(W * H, 50.f);
++    std::vector<float> sunny(W * H);
++    for(unsigned y = 0; y < H; y++)
++        for(unsigned x = 0; x < W; x++)
++            sunny[y * W + x] = 5.f * static_cast<float>(x); // rises away from the sun (it stands left)
++    for(const auto* heights : {&flat, &sunny})
++    {
++        for(const float length : {1.5f, 2.5f, 4.f})
++        {
++            ts::Field field;
++            field.build(W, H, *heights, length);
++            const ts::NodeShadow& node = field.get(8 * W + 8);
++            BOOST_TEST(ts::getLit(node, 0.f) == 1.f);
++            for(unsigned level = 1; level <= wl::MAX_SUN_HEIGHT; level++)
++            {
++                for(const float h : {-20.f, -5.f, 0.f, 5.f, 40.f})
++                    BOOST_TEST(wl::getObjectLit(h, node, level) == 1.f);
++                // Then the mask pass leaves objects without a map in the fixed function (getMaskBody)
++                BOOST_TEST(!(wl::getSunCenter(node, level) > -wl::getSunRamp(node, level) / 2.f));
++            }
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(SunMaskValue)
++{
++    const wl::SlopeEffect full = wl::getFullShadowEffect(2);
++    // The darkest slope at strength 0.6: about -1.9 stops, no sun left
++    BOOST_TEST(full.offset == wl::SLOPE_STRENGTH[2] * wl::groundStops(wl::groundShade(0)));
++    BOOST_TEST(full.offset < -1.8f);
++    BOOST_TEST(full.sunScale == 0.f);
++    const float fullSteps = -40.f;
++    for(float d = -63.f; d <= 63.f; d += 1.f)
++    {
++        // In the sun the map stays as it is
++        BOOST_TEST(wl::getSunMaskValue(d, 1.f, full.sunScale, fullSteps) == d);
++        // In full shadow: the slope with the full effect (mask shader: floor(... + 0.5), clamped)
++        const float slope = std::clamp(std::floor((d > 0.f ? d * full.sunScale : d) + fullSteps + 0.5f), -63.f, 63.f);
++        BOOST_TEST(wl::getSunMaskValue(d, 0.f, full.sunScale, fullSteps) == slope);
++        // Between: never brighter with less sun
++        BOOST_TEST(wl::getSunMaskValue(d, 0.5f, full.sunScale, fullSteps)
++                   <= wl::getSunMaskValue(d, 1.f, full.sunScale, fullSteps));
++        BOOST_TEST(wl::getSunMaskValue(d, 0.5f, full.sunScale, fullSteps)
++                   >= wl::getSunMaskValue(d, 0.f, full.sunScale, fullSteps));
++    }
++}
++
++BOOST_AUTO_TEST_CASE(DecodeTheMap)
++{
++    // 128 neutral, 1 and 255 the ends of the range, beyond clamped
++    BOOST_TEST(wl::decode(128, 1.5f) == 0.f);
++    BOOST_TEST(wl::decode(255, 1.5f) == 1.5f);
++    BOOST_TEST(wl::decode(1, 1.5f) == -1.5f);
++    BOOST_TEST(wl::decode(0, 1.5f) == -1.5f);
++    BOOST_TEST(wl::decode(255, 1.f) == 1.f);
++    BOOST_TEST(wl::decode(191, 1.f) == 63.f / 127.f, boost::test_tools::tolerance(1e-6f));
++    // Stored in the mask as v - 1, 255 means no light
++    BOOST_TEST(wl::maskAlpha(128) == wl::ALPHA_NEUTRAL);
++    BOOST_TEST(wl::maskAlpha(1) == 0u);
++    BOOST_TEST(wl::maskAlpha(255) == 126u);
++    BOOST_TEST(wl::maskAlpha(0) == 0u);
++    BOOST_TEST(wl::maskAlpha(129) == 64u);
++    BOOST_TEST(wl::decodeMaskAlpha(wl::ALPHA_NONE, 1.5f) == 0.f);
++    // Fixed function bodies write the alpha of their texture (above 0.5): no light
++    BOOST_TEST(wl::decodeMaskAlpha(wl::ALPHA_FIRST_NONE, 1.5f) == 0.f);
++    BOOST_TEST(wl::decodeMaskAlpha(128, 1.5f) == 0.f);
++    BOOST_TEST(wl::decodeMaskAlpha(wl::ALPHA_NEUTRAL, 1.5f) == 0.f);
++    // 7 bits in the mask: at most one step of the map off (half a step of the 8 bit map on either side)
++    for(unsigned v = 1; v <= 255; v++)
++    {
++        BOOST_TEST(wl::maskAlpha(v) < wl::ALPHA_FIRST_NONE);
++        BOOST_TEST(std::abs(wl::decodeMaskAlpha(wl::maskAlpha(v), 1.5f) - wl::decode(v, 1.5f)) <= 1.5f / 127.f + 1e-6f);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(NothingHappensWithoutLightMaps)
++{
++    const unsigned level = wl::getLevel();
++    wl::setLevel(3);
++    // No HD package with light maps in the tests: no mask is wanted, nothing is recorded or filtered
++    BOOST_TEST(hdAssets::getNumLightMaps() == 0u);
++    BOOST_TEST(!wl::isWanted());
++    BOOST_TEST(!wl::beginMask());
++    BOOST_TEST(!wl::isRecording());
++    graphicsMod::maskProgram::Values values;
++    GLuint light = 0;
++    BOOST_TEST(!wl::getMaskBody(5, 0.5f, values, light));
++    wl::endMask();
++    wl::filterImage(1, 2, 16, 16);
++    BOOST_TEST(!wl::getStats().shown);
++    BOOST_TEST(wl::getStats().sprites == 0u);
++    wl::setView(true);
++    BOOST_TEST(!wl::isWanted());
++    wl::setView(false);
++    wl::setLevel(level);
++}
++
++BOOST_AUTO_TEST_CASE(SpriteScopeRestores)
++{
++    // Nested sprites (an overlay drawn while another is set up) restore the outer map
++    const wl::SpriteScope outer(7, PointF(1.f, 1.f));
++    {
++        const wl::SpriteScope inner(0, PointF(0.5f, 0.5f));
++    }
++    // Not recording: the scope has no effect on drawing
++    BOOST_TEST(!wl::isRecording());
++}
++
++BOOST_AUTO_TEST_SUITE_END()

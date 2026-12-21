@@ -1,0 +1,177 @@
+From 1298f68a6aef4a00dec4d8c9b99f175cacb57b2b Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 597/677] Graphics mod: the world look owns the pass of the
+ cloud shadows
+
+The program and the pattern map of the cloud shadows belong to an object of the
+pass instead of a static state of the module. The world look holds it and releases
+it with its chain when the GL context goes away. Same pass, same pictures.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/graphicsMod/WorldLook.cpp        |  4 +-
+ .../graphicsMod/clouds/CloudShadow.cpp        | 61 ++++++++++---------
+ libs/s25main/graphicsMod/clouds/CloudShadow.h | 27 +++++++-
+ 3 files changed, 58 insertions(+), 34 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index 3582d676e..db6a0b7ee 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -56,6 +56,7 @@ namespace {
+         unsigned objectShadowSize[2] = {0, 0};
+         /// The passes of the light after the objects, with their GL objects
+         graphicsMod::objectShadow::Pass objectShadowPass;
++        graphicsMod::cloudShadow::Pass cloudShadowPass;
+         /// Water reflections in this frame and the world position at the centre of the view
+         bool waterReflection = false;
+         PointF reflectionCenter;
+@@ -87,6 +88,7 @@ namespace {
+         else
+             (void)s.chain.release(); // NOLINT(bugprone-unused-return-value): its context is gone, only forget it
+         s.objectShadowPass.release();
++        s.cloudShadowPass.release();
+     }
+     /// What the features read of the look (shown, suppressed, drawing, mood)
+     graphicsMod::frame::FrameContext& context() { return graphicsMod::frame::detail::edit(); }
+@@ -780,7 +782,7 @@ void DrawScope::finish()
+         {
+             const graphicsMod::frameProfile::Scope profileClouds(graphicsMod::frameProfile::CloudShadow);
+             const auto size = s.chain->getSize();
+-            graphicsMod::cloudShadow::apply(getWorldOnScreen(view_, size[1]), size[0], size[1]);
++            s.cloudShadowPass.apply(getWorldOnScreen(view_, size[1]), size[0], size[1]);
+         }
+         // Reflections of the shore in the water (after the object shadows, they are part of what is mirrored)
+         if(s.waterReflection)
+diff --git a/libs/s25main/graphicsMod/clouds/CloudShadow.cpp b/libs/s25main/graphicsMod/clouds/CloudShadow.cpp
+index daaf8d879..fdd394b2c 100644
+--- a/libs/s25main/graphicsMod/clouds/CloudShadow.cpp
++++ b/libs/s25main/graphicsMod/clouds/CloudShadow.cpp
+@@ -18,39 +18,30 @@
+ #include <glad/glad.h>
+ #include <algorithm>
+ #include <cmath>
++#include <memory>
+ #include <stdexcept>
+ 
+ namespace graphicsMod::cloudShadow {
+ 
+-namespace {
+-    struct Gl
+-    {
+-        bool tried = false;
+-        gl::Program program;
+-        GLint worldCenter = -1, screenCenter = -1, worldPerScreen = -1, mapInvSize = -1, cells = -1, driftLarge = -1,
+-              driftSmall = -1, strength = -1, patternUnit = -1, hasPatternMap = -1;
+-        /// Pattern map: both layers baked once per map (none: no framebuffer objects or the bake failed, the shader
+-        /// computes them)
+-        bool hasNoPatternMap = false;
+-        glFramebuffer::Functions fb;
+-        gl::Program bake;
+-        GLint bakeCells = -1, bakeInvSize = -1;
+-        gl::Texture patternMap;
+-        /// Cells of the large layer the map was baked for
+-        std::array<float, 2> mapCells{};
+-    };
+-
+-    void releaseGl(bool /*contextCurrent*/);
+-
+-    Gl& gl()
+-    {
+-        static Gl g;
+-        static const bool registered = (glContext::addReleaser(releaseGl), true);
+-        (void)registered;
+-        return g;
+-    }
++struct Pass::Gl
++{
++    bool tried = false;
++    gl::Program program;
++    GLint worldCenter = -1, screenCenter = -1, worldPerScreen = -1, mapInvSize = -1, cells = -1, driftLarge = -1,
++          driftSmall = -1, strength = -1, patternUnit = -1, hasPatternMap = -1;
++    /// Pattern map: both layers baked once per map (none: no framebuffer objects or the bake failed, the shader
++    /// computes them)
++    bool hasNoPatternMap = false;
++    glFramebuffer::Functions fb;
++    gl::Program bake;
++    GLint bakeCells = -1, bakeInvSize = -1;
++    gl::Texture patternMap;
++    /// Cells of the large layer the map was baked for
++    std::array<float, 2> mapCells{};
++};
+ 
+-    void releaseGl(bool /*contextCurrent*/) { gl() = Gl(); }
++namespace {
++    using Gl = Pass::Gl;
+ 
+     // The full screen quad of the object shadows
+     const graphicsMod::glsl::Source VERTEX_SHADER("light/ObjectShadow.vert.glsl");
+@@ -172,11 +163,21 @@ bool isWanted()
+     return getLevel() > 0 && !reg::isFailed(reg::Key::cloud_shadow);
+ }
+ 
+-void apply(const frame::WorldOnScreen& view, unsigned width, unsigned height)
++Pass::Pass() = default;
++Pass::~Pass() = default;
++
++void Pass::release() noexcept
++{
++    gl_.reset();
++}
++
++void Pass::apply(const frame::WorldOnScreen& view, unsigned width, unsigned height)
+ {
+     if(!isWanted() || !width || !height || view.mapSize.x <= 0.f || view.mapSize.y <= 0.f || view.screenPerWorld <= 0.f)
+         return;
+-    Gl& g = gl();
++    if(!gl_)
++        gl_ = std::make_unique<Gl>();
++    Gl& g = *gl_;
+     if(!ensureProgram(g))
+         return;
+     const double seconds = frame::getWindSeconds();
+diff --git a/libs/s25main/graphicsMod/clouds/CloudShadow.h b/libs/s25main/graphicsMod/clouds/CloudShadow.h
+index e78db8cd4..348b09193 100644
+--- a/libs/s25main/graphicsMod/clouds/CloudShadow.h
++++ b/libs/s25main/graphicsMod/clouds/CloudShadow.h
+@@ -6,6 +6,7 @@
+ 
+ #include "Point.h"
+ #include <array>
++#include <memory>
+ 
+ namespace graphicsMod::frame {
+ struct WorldOnScreen;
+@@ -54,8 +55,28 @@ PointF getDrift(double seconds, const PointF& velocity, const PointF& mapSize);
+ /// True if the next frame wants the pass: switched on and not failed
+ bool isWanted();
+ 
+-/// worldLook::DrawScope::finish: multiplies the cloud shadows onto the world just drawn into the bound framebuffer of
+-/// width x height pixels (viewport at 0, 0). Does nothing if switched off or unavailable.
+-void apply(const frame::WorldOnScreen& view, unsigned width, unsigned height);
++/// The pass with its GL objects (program, pattern map), created on first use. The world look owns it and releases it
++/// with its GL context.
++class Pass
++{
++public:
++    Pass();
++    ~Pass();
++    Pass(const Pass&) = delete;
++    Pass& operator=(const Pass&) = delete;
++
++    /// worldLook::DrawScope::finish: multiplies the cloud shadows onto the world just drawn into the bound framebuffer
++    /// of width x height pixels (viewport at 0, 0). Does nothing if switched off or unavailable.
++    void apply(const frame::WorldOnScreen& view, unsigned width, unsigned height);
++    /// Deletes the GL objects (only forgets them if their context is gone). The next apply creates them again, a
++    /// program that failed is tried again.
++    void release() noexcept;
++
++    /// GL objects of the pass (defined in the source)
++    struct Gl;
++
++private:
++    std::unique_ptr<Gl> gl_;
++};
+ 
+ } // namespace graphicsMod::cloudShadow

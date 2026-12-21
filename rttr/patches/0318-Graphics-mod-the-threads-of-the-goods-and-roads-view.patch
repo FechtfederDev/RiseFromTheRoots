@@ -1,0 +1,223 @@
+From e787729fc7927ef22818400a3181daee207a2b71 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 318/677] Graphics mod: the threads of the goods and roads view
+ as a plan run along the way of each segment of the gold roads, from one flag
+ to the next (prototype)
+
+---
+ .../graphicsMod/farview/FarViewBlueprint.cpp  | 13 ++-
+ .../graphicsMod/farview/FarViewBlueprint.h    |  8 +-
+ .../graphicsMod/farview/FarViewGoods.cpp      | 95 +++++++------------
+ .../graphicsMod/farview/FarViewGoods.h        |  3 +-
+ 4 files changed, 54 insertions(+), 65 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+index 1c6f3994e..167c2166d 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+@@ -219,7 +219,10 @@ namespace {
+         for(const auto& [segment, share] : segments)
+         {
+             addEdges(world, *segment, share, c.edges);
+-            c.segments.push_back(GoldSegment{segment->getF1()->getPos(), segment->getF2()->getPos(), share});
++            GoldSegment gold{{segment->getF1()->getPos()}, share};
++            for(unsigned i = 0; i < segment->getLength(); i++)
++                gold.nodes.push_back(world.getNeighbour(gold.nodes.back(), segment->getRoute(i)));
++            c.segments.push_back(std::move(gold));
+         }
+     }
+ } // namespace
+@@ -338,6 +341,14 @@ const goods::ChainPlace& getChainPlace(const BuildingType type)
+     return cache().chainPlaces[type];
+ }
+ 
++std::vector<std::pair<MapPoint, MapPoint>> getThreadPieces(const GoldSegment& segment)
++{
++    std::vector<std::pair<MapPoint, MapPoint>> pieces;
++    for(size_t i = 0; i + 1 < segment.nodes.size(); i++)
++        pieces.emplace_back(segment.nodes[i], segment.nodes[i + 1]);
++    return pieces;
++}
++
+ const std::vector<GoldSegment>& getGoldSegments()
+ {
+     return cache().segments;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+index eff1d423c..151cbf014 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+@@ -66,12 +66,16 @@ private:
+     unsigned width_ = 0;
+ };
+ 
+-/// A segment of the gold roads: the flags at its two ends as nodes, and its share of the gold (1 in full)
++/// A segment of the gold roads: the nodes of its way from the flag at one end to the flag at the other, and its share
++/// of the gold (1 in full)
+ struct GoldSegment
+ {
+-    MapPoint from, to;
++    std::vector<MapPoint> nodes;
+     float share;
+ };
++/// The pieces of the threads along a segment: one between each two nodes of its way that follow each other, so a
++/// thread runs along the road from one flag to the next and never across to a flag farther off
++std::vector<std::pair<MapPoint, MapPoint>> getThreadPieces(const GoldSegment& segment);
+ /// The segments of the gold roads of the last search (GoldRoads)
+ const std::vector<GoldSegment>& getGoldSegments();
+ /// The place of a type of building in the chain of the goods and roads view of the last search (GoldRoads)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+index 8bce33638..2bedebed8 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+@@ -51,19 +51,20 @@ namespace {
+     /// Share of the light and the gold of each link of suppliers beyond the first
+     constexpr float FARTHER_LINK_SHARE = 0.5f;
+ 
+-    /// Flags at most this far apart (pixels of the world) are joined by a thread: those of a segment of a gold road,
+-    /// and the nearest neighbours among the flags of the chain, as the chronicle joins them
+-    constexpr float THREAD_REACH_SEGMENT = 6.f * NODE_WIDTH;
+-    constexpr float THREAD_REACH_NEIGHBOUR = 3.5f * NODE_WIDTH;
+-    constexpr unsigned NEIGHBOURS_PER_FLAG = 2;
+     /// Width of the threads against those of the chronicle, so they read on the map from far away too
+     constexpr float THREAD_SIZE = 2.2f;
+     /// Gold of the threads
+     constexpr tok::Rgba THREAD_GOLD(0xff, 0xd8, 0x8a, 0xff);
+ 
++    /// A flag drawn in the frame: its node and where it is drawn
++    struct DrawnFlag
++    {
++        MapPoint pt;
++        PointF pos;
++    };
+     struct Frame
+     {
+-        std::unordered_map<unsigned, PointF> flags;
++        std::unordered_map<unsigned, DrawnFlag> flags;
+     };
+     Frame& frameState()
+     {
+@@ -327,7 +328,7 @@ void beginFrame()
+ void addFlag(const MapPoint pt, const PointF& pos)
+ {
+     Frame& f = frameState();
+-    f.flags[(static_cast<unsigned>(pt.y) << 16u) | pt.x] = pos;
++    f.flags[(static_cast<unsigned>(pt.y) << 16u) | pt.x] = DrawnFlag{pt, pos};
+ }
+ 
+ void drawThreads(const frame::FrameContext& context, const GameWorldBase& world)
+@@ -337,54 +338,14 @@ void drawThreads(const frame::FrameContext& context, const GameWorldBase& world)
+     if(!showsGoodsPlan() || f.flags.empty() || opacity <= 0.f || !mapLook::isGlowing(context))
+         return;
+     const auto keyOf = [](const MapPoint pt) { return (static_cast<unsigned>(pt.y) << 16u) | pt.x; };
+-    // The flag b drawn or not as seen from the drawn flag a: its node the short way across the edge of the map
++    // The way from node a to node b the short way across the edge of the map
+     const Position mapSize(world.getWidth() * TR_W, world.getHeight() * TR_H);
+-    const auto placeFrom = [&](const MapPoint a, const PointF& at, const MapPoint b) {
++    const auto getWay = [&](const MapPoint a, const MapPoint b) {
+         Position way = world.getNodePos(b) - world.getNodePos(a);
+         way.x = wrapShortest(way.x, mapSize.x);
+         way.y = wrapShortest(way.y, mapSize.y);
+-        return PointF(at.x + static_cast<float>(way.x), at.y + static_cast<float>(way.y));
+-    };
+-    std::vector<blueprint::GoldSegment> pairs = blueprint::getGoldSegments();
+-    /// The drawn flags of the gold roads with the largest share of the gold of their segments
+-    struct Drawn
+-    {
+-        MapPoint pt;
+-        PointF pos;
+-        float share;
++        return PointF(static_cast<float>(way.x), static_cast<float>(way.y));
+     };
+-    std::vector<Drawn> drawn;
+-    for(const blueprint::GoldSegment& segment : pairs)
+-    {
+-        for(const MapPoint pt : {segment.from, segment.to})
+-        {
+-            const auto it = f.flags.find(keyOf(pt));
+-            if(it == f.flags.end())
+-                continue;
+-            const auto known = std::ranges::find(drawn, pt, &Drawn::pt);
+-            if(known == drawn.end())
+-                drawn.push_back(Drawn{pt, it->second, segment.share});
+-            else
+-                known->share = std::max(known->share, segment.share);
+-        }
+-    }
+-    // The nearest drawn flags of the chain, as the chronicle joins its flags
+-    for(size_t i = 0; i < drawn.size(); i++)
+-    {
+-        std::vector<std::pair<float, size_t>> nearest;
+-        for(size_t j = i + 1; j < drawn.size(); j++)
+-        {
+-            const float d = chronicleEffects::getDistance(drawn[i].pos, drawn[j].pos);
+-            if(d < THREAD_REACH_NEIGHBOUR)
+-                nearest.emplace_back(d, j);
+-        }
+-        std::ranges::sort(nearest);
+-        for(size_t k = 0; k < std::min<size_t>(NEIGHBOURS_PER_FLAG, nearest.size()); k++)
+-        {
+-            const Drawn& other = drawn[nearest[k].second];
+-            pairs.push_back(blueprint::GoldSegment{drawn[i].pt, other.pt, std::min(drawn[i].share, other.share)});
+-        }
+-    }
+     const double seconds = overlay::getSeconds();
+     const auto time = static_cast<float>(std::fmod(seconds, 1000.0));
+     const float scale = context.world.zoom * context.world.screenPerView;
+@@ -393,19 +354,31 @@ void drawThreads(const frame::FrameContext& context, const GameWorldBase& world)
+     glEnable(GL_BLEND);
+     // The threads shine: their light is added to the map
+     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+-    for(const auto& [a, b, share] : pairs)
++    for(const blueprint::GoldSegment& segment : blueprint::getGoldSegments())
+     {
+-        const auto itA = f.flags.find(keyOf(a));
+-        const auto itB = f.flags.find(keyOf(b));
+-        if(itA == f.flags.end() && itB == f.flags.end())
+-            continue;
+-        const PointF from = itA != f.flags.end() ? itA->second : placeFrom(b, itB->second, a);
+-        const PointF to = itB != f.flags.end() ? itB->second : placeFrom(a, itA->second, b);
+-        if(chronicleEffects::getDistance(from, to) > THREAD_REACH_SEGMENT)
++        if(segment.nodes.size() < 2)
+             continue;
+-        for(const chronicleEffects::Strand& strand : chronicleEffects::getStrandsBetween(a, b, time))
+-            chronicleEffects::drawStrand(strand, from, to, time, same, THREAD_SIZE,
+-                                         tok::withAlpha(THREAD_GOLD, opacity * share), scale);
++        // The first node of the way placed from a drawn flag: one of its ends, else any (those off the screen are not)
++        const auto placeFirst = [&]() {
++            for(const MapPoint end : {segment.nodes.front(), segment.nodes.back()})
++            {
++                if(const auto it = f.flags.find(keyOf(end)); it != f.flags.end())
++                    return it->second.pos + getWay(end, segment.nodes.front());
++            }
++            const DrawnFlag& any = f.flags.begin()->second;
++            return any.pos + getWay(any.pt, segment.nodes.front());
++        };
++        PointF pos = placeFirst();
++        const std::vector<chronicleEffects::Strand> strands =
++          chronicleEffects::getStrandsBetween(segment.nodes.front(), segment.nodes.back(), time);
++        const uiTokens::Rgba color = tok::withAlpha(THREAD_GOLD, opacity * segment.share);
++        for(const auto& [a, b] : blueprint::getThreadPieces(segment))
++        {
++            const PointF next = pos + getWay(a, b);
++            for(const chronicleEffects::Strand& strand : strands)
++                chronicleEffects::drawStrand(strand, pos, next, time, same, THREAD_SIZE, color, scale);
++            pos = next;
++        }
+     }
+     glPopAttrib();
+ }
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.h b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+index 51a9282d1..8132e7a77 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+@@ -123,7 +123,8 @@ void beginFrame();
+ /// A flag of the viewer is drawn at pos (pixels of the world as the objects are drawn): kept if it is on the gold
+ /// roads of the chain
+ void addFlag(MapPoint pt, const PointF& pos);
+-/// The threads between the flags of the chain over the map of the far view, in the matrices of the objects
++/// The threads along the gold roads of the chain over the map of the far view, in the matrices of the objects: each
++/// runs along the way of a segment from its flag to the next one
+ void drawThreads(const frame::FrameContext& context, const GameWorldBase& world);
+ 
+ } // namespace graphicsMod::farView::goods

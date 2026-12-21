@@ -1,0 +1,454 @@
+From 3340c09086b1b5e45db59f186e4ddde64da0828d Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 176/677] Graphics mod: drifting ice floes in the color of the
+ ice, drawn by the water shader with the share of floes of the corners
+ (prototype)
+
+---
+ libs/s25main/graphicsMod/TerrainHook.layers.h |  14 ++-
+ .../s25main/graphicsMod/TerrainHookGround.cpp |   6 +-
+ libs/s25main/graphicsMod/TerrainHookWater.cpp |  10 ++
+ libs/s25main/graphicsMod/WaterSurface.cpp     |  41 +++++--
+ libs/s25main/graphicsMod/WaterSurface.h       |  11 +-
+ .../graphicsMod/water/WaterSurface.frag.glsl  |   5 +
+ libs/s25main/graphicsMod/water/floes.glsl     | 101 ++++++++++++++++++
+ tests/s25Main/simple/testWaterSurface.cpp     |   1 +
+ 8 files changed, 177 insertions(+), 12 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/water/floes.glsl
+
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index d18adf6d3..835d50716 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -86,6 +86,8 @@ struct TerrainHook::Map : TerrainMap
+     /// nullptr: nothing is left out
+     const GameWorldViewer* viewer = nullptr;
+     bool swamp = false;
++    /// The ice floes are drawn by the water shader (waterSurface::getFloes), not from their texture
++    bool floes = false;
+     GroundOccupancy occupancy;
+     bool allVisible = false;
+     Game gameView;
+@@ -118,9 +120,15 @@ public:
+     void draw(Stage stage) override;
+ 
+     /// Distance to the shore drawn in this frame: with the swamp as water or without
+-    const waterSurface::ShoreDistance* shore() const { return map_.swamp ? swampShore_.get() : waterShore_.get(); }
++    const waterSurface::ShoreDistance* shore() const
++    {
++        if(map_.swamp)
++            return swampShore_.get();
++        return map_.floes && floeShore_ ? floeShore_.get() : waterShore_.get();
++    }
+     const waterSurface::ShoreDistance* getWaterShore() const { return waterShore_.get(); }
+     const waterSurface::ShoreDistance* getSwampShore() const { return swampShore_.get(); }
++    const waterSurface::ShoreDistance* getFloeShore() const { return floeShore_.get(); }
+     /// Per triangle: water without the swamp, the swamp
+     const std::vector<bool>& getWaterTriangles() const { return waterTriangles_; }
+     const std::vector<bool>& getSwampTriangles() const { return swampTriangles_; }
+@@ -138,6 +146,8 @@ private:
+     std::unique_ptr<waterSurface::ShoreDistance> waterShore_;
+     /// The same with the swamp of the greenland as water (only if the map has swamp)
+     std::unique_ptr<waterSurface::ShoreDistance> swampShore_;
++    /// The same as waterShore_ with the share of ice floes of the corners (only if the map has ice floes, water_floes)
++    std::unique_ptr<waterSurface::ShoreDistance> floeShore_;
+     /// Water per triangle without the swamp (for the flow of the rivers), the triangles of the swamp
+     std::vector<bool> waterTriangles_;
+     std::vector<bool> swampTriangles_;
+@@ -231,6 +241,8 @@ private:
+     /// The swamp is drawn as water (with the coast, waterSurface::getSwamp)
+     bool swamp_ = false;
+     bool swampShown_ = false;
++    /// The ice floes are drawn by the water shader (with the coast, waterSurface::getFloes)
++    bool floes_ = false;
+     unsigned blendSet_ = 0;
+     /// This frame: calm zone of the fine detail around objects on the ground (TerrainSurfaceData::calm)
+     bool calmZone_ = false;
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index af76c89ac..9b1b080de 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -144,8 +144,11 @@ void TerrainHook::Ground::beginFrame(const frame::FrameContext& context)
+              && water_->getWaterShore() && waterSurface::isShown(context);
+     // (and the swamp as water: only with the coast, which makes its edges soft)
+     swamp_ = coast_ && water_->getSwampShore() && waterSurface::getSwamp() > 0;
++    // (and the ice floes drawn by the water shader: also only with the coast)
++    floes_ = coast_ && !swamp_ && water_->getFloeShore() && waterSurface::getFloes() > 0;
+     rockSeam_ = softTransitions_ && mountainLook::hasSeam() && !surface_->rockBorder.empty();
+     map_.swamp = swamp_;
++    map_.floes = floes_;
+     // (the mask pass shows no water surface: the G-buffer marks the swamp as the frame drawn in colour showed it)
+     if(!captureMask::isActive())
+         swampShown_ = swamp_;
+@@ -239,7 +242,8 @@ void TerrainHook::Ground::prepareCaches()
+     const bool field = snow_ && (snow_->isShown() || snow_->isRockShown());
+     const std::array<unsigned, 5> key = {{blendSet_ + 1u, calmZone_ ? 1u : 0u,
+                                           snow_ ? (snow_->isShown() ? 1u : 0u) | (snow_->isRockShown() ? 2u : 0u) : 0u,
+-                                          field ? snow_->getVersion() : 0u, rockSeam_ ? 1u : 0u}};
++                                          field ? snow_->getVersion() : 0u,
++                                          (rockSeam_ ? 1u : 0u) | (floes_ ? 2u : 0u)}};
+     if(key != s.cacheKey)
+     {
+         s.cacheKey = key;
+diff --git a/libs/s25main/graphicsMod/TerrainHookWater.cpp b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+index 07bedf769..db7109a91 100644
+--- a/libs/s25main/graphicsMod/TerrainHookWater.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+@@ -117,6 +117,7 @@ void TerrainHook::Water::buildShore(const MapView& desc, unsigned numTriangles)
+     const MapPt size = r.size;
+     const auto& terrain = r.terrain;
+     std::vector<bool> isWater(terrain.size() * 2), isIce(terrain.size() * 2), isSwamp(terrain.size() * 2);
++    std::vector<bool> isFloe(terrain.size() * 2);
+     for(unsigned i = 0; i < terrain.size(); i++)
+     {
+         for(unsigned j = 0; j < 2; j++)
+@@ -124,6 +125,7 @@ void TerrainHook::Water::buildShore(const MapView& desc, unsigned numTriangles)
+             // (ice floes count as water: the water goes on between and under them, only their floes are ice)
+             const bool floes = isFloeTerrain(desc, terrain[i][j]);
+             isWater[i * 2 + j] = desc.get(terrain[i][j]).kind == MapTerrainKind::Water || floes;
++            isFloe[i * 2 + j] = floes;
+             isIce[i * 2 + j] = isIceTerrain(desc, terrain[i][j]);
+             isSwamp[i * 2 + j] = isSwampTerrain(desc, terrain[i][j]);
+         }
+@@ -242,6 +244,12 @@ void TerrainHook::Water::buildShore(const MapView& desc, unsigned numTriangles)
+             withSwamp[i] = isWater[i] || isSwamp[i];
+         swampShore_ = build(withSwamp, isSwamp);
+     }
++    // With the share of the ice floes, only if the map has ice floes (drawn by the shader, water_floes)
++    if(std::find(isFloe.begin(), isFloe.end(), true) != isFloe.end())
++    {
++        floeShore_ = build(isWater, isFloe);
++        floeShore_->setFloeShare(true);
++    }
+ }
+ 
+ void TerrainHook::Water::beginRiverFrame()
+@@ -279,6 +287,8 @@ void TerrainHook::Water::beginRiverFrame()
+         shore.setRiver(field.get());
+         if(swampShore_)
+             swampShore_->setRiver(field.get());
++        if(floeShore_)
++            floeShore_->setRiver(field.get());
+         ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
+     } else
+         field->setLakes(riverFlow::getLake()); // (tilted lakes: only the strengths and the texture change)
+diff --git a/libs/s25main/graphicsMod/WaterSurface.cpp b/libs/s25main/graphicsMod/WaterSurface.cpp
+index 0b50f7fa0..ed664fc85 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.cpp
++++ b/libs/s25main/graphicsMod/WaterSurface.cpp
+@@ -42,6 +42,11 @@ namespace {
+     // worldNoise::getGlsl() goes after line 1
+     const graphicsMod::glsl::Source FRAGMENT_SHADER("water/WaterSurface.frag.glsl");
+ 
++    // Ice floes (water_floes): drift in world pixels per second (slowly towards the lower right) and a slow sway
++    constexpr std::array<double, 2> FLOE_DRIFT = {{1.6, 0.7}};
++    constexpr double FLOE_SWAY_PX = 3.0;
++    constexpr double FLOE_SWAY_RATE = 0.21;
++
+     const std::array<WaveLayer, NUM_WAVE_LAYERS> WAVE_LAYERS = {{
+       // Lattices rotated by 26.6, 56.3, 18.4, 63.4, 33.7 and 71.6 degrees (modulo 90): no common axis
+       {170.f, {{8.f, 3.f}}, {{1.f, 2.f}}},
+@@ -68,7 +73,7 @@ namespace {
+         GLint texture = -1, dark = -1, depth = -1, flowPhase = -1, mud = -1, waveHeight = -1, foam = -1, floes = -1;
+         GLint edge = -1, coast = -1, iceEdge = -1, iceBreaks = -1;
+         GLint swamp = -1, swampShallow = -1, swampDeep = -1, swampShift = -1, coastSwamp = -1;
+-        GLint toxic = -1, mudSize = -1, mudShore = -1;
++        GLint toxic = -1, mudSize = -1, mudShore = -1, floeLook = -1;
+         GLint mudLife = -1, mudNoise = -1, mudNoiseOn = -1;
+         GLint surf = -1, surfTexture = -1, surfTextureSize = -1, swashLook = -1, surfRock = -1, swashEdge = -1,
+               surfLace = -1;
+@@ -161,6 +166,7 @@ namespace {
+             p.waveHeight = glGetUniformLocation(program, "uWaveHeight");
+             p.foam = glGetUniformLocation(program, "uFoam");
+             p.floes = glGetUniformLocation(program, "uFloes");
++            p.floeLook = glGetUniformLocation(program, "uFloeLook");
+             p.edge = glGetUniformLocation(program, "uEdge");
+             p.coast = glGetUniformLocation(program, "uCoast");
+             p.iceEdge = glGetUniformLocation(program, "uIceEdge");
+@@ -308,6 +314,11 @@ unsigned getSwamp()
+     return static_cast<unsigned>(reg::value(reg::Key::water_swamp));
+ }
+ 
++unsigned getFloes()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::water_floes));
++}
++
+ static_assert(static_cast<int>(MAX_WET) == reg::entry(reg::Key::water_wet).maxValue);
+ void setWet(unsigned wet)
+ {
+@@ -530,8 +541,9 @@ const char* getVertexShader()
+ 
+ const char* getPartDefine(unsigned i)
+ {
+-    static constexpr std::array<const char*, NUM_PARTS> DEFINES = {
+-      {"WATER_WAVES", "WATER_SEA", "WATER_SURF", "WATER_SWAMP", "WATER_MUD", "WATER_RIVER", "WATER_WAKE"}};
++    static constexpr std::array<const char*, NUM_PARTS> DEFINES = {{"WATER_WAVES", "WATER_SEA", "WATER_SURF",
++                                                                    "WATER_SWAMP", "WATER_MUD", "WATER_RIVER",
++                                                                    "WATER_WAKE", "WATER_FLOES"}};
+     return i < NUM_PARTS ? DEFINES[i] : "";
+ }
+ 
+@@ -721,12 +733,14 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+         return;
+     const WaterProfile& profile = getProfile(landscape);
+     // Swamp: only where the shore distance was built with it (the caller shows the swamp as water)
+-    const bool swamp = shore.hasSwamp() && getSwamp() > 0 && !profile.mud;
++    const bool swamp = shore.hasSwamp() && !shore.isFloeShare() && getSwamp() > 0 && !profile.mud;
++    // Ice floes drawn by the shader where the shore distance carries their share (water_floes)
++    const bool floeShare = shore.hasSwamp() && shore.isFloeShare() && getFloes() > 0 && !profile.mud;
+     // Surf and open sea: greenland; winter with water_surf_winter (1: the surf on the colors of the winter water,
+     // 2: also the shallows and the deep sea of the open sea); the wasteland keeps its water
+     const int surfWinter = reg::value(reg::Key::water_surf_winter);
+     const bool hasSurf = landscape == Landscape::Greenland || (landscape == Landscape::Winter && surfWinter > 0);
+-    const unsigned surfStage = hasSurf && !profile.mud && !floes ? getSurf() : 0;
++    const unsigned surfStage = hasSurf && !profile.mud && (!floes || floeShare) ? getSurf() : 0;
+     SurfStage surf = SURF_STAGES[surfStage];
+     if(landscape == Landscape::Winter && surfWinter < 2)
+         surf.color = 0.f;
+@@ -750,6 +764,8 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+         parts |= PART_RIVER;
+     if(graphicsMod::shipWake::getLevel() > 0 && !profile.mud)
+         parts |= PART_WAKE;
++    if(floeShare)
++        parts |= PART_FLOES;
+     const Program* prog = getProgram(parts);
+     if(!prog)
+         return;
+@@ -782,7 +798,14 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+     glUniform1f(prog->mud, profile.mud ? 1.f : 0.f);
+     glUniform1f(prog->waveHeight, profile.waveHeight);
+     glUniform1f(prog->foam, profile.foam);
+-    glUniform1f(prog->floes, floes && !profile.mud ? 1.f : 0.f);
++    glUniform1f(prog->floes, floes && !profile.mud && !floeShare ? 1.f : 0.f);
++    if(floeShare)
++    {
++        // (the floes drift slowly with the game time and sway a little, in world pixels)
++        const double t = getTime();
++        glUniform4f(prog->floeLook, static_cast<float>(t * FLOE_DRIFT[0]),
++                    static_cast<float>(t * FLOE_DRIFT[1] + FLOE_SWAY_PX * std::sin(t * FLOE_SWAY_RATE)), 0.f, 0.f);
++    }
+     glUniform1f(prog->edge, 0.f);
+     std::array<float, 4 * 3 * NUM_SHORE_KINDS> coast;
+     for(unsigned k = 0; k < NUM_SHORE_KINDS; k++)
+@@ -944,9 +967,9 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+     glClientActiveTexture(GL_TEXTURE1);
+     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+     glTexCoordPointer(4, GL_FLOAT, 0, shore.getCornerAttributes().data());
+-    // Share of swamp per corner on unit 2 (without swamp a constant 0)
+-    swampArray_ = swamp;
+-    if(swamp)
++    // Share of swamp (or of the ice floes) per corner on unit 2 (without them a constant 0)
++    swampArray_ = swamp || floeShare;
++    if(swampArray_)
+     {
+         glClientActiveTexture(GL_TEXTURE2);
+         glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+diff --git a/libs/s25main/graphicsMod/WaterSurface.h b/libs/s25main/graphicsMod/WaterSurface.h
+index bcf4dcb2e..6375a0826 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.h
++++ b/libs/s25main/graphicsMod/WaterSurface.h
+@@ -65,6 +65,10 @@ unsigned getDepth();
+ constexpr unsigned MAX_SWAMP = 3;
+ void setSwamp(unsigned swamp);
+ unsigned getSwamp();
++/// Ice floes (water_floes, prototype): 1 draws drifting floes in the color of the ice where the share of floes of the
++/// corners says (a shore distance built with the floes as its share, ShoreDistance::isFloeShare), instead of the
++/// floes of the texture. Only with the coast (terrain_blend 2), the caller decides (TerrainHook).
++unsigned getFloes();
+ /// Width of the wet band on the land at the coast (setting "water_wet"): 0 narrow, 1 to 3 wider (COAST_WET_STAGES), at
+ /// stage 3 the grass shore as wide as the narrow beach and the beach about twice as wide; WET_NARROW_BEACH the grass
+ /// shore as at 3 and the beach as narrow as at 0. A key of the settings file without a menu item (default 3).
+@@ -417,6 +421,9 @@ public:
+     const std::vector<float>& getCornerSurf() const { return surfCorners_; }
+     /// True if any triangle is swamp
+     bool hasSwamp() const { return !swampCorners_.empty(); }
++    /// The share of swamp is a share of ice floes (built with the floes as "swamp", water_floes): drawn as floes
++    void setFloeShare(bool floes) { floeShare_ = floes; }
++    bool isFloeShare() const { return floeShare_; }
+     /// Rounds of blending the share of swamp over the neighbouring water nodes: the swamp fades into open water over
+     /// several nodes (a long, soft change from blue to brown)
+     static constexpr unsigned SWAMP_BLEND_ROUNDS = 6;
+@@ -475,6 +482,7 @@ private:
+     std::vector<float> attributes_;
+     std::vector<float> swampNodes_;
+     std::vector<float> swampCorners_;
++    bool floeShare_ = false;
+     std::vector<float> surfNodes_;
+     std::vector<float> surfCorners_;
+     std::vector<uint16_t> surfTexture_;
+@@ -751,8 +759,9 @@ enum Part : unsigned
+     PART_MUD = 1u << 4,   ///< mud of the wasteland with its shore and the toxic mud (water_mud_shore, water_toxic)
+     PART_RIVER = 1u << 5, ///< flow of the rivers and its data view (water_river, water_river_view)
+     PART_WAKE = 1u << 6,  ///< wake of the ships (water_wake)
++    PART_FLOES = 1u << 7, ///< drifting ice floes (water_floes)
+ };
+-constexpr unsigned NUM_PARTS = 7;
++constexpr unsigned NUM_PARTS = 8;
+ constexpr unsigned ALL_PARTS = (1u << NUM_PARTS) - 1u;
+ /// Name of the #define of part i (bit 1 << i), e.g. "WATER_SURF"
+ const char* getPartDefine(unsigned i);
+diff --git a/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl b/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl
+index 25a55b746..d472bd522 100644
+--- a/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl
+@@ -17,6 +17,7 @@
+ #define WATER_MUD 1
+ #define WATER_RIVER 1
+ #define WATER_WAKE 1
++#define WATER_FLOES 1
+ #endif
+ // Docking points of the parts: while the core includes their files, WATER_AT names the point (the order
+ // is the core's, a part cannot change it)
+@@ -168,6 +169,7 @@ void waveLayers(vec2 p, float drift, float footprint, float w, float height, flo
+ #include "water/mud.glsl"
+ #include "water/river.glsl"
+ #include "water/wake.glsl"
++#include "water/floes.glsl"
+ #undef WATER_AT
+ 
+ void main()
+@@ -224,6 +226,7 @@ void main()
+     float swamp = 0.0;
+ #define WATER_AT WATER_AT_SHARE
+ #include "water/swamp.glsl"
++#include "water/floes.glsl"
+ #undef WATER_AT
+     // Edge of the water on a land triangle: the water line meanders with the still noise and runs up and back with the
+     // surge (the same phase as the coast below); above the highest line a wet band stays. How depends on the kind of
+@@ -453,6 +456,7 @@ void main()
+ #include "water/swamp.glsl"
+ #include "water/sea.glsl"
+ #include "water/surf.glsl"
++#include "water/floes.glsl"
+ #undef WATER_AT
+     body *= 0.84 + 0.32 * dot(normal, light) + lift;
+ 
+@@ -497,6 +501,7 @@ void main()
+ #include "water/river.glsl"
+ #include "water/surf.glsl"
+ #include "water/wake.glsl"
++#include "water/floes.glsl"
+ #undef WATER_AT
+     // Ice floes: kept from the texture where it is light (the water between them is dark there), a soft edge over one
+     // step of the texture colors; fixed to the world with the texture coordinates
+diff --git a/libs/s25main/graphicsMod/water/floes.glsl b/libs/s25main/graphicsMod/water/floes.glsl
+new file mode 100644
+index 000000000..4b9de4822
+--- /dev/null
++++ b/libs/s25main/graphicsMod/water/floes.glsl
+@@ -0,0 +1,101 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Building block of the family water: drifting ice floes in the color of the ice (water_floes, prototype;
++// waterSurface::PART_FLOES). The share of floes of the corners (vSwamp: the shore distance is built with the floes as
++// its share, ShoreDistance::isFloeShare) fades over several nodes; where it is, the cells of a Voronoi pattern that
++// drifts slowly over the water become floes, more and closer together the higher the share, and the water between
++// them is slush instead of the dark open water. Far out (cells of a few pixels) only their mean color stays.
++#if WATER_FLOES
++#if WATER_AT == WATER_AT_DECL
++// uFloeLook = (drift x, drift y in world pixels, 0, 0)
++uniform vec4 uFloeLook;
++#if !WATER_SWAMP
++varying float vSwamp;
++#endif
++// Size of a cell of the floes in world pixels (a floe is about a third of a node, as the floes of the original)
++const float FLOE_CELL_PX = 17.0;
++// Top of a floe: the blue of the ice of the HD ground (boden8, ww_ice1/2), a frosted rim lighter, the slush between
++const vec3 FLOE_TOP = vec3(0.24, 0.52, 0.75);
++const vec3 FLOE_RIM = vec3(0.64, 0.78, 0.88);
++const vec3 FLOE_SLUSH = vec3(0.22, 0.42, 0.56);
++
++vec2 floeHash2(vec2 c)
++{
++    return fract(sin(vec2(dot(c, vec2(127.1, 311.7)), dot(c, vec2(269.5, 183.3)))) * 43758.5453);
++}
++
++// Voronoi cells of p (in cells): x distance to the border of the nearest cell (in cells), y and z two hashes of it
++vec3 floeCells(vec2 p)
++{
++    vec2 c = floor(p);
++    vec2 f = p - c;
++    vec2 nearest = vec2(0.0);
++    vec2 nearestCell = vec2(0.0);
++    float best = 8.0;
++    for(int j = -1; j <= 1; j++)
++    {
++        for(int i = -1; i <= 1; i++)
++        {
++            vec2 g = vec2(float(i), float(j));
++            vec2 r = g + 0.15 + 0.7 * floeHash2(c + g) - f;
++            float d = dot(r, r);
++            if(d < best)
++            {
++                best = d;
++                nearest = r;
++                nearestCell = c + g;
++            }
++        }
++    }
++    float border = 8.0;
++    for(int j = -2; j <= 2; j++)
++    {
++        for(int i = -2; i <= 2; i++)
++        {
++            vec2 g = vec2(float(i), float(j));
++            vec2 r = g + 0.15 + 0.7 * floeHash2(c + g) - f;
++            vec2 d = r - nearest;
++            if(dot(d, d) > 1e-5)
++                border = min(border, dot(0.5 * (nearest + r), normalize(d)));
++        }
++    }
++    return vec3(border, floeHash2(nearestCell + vec2(31.0, 17.0)));
++}
++#endif
++#if WATER_AT == WATER_AT_SHARE
++    // Share of floes of the water here (soft: the share already fades over several nodes)
++    float floeShare = smoothstep(0.0, 1.0, min(vSwamp, 1.0));
++#endif
++#if WATER_AT == WATER_AT_COLOR
++    // (no dark open water between the floes: slush)
++    body = mix(body, FLOE_SLUSH * (0.94 + 0.12 * stillB), 0.6 * floeShare);
++#endif
++#if WATER_AT == WATER_AT_FOAM
++    if(floeShare > 0.001)
++    {
++        vec2 p = (vGround - uFloeLook.xy) / FLOE_CELL_PX;
++        // (slightly bent borders, not a regular pavement)
++        vec3 cell = floeCells(p + 0.14 * vec2(sin(1.9 * p.y + 0.7), sin(2.3 * p.x + 1.3)));
++        // (a floe where its cell is below the share, fading in and out as it drifts over the share; the higher the
++        // share, the narrower the gaps)
++        // (some open water even where the share is full; none on the water line over land and beach, at ice they stay)
++        float present = smoothstep(cell.y - 0.12, cell.y + 0.12, min(1.15 * floeShare, 0.82))
++                        * mix(1.0, smoothstep(0.02, 0.1, colorShore), uEdge);
++        float gap = (mix(0.2, 0.06, floeShare) + 0.04 * stillB) * (0.6 + 0.8 * cell.z);
++        float aa = max(fwidth(cell.x), 0.01);
++        float inside = smoothstep(gap - aa, gap + aa, cell.x) * present;
++        float rim = inside * (1.0 - smoothstep(gap + 0.02, gap + 0.07 + aa, cell.x));
++        vec3 top = FLOE_TOP * (0.93 + 0.12 * cell.z) * (0.95 + 0.08 * stillA);
++        vec3 floeColor = mix(top, FLOE_RIM, 0.55 * rim);
++        // (a soft shadow in the water beside the floe)
++        float shadow = present * (1.0 - smoothstep(0.0, gap + aa, cell.x)) * (1.0 - inside);
++        // Far out the cells get too small: their mean color only (no flicker)
++        float far = smoothstep(0.12, 0.35, fwidth(p.x));
++        vec3 near = mix(color * (1.0 - 0.15 * shadow), floeColor, inside);
++        vec3 mean = mix(color, top, 0.6 * min(1.15 * floeShare, 1.0));
++        color = mix(near, mean, far);
++    }
++#endif
++#endif
+diff --git a/tests/s25Main/simple/testWaterSurface.cpp b/tests/s25Main/simple/testWaterSurface.cpp
+index 857bb3e21..0fd90e2c3 100644
+--- a/tests/s25Main/simple/testWaterSurface.cpp
++++ b/tests/s25Main/simple/testWaterSurface.cpp
+@@ -1533,6 +1533,7 @@ const std::array<std::set<std::string>, ws::NUM_PARTS> PART_UNIFORMS = {{
+   {"uMud", "uMudLife", "uMudNoise", "uMudNoiseOn", "uMudShore", "uMudSize", "uToxic"},
+   {"uRiverTexture", "uRiverTextureSize"},
+   {"uWake", "uWakePts"},
++  {"uFloeLook"},
+ }};
+ /// vec4 per kind of shore in uCoast and in uCoastSwamp (the profile of the coast)
+ constexpr unsigned VEC4_PER_COAST_PROFILE = 3;

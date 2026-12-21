@@ -1,0 +1,199 @@
+From d11aa3b9171283a122384ab7391114bf08dc848e Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 130/677] Graphics mod: tell apart HD graphics of the same size
+ by the pixels of the original
+
+An addon replaces a whole archive, so the same index may hold another graphic
+of the same size and origin. The optional field inhalt_md5 binds an entry only
+to the original with these pixels. Without the field nothing changes.
+---
+ libs/s25main/hd/HdAssets.cpp      | 35 +++++++++++++
+ libs/s25main/hd/HdAssets.h        |  3 ++
+ tests/s25Main/UI/testHdAssets.cpp | 85 +++++++++++++++++++++++++++++++
+ 3 files changed, 123 insertions(+)
+
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 54f6b66ba..78732338a 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -21,6 +21,7 @@
+ #include "libsiedler2/ArchivItem_Bob.h"
+ #include "libsiedler2/ArchivItem_Palette.h"
+ #include "s25util/Log.h"
++#include "s25util/md5.hpp"
+ #include "s25util/strAlgos.h"
+ #include <glad/glad.h>
+ #include <boost/filesystem/path.hpp>
+@@ -99,6 +100,9 @@ namespace {
+         std::string landscape;
+         /// Variant of the graphic (field "variante"), 0: the graphic without variants
+         unsigned variant = 0;
++        /// MD5 of the pixels of the original (field "inhalt_md5", getContentMd5), empty: any pixels. Tells apart
++        /// graphics of the same size and origin at the same index (an addon replaces the archive)
++        std::string contentMd5;
+         /// Resource id of the archive, nullopt if the name is invalid
+         std::optional<ResourceId> resId;
+         /// Loaded original bitmap this layer matches (nullptr: not loaded or not matching). It replaces it if it is for
+@@ -1091,6 +1095,11 @@ namespace {
+             spec.warn("size or origin differ from the original");
+             return;
+         }
++        if(!spec.contentMd5.empty() && getContentMd5(*bmp) != spec.contentMd5)
++        {
++            spec.warn("pixels differ from the original");
++            return;
++        }
+         spec.bitmap = bmp;
+     }
+ 
+@@ -1202,6 +1211,14 @@ namespace {
+                     throw std::runtime_error("'variante' must be in [0, " + std::to_string(MAX_VARIANT) + "]");
+                 spec.variant = static_cast<unsigned>(variant);
+             }
++            if(const auto contentMd5 = entry.get_optional<std::string>("inhalt_md5"))
++            {
++                if(contentMd5->size() != 32 || !std::all_of(contentMd5->begin(), contentMd5->end(), [](char c) {
++                       return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
++                   }))
++                    throw std::runtime_error("'inhalt_md5' must be 32 lower case hexadecimal digits");
++                spec.contentMd5 = *contentMd5;
++            }
+             if(const auto player = entry.get_optional<std::string>("ebenen.spieler"))
+                 spec.player = (dirPath / *player).string();
+             // Wall light and G-buffer (optional, independent of each other): on the top level of the entry
+@@ -1578,6 +1595,24 @@ WorldScope::~WorldScope()
+     state().currentArea = prevArea_;
+ }
+ 
++std::string getContentMd5(const libsiedler2::ArchivItem_BitmapBase& bmp)
++{
++    std::vector<uint8_t> pixels;
++    pixels.reserve(static_cast<size_t>(bmp.getWidth()) * bmp.getHeight() * 4u);
++    for(uint16_t y = 0; y < bmp.getHeight(); y++)
++    {
++        for(uint16_t x = 0; x < bmp.getWidth(); x++)
++        {
++            const libsiedler2::ColorBGRA clr = bmp.getPixel(x, y);
++            if(clr.getAlpha() == 0)
++                pixels.insert(pixels.end(), 4, 0);
++            else
++                pixels.insert(pixels.end(), {clr.getBlue(), clr.getGreen(), clr.getRed(), clr.getAlpha()});
++        }
++    }
++    return s25util::md5(pixels.data(), pixels.size()).toString();
++}
++
+ void onArchiveLoaded(const ResourceId& id, const libsiedler2::Archiv& archive)
+ {
+     State& s = state();
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 5ed27f5d0..f90868ac6 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -277,6 +277,9 @@ void repeatPreload();
+ const Texture* getTexture(const glSmartBitmap& bmp);
+ /// HD texture for a single bitmap in the current area or nullptr (draw the original then)
+ const DirectTexture* getDirectTexture(const libsiedler2::ArchivItem_BitmapBase& bmp);
++/// MD5 of the pixels of the bitmap as the field "inhalt_md5" of an entry names them (32 lower case hexadecimal digits):
++/// the rows from top to bottom, each pixel as blue, green, red, alpha, a transparent one as 4 zeros
++std::string getContentMd5(const libsiedler2::ArchivItem_BitmapBase& bmp);
+ /// The bitmap is reset or destroyed: drop its HD texture
+ void forget(const glSmartBitmap& bmp);
+ /// Extend the areas of a draw call by the margin of the texture at the edges of the sprite (size)
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index e2a761768..030d2f151 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -614,6 +614,91 @@ BOOST_AUTO_TEST_CASE(EntriesForALandscape)
+     BOOST_TEST(!hdAssets::load(dir.get().string()));
+ }
+ 
++BOOST_AUTO_TEST_CASE(ContentMd5OfTheOriginal)
++{
++    // Same values as computed by the tools that write packages: B, G, R, A per pixel, transparent ones as zeros
++    BOOST_TEST(hdAssets::getContentMd5(getBitmap(*makeArchive())) == "a0457c757db2168b2a627072f6c434b9");
++    PixelBufferBGRA buffer(40, 30);
++    for(uint16_t y = 0; y < buffer.getHeight(); y++)
++    {
++        for(uint16_t x = 0; x < buffer.getWidth(); x++)
++        {
++            const auto alpha = static_cast<uint8_t>((x + y) % 7 == 0 ? 0 : 255);
++            buffer.set(
++              x, y,
++              ColorBGRA(static_cast<uint8_t>(x * 6), static_cast<uint8_t>(y * 8), static_cast<uint8_t>(x + y), alpha));
++        }
++    }
++    libsiedler2::ArchivItem_Bitmap_Raw bmp;
++    BOOST_TEST_REQUIRE(bmp.create(buffer) == 0);
++    BOOST_TEST(hdAssets::getContentMd5(bmp) == "b808258009aaf3a77af1604c0233ba25");
++}
++
++BOOST_AUTO_TEST_CASE(PixelsTellApartGraphicsOfTheSameSizeAndOrigin)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    // An addon replaces the archive: same index, size and origin, other pixels (one transparent)
++    const auto original = makeArchive();
++    auto replaced = makeArchive();
++    PixelBufferBGRA buffer(4, 3, ColorBGRA(0xFF405060));
++    buffer.set(0, 0, ColorBGRA(0x00ABCDEF));
++    auto bmp = std::make_unique<libsiedler2::ArchivItem_Bitmap_Raw>();
++    BOOST_TEST_REQUIRE(bmp->create(buffer) == 0);
++    bmp->setNx(1);
++    bmp->setNy(2);
++    replaced->set(1, std::move(bmp));
++    const std::string originalMd5 = hdAssets::getContentMd5(getBitmap(*original));
++    const std::string replacedMd5 = hdAssets::getContentMd5(getBitmap(*replaced));
++    BOOST_TEST(replacedMd5 == "d03d4ad36be4cff100218f0b9fee1c39");
++
++    // The entry for the replaced graphic is told apart by its ground mask
++    writePng(dir / "ground.png", PixelBufferBGRA(4, 3, ColorBGRA(0xFFFFFFFF)));
++    const std::string forReplaced =
++      withField(withField(entry("testarch", 1, "img.png", 2), "bodenmaske", "\"ground.png\""), "inhalt_md5",
++                "\"" + replacedMd5 + "\"");
++    const std::string forOriginal =
++      withField(entry("testarch", 1, "img.png", 2), "inhalt_md5", "\"" + originalMd5 + "\"");
++    enum class Shown
++    {
++        Original,
++        ForOriginal,
++        ForReplaced
++    };
++    const auto shown = [](const libsiedler2::ArchivItem_BitmapBase& bmp) {
++        const hdAssets::WorldScope world;
++        const hdAssets::DirectTexture* tex = hdAssets::getDirectTexture(bmp);
++        if(!tex)
++            return Shown::Original;
++        return tex->groundTexture ? Shown::ForReplaced : Shown::ForOriginal;
++    };
++    for(const std::string& entries : {forOriginal + ", " + forReplaced, forReplaced + ", " + forOriginal})
++    {
++        writePackage(dir, entries);
++        BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++        hdAssets::onArchiveLoaded(ResourceId("testarch"), *original);
++        BOOST_TEST(hdAssets::getNumResolved() == 1u);
++        BOOST_TEST((shown(getBitmap(*original)) == Shown::ForOriginal));
++        hdAssets::onArchiveLoaded(ResourceId("testarch"), *replaced);
++        BOOST_TEST(hdAssets::getNumResolved() == 1u);
++        BOOST_TEST((shown(getBitmap(*replaced)) == Shown::ForReplaced));
++    }
++
++    // Only the entry with the other pixels: the original stays
++    writePackage(dir, forReplaced);
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *original);
++    BOOST_TEST(hdAssets::getNumResolved() == 0u);
++    BOOST_TEST((shown(getBitmap(*original)) == Shown::Original));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("testarch[1] 4x3 uses the original: pixels differ from the original", false);
++
++    for(const std::string invalid : {"\"A0457C757DB2168B2A627072F6C434B9\"", "\"a0457c\"", "5"})
++    {
++        writePackage(dir, withField(entry("testarch", 1, "img.png", 2), "inhalt_md5", invalid));
++        BOOST_TEST(!hdAssets::load(dir.get().string()), invalid);
++    }
++}
++
+ BOOST_AUTO_TEST_CASE(VariantsOfAGraphic)
+ {
+     if(!hdAssets::isPngSupported())

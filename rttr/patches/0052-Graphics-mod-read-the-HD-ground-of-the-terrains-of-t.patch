@@ -1,0 +1,419 @@
+From efef3467d07b81f4bd5e8db2ac7a38958cce8ab8 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 052/677] Graphics mod: read the HD ground of the terrains of
+ the map only, each image once
+
+---
+ libs/s25main/graphicsMod/TerrainHook.layers.h |   3 +
+ .../s25main/graphicsMod/TerrainHookGround.cpp |   8 +-
+ libs/s25main/graphicsMod/terrain/HdGround.cpp | 117 +++++++++++-------
+ libs/s25main/graphicsMod/terrain/HdGround.h   |  13 +-
+ tests/s25Main/simple/testHdGround.cpp         |  56 +++++++--
+ 5 files changed, 134 insertions(+), 63 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index 49af3d0a5..982f6a7ce 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -34,6 +34,7 @@
+ #include <chrono>
+ #include <memory>
+ #include <optional>
++#include <string>
+ #include <utility>
+ #include <vector>
+ 
+@@ -236,6 +237,8 @@ private:
+     std::vector<hdGround::Paint> hdPaints_;
+     /// This frame: getTone per terrain (empty: all the identity)
+     std::vector<std::array<float, 9>> hdTones_;
++    /// Names of the terrains of the map (the HD ground reads only theirs)
++    std::vector<std::string> terrainNames_;
+     /// Mean color of the original texture per terrain, read once for an HD ground texture (color match, tone)
+     std::vector<std::optional<std::array<float, 3>>> originalMeans_;
+     std::vector<bool> isOriginalMeanRead_;
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index 7d81f6575..21f7965b8 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -409,7 +409,13 @@ void TerrainHook::Ground::updateHdPaints()
+     // (the original ground drops the textures of a package chosen before; hidden HD keeps them for showing it again)
+     if(package && (!hdAssets::isShown() || !hdAssets::isAreaEnabled(hdAssets::Area::World)))
+         return;
+-    for(const std::string& message : hdGround::sync(package ? package->dir : std::string(), decodePng, getHdSource()))
++    if(terrainNames_.empty())
++    {
++        for(const auto t : view_.terrainIndices())
++            terrainNames_.push_back(view_.get(t).name);
++    }
++    for(const std::string& message :
++        hdGround::sync(package ? package->dir : std::string(), decodePng, terrainNames_, getHdSource()))
+         LOG.write("HD ground: %1%\n") % message;
+     if(!package)
+         return;
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.cpp b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+index c1ae231db..dbb56e058 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.cpp
++++ b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+@@ -29,15 +29,13 @@ namespace {
+     constexpr float MIN_MEAN = 1.f / 255.f;
+     const graphicsMod::glsl::Source GLSL("terrain/HdGround.glsl");
+ 
+-    struct LoadedTile
++    /// An image of the package uploaded once, however many terrains and materials use it
++    struct LoadedImage
+     {
+         gl::Texture texture;
+-        Tile tile;
+-    };
+-    struct LoadedMaterial
+-    {
+-        gl::Texture texture;
+-        Material material;
++        unsigned size = 0;
++        /// Mean color (RGB 0..1) and mean alpha (0..1)
++        std::array<float, 4> mean = {};
+     };
+ 
+     struct Uniforms
+@@ -53,8 +51,11 @@ namespace {
+         /// Folder of the package the tiles are from and the source they were read for; nullopt: nothing read yet
+         std::optional<std::string> dir;
+         Source source = Source::Materials;
+-        std::unordered_map<std::string, std::unique_ptr<LoadedMaterial>> materials;
+-        std::unordered_map<std::string, std::unique_ptr<LoadedTile>> tiles;
++        std::vector<std::string> terrains;
++        /// The images by their path in the package
++        std::unordered_map<std::string, std::unique_ptr<LoadedImage>> images;
++        std::unordered_map<std::string, std::unique_ptr<Material>> materials;
++        std::unordered_map<std::string, std::unique_ptr<Tile>> tiles;
+         /// The weight map of the map with this period
+         gl::Texture weights;
+         std::array<float, 2> weightPeriod = {};
+@@ -74,6 +75,7 @@ namespace {
+         State& s = state();
+         s.tiles.clear();
+         s.materials.clear();
++        s.images.clear();
+         s.weights.reset();
+         s.weightPeriod = {};
+         s.dir.reset();
+@@ -136,49 +138,62 @@ namespace {
+         return image;
+     }
+ 
+-    std::unique_ptr<LoadedTile> loadTile(const Spec& spec, const boost::filesystem::path& dir, const Decoder& decode)
+-    {
+-        const Image image = readImage(dir / spec.file, decode);
+-        auto loaded = std::make_unique<LoadedTile>();
+-        loaded->texture = upload(image);
+-        loaded->tile.texture = loaded->texture.get();
+-        loaded->tile.size = image.width;
+-        loaded->tile.pxPerNode = spec.pxPerNode;
+-        loaded->tile.colorMatch = spec.colorMatch;
+-        loaded->tile.meanColor = getMeanColor(image);
+-        return loaded;
++    /// The image of the package at file, read and uploaded on its first use
++    const LoadedImage& getImage(State& s, const std::string& file, const boost::filesystem::path& dir,
++                                const Decoder& decode)
++    {
++        const auto it = s.images.find(file);
++        if(it != s.images.end())
++            return *it->second;
++        const Image image = readImage(dir / file, decode);
++        auto read = std::make_unique<LoadedImage>();
++        read->texture = upload(image);
++        read->size = image.width;
++        const std::array<float, 3> color = getMeanColor(image);
++        double alpha = 0.;
++        for(size_t i = 3; i < image.bgra.size(); i += 4u)
++            alpha += image.bgra[i];
++        read->mean = {{color[0], color[1], color[2],
++                       static_cast<float>(alpha / (255.0 * (static_cast<double>(image.bgra.size()) / 4.)))}};
++        return *(s.images[file] = std::move(read));
++    }
++
++    std::unique_ptr<Tile> loadTile(State& s, const Spec& spec, const boost::filesystem::path& dir,
++                                   const Decoder& decode)
++    {
++        const LoadedImage& image = getImage(s, spec.file, dir, decode);
++        auto tile = std::make_unique<Tile>();
++        tile->texture = image.texture.get();
++        tile->size = image.size;
++        tile->pxPerNode = spec.pxPerNode;
++        tile->colorMatch = spec.colorMatch;
++        tile->meanColor = {{image.mean[0], image.mean[1], image.mean[2]}};
++        return tile;
+     }
+ 
+-    std::unique_ptr<LoadedMaterial> loadMaterial(const MaterialSpec& spec, const boost::filesystem::path& dir,
+-                                                 const Decoder& decode)
++    std::unique_ptr<Material> loadMaterial(State& s, const MaterialSpec& spec, const boost::filesystem::path& dir,
++                                           const Decoder& decode)
+     {
+-        const Image image = readImage(dir / spec.file, decode);
+-        auto loaded = std::make_unique<LoadedMaterial>();
+-        loaded->texture = upload(image);
+-        Material& material = loaded->material;
+-        material.texture = loaded->texture.get();
+-        material.size = image.width;
+-        material.pxPerNode = spec.pxPerNode;
+-        const std::array<float, 3> color = getMeanColor(image);
+-        double height = 0.;
+-        for(size_t i = 3; i < image.bgra.size(); i += 4u)
+-            height += image.bgra[i];
+-        material.mean = {{color[0], color[1], color[2],
+-                          static_cast<float>(height / (255.0 * static_cast<double>(image.bgra.size() / 4u)))}};
+-        return loaded;
++        const LoadedImage& image = getImage(s, spec.file, dir, decode);
++        auto material = std::make_unique<Material>();
++        material->texture = image.texture.get();
++        material->size = image.size;
++        material->pxPerNode = spec.pxPerNode;
++        material->mean = image.mean;
++        return material;
+     }
+ 
+     /// The blend of the materials of spec (all of them read), nullptr if one is missing
+-    std::unique_ptr<LoadedTile> makeBlend(const Spec& spec, const State& s)
++    std::unique_ptr<Tile> makeBlend(const Spec& spec, const State& s)
+     {
+-        auto loaded = std::make_unique<LoadedTile>();
+-        Tile& tile = loaded->tile;
++        auto loaded = std::make_unique<Tile>();
++        Tile& tile = *loaded;
+         for(const MaterialLead& m : spec.mix)
+         {
+             const auto it = s.materials.find(m.material);
+             if(it == s.materials.end())
+                 return nullptr;
+-            tile.materials[tile.numMaterials] = &it->second->material;
++            tile.materials[tile.numMaterials] = it->second.get();
+             tile.leads[tile.numMaterials] = m.lead;
+             tile.numMaterials++;
+         }
+@@ -376,16 +391,19 @@ std::array<float, 3> getMeanColor(const Image& image)
+     return mean;
+ }
+ 
+-std::vector<std::string> sync(const std::string& dir, const Decoder& decode, Source source)
++std::vector<std::string> sync(const std::string& dir, const Decoder& decode, const std::vector<std::string>& terrains,
++                              Source source)
+ {
+     State& s = state();
+     std::vector<std::string> messages;
+-    if(s.dir == dir && s.source == source)
++    if(s.dir == dir && s.source == source && s.terrains == terrains)
+         return messages;
+     s.tiles.clear();
+     s.materials.clear();
++    s.images.clear();
+     s.dir = dir;
+     s.source = source;
++    s.terrains = terrains;
+     if(dir.empty())
+         return messages;
+     const boost::filesystem::path dirPath(dir);
+@@ -398,6 +416,8 @@ std::vector<std::string> sync(const std::string& dir, const Decoder& decode, Sou
+         boost::property_tree::read_json(descPath, tree);
+         specs = parseSpecs(tree);
+         materialSpecs = parseMaterialSpecs(tree);
++        // (only the terrains of the map)
++        helpers::eraseIf(specs, [&](const Spec& spec) { return !helpers::contains(terrains, spec.terrain); });
+     } catch(const std::exception& e)
+     {
+         messages.push_back("cannot read " + descPath + ": " + e.what());
+@@ -418,7 +438,7 @@ std::vector<std::string> sync(const std::string& dir, const Decoder& decode, Sou
+                 continue;
+             try
+             {
+-                s.materials[spec.name] = loadMaterial(spec, dirPath, decode);
++                s.materials[spec.name] = loadMaterial(s, spec, dirPath, decode);
+             } catch(const std::exception& e)
+             {
+                 messages.push_back("material " + spec.name + " is missing, " + spec.file + ": " + e.what());
+@@ -439,7 +459,7 @@ std::vector<std::string> sync(const std::string& dir, const Decoder& decode, Sou
+         }
+         try
+         {
+-            s.tiles[spec.terrain] = loadTile(spec, dirPath, decode);
++            s.tiles[spec.terrain] = loadTile(s, spec, dirPath, decode);
+         } catch(const std::exception& e)
+         {
+             messages.push_back(spec.terrain + " keeps its original texture, " + spec.file + ": " + e.what());
+@@ -447,9 +467,10 @@ std::vector<std::string> sync(const std::string& dir, const Decoder& decode, Sou
+     }
+     if(!specs.empty())
+     {
+-        messages.push_back(std::to_string(s.tiles.size()) + " of " + std::to_string(specs.size()) + " terrains ("
+-                           + std::to_string(numBlends) + " blended of " + std::to_string(s.materials.size())
+-                           + " materials) from " + descPath);
++        messages.push_back(std::to_string(s.tiles.size()) + " of " + std::to_string(specs.size())
++                           + " terrains of the map (" + std::to_string(numBlends) + " blended of "
++                           + std::to_string(s.materials.size()) + " materials, " + std::to_string(s.images.size())
++                           + " images) from " + descPath);
+     }
+     return messages;
+ }
+@@ -458,7 +479,7 @@ const Tile* find(const std::string& terrain)
+ {
+     const State& s = state();
+     const auto it = s.tiles.find(terrain);
+-    return it == s.tiles.end() ? nullptr : &it->second->tile;
++    return it == s.tiles.end() ? nullptr : it->second.get();
+ }
+ 
+ std::array<float, 3> getTint(const Tile& tile, const std::optional<std::array<float, 3>>& originalMean)
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.h b/libs/s25main/graphicsMod/terrain/HdGround.h
+index 9faf89c28..ac2dfd5c0 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.h
++++ b/libs/s25main/graphicsMod/terrain/HdGround.h
+@@ -136,11 +136,14 @@ enum class Source
+     Materials
+ };
+ 
+-/// Makes the textures of the package in folder dir the current ones (dir empty: none). Reads the description and the
+-/// images only when dir or source differ from the current ones; a terrain is blended if source is Materials, it has a
+-/// mix and all of its materials could be read, else it shows its texture; an image that cannot be used leaves its
+-/// terrain original. Needs the GL context. Returns lines for the log (empty when nothing was read).
+-std::vector<std::string> sync(const std::string& dir, const Decoder& decode, Source source = Source::Materials);
++/// Makes the textures of the package in folder dir the current ones for the terrains of the map with these names (dir
++/// empty: none). Reads the description and the images only when dir, terrains or source differ from the current ones,
++/// and only for these terrains, each image once however many terrains and materials use it; a terrain is blended if
++/// source is Materials, it has a mix and all of its materials could be read, else it shows its texture; an image that
++/// cannot be used leaves its terrain original. Needs the GL context. Returns lines for the log (empty when nothing
++/// was read).
++std::vector<std::string> sync(const std::string& dir, const Decoder& decode, const std::vector<std::string>& terrains,
++                              Source source = Source::Materials);
+ /// Texture of the terrain with this name in the current package, nullptr if it has none
+ const Tile* find(const std::string& terrain);
+ 
+diff --git a/tests/s25Main/simple/testHdGround.cpp b/tests/s25Main/simple/testHdGround.cpp
+index 1fca30744..960184fef 100644
+--- a/tests/s25Main/simple/testHdGround.cpp
++++ b/tests/s25Main/simple/testHdGround.cpp
+@@ -35,6 +35,9 @@ boost::property_tree::ptree parseJson(const std::string& text)
+     return tree;
+ }
+ 
++/// Names of the terrains of the map in the tests of sync
++const std::vector<std::string> MAP_TERRAINS = {"gl_meadow1", "gl_meadow2", "gl_steppe", "gl_desert1", "gl_desert2"};
++
+ /// A map of 64 x 64 nodes in ground pixels (node distance 56 in both directions on the ground plane)
+ constexpr std::array<float, 2> PERIOD_PX = {{64.f * 56.f, 64.f * 28.f * 1.7320508f}};
+ 
+@@ -384,7 +387,7 @@ struct FakeTextureGlFixture
+     }
+     ~FakeTextureGlFixture()
+     {
+-        hdg::sync("", decode);
++        hdg::sync("", decode, MAP_TERRAINS);
+         graphicsMod::glContext::destroying();
+         glad_glGenTextures = genTextures;
+         glad_glDeleteTextures = deleteTextures;
+@@ -424,7 +427,7 @@ BOOST_FIXTURE_TEST_CASE(SwitchingThePackageReadsItsGround, FakeTextureGlFixture)
+                           {"terrain": "gl_steppe", "datei": "broken.png"}])");
+     writePackage(dirB, R"([{"terrain": "gl_steppe", "datei": "1024.png"}])");
+ 
+-    BOOST_TEST(!hdg::sync(dirA.string(), decode).empty());
++    BOOST_TEST(!hdg::sync(dirA.string(), decode, MAP_TERRAINS).empty());
+     const hdg::Tile* meadow = hdg::find("gl_meadow1");
+     BOOST_TEST_REQUIRE(meadow);
+     BOOST_TEST(meadow->size == 512u);
+@@ -434,11 +437,11 @@ BOOST_FIXTURE_TEST_CASE(SwitchingThePackageReadsItsGround, FakeTextureGlFixture)
+     const unsigned textureA = meadow->texture;
+ 
+     // The same package again: nothing is read
+-    BOOST_TEST(hdg::sync(dirA.string(), decode).empty());
++    BOOST_TEST(hdg::sync(dirA.string(), decode, MAP_TERRAINS).empty());
+     BOOST_TEST(hdg::find("gl_meadow1") == meadow);
+ 
+     // Another package: its ground only, the textures of the first one are deleted
+-    BOOST_TEST(!hdg::sync(dirB.string(), decode).empty());
++    BOOST_TEST(!hdg::sync(dirB.string(), decode, MAP_TERRAINS).empty());
+     BOOST_TEST(!hdg::find("gl_meadow1"));
+     const hdg::Tile* steppe = hdg::find("gl_steppe");
+     BOOST_TEST_REQUIRE(steppe);
+@@ -447,7 +450,7 @@ BOOST_FIXTURE_TEST_CASE(SwitchingThePackageReadsItsGround, FakeTextureGlFixture)
+     BOOST_TEST((FakeTextureGl::deleted == std::vector<GLuint>{textureA}));
+ 
+     // No package: every terrain original
+-    BOOST_TEST(hdg::sync("", decode).empty());
++    BOOST_TEST(hdg::sync("", decode, MAP_TERRAINS).empty());
+     BOOST_TEST(!hdg::find("gl_steppe"));
+ }
+ 
+@@ -464,7 +467,7 @@ BOOST_FIXTURE_TEST_CASE(TerrainsWithAMixBlendTheirMaterials, FakeTextureGlFixtur
+                   {"terrain": "gl_meadow2", "datei": "1024.png", "mischung": {"gras": 0.5, "fels": 0.2}},
+                   {"terrain": "gl_steppe", "datei": "64.png"}]})";
+ 
+-    BOOST_TEST(!hdg::sync(dir.string(), decode).empty());
++    BOOST_TEST(!hdg::sync(dir.string(), decode, MAP_TERRAINS).empty());
+     const hdg::Tile* meadow = hdg::find("gl_meadow1");
+     BOOST_TEST_REQUIRE(meadow);
+     BOOST_TEST(meadow->numMaterials == 2u);
+@@ -488,7 +491,7 @@ BOOST_FIXTURE_TEST_CASE(TerrainsWithAMixBlendTheirMaterials, FakeTextureGlFixtur
+ 
+     // The textures only: every terrain its texture, the materials are not read
+     const GLuint before = FakeTextureGl::nextName;
+-    BOOST_TEST(!hdg::sync(dir.string(), decode, hdg::Source::Texture).empty());
++    BOOST_TEST(!hdg::sync(dir.string(), decode, MAP_TERRAINS, hdg::Source::Texture).empty());
+     BOOST_TEST(FakeTextureGl::nextName - before == 3u);
+     meadow = hdg::find("gl_meadow1");
+     BOOST_TEST_REQUIRE(meadow);
+@@ -496,17 +499,52 @@ BOOST_FIXTURE_TEST_CASE(TerrainsWithAMixBlendTheirMaterials, FakeTextureGlFixtur
+     BOOST_TEST(meadow->size == 512u);
+ }
+ 
++BOOST_FIXTURE_TEST_CASE(OnlyTheTerrainsOfTheMapAndEachImageOnce, FakeTextureGlFixture)
++{
++    const rttr::test::TmpFolder tmp;
++    const bfs::path dir = tmp.get() / "a";
++    bfs::create_directories(dir);
++    bnw::ofstream(dir / "hd.json") << R"({"version": 1, "eintraege": [],
++        "boden_materialien": {"gras": {"datei": "256.png"}, "trocken": {"datei": "512.png"},
++                              "schnee": {"datei": "128.png"}},
++        "boden": [{"terrain": "gl_meadow1", "datei": "1024.png", "mischung": {"gras": 0.5, "trocken": 0.1}},
++                  {"terrain": "gl_desert1", "datei": "512.png"}, {"terrain": "gl_desert2", "datei": "512.png"},
++                  {"terrain": "wi_snow", "datei": "64.png", "mischung": {"schnee": 0.5}}]})";
++
++    const GLuint before = FakeTextureGl::nextName;
++    BOOST_TEST(!hdg::sync(dir.string(), decode, MAP_TERRAINS).empty());
++    // A terrain not on the map is not read, nor the materials only it blends
++    BOOST_TEST(!hdg::find("wi_snow"));
++    // The deserts and the material share one texture: 256 and 512
++    BOOST_TEST(FakeTextureGl::nextName - before == 2u);
++    const hdg::Tile* desert1 = hdg::find("gl_desert1");
++    const hdg::Tile* desert2 = hdg::find("gl_desert2");
++    const hdg::Tile* meadow = hdg::find("gl_meadow1");
++    BOOST_TEST_REQUIRE(desert1);
++    BOOST_TEST_REQUIRE(desert2);
++    BOOST_TEST_REQUIRE(meadow);
++    BOOST_TEST(desert1->texture == desert2->texture);
++    BOOST_TEST_REQUIRE(meadow->numMaterials == 2u);
++    BOOST_TEST(meadow->materials[1]->texture == desert1->texture);
++
++    // Another map: its terrains read again
++    BOOST_TEST(!hdg::sync(dir.string(), decode, {"wi_snow"}).empty());
++    BOOST_TEST(!hdg::find("gl_desert1"));
++    BOOST_TEST_REQUIRE(hdg::find("wi_snow"));
++    BOOST_TEST(hdg::find("wi_snow")->numMaterials == 1u);
++}
++
+ BOOST_FIXTURE_TEST_CASE(TexturesAreFilteredAnisotropicallyWhereTheDriverCan, FakeTextureGlFixture)
+ {
+     const rttr::test::TmpFolder tmp;
+     const bfs::path dirA = tmp.get() / "a", dirB = tmp.get() / "b";
+     writePackage(dirA, R"([{"terrain": "gl_meadow1", "datei": "512.png"}])");
+     writePackage(dirB, R"([{"terrain": "gl_meadow2", "datei": "512.png"}])");
+-    hdg::sync(dirA.string(), decode);
++    hdg::sync(dirA.string(), decode, MAP_TERRAINS);
+     BOOST_TEST(FakeTextureGl::anisotropy.empty());
+ 
+     FakeTextureGl::extensions = "GL_ARB_texture_rg GL_EXT_texture_filter_anisotropic";
+-    hdg::sync(dirB.string(), decode);
++    hdg::sync(dirB.string(), decode, MAP_TERRAINS);
+     BOOST_TEST_REQUIRE(FakeTextureGl::anisotropy.size() == 1u);
+     // (more than the shortening of the ground plane, less than the driver allows)
+     BOOST_TEST(FakeTextureGl::anisotropy[0] > 1.8f);

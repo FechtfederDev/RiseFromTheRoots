@@ -1,0 +1,483 @@
+From 74fbb1552fa0934b3e52be05dcd501fe20f57312 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 646/677] Far view: the lights of the chain keep their place on
+ the road while the zoom changes
+
+Speed and spacing of the lights are set in pixels of the interface. Both were taken times the zoom from the start of the
+way, so every change of the zoom moved the lights along the road, the last ones of a long way the most. The way covered
+is summed up now, and the spacing changes by halves and doubles: every second light fades, the others stay.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/graphicsMod/FarViewHooks.h       |   3 +
+ libs/s25main/graphicsMod/WorldViewHook.cpp    |   4 +-
+ .../graphicsMod/farview/FarViewChainFlow.cpp  |  94 +++++++---
+ .../graphicsMod/farview/FarViewChainFlow.h    |  43 ++++-
+ tests/s25Main/simple/testFarViewChainFlow.cpp | 167 ++++++++++++++++--
+ 5 files changed, 269 insertions(+), 42 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/FarViewHooks.h b/libs/s25main/graphicsMod/FarViewHooks.h
+index 39f76670a..0636df4fd 100644
+--- a/libs/s25main/graphicsMod/FarViewHooks.h
++++ b/libs/s25main/graphicsMod/FarViewHooks.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include "graphicsMod/farview/FarViewChainFlow.h"
+ #include "graphicsMod/farview/FarViewMapTable.h"
+ #include "graphicsMod/farview/FarViewReachHover.h"
+ #include "graphicsMod/farview/FarViewThreads.h"
+@@ -19,6 +20,8 @@ struct ViewsState
+     farView::goods::Threads threads;
+     /// The clock of the pulses and the work areas of the workshops view
+     farView::workshops::ViewState workshops;
++    /// How far the lights along the chain of the economy view have glided
++    farView::chainFlow::Glide chainGlide;
+     /// The building under the mouse and the line of its reach
+     farView::reachHover::Hover reachHover;
+     /// The ground of the map table under the grid and the zones
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index c7120fa01..113ea7538 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -153,13 +153,13 @@ void DrawScope::endObjects()
+     // The map of the far view onto the world with its look
+     mapLook::apply(frame::current());
+     // The threads of the goods and roads view over the map
+-    const farViewHooks::ViewsState& views = farViewHooks::getViewsState();
++    farViewHooks::ViewsState& views = farViewHooks::getViewsState();
+     views.threads.draw(frame::current(), view_.getWorld());
+     mapLook::endObjects();
+     // The symbols of the troops of the military view over the map (after the sprites of the map look are collected)
+     farView::militaryPlan::drawTroops(frame::current());
+     // The lights of the chain, the gauges of the productivity and its causes over the workshops of the economy view
+-    farView::chainFlow::draw(frame::current(), views.threads);
++    farView::chainFlow::draw(frame::current(), views.threads, views.chainGlide);
+     farView::workshopCauses::draw(frame::current(), PointF(view_.viewPosToMap(VIDEODRIVER.getMousePos())));
+     drawReachUnderMouse(view_, views.reachHover.getLine());
+     profile_.emplace(frameProfile::Gui);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewChainFlow.cpp b/libs/s25main/graphicsMod/farview/FarViewChainFlow.cpp
+index caebe91f4..9e9894102 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewChainFlow.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewChainFlow.cpp
+@@ -22,6 +22,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstdint>
+ 
+ namespace graphicsMod::farView::chainFlow {
+ 
+@@ -49,6 +50,15 @@ namespace {
+     /// the roads of the chain
+     constexpr float FLOW_SHARE = 0.5f;
+ 
++    /// Longer without a frame, in seconds: the view was closed, the lights start anew
++    constexpr double MAX_GAP_S = 1.;
++    /// The spacing doubles or halves once the one set is this far from it in powers of two; more than a half, so a zoom
++    /// in the middle does not switch to and fro. Every second light takes half a second to fade.
++    constexpr float LEVEL_REACH = 0.6f;
++    constexpr float LEVELS_PER_S = 2.f;
++    /// Most doubles and halves of the spacing, far more than the zoom has
++    constexpr int MAX_LEVEL = 16;
++
+     tok::Rgba scaled(const tok::Rgba color, const float opacity)
+     {
+         return tok::withAlpha(color, std::clamp(opacity, 0.f, 1.f));
+@@ -133,25 +143,65 @@ tok::Rgba getColor(const bool isSupply)
+     return isSupply ? SUPPLY : DELIVERY;
+ }
+ 
+-std::vector<float> getLightPositions(const float length, const float speed, const float spacing, const float phase,
+-                                     const double seconds)
++void Glide::advance(const Params& params, const float perPixel, const double seconds)
+ {
+-    if(!(speed > 0.f) || !(spacing > 0.f) || !(length > 0.f))
++    const double speed = static_cast<double>(params.speedPx) * static_cast<double>(perPixel);
++    const double wantedSpacing = speed * static_cast<double>(params.period);
++    const double step = seconds - lastSeconds_;
++    const bool isContinued = spacing_ > 0. && wantedSpacing > 0. && step >= 0. && step <= MAX_GAP_S
++                             && params.speedPx == speedPx_ && params.period == period_;
++    if(!isContinued)
++    {
++        // The same lights at the same time, however often the view was opened
++        covered_ = speedSince_ = 0.;
++        speed_ = speed;
++        spacing_ = wantedSpacing;
++        level_ = 0.f;
++        targetLevel_ = 0;
++        speedPx_ = params.speedPx;
++        period_ = params.period;
++    } else
++    {
++        if(speed != speed_)
++        {
++            covered_ += (lastSeconds_ - speedSince_) * speed_;
++            speedSince_ = lastSeconds_;
++            speed_ = speed;
++        }
++        const auto wantedLevel = static_cast<float>(std::log2(wantedSpacing / spacing_));
++        if(std::abs(wantedLevel - static_cast<float>(targetLevel_)) > LEVEL_REACH)
++            targetLevel_ = std::clamp(static_cast<int>(std::lround(wantedLevel)), -MAX_LEVEL, MAX_LEVEL);
++        const float maxChange = LEVELS_PER_S * static_cast<float>(step);
++        const auto target = static_cast<float>(targetLevel_);
++        level_ = std::clamp(target, level_ - maxChange, level_ + maxChange);
++    }
++    lastSeconds_ = seconds;
++}
++
++std::vector<Light> Glide::getLights(const float length, const bool isSupply) const
++{
++    if(!(spacing_ > 0.))
+         return {};
++    const float level = std::floor(level_);
++    const double spacing = std::ldexp(spacing_, static_cast<int>(level));
++    // Every second light leaves on the way to the next level, which has only the others
++    const float betweenOpacity = 1.f - math::smoothstep(0.f, 1.f, level_ - level);
+     // (in double: the seconds run on for hours)
+-    const double travelled = (seconds - static_cast<double>(phase)) * static_cast<double>(speed);
+-    double first = std::fmod(travelled, static_cast<double>(spacing));
+-    if(first < 0.)
+-        first += static_cast<double>(spacing);
+-    std::vector<float> positions;
+-    for(unsigned i = 0;; i++)
++    double origin = covered_ + ((lastSeconds_ - speedSince_) * speed_);
++    // A third of the spacing of a high level is one or two thirds of that of every lower one, never none
++    if(!isSupply)
++        origin -= std::ldexp(spacing_, MAX_LEVEL + 1) / 3.;
++    std::vector<Light> lights;
++    for(auto index = static_cast<std::int64_t>(std::ceil(-origin / spacing));; index++)
+     {
+-        const double at = first + static_cast<double>(i) * static_cast<double>(spacing);
++        const double at = origin + (static_cast<double>(index) * spacing);
+         if(at >= static_cast<double>(length))
+             break;
+-        positions.push_back(static_cast<float>(at));
++        const float opacity = index % 2 == 0 ? 1.f : betweenOpacity;
++        if(opacity > 0.f)
++            lights.push_back({static_cast<float>(std::max(at, 0.)), opacity});
+     }
+-    return positions;
++    return lights;
+ }
+ 
+ float getFade(const float position, const float length, const float fade)
+@@ -172,7 +222,7 @@ std::vector<float> getNodeOpacities(const std::vector<float>& lights)
+     return opacities;
+ }
+ 
+-void draw(const frame::FrameContext& context, const goods::Threads& threads)
++void draw(const frame::FrameContext& context, const goods::Threads& threads, Glide& glide)
+ {
+     const Params params = getParams();
+     const std::vector<blueprint::GoldWay>& ways = blueprint::getGoldWays();
+@@ -182,11 +232,9 @@ void draw(const frame::FrameContext& context, const goods::Threads& threads)
+     const GameWorldViewer& viewer = *context.world.viewer;
+     roads::FrameLooks looks(viewer);
+     const float perPixel = workshops::getWorldPxPerInterfacePx(context);
+-    const float speed = params.speedPx * perPixel;
+-    const float spacing = speed * params.period;
++    glide.advance(params, perPixel, overlay::getSeconds());
+     const float maxDeviation =
+       roadGlow::getMaxDeviation(static_cast<unsigned>(reg::value(reg::Key::map_look_roads_smooth)));
+-    const double seconds = overlay::getSeconds();
+     uiPainter::Batch batch;
+     for(const blueprint::GoldWay& way : ways)
+     {
+@@ -195,13 +243,15 @@ void draw(const frame::FrameContext& context, const goods::Threads& threads)
+             continue;
+         const Path path = getPath(points, getNodeOpacities(looks.getLights(way.nodes)), maxDeviation);
+         const float length = path.lengths.back();
+-        // (the goods arrive at a workshop when its own goods leave it)
+-        const float phase = way.isSupply ? 0.f : params.period / 2.f;
+-        for(const float at : getLightPositions(length, speed, spacing, phase, seconds))
++        for(const Light& light : glide.getLights(length, way.isSupply))
+         {
+-            const float light = getOpacityAt(path, at) * getFade(at, length, FADE_PX * perPixel);
+-            if(light > 0.f)
+-                addLight(batch, path, at, perPixel, getColor(way.isSupply), params.opacity * way.share * light);
++            const float opacity =
++              light.opacity * getOpacityAt(path, light.position) * getFade(light.position, length, FADE_PX * perPixel);
++            if(opacity > 0.f)
++            {
++                addLight(batch, path, light.position, perPixel, getColor(way.isSupply),
++                         params.opacity * way.share * opacity);
++            }
+         }
+     }
+     glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_CURRENT_BIT);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewChainFlow.h b/libs/s25main/graphicsMod/farview/FarViewChainFlow.h
+index fce819c81..98418f500 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewChainFlow.h
++++ b/libs/s25main/graphicsMod/farview/FarViewChainFlow.h
+@@ -25,7 +25,7 @@ struct Params
+     /// Opacity of the lights on a road with the full light ("far_view_workshop_chain_percent" and
+     /// "far_view_workshop_chain_pulse_percent"), 0 no flow
+     float opacity;
+-    float period;  ///< "far_view_workshop_chain_period_s": seconds from one light to the next
++    float period;  ///< "far_view_workshop_chain_period_s": seconds from one light to the next, about (see Glide)
+     float speedPx; ///< "far_view_workshop_chain_speed_px": pixels of the interface per second the lights glide at
+ };
+ Params getParams();
+@@ -33,10 +33,37 @@ Params getParams();
+ /// The colour of the lights on a way to the middle of the chain (a supply), else on one away from it
+ uiTokens::Rgba getColor(bool isSupply);
+ 
+-/// Where the lights on a way of the length are at the time in seconds, from its start: they glide at the speed one
+-/// spacing apart, phase seconds later than those of a way starting at 0, the first of them at the start of the way when
+-/// the time is the phase
+-std::vector<float> getLightPositions(float length, float speed, float spacing, float phase, double seconds);
++/// A light on a way: where it is from the start of the way and its share of the opacity
++struct Light
++{
++    float position;
++    float opacity;
++};
++
++/// How far the lights have glided, kept from frame to frame. Speed and spacing are set in pixels of the interface, so
++/// in the world they change with the zoom. The way covered is summed up, so a new zoom only changes how fast the
++/// lights glide on, and the spacing changes by halves and doubles: every second light fades in or out, the others
++/// stay where they are on the road.
++class Glide
++{
++public:
++    /// A frame is drawn at the time in seconds with perPixel pixels of the world per pixel of the interface. The
++    /// spacing starts as set: in the first frame, after a gap (the view was closed) and with other settings.
++    void advance(const Params& params, float perPixel, double seconds);
++    /// The lights on a way of the length in the order of their positions. Those of the deliveries lie between those of
++    /// the supplies at every spacing.
++    std::vector<Light> getLights(float length, bool isSupply) const;
++
++private:
++    double lastSeconds_ = 0.;
++    /// The way covered at speedSince_, from which the lights glide at speed_
++    double covered_ = 0., speedSince_ = 0., speed_ = 0.;
++    /// The spacing at level 0, each level doubles it; the level moves to its target over some time
++    double spacing_ = 0.;
++    float level_ = 0.f;
++    int targetLevel_ = 0;
++    float speedPx_ = 0.f, period_ = 0.f;
++};
+ /// The opacity of a light at a position on a way of the length: it fades in over fade after the start and out over fade
+ /// before the end, so it never pops up at a building
+ float getFade(float position, float length, float fade);
+@@ -46,8 +73,8 @@ float getFade(float position, float length, float fade);
+ std::vector<float> getNodeOpacities(const std::vector<float>& lights);
+ 
+ /// The lights over the map of the far view, in the matrices of the objects, placed from the flags drawn
+-/// (goods::Threads::placeWay) along the light of the roads with its bends rounded: one every period seconds on each
+-/// way, those away from the middle of the chain half a period after those to it
+-void draw(const frame::FrameContext& context, const goods::Threads& threads);
++/// (goods::Threads::placeWay) along the light of the roads with its bends rounded: about one every period seconds
++/// on each way
++void draw(const frame::FrameContext& context, const goods::Threads& threads, Glide& glide);
+ 
+ } // namespace graphicsMod::farView::chainFlow
+diff --git a/tests/s25Main/simple/testFarViewChainFlow.cpp b/tests/s25Main/simple/testFarViewChainFlow.cpp
+index dbe2f9d8b..e7ffc50d3 100644
+--- a/tests/s25Main/simple/testFarViewChainFlow.cpp
++++ b/tests/s25Main/simple/testFarViewChainFlow.cpp
+@@ -5,7 +5,9 @@
+ #include "graphicsMod/farview/FarViewBlueprint.h"
+ #include "graphicsMod/farview/FarViewChainFlow.h"
+ #include <boost/test/unit_test.hpp>
++#include <algorithm>
+ #include <cmath>
++#include <utility>
+ #include <vector>
+ 
+ namespace blueprint = graphicsMod::farView::blueprint;
+@@ -13,36 +15,181 @@ namespace flow = graphicsMod::farView::chainFlow;
+ 
+ namespace {
+ constexpr float LENGTH = 300.f;
+-constexpr float SPEED = 30.f;
++/// The flow as set: 30 pixels of the interface per second, a light every 3 seconds
++constexpr flow::Params PARAMS{1.f, 3.f, 30.f};
+ constexpr float SPACING = 90.f;
++/// A long way over the map, on which a wrong spacing moves the last lights the most
++constexpr float LONG_WAY = 3000.f;
++
++/// The positions of the lights that are seen at all
++std::vector<float> getPositions(const std::vector<flow::Light>& lights)
++{
++    std::vector<float> positions;
++    for(const flow::Light& light : lights)
++        positions.push_back(light.position);
++    return positions;
++}
++
++/// The opacity of the light at the position, 0 without one there
++float getOpacityAt(const std::vector<flow::Light>& lights, const float position)
++{
++    constexpr float tolerance = 0.05f;
++    for(const flow::Light& light : lights)
++    {
++        if(std::abs(light.position - position) < tolerance)
++            return light.opacity;
++    }
++    return 0.f;
++}
++
++/// The largest change of the opacity at a place of the way, of all lights of both frames but those at its ends
++float getLargestChange(const std::vector<flow::Light>& before, const std::vector<flow::Light>& after)
++{
++    constexpr float END = 4.f;
++    float change = 0.f;
++    for(const auto& [from, to] : {std::pair(&before, &after), std::pair(&after, &before)})
++    {
++        for(const flow::Light& light : *from)
++        {
++            if(light.position > END && light.position < LONG_WAY - END)
++                change = std::max(change, std::abs(light.opacity - getOpacityAt(*to, light.position)));
++        }
++    }
++    return change;
++}
+ } // namespace
+ 
+ BOOST_AUTO_TEST_SUITE(FarViewChainFlowSuite)
+ 
+ BOOST_AUTO_TEST_CASE(TheLightsGlideAlongTheWayOneSpacingApart)
+ {
+-    const std::vector<float> now = flow::getLightPositions(LENGTH, SPEED, SPACING, 0.f, 100.25);
++    flow::Glide glide;
++    glide.advance(PARAMS, 1.f, 100.25);
++    const std::vector<float> now = getPositions(glide.getLights(LENGTH, true));
+     BOOST_TEST_REQUIRE(now.size() >= 3u);
+     for(size_t i = 1; i < now.size(); i++)
+         BOOST_TEST(now[i] - now[i - 1] == SPACING, boost::test_tools::tolerance(1e-3f));
+     for(const float at : now)
+         BOOST_TEST((at >= 0.f && at < LENGTH));
+     // Half a second later each light is half a second of the speed further on
+-    const std::vector<float> later = flow::getLightPositions(LENGTH, SPEED, SPACING, 0.f, 100.75);
+-    BOOST_TEST(later.front() - now.front() == SPEED / 2.f, boost::test_tools::tolerance(1e-3f));
++    glide.advance(PARAMS, 1.f, 100.75);
++    const std::vector<float> later = getPositions(glide.getLights(LENGTH, true));
++    BOOST_TEST(later.front() - now.front() == PARAMS.speedPx / 2.f, boost::test_tools::tolerance(1e-3f));
++}
++
++BOOST_AUTO_TEST_CASE(TheSameTimeShowsTheSameLightsHoweverTheViewGotThere)
++{
++    flow::Glide opened, watched;
++    for(unsigned i = 0; i < 12; i++)
++        watched.advance(PARAMS, 1.f, 10. + (0.25 * i));
++    opened.advance(PARAMS, 1.f, 13.);
++    watched.advance(PARAMS, 1.f, 13.);
++    const std::vector<float> positions = getPositions(opened.getLights(LENGTH, true));
++    BOOST_TEST(getPositions(watched.getLights(LENGTH, true)) == positions, boost::test_tools::per_element());
++    // Closed for a while at another zoom
++    watched.advance(PARAMS, 4.f, 13.5);
++    watched.advance(PARAMS, 1.f, 60.);
++    opened.advance(PARAMS, 1.f, 60.);
++    BOOST_TEST(getPositions(watched.getLights(LENGTH, true)) == getPositions(opened.getLights(LENGTH, true)),
++               boost::test_tools::per_element());
++}
++
++BOOST_AUTO_TEST_CASE(ZoomingMovesNoLightAlongTheWay)
++{
++    // In and out over more than the whole zoom, in small steps within one moment
++    constexpr unsigned NUM_STEPS = 400;
++    flow::Glide glide;
++    glide.advance(PARAMS, 1.f, 1000.);
++    for(const bool isSupply : {true, false})
++    {
++        const std::vector<flow::Light> before = glide.getLights(LONG_WAY, isSupply);
++        BOOST_TEST_REQUIRE(before.size() > 30u);
++        for(unsigned i = 0; i <= NUM_STEPS; i++)
++        {
++            glide.advance(PARAMS, std::pow(2.f, 3.f * std::sin(static_cast<float>(i) / 40.f)), 1000.);
++            BOOST_TEST(getLargestChange(before, glide.getLights(LONG_WAY, isSupply)) == 0.f);
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(WhileTheZoomChangesEachLightKeepsItsPaceAndFadesWithoutAJump)
++{
++    constexpr double FRAME_S = 1. / 60.;
++    constexpr unsigned NUM_FRAMES = 600;
++    flow::Glide glide;
++    double seconds = 1000.;
++    float perPixel = 1.f;
++    glide.advance(PARAMS, perPixel, seconds);
++    std::vector<flow::Light> before = glide.getLights(LONG_WAY, true);
++    size_t fewest = before.size(), most = before.size();
++    for(unsigned i = 1; i <= NUM_FRAMES; i++)
++    {
++        seconds += FRAME_S;
++        perPixel = std::pow(2.f, 2.f * std::sin(static_cast<float>(i) / 60.f));
++        glide.advance(PARAMS, perPixel, seconds);
++        const std::vector<flow::Light> after = glide.getLights(LONG_WAY, true);
++        // Back by the pace of this zoom each light is where it was
++        std::vector<flow::Light> moved = after;
++        for(flow::Light& light : moved)
++            light.position -= PARAMS.speedPx * perPixel * static_cast<float>(FRAME_S);
++        BOOST_TEST(getLargestChange(before, moved) < 0.06f);
++        fewest = std::min(fewest, after.size());
++        most = std::max(most, after.size());
++        before = after;
++    }
++    // The spacing followed the zoom all the same
++    BOOST_TEST(fewest * 3u < most);
++}
++
++BOOST_AUTO_TEST_CASE(AtRestTheSpacingIsNearTheOneSetAndAllLightsAreFull)
++{
++    for(const float perPixel : {0.25f, 0.4f, 0.7f, 1.f, 1.4f, 2.f, 3.f, 5.f})
++    {
++        BOOST_TEST_CONTEXT("pixels of the world per pixel " << perPixel)
++        {
++            flow::Glide glide;
++            glide.advance(PARAMS, 1.f, 1000.);
++            for(unsigned i = 0; i < 30; i++)
++                glide.advance(PARAMS, perPixel, 1000. + (0.1 * i));
++            for(const bool isSupply : {true, false})
++            {
++                const std::vector<flow::Light> lights = glide.getLights(LONG_WAY, isSupply);
++                BOOST_TEST_REQUIRE(lights.size() > 2u);
++                for(const flow::Light& light : lights)
++                    BOOST_TEST(light.opacity == 1.f);
++                const float share = (lights[1].position - lights[0].position) / (SPACING * perPixel);
++                BOOST_TEST(share > 0.65f);
++                BOOST_TEST(share < 1.55f);
++            }
++            // The deliveries lie well between the supplies
++            const float spacing =
++              glide.getLights(LONG_WAY, true)[1].position - glide.getLights(LONG_WAY, true)[0].position;
++            const float offset =
++              std::abs(glide.getLights(LONG_WAY, false)[0].position - glide.getLights(LONG_WAY, true)[0].position);
++            BOOST_TEST(offset > 0.3f * spacing);
++            BOOST_TEST(offset < 0.7f * spacing);
++        }
++    }
+ }
+ 
+-BOOST_AUTO_TEST_CASE(AtItsPhaseALightStartsAtTheBeginningOfTheWay)
++BOOST_AUTO_TEST_CASE(OtherSettingsSetTheSpacingAtOnce)
+ {
+-    BOOST_TEST(flow::getLightPositions(LENGTH, SPEED, SPACING, 1.5f, 1.5).front() == 0.f);
+-    BOOST_TEST(flow::getLightPositions(LENGTH, SPEED, SPACING, 1.5f, 1.5 + SPACING / SPEED).front() == 0.f,
+-               boost::test_tools::tolerance(1e-3f));
++    flow::Glide glide;
++    glide.advance(PARAMS, 1.f, 1000.);
++    glide.advance(flow::Params{1.f, 4.f, 30.f}, 1.f, 1000.1);
++    const std::vector<float> positions = getPositions(glide.getLights(LENGTH, true));
++    BOOST_TEST_REQUIRE(positions.size() >= 2u);
++    BOOST_TEST(positions[1] - positions[0] == 120.f, boost::test_tools::tolerance(1e-3f));
+ }
+ 
+ BOOST_AUTO_TEST_CASE(WithoutSpeedOrWayThereAreNoLights)
+ {
+-    BOOST_TEST(flow::getLightPositions(LENGTH, 0.f, SPACING, 0.f, 3.).empty());
+-    BOOST_TEST(flow::getLightPositions(0.f, SPEED, SPACING, 0.f, 3.).empty());
++    flow::Glide glide;
++    BOOST_TEST(glide.getLights(LENGTH, true).empty());
++    glide.advance(flow::Params{1.f, 3.f, 0.f}, 1.f, 3.);
++    BOOST_TEST(glide.getLights(LENGTH, true).empty());
++    glide.advance(PARAMS, 1.f, 3.);
++    BOOST_TEST(glide.getLights(0.f, true).empty());
+ }
+ 
+ BOOST_AUTO_TEST_CASE(ALightFadesInAndOutAtTheEndsOfTheWay)

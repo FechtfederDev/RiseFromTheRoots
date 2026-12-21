@@ -1,0 +1,212 @@
+From 9e2ca9cf8b8c735ce525de063e8f9d55a0ef496c Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 123/677] Graphics mod: round the bends of the light of the
+ roads
+
+The module roadGlow gives the middle lines of the light of the roads in
+the map look with their bends rounded: where exactly two pieces of road
+meet at a node, flags included, the line follows the arc of
+roundedPath, its distance from the node limited by the stage of the
+switch map_look_roads_smooth (0 corners, 1 as the soft roads, 2 the
+largest arcs).
+---
+ libs/s25main/graphicsMod/main/switches.inc    |  3 +
+ .../s25main/graphicsMod/roadglow/RoadGlow.cpp | 92 +++++++++++++++++++
+ libs/s25main/graphicsMod/roadglow/RoadGlow.h  | 42 +++++++++
+ .../simple/testGraphicsModMenuItems.cpp       |  3 +-
+ .../simple/testGraphicsModSettings.cpp        |  1 +
+ 5 files changed, 140 insertions(+), 1 deletion(-)
+ create mode 100644 libs/s25main/graphicsMod/roadglow/RoadGlow.cpp
+ create mode 100644 libs/s25main/graphicsMod/roadglow/RoadGlow.h
+
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index 7a1ee96ca..a3bcacb8c 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -75,3 +75,6 @@ GM_SWITCH(map_look_style, Main, false, true, 0, 2, 0x06, 2, 2, Stages, Prototype
+ GM_SWITCH(map_look_border_smooth, Main, false, true, 0, 1, 0x03, 1, 1, Stages, Prototype, "2026-11-08",
+           gettext_noop("Top level"), "", gettext_noop("Map look smooth borders"), "map_look",
+           gettext_noop("Band of the borders in the map look (0 with corners, 1 smooth corners)"))
++GM_SWITCH(map_look_roads_smooth, Main, false, true, 0, 2, 0x07, 1, 1, Stages, Accepted, "2026-11-09",
++          gettext_noop("Top level"), "", gettext_noop("Map look smooth roads"), "map_look",
++          gettext_noop("Light of the roads in the map look (0 with corners, 1 bends as the soft roads, 2 round)"))
+diff --git a/libs/s25main/graphicsMod/roadglow/RoadGlow.cpp b/libs/s25main/graphicsMod/roadglow/RoadGlow.cpp
+new file mode 100644
+index 000000000..7151dd81d
+--- /dev/null
++++ b/libs/s25main/graphicsMod/roadglow/RoadGlow.cpp
+@@ -0,0 +1,92 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/roadglow/RoadGlow.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/SoftRoads.h"
++#include "graphicsMod/core/RoundedPath.h"
++#include <cmath>
++#include <cstddef>
++#include <limits>
++#include <utility>
++
++namespace graphicsMod::roadGlow {
++
++namespace {
++    /// Adds the half arc of a rounded corner to line: from its middle to its start on the piece leaving the node in
++    /// direction (dirX, dirY) or back. Two steps, the point between them on the bisector of their angle (at the
++    /// sharpest bend of the grid, a turn of 135 degrees, within half a world pixel of the arc even without a limit, far
++    /// below the width of the light).
++    void addHalfArc(std::vector<Vec2>& line, const roundedPath::Corner& corner, const float dirX, const float dirY,
++                    const bool isFromMiddle)
++    {
++        const Vec2 start = {{corner.node[0] + (dirX * corner.trim), corner.node[1] + (dirY * corner.trim)}};
++        // (start - center and mid - center both have the length of the radius: their sum points to the step between)
++        const float sumX = start[0] + corner.mid[0] - (2.f * corner.center[0]);
++        const float sumY = start[1] + corner.mid[1] - (2.f * corner.center[1]);
++        const float scale = corner.radius / std::sqrt((sumX * sumX) + (sumY * sumY));
++        const Vec2 between = {{corner.center[0] + (sumX * scale), corner.center[1] + (sumY * scale)}};
++        if(isFromMiddle)
++            line.insert(line.end(), {corner.mid, between, start});
++        else
++            line.insert(line.end(), {start, between, corner.mid});
++    }
++} // namespace
++
++float getMaxDeviation(const unsigned smoothStage)
++{
++    switch(smoothStage)
++    {
++        case 0: return 0.f;
++        case 1: return softRoads::getMaxDeviation(softRoads::getRound());
++        default: return std::numeric_limits<float>::infinity();
++    }
++}
++
++Lines roundBends(const std::vector<std::array<Vec2, 2>>& pieces, const float maxDeviation)
++{
++    const std::vector<std::array<int, 2>> next = roundedPath::findContinuations(pieces);
++    // Each corner once for both pieces meeting there (the same for both by its construction)
++    std::vector<std::array<roundedPath::Corner, 2>> corners(pieces.size());
++    Lines lines;
++    // (at most three points per end)
++    lines.points.reserve(pieces.size() * 6);
++    lines.ends.reserve(pieces.size());
++    for(size_t i = 0; i < pieces.size(); i++)
++    {
++        const std::array<Vec2, 2>& piece = pieces[i];
++        RTTR_Assert(piece[0] != piece[1]);
++        for(unsigned end = 0; end < 2; end++)
++        {
++            const int j = next[i][end];
++            if(j < 0)
++                continue;
++            const Vec2& node = piece[end];
++            const unsigned otherEnd = pieces[j][0] == node ? 0 : 1;
++            if(std::cmp_less(j, i))
++            {
++                corners[i][end] = corners[j][otherEnd];
++            } else
++            {
++                corners[i][end] =
++                  roundedPath::makeCornerWithin(node, piece[1 - end], pieces[j][1 - otherEnd], maxDeviation);
++            }
++        }
++        const float dx = piece[1][0] - piece[0][0], dy = piece[1][1] - piece[0][1];
++        const float length = std::sqrt((dx * dx) + (dy * dy));
++        const float dirX = dx / length, dirY = dy / length;
++        if(corners[i][0].rounded)
++            addHalfArc(lines.points, corners[i][0], dirX, dirY, true);
++        else
++            lines.points.push_back(piece[0]);
++        if(corners[i][1].rounded)
++            addHalfArc(lines.points, corners[i][1], -dirX, -dirY, false);
++        else
++            lines.points.push_back(piece[1]);
++        lines.ends.push_back(lines.points.size());
++    }
++    return lines;
++}
++
++} // namespace graphicsMod::roadGlow
+diff --git a/libs/s25main/graphicsMod/roadglow/RoadGlow.h b/libs/s25main/graphicsMod/roadglow/RoadGlow.h
+new file mode 100644
+index 000000000..d33dab35b
+--- /dev/null
++++ b/libs/s25main/graphicsMod/roadglow/RoadGlow.h
+@@ -0,0 +1,42 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <vector>
++
++/// The light of the roads in the map look of the far view (graphics mod) with its bends rounded. The map look draws
++/// the light of every piece of road from node to node as a line with a round light at both ends, so it bends at a node
++/// with a hard corner and zigzags along a road that crosses the grid aslant. Rounded, it follows an arc past every node
++/// where exactly two pieces meet, flags included, the arcs of the soft roads (graphicsMod/SoftRoads) at the same limit.
++/// Display only; with the setting "map_look_roads_smooth" at 0 the light keeps its corners.
++namespace graphicsMod::roadGlow {
++
++using Vec2 = std::array<float, 2>;
++
++/// Highest stage of the setting map_look_roads_smooth
++constexpr unsigned MAX_SMOOTH_STAGE = 2;
++
++/// How far the light of the roads may leave a node to round a bend at a stage of map_look_roads_smooth, in world
++/// pixels: none at 0 (corners), at 1 as far as the soft roads at their setting roads_round, no limit at 2 (the largest
++/// arc the pieces allow)
++float getMaxDeviation(unsigned smoothStage);
++
++/// Middle lines of the light, one per piece: the points of all lines one after the other, line i from
++/// points[i == 0 ? 0 : ends[i - 1]] to one before points[ends[i]]
++struct Lines
++{
++    std::vector<Vec2> points;
++    std::vector<size_t> ends;
++};
++
++/// The middle lines of the light of pieces of road (from, to) in world pixels, none of length 0: one line per piece
++/// from its from to its to. Where exactly two pieces meet at a node at an angle the lines follow an arc within
++/// maxDeviation of the node and meet exactly in its middle, in two straight steps per half arc (each turning by a
++/// quarter of the bend); a piece without bends is its two ends.
++Lines roundBends(const std::vector<std::array<Vec2, 2>>& pieces, float maxDeviation);
++
++} // namespace graphicsMod::roadGlow
+diff --git a/tests/s25Main/simple/testGraphicsModMenuItems.cpp b/tests/s25Main/simple/testGraphicsModMenuItems.cpp
+index a403caca7..c0d6e570a 100644
+--- a/tests/s25Main/simple/testGraphicsModMenuItems.cpp
++++ b/tests/s25Main/simple/testGraphicsModMenuItems.cpp
+@@ -41,7 +41,7 @@ std::vector<std::string> getKeys(const std::vector<K>& keys)
+ 
+ BOOST_AUTO_TEST_SUITE(GraphicsModMenuItems)
+ 
+-// The menu of the target picture: 31 items for the player in six groups, five for diagnosis
++// The menu of the target picture: 32 items for the player in six groups, five for diagnosis
+ BOOST_AUTO_TEST_CASE(ItemsOfTheTargetPicture)
+ {
+     using Items = std::vector<std::pair<std::string, std::string>>;
+@@ -51,6 +51,7 @@ BOOST_AUTO_TEST_CASE(ItemsOfTheTargetPicture)
+                             {"Top level", "Map look starts"},
+                             {"Top level", "Map look by screen size"},
+                             {"Top level", "Map look roads"},
++                            {"Top level", "Map look smooth roads"},
+                             {"Top level", "Colour world"},
+                             {"Sprites", "HD graphics"},
+                             {"Sprites", "HD in the world"},
+diff --git a/tests/s25Main/simple/testGraphicsModSettings.cpp b/tests/s25Main/simple/testGraphicsModSettings.cpp
+index d4b0f320f..b3d199492 100644
+--- a/tests/s25Main/simple/testGraphicsModSettings.cpp
++++ b/tests/s25Main/simple/testGraphicsModSettings.cpp
+@@ -341,6 +341,7 @@ BOOST_AUTO_TEST_CASE(OldSettingsOfTheUserLoadTheSameValues)
+                                                                                  {"map_look_onset", 2, 2},
+                                                                                  {"map_look_exponent", 7, 7},
+                                                                                  {"map_look_roads", 3, 3},
++                                                                                 {"map_look_roads_smooth", 1, 1},
+                                                                                  {"cloud_shadow", 1, 1},
+                                                                                  {"cloud_shadow_still", 0, 0},
+                                                                                  {"ground_apron", 1, 1},

@@ -1,0 +1,806 @@
+From 782691731aac3bb08a6f44d352275bba7403438e Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 346/677] Graphics mod: spray of the waves at the stones of the
+ shore after the sprites (stonespray module), stronger defaults
+
+---
+ libs/s25main/CMakeLists.txt                   |   1 +
+ libs/s25main/graphicsMod/TerrainHookWater.cpp |  42 ++-
+ libs/s25main/graphicsMod/WaterSurface.cpp     |  13 +-
+ libs/s25main/graphicsMod/WaterSurface.h       |   3 +
+ libs/s25main/graphicsMod/WorldLook.cpp        |   6 +
+ .../graphicsMod/stonespray/StoneSpray.cpp     | 263 ++++++++++++++++++
+ .../stonespray/StoneSpray.frag.glsl           |  23 ++
+ .../graphicsMod/stonespray/StoneSpray.h       |  69 +++++
+ .../stonespray/StoneSpray.vert.glsl           |  13 +
+ libs/s25main/graphicsMod/water/surf.glsl      |  12 +-
+ libs/s25main/graphicsMod/water/switches.inc   |   6 +-
+ tests/s25Main/simple/testStoneSpray.cpp       | 146 ++++++++++
+ tests/s25Main/simple/testWaterSurface.cpp     |   8 +-
+ 13 files changed, 585 insertions(+), 20 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/stonespray/StoneSpray.cpp
+ create mode 100644 libs/s25main/graphicsMod/stonespray/StoneSpray.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/stonespray/StoneSpray.h
+ create mode 100644 libs/s25main/graphicsMod/stonespray/StoneSpray.vert.glsl
+ create mode 100644 tests/s25Main/simple/testStoneSpray.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index 2fd4bd282..6fdbebb49 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -85,6 +85,7 @@ AddDirectory(graphicsMod/farview)
+ AddDirectory(graphicsMod/frame)
+ AddDirectory(graphicsMod/lavafoot)
+ AddDirectory(graphicsMod/lavaglow)
++AddDirectory(graphicsMod/stonespray)
+ AddDirectory(graphicsMod/maplook)
+ AddDirectory(graphicsMod/millsails)
+ AddDirectory(graphicsMod/wind)
+diff --git a/libs/s25main/graphicsMod/TerrainHookWater.cpp b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+index c5058a1b8..ab872ffe7 100644
+--- a/libs/s25main/graphicsMod/TerrainHookWater.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+@@ -2,14 +2,16 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "CaptureMask.h"
+ #include "RttrForeachPt.h"
+ #include "graphicsMod/TerrainHook.layers.h"
+ #include "graphicsMod/WaterFish.h"
+-#include "CaptureMask.h"
+-#include "world/GameWorldViewer.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/stonespray/StoneSpray.h"
+ #include "world/GameWorldBase.h"
++#include "world/GameWorldViewer.h"
+ #include "nodeObjs/noBase.h"
+-#include "graphicsMod/frame/FrameContext.h"
++#include "nodeObjs/noStaticObject.h"
+ #include "gameData/MapConsts.h"
+ #include <algorithm>
+ #include <chrono>
+@@ -49,6 +51,8 @@ void TerrainHook::Water::beginFrame(const frame::FrameContext& context)
+     beginRiverFrame();
+     // Stones at the shore: the nodes with a stone (granite, decoration) of the visible nodes; the shores take the set
+     // anew when it changed (display only, the world is only read)
++    if(!captureMask::isActive())
++        stoneSpray::beginFrame();
+     stones_ = viewer_ && waterSurface::getStoneShore().on && context.isLookActive() && !captureMask::isActive();
+     if(stones_ && stoneNodes_.size() != view_.numNodes())
+     {
+@@ -73,12 +77,34 @@ void TerrainHook::Water::addNode(unsigned firstTriangle, const MapPos& posOffset
+     const MapPt pt(static_cast<uint16_t>(node % r.size.x), static_cast<uint16_t>(node / r.size.x));
+     if(stones_ && viewer_->getVisibility(MapPoint(pt.x, pt.y)) == Visibility::Visible)
+     {
+-        // (only near the water: within three steps of the shore, which is all the swash reaches)
++        // (only at the water: a stone in or at the water gets the breaking wave and the spray, a stone further inland,
++        // like a block of granite behind the beach, gets neither)
+         const waterSurface::ShoreDistance* const shoreNear = shore();
+-        const noBase* const obj = viewer_->getWorld().getNO(MapPoint(pt.x, pt.y));
+-        const uint8_t stone =
+-          shoreNear && shoreNear->getNodeDistance(pt.x, pt.y) <= STONE_SHORE_STEPS
+-              && captureMask::layerOf(*obj) == captureMask::Layer::Nature ? 1 : 0;
++        const GameWorldBase& world = viewer_->getWorld();
++        const MapPoint mp(pt.x, pt.y);
++        uint8_t stone = 0;
++        // (a real stone only: granite and the stone decorations by object type and graphic, see stoneSpray::isStone;
++        // the Nature layer also holds cacti, bushes and grass, which never throw spray)
++        const noBase& object = *world.getNO(mp);
++        const GO_Type got = object.getGOT();
++        bool isStone = got == GO_Type::Granite;
++        if(got == GO_Type::Envobject || got == GO_Type::Staticobject)
++        {
++            const auto& decoration = static_cast<const noStaticObject&>(object);
++            isStone = stoneSpray::isStone(false, decoration.getItemFile(), decoration.getItemID());
++        }
++        if(shoreNear && shoreNear->getNodeDistance(pt.x, pt.y) <= STONE_SHORE_STEPS && isStone)
++        {
++            bool atWater = world.isWaterPoint(mp);
++            for(const MapPoint nb : world.getNeighbours(mp))
++                atWater = atWater || world.isWaterPoint(nb);
++            if(atWater)
++            {
++                stone = 1;
++                const MapPosF foot = r.vertexPos(pt) + MapPosF(posOffset);
++                stoneSpray::addStone(foot.x, foot.y, shoreNear->getNodeDistance(pt.x, pt.y), node);
++            }
++        }
+         if(stoneNodes_[node] != stone)
+         {
+             stoneNodes_[node] = stone;
+diff --git a/libs/s25main/graphicsMod/WaterSurface.cpp b/libs/s25main/graphicsMod/WaterSurface.cpp
+index eb04b7174..5b90d7d55 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.cpp
++++ b/libs/s25main/graphicsMod/WaterSurface.cpp
+@@ -569,6 +569,15 @@ float getRiverPhase(double seconds)
+     return static_cast<float>(phase);
+ }
+ 
++namespace {
++    double lastFlowTime = 0.;
++} // namespace
++
++double getLastFlowTime()
++{
++    return lastFlowTime;
++}
++
+ float getFlowPhase(double seconds)
+ {
+     double phase = std::fmod(seconds / FLOW_PERIOD_S, 1.);
+@@ -663,8 +672,7 @@ namespace {
+     GLuint getSurfTexture(const ShoreDistance& shore)
+     {
+         State& s = state();
+-        if(s.surfTexture.isValid() && s.surfSerial == shore.getSurfSerial()
+-           && s.stoneSerial == shore.getStoneSerial())
++        if(s.surfTexture.isValid() && s.surfSerial == shore.getSurfSerial() && s.stoneSerial == shore.getStoneSerial())
+             return s.surfTexture.get();
+         if(!s.surfTexture.isValid())
+             s.surfTexture.create();
+@@ -876,6 +884,7 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+     glUniform3f(prog->color, color[0], color[1], color[2]);
+     glUniform1f(prog->shadeScale, shadeScale);
+     const double flowTime = getTime() * profile.speed * profile.flow;
++    lastFlowTime = flowTime;
+     glUniform1f(prog->flowPhase, getFlowPhase(flowTime));
+     glUniform1f(prog->mud, profile.mud ? 1.f : 0.f);
+     glUniform1f(prog->waveHeight, profile.waveHeight);
+diff --git a/libs/s25main/graphicsMod/WaterSurface.h b/libs/s25main/graphicsMod/WaterSurface.h
+index 467bb39c6..0f8993147 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.h
++++ b/libs/s25main/graphicsMod/WaterSurface.h
+@@ -733,6 +733,9 @@ constexpr float ICE_CALM_FADE_NODES = 0.08f;
+ constexpr float MUD_BRIGHTNESS = 1.12f;
+ /// Phase of the flow at the given time, kept within [0, 1) with double precision
+ float getFlowPhase(double seconds);
++/// Flow time in seconds of the water drawn last (speed and flow of its landscape included), for what is drawn on the
++/// waves after the sprites (the spray at the stones, stonespray/StoneSpray.h)
++double getLastFlowTime();
+ /// Whole cycles of the flow at the given time modulo SURF_LACE_WAVES: with getFlowPhase the index of a wave of the surf
+ /// that does not jump when the phase wraps (water_surf SURF_LACE_STAGE)
+ float getFlowCycle(double seconds);
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index 765002467..753ff86b8 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -26,6 +26,7 @@
+ #include "graphicsMod/frame/Pass.h"
+ #include "graphicsMod/lavaglow/LavaGlow.h"
+ #include "graphicsMod/maplook/MapLook.h"
++#include "graphicsMod/stonespray/StoneSpray.h"
+ #include "helpers/containerUtils.h"
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldView.h"
+@@ -710,6 +711,11 @@ void DrawScope::finish()
+             const auto size = s.chain->getSize();
+             graphicsMod::lavaGlow::apply(getCloudView(view_, size[1]), size[0], size[1]);
+         }
++        // Spray of the waves at the stones of the shore (rises over the stones, so after the sprites)
++        {
++            const auto size = s.chain->getSize();
++            graphicsMod::stoneSpray::apply(getCloudView(view_, size[1]), size[0], size[1]);
++        }
+         // Colour balance of the classes of the world, after the passes of the look
+         if(graphicsMod::colourBalance::isWanted() && s.chain->hasMask())
+         {
+diff --git a/libs/s25main/graphicsMod/stonespray/StoneSpray.cpp b/libs/s25main/graphicsMod/stonespray/StoneSpray.cpp
+new file mode 100644
+index 000000000..7646d5e06
+--- /dev/null
++++ b/libs/s25main/graphicsMod/stonespray/StoneSpray.cpp
+@@ -0,0 +1,263 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/stonespray/StoneSpray.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/WaterSurface.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <stdexcept>
++
++namespace graphicsMod::stoneSpray {
++
++namespace {
++    struct Stone
++    {
++        float x, y;
++        float weight;
++        unsigned seed;
++    };
++    std::vector<Stone>& stones()
++    {
++        static std::vector<Stone> s;
++        return s;
++    }
++
++    struct Gl
++    {
++        bool tried = false;
++        gl::Program program;
++    };
++    void releaseGl(bool /*contextCurrent*/);
++    Gl& gl()
++    {
++        static Gl g;
++        static const bool registered = (glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return g;
++    }
++    void releaseGl(bool) { gl() = Gl(); }
++
++    const graphicsMod::glsl::Source VERTEX_SHADER("stonespray/StoneSpray.vert.glsl");
++    const graphicsMod::glsl::Source FRAGMENT_SHADER("stonespray/StoneSpray.frag.glsl");
++
++    bool ensureProgram(Gl& g)
++    {
++        if(g.tried)
++            return g.program.isValid();
++        g.tried = true;
++        try
++        {
++            fallback::require(glCreateShader && glUseProgram, "OpenGL 2.0 functions are missing");
++            g.program = glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "stone spray shader", "stone spray shader",
++                                         "stone spray program");
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::water_surf_stone, e.what());
++            LOG.write("The spray at the stones of the shore is not available: %1%\n") % e.what();
++            return false;
++        }
++        return true;
++    }
++
++    /// Hash of two numbers to 0 to 1 (integer, the same on every machine)
++    float hashUnit(unsigned a, unsigned b)
++    {
++        uint32_t h = a * 0x9E3779B1u ^ (b + 0x7F4A7C15u) * 0x85EBCA6Bu;
++        h ^= h >> 15;
++        h *= 0x2C1B3C6Du;
++        h ^= h >> 12;
++        h *= 0x297A2D39u;
++        h ^= h >> 15;
++        return static_cast<float>(h & 0xFFFFFFu) / static_cast<float>(0x1000000u);
++    }
++
++    float smooth(float a, float b, float x)
++    {
++        const float t = std::clamp((x - a) / (b - a), 0.f, 1.f);
++        return t * t * (3.f - 2.f * t);
++    }
++} // namespace
++
++float getBurstTime(float flowPhase, float offset)
++{
++    float hit = std::fmod(flowPhase + LEAD + offset, 1.f);
++    if(hit < 0.f)
++        hit += 1.f;
++    return hit < BURST ? hit / BURST : -1.f;
++}
++
++bool isStone(bool granite, unsigned file, unsigned id)
++{
++    if(granite)
++        return true;
++    if(file == 0xFFFFu)
++        return id == 502 || id == 504 || id == 511 || (id >= 551 && id <= 555);
++    return file == 1 && id <= 12 && id % 2 == 0;
++}
++
++namespace {
++    Drop makeDrop(float x, float y, float size, float alpha, float dirX, float dirY, float halfLength, float soft)
++    {
++        return {x, y, size, alpha, dirX, dirY, std::max(halfLength, size), soft};
++    }
++} // namespace
++
++std::vector<Drop> getDrops(unsigned seed, unsigned wave, float tt, float throwPx, float footPx, float density)
++{
++    std::vector<Drop> drops;
++    if(tt < 0.f || tt > 1.f || throwPx <= 0.f)
++        return drops;
++    const unsigned key = seed * 31u + wave * 7919u;
++    // The burst is short and strong at the hit and fades while the water runs off: the swell of the foam and the veil
++    const float swell = smooth(0.f, 0.08f, tt) * (1.f - smooth(0.1f, 0.7f, tt));
++    // Foam crown at the impact: flat white patches at the foot
++    for(unsigned k = 0; k < 3; ++k)
++    {
++        const float r = hashUnit(key, 100 + k);
++        drops.push_back(makeDrop((static_cast<float>(k) - 1.f) * 0.5f * footPx + (r - 0.5f) * 0.3f * footPx,
++                                 2.f - 3.f * hashUnit(key, 110 + k), (0.2f + 0.12f * r) * footPx * swell, 0.7f * swell,
++                                 1.f, 0.f, 0.55f * footPx * (0.8f + 0.4f * swell), 0.45f));
++    }
++    // Veil: a few translucent clouds of mist that rise over the stone, widen and thin out
++    for(unsigned k = 0; k < 5; ++k)
++    {
++        const float delay = 0.04f + 0.1f * hashUnit(key, 120 + k);
++        const float u = std::clamp((tt - delay) / 0.75f, 0.f, 1.f);
++        if(u <= 0.f || u >= 1.f)
++            continue;
++        const float side = 2.f * hashUnit(key, 130 + k) - 1.f;
++        const float rise = throwPx * (0.45f + 0.5f * hashUnit(key, 140 + k)) * std::sqrt(u);
++        drops.push_back(makeDrop(side * (0.45f * footPx + 0.45f * throwPx * u), 2.f - rise, footPx * (0.4f + 0.7f * u),
++                                 0.32f * smooth(0.f, 0.1f, u) * (1.f - u), 1.f, 0.f, 0.f, 1.f));
++    }
++    // Drops: a fan from the foot, each on a throwing parabola (gravity pulls it back), stretched along the flight
++    for(unsigned i = 0; i < DROPS; ++i)
++    {
++        const float show = hashUnit(key, 200 + i);
++        if(show > density)
++            continue;
++        const float delay = 0.12f * hashUnit(key, 300 + i) * hashUnit(key, 301 + i);
++        const float life = 0.3f + 0.5f * hashUnit(key, 400 + i);
++        const float u = (tt - delay) / life;
++        if(u <= 0.f || u >= 1.f)
++            continue;
++        // launch angle from the vertical, mostly up and out, a few flatter ones
++        const float angle = (2.f * hashUnit(key, 500 + i) - 1.f) * 1.05f;
++        const float peak = throwPx * (0.45f + 1.15f * hashUnit(key, 600 + i) * hashUnit(key, 601 + i) + 0.15f);
++        const float vUp = 4.f * peak;
++        const float vSide = std::sin(angle) * throwPx * (0.55f + 0.8f * hashUnit(key, 602 + i));
++        const float x = 0.3f * footPx * (2.f * hashUnit(key, 603 + i) - 1.f) + vSide * u;
++        const float up = vUp * u - 4.f * peak * u * u;
++        // velocity along the flight (up positive), the streak is as long as the drop is fast
++        const float velUp = vUp - 8.f * peak * u;
++        const float speed = std::max(std::hypot(vSide, velUp), 1e-3f);
++        // (every other drop is a fine droplet of the mist: nearly round, small, soft; the rest are streaks)
++        const bool mist = i % 2 == 1;
++        const float size = (mist ? 0.5f : 0.55f) + 0.5f * hashUnit(key, 700 + i);
++        // (towards the end the drops burst into mist: shorter, thinner)
++        const float shrink = 1.f - 0.5f * u;
++        const float alpha = std::pow(1.f - u, 0.6f) * smooth(0.f, 0.04f, u) * (mist ? 0.8f : 1.f);
++        const float length = mist ? 1.4f * size : size * shrink + std::min(0.05f * speed * shrink, 5.f);
++        drops.push_back(
++          makeDrop(x, 2.f - up, size * shrink, alpha, vSide / speed, -velUp / speed, length, mist ? 0.9f : 0.7f));
++    }
++    return drops;
++}
++
++void beginFrame()
++{
++    stones().clear();
++}
++
++void addStone(float x, float y, unsigned steps, unsigned seed)
++{
++    const float weight = steps <= 1 ? 1.f : (steps == 2 ? 0.65f : 0.35f);
++    stones().push_back({x, y, weight, seed});
++}
++
++unsigned getNumStones()
++{
++    return static_cast<unsigned>(stones().size());
++}
++
++void apply(const cloudShadow::View& view, unsigned width, unsigned height)
++{
++    std::vector<Stone> list;
++    list.swap(stones());
++    if(list.empty() || !width || !height || view.screenPerWorld <= 0.f)
++        return;
++    const waterSurface::StoneShore p = waterSurface::getStoneShore();
++    if(!p.on || p.strength <= 0.f || reg::isFailed(reg::Key::water_surf_stone))
++        return;
++    Gl& g = gl();
++    if(!ensureProgram(g))
++        return;
++    const double flowTime = waterSurface::getLastFlowTime();
++    const float phase = waterSurface::getFlowPhase(flowTime);
++    const unsigned wave = static_cast<unsigned>(std::floor(std::max(flowTime, 0.) / waterSurface::FLOW_PERIOD_S));
++    const float spw = view.screenPerWorld;
++    const float w = static_cast<float>(width), h = static_cast<float>(height);
++    const float dropScale = 1.6f * std::pow(spw, 0.6f);
++    const float margin = (p.sprayPx * 2.f + 40.f) * spw;
++
++    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_VIEWPORT_BIT);
++    glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
++    glDisable(GL_ALPHA_TEST);
++    glDisable(GL_DEPTH_TEST);
++    glEnable(GL_BLEND);
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    glUseProgram(g.program.get());
++    glBegin(GL_QUADS);
++    for(const Stone& s : list)
++    {
++        const float sx = view.screenCenter.x + (s.x - view.worldCenter.x) * spw;
++        const float sy = view.screenCenter.y - (s.y - view.worldCenter.y) * spw;
++        if(sx < -margin || sy < -margin || sx > w + margin || sy > h + margin)
++            continue;
++        // (each stone has a phase of its own within a tenth of the cycle, so the stones do not all burst at once)
++        const float offset = 0.1f * hashUnit(s.seed, 1);
++        const float tt = getBurstTime(phase, offset);
++        if(tt < 0.f)
++            continue;
++        const float footPx = p.reachPx;
++        for(const Drop& d : getDrops(s.seed, wave, tt, p.sprayPx, footPx, p.density))
++        {
++            const float a = std::min(1.f, d.alpha * p.strength * s.weight);
++            if(a <= 0.003f)
++                continue;
++            // half width and half length in screen pixels (the width grows more slowly than the zoom, so that the
++            // streaks read when zoomed out and stay fine when zoomed in)
++            const float hw = std::max(d.size * dropScale, d.soft >= 1.f ? 3.f : 1.1f);
++            const float hl = std::max(d.halfLength * spw, hw);
++            const float cx = sx + d.x * spw;
++            const float cy = sy - d.y * spw;
++            const float ex = d.dirX, ey = -d.dirY; // (screen: y up)
++            const float nx = -ey, ny = ex;
++            const auto corner = [&](float u, float v) {
++                glTexCoord3f(u, v, a);
++                glMultiTexCoord2f(GL_TEXTURE1, hl / hw, d.soft);
++                glVertex2f((cx + ex * hl * u + nx * hw * v) / w * 2.f - 1.f,
++                           (cy + ey * hl * u + ny * hw * v) / h * 2.f - 1.f);
++            };
++            corner(-1.f, -1.f);
++            corner(1.f, -1.f);
++            corner(1.f, 1.f);
++            corner(-1.f, 1.f);
++        }
++    }
++    glEnd();
++    glUseProgram(0);
++    glPopAttrib();
++}
++
++} // namespace graphicsMod::stoneSpray
+diff --git a/libs/s25main/graphicsMod/stonespray/StoneSpray.frag.glsl b/libs/s25main/graphicsMod/stonespray/StoneSpray.frag.glsl
+new file mode 100644
+index 000000000..053a790d0
+--- /dev/null
++++ b/libs/s25main/graphicsMod/stonespray/StoneSpray.frag.glsl
+@@ -0,0 +1,23 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++// Spray of the waves at the stones of the shore (stonespray/StoneSpray.h): a streak (a capsule along the flight of the
++// drop, the head bright, the tail thinning out), a flat patch of foam or a soft cloud of mist, white with a slightly
++// blue edge
++varying vec3 vSpray;  // position in the quad (x along the length, y across, -1 to 1) and the opacity
++varying vec2 vShape;  // length to width ratio (at least 1) and the softness of the edge 0 to 1
++void main()
++{
++    float aspect = max(vShape.x, 1.0);
++    vec2 p = vec2(vSpray.x * aspect, vSpray.y);
++    float body = aspect - 1.0;
++    float d = length(vec2(p.x - clamp(p.x, -body, body), p.y));
++    float a = vSpray.z * (1.0 - smoothstep(0.55 * (1.0 - vShape.y), 1.0, d));
++    // the head (front in flight) stronger than the tail
++    a *= mix(1.0, mix(0.45, 1.0, 0.5 + 0.5 * vSpray.x), step(1.5, aspect));
++    if(a <= 0.003)
++        discard;
++    gl_FragColor = vec4(mix(vec3(0.98, 0.995, 1.0), vec3(0.8, 0.91, 0.97), smoothstep(0.4, 1.0, d)), a);
++}
+diff --git a/libs/s25main/graphicsMod/stonespray/StoneSpray.h b/libs/s25main/graphicsMod/stonespray/StoneSpray.h
+new file mode 100644
+index 000000000..958ed2428
+--- /dev/null
++++ b/libs/s25main/graphicsMod/stonespray/StoneSpray.h
+@@ -0,0 +1,69 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/clouds/CloudShadow.h"
++#include <vector>
++
++/// Spray of the waves at the stones of the shore (graphics mod, prototype, setting "water_surf_stone"): where a wave
++/// hits a stone at the shore it breaks and throws spray that rises in front of the stone and over it and falls back.
++/// The ground pass of the water already ends the swash at the foot of the stone and shows white water there; the
++/// spray itself is drawn after the sprites (like the glow of the lava, in worldLook::DrawScope::finish) because it
++/// rises over the stone, which the terrain pass cannot do, the stone is drawn later.
++///
++/// Per stone a small fixed number of drops, each with a seed from the node of the stone and the number of the wave, so
++/// the drops are fixed to the world and the spray is a pure function of the flow phase of the water (nothing
++/// flickers, scrolling and zooming change nothing but the place). Drops fly on a parabola from the foot of the stone,
++/// shrink and fade; a few larger soft blobs at the foot make the white water of the breaking.
++///
++/// Display only: no game state, savegames, replays or network. Off (the default) nothing is collected or drawn.
++namespace graphicsMod::stoneSpray {
++
++/// Drops per stone and wave at full density
++constexpr unsigned DROPS = 64;
++/// Share of the wave cycle after the hit (plus the lead) over which the spray flies
++constexpr float BURST = 0.5f;
++/// Lead of the hit before the crest of the swash reaches the water line (the cycle share of the ground pass)
++constexpr float LEAD = 0.04f;
++
++/// One drop of a stone at a time of the burst
++struct Drop
++{
++    float x, y;  ///< offset from the foot of the stone in world pixels (y down)
++    float size;  ///< half width in world pixels
++    float alpha; ///< opacity 0 to 1 before the strength
++    /// Direction of the drop in flight (unit vector, y down) and half length along it in world pixels (at least the
++    /// half width): a drop is a streak that is stretched along its flight, short at the top of its arc, long where it
++    /// is fast. The foam at the foot lies flat, the veil is a round soft cloud
++    float dirX, dirY, halfLength;
++    float soft; ///< 0 hard edge streak ... 1 cloud of mist
++};
++
++/// Time of the burst 0 to 1 at a phase of the flow 0 to 1 (a stone with the share offset of its own); -1 outside
++float getBurstTime(float flowPhase, float offset);
++
++/// Drops of the stone with the seed at the burst time tt and the wave number. throwPx: reach of the spray to the side
++/// and in height, footPx: radius of the foot, density 0 to 1: share of the drops that show
++std::vector<Drop> getDrops(unsigned seed, unsigned wave, float tt, float throwPx, float footPx, float density);
++
++/// Whether an object of the map is a stone for the spray: granite, the stone decorations of the map list (pebble 502,
++/// rock 504 and 511, heaps of stones 551 to 555) and the stalagmites of the campaign set (file 1, even ids 0 to 12).
++/// Never plants (cacti, bushes, grass), trees, mushrooms or bones. file 0xFFFF is the generic map list
++bool isStone(bool granite, unsigned file, unsigned id);
++
++/// Forgets the stones of the last frame
++void beginFrame();
++
++/// A stone at the shore at the world position, steps from the shore (0 = at the shore), seed from the node
++void addStone(float x, float y, unsigned steps, unsigned seed);
++
++/// Number of stones of the frame
++unsigned getNumStones();
++
++/// worldLook::DrawScope::finish: draws the spray of the stones collected in this frame into the bound framebuffer of
++/// width x height pixels. Does nothing if switched off, without stones or unavailable.
++void apply(const cloudShadow::View& view, unsigned width, unsigned height);
++
++} // namespace graphicsMod::stoneSpray
+diff --git a/libs/s25main/graphicsMod/stonespray/StoneSpray.vert.glsl b/libs/s25main/graphicsMod/stonespray/StoneSpray.vert.glsl
+new file mode 100644
+index 000000000..0b6b57840
+--- /dev/null
++++ b/libs/s25main/graphicsMod/stonespray/StoneSpray.vert.glsl
+@@ -0,0 +1,13 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++varying vec3 vSpray; // position in the quad (-1 to 1) and the opacity of the drop
++varying vec2 vShape; // length to width ratio and softness
++void main()
++{
++    gl_Position = gl_Vertex;
++    vSpray = gl_MultiTexCoord0.xyz;
++    vShape = gl_MultiTexCoord1.xy;
++}
+diff --git a/libs/s25main/graphicsMod/water/surf.glsl b/libs/s25main/graphicsMod/water/surf.glsl
+index 91aeafd22..38ac41b08 100644
+--- a/libs/s25main/graphicsMod/water/surf.glsl
++++ b/libs/s25main/graphicsMod/water/surf.glsl
+@@ -174,7 +174,8 @@ const float SURF_LACE_WAVES = 16.0;
+         {
+             float outPx = (uStone.y - disc) * NODE_PX;
+             stoneCut = uStone.x * (1.0 - smoothstep(-3.0, 1.0, outPx));
+-            float tauS = fract(uFlowPhase + SURGE_SPREAD * (stillA + 0.5 * stillB) + (0.12 * stillA + 0.06 * stillB) / SURF_WAVE);
++            // (the phase of the flow alone, the spray after the sprites bursts at the same time, stonespray/StoneSpray.h)
++            float tauS = uFlowPhase;
+             float hitS = fract(tauS + STONE_LEAD);
+             float pulse = smoothstep(0.0, STONE_RISE, hitS) * (1.0 - smoothstep(STONE_RISE, STONE_FALL, hitS));
+             // (waves reach it: on the water side always, on the land only as far as the swash runs)
+@@ -182,9 +183,14 @@ const float SURF_LACE_WAVES = 16.0;
+             float throwPx = uStone.z * NODE_PX * (0.3 + 0.7 * smoothstep(0.0, 0.4 * STONE_FALL, hitS));
+             float contact = smoothstep(-2.0, 0.5, outPx) * (1.0 - smoothstep(1.5, 3.0 + 0.25 * throwPx, outPx));
+             float reachShare = clamp(outPx / max(throwPx, 1.0), 0.0, 1.0);
+-            float drop = hashUnit(floor(vGround / STONE_GRAIN_PX));
++            // (round grains: a soft dot of a random size in each cell of the world grid, not the whole cell, so that no
++            // blocks show where the spray is thin)
++            vec2 cell = floor(vGround / STONE_GRAIN_PX);
++            float drop = hashUnit(cell);
++            vec2 within = fract(vGround / STONE_GRAIN_PX) - 0.5 - 0.3 * (vec2(hashUnit(cell + 17.0), hashUnit(cell + 43.0)) - 0.5);
++            float dotMask = 1.0 - smoothstep(0.35, 1.0, length(within) / (0.3 + 0.2 * hashUnit(cell + 91.0)));
+             float spray = step(0.0, outPx) * (1.0 - step(1.0, reachShare))
+-                          * smoothstep(0.0, 0.25, uStone.w * (1.0 - reachShare) * (1.0 - reachShare) - 0.6 * drop);
++                          * step(drop, uStone.w * (1.0 - reachShare) * (1.0 - reachShare)) * dotMask;
+             stoneBurst = uStone.x * pulse * present * max(contact, spray);
+         }
+     }
+diff --git a/libs/s25main/graphicsMod/water/switches.inc b/libs/s25main/graphicsMod/water/switches.inc
+index f4a176e60..be4905a1a 100644
+--- a/libs/s25main/graphicsMod/water/switches.inc
++++ b/libs/s25main/graphicsMod/water/switches.inc
+@@ -56,16 +56,16 @@ GM_SWITCH(water_surf_stone, Water, false, true, 0, 1, 0x03, 0, 1, Stages, Protot
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Stones at the shore"), "water_surf",
+           gettext_noop("Stones at the shore: the swash does not run under a stone, the waves break at its foot "
+                        "and throw spray"))
+-GM_SWITCH(water_surf_stone_percent, Water, false, true, 0, 100, 0, 70, 70, Switch, Prototype, "2026-11-21",
++GM_SWITCH(water_surf_stone_percent, Water, false, true, 0, 100, 0, 90, 90, Switch, Prototype, "2026-11-21",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Stones at the shore"),
+           "water_surf_stone", gettext_noop("Stones at the shore: strength of the breaking in percent"))
+ GM_SWITCH(water_surf_stone_reach_px, Water, false, true, 6, 40, 0, 20, 20, Switch, Prototype, "2026-11-21",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Stones at the shore"),
+           "water_surf_stone", gettext_noop("Stones at the shore: radius of the foot of a stone in world pixels"))
+-GM_SWITCH(water_surf_stone_spray_px, Water, false, true, 0, 40, 0, 16, 16, Switch, Prototype, "2026-11-21",
++GM_SWITCH(water_surf_stone_spray_px, Water, false, true, 0, 40, 0, 32, 32, Switch, Prototype, "2026-11-21",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Stones at the shore"),
+           "water_surf_stone", gettext_noop("Stones at the shore: how far the spray is thrown in world pixels"))
+-GM_SWITCH(water_surf_stone_grain_percent, Water, false, true, 0, 100, 0, 60, 60, Switch, Prototype, "2026-11-21",
++GM_SWITCH(water_surf_stone_grain_percent, Water, false, true, 0, 100, 0, 95, 95, Switch, Prototype, "2026-11-21",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Stones at the shore"),
+           "water_surf_stone", gettext_noop("Stones at the shore: share of the spray that shows in percent"))
+ GM_SWITCH(water_surf, Water, false, true, 0, 4, 0, 4, 4, Switch, Accepted, "2026-10-24",
+diff --git a/tests/s25Main/simple/testStoneSpray.cpp b/tests/s25Main/simple/testStoneSpray.cpp
+new file mode 100644
+index 000000000..556303c4a
+--- /dev/null
++++ b/tests/s25Main/simple/testStoneSpray.cpp
+@@ -0,0 +1,146 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/stonespray/StoneSpray.h"
++#include <boost/test/unit_test.hpp>
++#include <cmath>
++
++namespace ss = graphicsMod::stoneSpray;
++
++BOOST_AUTO_TEST_SUITE(StoneSpray)
++
++BOOST_AUTO_TEST_CASE(BurstTimeCoversTheFirstHalfOfTheCycle)
++{
++    // the hit is LEAD before the crest: at phase 1 - LEAD the burst starts
++    BOOST_TEST(ss::getBurstTime(1.f - ss::LEAD + 0.001f, 0.f) < 0.05f);
++    BOOST_TEST(ss::getBurstTime(1.f - ss::LEAD + 0.001f, 0.f) >= 0.f);
++    BOOST_TEST(ss::getBurstTime(0.6f, 0.f) == -1.f);
++    BOOST_TEST(ss::getBurstTime(0.3f, 0.5f) == -1.f);
++    // the offset of a stone shifts it
++    BOOST_TEST(ss::getBurstTime(0.f, 0.f) >= 0.f);
++    BOOST_TEST(ss::getBurstTime(0.f, 0.6f) == -1.f);
++}
++
++BOOST_AUTO_TEST_CASE(DropsAreFixedToTheWorldAndStayNearTheStone)
++{
++    const auto a = ss::getDrops(17, 3, 0.4f, 26.f, 20.f, 0.85f);
++    const auto b = ss::getDrops(17, 3, 0.4f, 26.f, 20.f, 0.85f);
++    BOOST_TEST_REQUIRE(a.size() == b.size());
++    BOOST_TEST(a.size() > 6u);
++    for(size_t i = 0; i < a.size(); ++i)
++    {
++        BOOST_TEST(a[i].x == b[i].x);
++        BOOST_TEST(a[i].y == b[i].y);
++        BOOST_TEST(std::abs(a[i].x) <= 20.f + 26.f);
++        BOOST_TEST(a[i].y >= -2.f * 26.f - 5.f);
++        BOOST_TEST(a[i].y <= 4.f);
++        BOOST_TEST(a[i].alpha >= 0.f);
++        BOOST_TEST(a[i].alpha <= 1.f);
++    }
++    // another wave, other drops
++    const auto c = ss::getDrops(17, 4, 0.4f, 26.f, 20.f, 0.85f);
++    bool differs = c.size() != a.size();
++    for(size_t i = 0; !differs && i < a.size(); ++i)
++        differs = a[i].x != c[i].x;
++    BOOST_TEST(differs);
++}
++
++BOOST_AUTO_TEST_CASE(NothingOutsideTheBurstAndFewerDropsWithLowDensity)
++{
++    BOOST_TEST(ss::getDrops(1, 1, -1.f, 26.f, 20.f, 1.f).empty());
++    BOOST_TEST(ss::getDrops(1, 1, 0.5f, 0.f, 20.f, 1.f).empty());
++    size_t full = 0, thin = 0;
++    for(unsigned seed = 0; seed < 40; ++seed)
++    {
++        full += ss::getDrops(seed, 2, 0.35f, 26.f, 20.f, 1.f).size();
++        thin += ss::getDrops(seed, 2, 0.35f, 26.f, 20.f, 0.3f).size();
++    }
++    BOOST_TEST(thin < full);
++}
++
++BOOST_AUTO_TEST_CASE(OnlyStonesCountAsStones)
++{
++    // the object list of a map: type, file, id -> stone or not
++    struct Entry
++    {
++        bool granite;
++        unsigned file, id;
++        bool stone;
++        const char* name;
++    };
++    const Entry list[] = {{true, 0xFFFF, 0, true, "granite"},
++                          {false, 0xFFFF, 502, true, "pebble"},
++                          {false, 0xFFFF, 504, true, "rock with moss"},
++                          {false, 0xFFFF, 511, true, "rock formation"},
++                          {false, 0xFFFF, 551, true, "heap of stones"},
++                          {false, 0xFFFF, 555, true, "heap of stones"},
++                          {false, 1, 8, true, "stalagmite"},
++                          {false, 0xFFFF, 512, false, "cactus"},
++                          {false, 0xFFFF, 513, false, "cactus"},
++                          {false, 0xFFFF, 510, false, "bush"},
++                          {false, 0xFFFF, 542, false, "bush"},
++                          {false, 0xFFFF, 514, false, "grass"},
++                          {false, 0xFFFF, 556, false, "grass"},
++                          {false, 0xFFFF, 558, false, "reed"},
++                          {false, 0xFFFF, 500, false, "mushroom"},
++                          {false, 0xFFFF, 503, false, "flowers"},
++                          {false, 0xFFFF, 505, false, "dead wood"},
++                          {false, 0xFFFF, 507, false, "skeleton"},
++                          {false, 0xFFFF, 531, false, "stump"},
++                          {false, 1, 20, false, "dead tree"},
++                          {false, 1, 30, false, "ribs"},
++                          {false, 0, 0, false, "wreck"},
++                          {false, 5, 4, false, "cave"}};
++    for(const Entry& e : list)
++        BOOST_TEST(ss::isStone(e.granite, e.file, e.id) == e.stone, e.name);
++}
++
++BOOST_AUTO_TEST_CASE(DropsAreStreaksAlongTheirFlightAndFallBack)
++{
++    size_t streaks = 0, longer = 0;
++    for(unsigned seed = 0; seed < 20; ++seed)
++        for(const float tt : {0.1f, 0.3f, 0.5f, 0.7f})
++            for(const auto& d : ss::getDrops(seed, 1, tt, 26.f, 20.f, 1.f))
++            {
++                BOOST_TEST(std::hypot(d.dirX, d.dirY) == 1.f, boost::test_tools::tolerance(1e-3f));
++                BOOST_TEST(d.halfLength >= d.size);
++                BOOST_TEST(d.soft >= 0.f);
++                BOOST_TEST(d.soft <= 1.f);
++                if(d.soft == 0.7f)
++                {
++                    ++streaks;
++                    longer += d.halfLength > 1.5f * d.size;
++                }
++            }
++    BOOST_TEST(streaks > 100u);
++    // most streaks are clearly longer than wide (no round blobs)
++    BOOST_TEST(longer * 2 > streaks);
++    // early the drops fly up, late they come down: the mean vertical direction of the streaks turns
++    const auto meanDirY = [](float tt) {
++        float sum = 0.f;
++        unsigned n = 0;
++        for(unsigned seed = 0; seed < 20; ++seed)
++            for(const auto& d : ss::getDrops(seed, 1, tt, 26.f, 20.f, 1.f))
++                if(d.soft == 0.7f)
++                {
++                    sum += d.dirY;
++                    ++n;
++                }
++        return n ? sum / n : 0.f;
++    };
++    BOOST_TEST(meanDirY(0.08f) < -0.3f);
++    BOOST_TEST(meanDirY(0.75f) > 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(StonesAreCollectedPerFrame)
++{
++    ss::beginFrame();
++    ss::addStone(10.f, 20.f, 1, 5);
++    ss::addStone(30.f, 20.f, 3, 6);
++    BOOST_TEST(ss::getNumStones() == 2u);
++    ss::beginFrame();
++    BOOST_TEST(ss::getNumStones() == 0u);
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testWaterSurface.cpp b/tests/s25Main/simple/testWaterSurface.cpp
+index a651c11aa..aeb3b7a4e 100644
+--- a/tests/s25Main/simple/testWaterSurface.cpp
++++ b/tests/s25Main/simple/testWaterSurface.cpp
+@@ -1524,10 +1524,10 @@ namespace ws = graphicsMod::waterSurface;
+ 
+ /// Uniforms of the water shader whatever the parts
+ const std::set<std::string> BASE_UNIFORMS = {
+-  "uBase",         "uCoast",      "uColor",      "uDark",      "uDepth",  "uEdge",        "uFloes",
+-  "uFlowPhase",    "uFoam",       "uIceBreaks",  "uIceEdge",   "uPeriod", "uRiver",       "uRiverFlow",
+-  "uRot",          "uSeaColor",   "uShadeScale", "uShift",     "uSurf",   "uSurfTexture", "uSurfTextureSize",
+-  "uSwampShallow", "uSwampShift", "uTexture",    "uWaveHeight"};
++  "uBase",      "uCoast",        "uColor",      "uDark",    "uDepth",     "uEdge",        "uFloes",
++  "uFlowPhase", "uFoam",         "uIceBreaks",  "uIceEdge", "uPeriod",    "uRiver",       "uRiverFlow",
++  "uRot",       "uSeaColor",     "uShadeScale", "uShift",   "uSurf",      "uSurfTexture", "uSurfTextureSize",
++  "uStone",     "uSwampShallow", "uSwampShift", "uTexture", "uWaveHeight"};
+ /// Uniforms each part brings (bit i of the parts): only the variants with the part declare them
+ const std::array<std::set<std::string>, ws::NUM_PARTS> PART_UNIFORMS = {{
+   {"uSwell", "uSwellCapShift", "uSwellDrift", "uSwellK", "uSwellPhase", "uTrainBase", "uTrainK", "uTrainPhase",

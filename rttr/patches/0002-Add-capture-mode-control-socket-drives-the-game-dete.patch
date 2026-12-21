@@ -1,0 +1,1107 @@
+From 771ebc26401d39f9944cce143603d302d562bd2e Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 002/677] Add capture mode: --control <socket> drives the game
+ deterministically
+
+Newline-delimited JSON over a Unix socket, polled in the main loop:
+hello, status, pause, resume, step n, camera, zoom, frame (PNG via
+glReadPixels), quit. In capture mode GFs only advance on request (client
+side hold, no network pause), animations and GetTickCount derive from the
+GF, random seeds are fixed and the FPS display is hidden.
+
+step with "draw": false fast-forwards without drawing. Replays run in
+capture mode too: they do not start paused, an async does not pause them
+(status reports replay_last_gf and replay_async), and a step that runs
+into the end of a replay answers with an error.
+In capture mode rand() is reseeded before every GF: it is also called
+while drawing, and the number of frames drawn while held depends on the
+wall clock.
+
+The capture mode is only built with the CMake option RTTR_CAPTURE_MODE
+(default OFF), which brings the dependencies zlib (PNG output) and the
+header-only Boost.JSON (Boost >= 1.75). Without it CaptureControlDisabled.cpp
+is built instead: capture::isActive() is always false, so every hook keeps
+the original behavior, and --control fails with a clear message.
+---
+ libs/s25client/s25client.cpp                 |   9 +-
+ libs/s25main/CMakeLists.txt                  |  20 +
+ libs/s25main/CaptureControl.cpp              | 523 +++++++++++++++++++
+ libs/s25main/CaptureControl.h                |  40 ++
+ libs/s25main/CaptureControlDisabled.cpp      |  34 ++
+ libs/s25main/GameManager.cpp                 |   5 +-
+ libs/s25main/desktops/Desktop.cpp            |   4 +-
+ libs/s25main/desktops/dskGameInterface.h     |   2 +
+ libs/s25main/drivers/VideoDriverWrapper.cpp  |   5 +
+ libs/s25main/drivers/VideoDriverWrapper.h    |   8 +
+ libs/s25main/network/GameClient.cpp          |  44 +-
+ libs/s25main/network/GameClient.h            |  11 +
+ libs/s25main/network/GameClientGF_Replay.cpp |   6 +-
+ libs/s25main/network/GameServer.cpp          |   7 +-
+ 14 files changed, 709 insertions(+), 9 deletions(-)
+ create mode 100644 libs/s25main/CaptureControl.cpp
+ create mode 100644 libs/s25main/CaptureControl.h
+ create mode 100644 libs/s25main/CaptureControlDisabled.cpp
+
+diff --git a/libs/s25client/s25client.cpp b/libs/s25client/s25client.cpp
+index 72f57661f..b6a640c4b 100644
+--- a/libs/s25client/s25client.cpp
++++ b/libs/s25client/s25client.cpp
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "CaptureControl.h"
+ #include "Debug.h"
+ #include "GameManager.h"
+ #include "QuickStartGame.h"
+@@ -428,7 +429,8 @@ int runProgram(po::variables_map& options)
+ 
+     // Zufallsgenerator initialisieren (Achtung: nur für Animations-Offsets interessant, für alles andere
+     // (spielentscheidende) wird unser Generator verwendet)
+-    srand(static_cast<unsigned>(std::time(nullptr)));
++    // Capture mode needs identical animation offsets on every start
++    srand(options.count("control") ? capture::RANDOM_SEED : static_cast<unsigned>(std::time(nullptr)));
+ 
+     if(options.count("convert-sounds"))
+     {
+@@ -450,6 +452,9 @@ int runProgram(po::variables_map& options)
+         if(!initGame(gameManager))
+             return 2;
+ 
++        if(options.count("control") && !capture::start(options["control"].as<std::string>()))
++            return 1;
++
+         if(options.count("map"))
+         {
+             std::vector<std::string> aiPlayers;
+@@ -470,6 +475,7 @@ int runProgram(po::variables_map& options)
+         }
+ 
+         // Spiel beenden
++        capture::stop();
+         gameManager.stop();
+         libsiedler2::setAllocator(nullptr);
+     } catch(const RTTR_AssertError& error)
+@@ -508,6 +514,7 @@ int main(int argc, char** argv)
+         ("map,m", po::value<std::string>(),"Map to load")
+         ("ai", po::value<std::vector<std::string>>(),"AI player(s) to add")
+         ("autostart", "Start the given map as single player game without lobby interaction")
++        ("control", po::value<std::string>(), "Capture mode: deterministic game controlled via this Unix socket")
+         ("version", "Show version information and exit")
+         ("convert-sounds", "Convert sounds and exit")
+         ;
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index da699b5af..068f2c685 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -5,6 +5,17 @@
+ find_package(BZip2 1.0.6 REQUIRED)
+ gather_dll(BZIP2)
+ 
++# Capture mode (--control): an external harness drives the game deterministically via a Unix socket.
++# Needs zlib (PNG output) and the header-only Boost.JSON (Boost >= 1.75).
++# Off: CaptureControlDisabled.cpp is built instead and --control reports that the mode is not available.
++option(RTTR_CAPTURE_MODE "Build the capture mode (--control <socket>)" OFF)
++if(RTTR_CAPTURE_MODE)
++    if(Boost_VERSION_MAJOR EQUAL 1 AND Boost_VERSION_MINOR LESS 75)
++        message(FATAL_ERROR "RTTR_CAPTURE_MODE requires Boost >= 1.75 (Boost.JSON)")
++    endif()
++    find_package(ZLIB REQUIRED)
++endif()
++
+ set(SOURCES_SUBDIRS )
+ macro(AddDirectory dir)
+     file(GLOB SUB_FILES CONFIGURE_DEPENDS ${dir}/*.cpp ${dir}/*.h ${dir}/*.hpp ${dir}/*.tpp)
+@@ -38,6 +49,11 @@ AddDirectory(random)
+ AddDirectory(resources)
+ AddDirectory(world)
+ file(GLOB SOURCES_OTHER CONFIGURE_DEPENDS *.cpp *.h)
++if(RTTR_CAPTURE_MODE)
++    list(REMOVE_ITEM SOURCES_OTHER ${CMAKE_CURRENT_SOURCE_DIR}/CaptureControlDisabled.cpp)
++else()
++    list(REMOVE_ITEM SOURCES_OTHER ${CMAKE_CURRENT_SOURCE_DIR}/CaptureControl.cpp)
++endif()
+ source_group(other FILES ${SOURCES_OTHER})
+ 
+ set(s25Main_SRCS
+@@ -65,6 +81,10 @@ target_link_libraries(s25Main PUBLIC
+     PRIVATE BZip2::BZip2 Boost::iostreams Boost::locale Boost::nowide samplerate_cpp
+ )
+ 
++if(RTTR_CAPTURE_MODE)
++    target_link_libraries(s25Main PRIVATE ZLIB::ZLIB)
++endif()
++
+ if(WIN32 OR CYGWIN)
+     include(CheckIncludeFiles)
+     check_include_files("windows.h;dbghelp.h" RTTR_BACKTRACE_HAS_DBGHELP)
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+new file mode 100644
+index 000000000..d0e70fd08
+--- /dev/null
++++ b/libs/s25main/CaptureControl.cpp
+@@ -0,0 +1,523 @@
++// Copyright (C) 2026 s2RttFuture
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "CaptureControl.h"
++#include "GlobalVars.h"
++#include "WindowManager.h"
++#include "desktops/dskGameInterface.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "network/GameClient.h"
++#include "world/GameWorldBase.h"
++#include "world/GameWorldView.h"
++#include "gameData/GuiConsts.h"
++#include "helpers/format.hpp"
++#include "s25util/Log.h"
++#include <boost/json.hpp>
++// Header-only Boost.JSON: compiled into this translation unit only
++#include <boost/json/src.hpp>
++#include <glad/glad.h>
++#include <cstdio>
++#include <memory>
++#include <optional>
++#include <stdexcept>
++#include <vector>
++#include <zlib.h>
++#ifndef _WIN32
++#    include <cerrno>
++#    include <cstring>
++#    include <fcntl.h>
++#    include <poll.h>
++#    include <sys/socket.h>
++#    include <sys/un.h>
++#    include <unistd.h>
++#endif
++
++namespace json = boost::json;
++
++namespace capture {
++namespace {
++    /// GetTickCount in capture mode: fixed base plus game time. The base lies above any real tick count at game
++    /// start, so the time source only jumps forward when the game starts.
++    constexpr unsigned TICK_BASE = 1u << 30;
++
++    struct Pending
++    {
++        enum class Kind
++        {
++            Step,
++            Frame
++        } kind;
++        json::object response;
++        unsigned targetGF = 0;
++        /// Step: draw only the frame of the target GF, not the ones in between (fast forward)
++        bool drawSteps = true;
++        std::string path;
++    };
++
++    struct Server
++    {
++        std::string socketPath;
++        int listenFd = -1;
++        int clientFd = -1;
++        std::string inBuffer;
++        std::optional<Pending> pending;
++    };
++
++    std::unique_ptr<Server> server;
++
++    struct CommandError : std::runtime_error
++    {
++        using std::runtime_error::runtime_error;
++    };
++
++    const char* stateName(ClientState state)
++    {
++        switch(state)
++        {
++            case ClientState::Stopped: return "stopped";
++            case ClientState::Connect: return "connect";
++            case ClientState::Config: return "config";
++            case ClientState::Loading: return "loading";
++            case ClientState::Loaded: return "loaded";
++            case ClientState::Game: return "game";
++        }
++        return "unknown";
++    }
++
++    /// World view of the running game or nullptr (menu, lobby, loading screen)
++    GameWorldView* getView()
++    {
++        if(GAMECLIENT.getState() != ClientState::Game)
++            return nullptr;
++        auto* desktop = dynamic_cast<dskGameInterface*>(WINDOWMANAGER.getCurrentDesktop());
++        return desktop ? &desktop->getWorldView() : nullptr;
++    }
++
++    GameWorldView& requireView()
++    {
++        GameWorldView* view = getView();
++        if(!view)
++            throw CommandError(std::string("no running game (state: ") + stateName(GAMECLIENT.getState()) + ")");
++        return *view;
++    }
++
++    json::array toArray(int x, int y) { return json::array{x, y}; }
++
++    int getInt(const json::object& req, const char* key, std::optional<int> defaultValue = std::nullopt)
++    {
++        const json::value* val = req.if_contains(key);
++        if(!val)
++        {
++            if(!defaultValue)
++                throw CommandError(std::string("missing parameter '") + key + "'");
++            return *defaultValue;
++        }
++        if(!val->is_number())
++            throw CommandError(std::string("parameter '") + key + "' must be a number");
++        return val->to_number<int>();
++    }
++
++    /// Two numbers [x, y]
++    std::optional<std::pair<int, int>> getPair(const json::object& req, const char* key)
++    {
++        const json::value* val = req.if_contains(key);
++        if(!val)
++            return std::nullopt;
++        const json::array* arr = val->if_array();
++        if(!arr || arr->size() != 2 || !(*arr)[0].is_number() || !(*arr)[1].is_number())
++            throw CommandError(std::string("parameter '") + key + "' must be [x, y]");
++        return std::make_pair((*arr)[0].to_number<int>(), (*arr)[1].to_number<int>());
++    }
++
++    void addGameInfo(json::object& res, const GameWorldView& view)
++    {
++        res["gf"] = GAMECLIENT.getGFNumber();
++        res["offset"] = toArray(view.getOffset().x, view.getOffset().y);
++    }
++
++    /// Writes an RGB PNG. rgba holds the rows bottom-up as returned by glReadPixels.
++    void writePng(const std::string& path, unsigned width, unsigned height, const std::vector<uint8_t>& rgba)
++    {
++        // Scanlines top-down with filter type 1 (Sub): smaller files, still cheap
++        const size_t stride = 1 + width * 3;
++        std::vector<uint8_t> raw(stride * height);
++        for(unsigned y = 0; y < height; y++)
++        {
++            const uint8_t* src = &rgba[static_cast<size_t>(height - 1 - y) * width * 4];
++            uint8_t* dst = &raw[y * stride];
++            dst[0] = 1;
++            for(unsigned x = 0; x < width; x++)
++            {
++                for(unsigned c = 0; c < 3; c++)
++                {
++                    const uint8_t left = x ? src[(x - 1) * 4 + c] : 0;
++                    dst[1 + x * 3 + c] = static_cast<uint8_t>(src[x * 4 + c] - left);
++                }
++            }
++        }
++        uLongf compressedSize = compressBound(static_cast<uLong>(raw.size()));
++        std::vector<uint8_t> compressed(compressedSize);
++        if(compress2(compressed.data(), &compressedSize, raw.data(), static_cast<uLong>(raw.size()), 6) != Z_OK)
++            throw CommandError("PNG compression failed");
++        compressed.resize(compressedSize);
++
++        std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
++        const auto addU32 = [&png](uint32_t v) {
++            for(int shift = 24; shift >= 0; shift -= 8)
++                png.push_back(static_cast<uint8_t>(v >> shift));
++        };
++        const auto addChunk = [&png, &addU32](const char* type, const std::vector<uint8_t>& data) {
++            addU32(static_cast<uint32_t>(data.size()));
++            const size_t start = png.size();
++            png.insert(png.end(), type, type + 4);
++            png.insert(png.end(), data.begin(), data.end());
++            addU32(static_cast<uint32_t>(crc32(0, &png[start], static_cast<uInt>(png.size() - start))));
++        };
++        std::vector<uint8_t> header;
++        for(uint32_t v : {width, height})
++        {
++            for(int shift = 24; shift >= 0; shift -= 8)
++                header.push_back(static_cast<uint8_t>(v >> shift));
++        }
++        header.insert(header.end(), {8, 2, 0, 0, 0}); // 8 bit, RGB, deflate, adaptive filter, no interlace
++        addChunk("IHDR", header);
++        addChunk("IDAT", compressed);
++        addChunk("IEND", {});
++
++        // Write to a temporary file first so a reader never sees a partial image
++        const std::string tmpPath = path + ".part";
++        FILE* file = std::fopen(tmpPath.c_str(), "wb");
++        if(!file)
++            throw CommandError("cannot write " + tmpPath);
++        const bool ok = std::fwrite(png.data(), 1, png.size(), file) == png.size();
++        if(std::fclose(file) != 0 || !ok || std::rename(tmpPath.c_str(), path.c_str()) != 0)
++        {
++            std::remove(tmpPath.c_str());
++            throw CommandError("cannot write " + path);
++        }
++    }
++
++    void captureFrame(json::object& res, const std::string& path)
++    {
++        const auto size = VIDEODRIVER.getWindowSize();
++        std::vector<uint8_t> rgba(static_cast<size_t>(size.width) * size.height * 4);
++        glPixelStorei(GL_PACK_ALIGNMENT, 1);
++        glReadPixels(0, 0, size.width, size.height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
++        writePng(path, size.width, size.height, rgba);
++        res["path"] = path;
++        res["size"] = toArray(size.width, size.height);
++        if(const GameWorldView* view = getView())
++            addGameInfo(res, *view);
++    }
++
++#ifndef _WIN32
++    void closeClient()
++    {
++        if(server->clientFd >= 0)
++            close(server->clientFd);
++        server->clientFd = -1;
++        server->inBuffer.clear();
++    }
++
++    void send(json::object& res)
++    {
++        if(server->clientFd < 0)
++            return; // Controller is gone, the result is dropped
++        std::string line = json::serialize(res) + "\n";
++        size_t sent = 0;
++        while(sent < line.size())
++        {
++            const ssize_t n = ::send(server->clientFd, line.data() + sent, line.size() - sent, MSG_NOSIGNAL);
++            if(n > 0)
++                sent += static_cast<size_t>(n);
++            else if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
++            {
++                pollfd pfd{server->clientFd, POLLOUT, 0};
++                ::poll(&pfd, 1, 100);
++            } else
++            {
++                closeClient();
++                return;
++            }
++        }
++    }
++#else
++    void send(json::object&) {}
++#endif
++
++    const std::vector<const char*> COMMANDS = {"hello", "status", "pause",  "resume", "step",
++                                               "camera", "zoom",  "frame", "quit"};
++
++    /// Executes a request. Returns true if the response is complete, false if it is pending (step, frame).
++    bool execute(const json::object& req, json::object& res)
++    {
++        const json::value* cmdVal = req.if_contains("cmd");
++        if(!cmdVal || !cmdVal->is_string())
++            throw CommandError("missing 'cmd'");
++        const std::string cmd(cmdVal->as_string());
++        res["cmd"] = cmd;
++
++        if(cmd == "hello")
++        {
++            json::array commands;
++            for(const char* c : COMMANDS)
++                commands.emplace_back(c);
++            res["commands"] = std::move(commands);
++            res["game"] = "rttr";
++        } else if(cmd == "status")
++        {
++            res["state"] = stateName(GAMECLIENT.getState());
++            const auto windowSize = VIDEODRIVER.getWindowSize();
++            res["window"] = toArray(windowSize.width, windowSize.height);
++            if(const GameWorldView* view = getView())
++            {
++                const unsigned gf = GAMECLIENT.getGFNumber();
++                const auto hold = GAMECLIENT.getCaptureHold();
++                addGameInfo(res, *view);
++                res["held"] = hold.has_value();
++                res["paused"] = GAMECLIENT.isPaused() || (hold && gf >= *hold);
++                res["gf_length_ms"] = static_cast<int>(GAMECLIENT.getGFLength().count());
++                const auto mapSize = view->getWorld().getSize();
++                res["map"] = toArray(mapSize.x, mapSize.y);
++                if(GAMECLIENT.isReplayModeOn())
++                {
++                    res["replay_last_gf"] = GAMECLIENT.getLastReplayGF();
++                    const auto desyncGF = GAMECLIENT.getReplayDesyncGF();
++                    res["replay_desync_gf"] = desyncGF ? json::value(*desyncGF) : json::value(nullptr);
++                }
++                const float zoom = view->getCurrentTargetZoomFactor();
++                res["zoom"] = zoom;
++                int level = -1;
++                for(unsigned i = 0; i < ZOOM_FACTORS.size(); i++)
++                {
++                    if(ZOOM_FACTORS[i] == zoom) //-V550
++                        level = static_cast<int>(i);
++                }
++                res["zoom_level"] = level;
++            }
++        } else if(cmd == "pause")
++        {
++            addGameInfo(res, requireView());
++            GAMECLIENT.setCaptureHold(GAMECLIENT.getGFNumber());
++        } else if(cmd == "resume")
++        {
++            addGameInfo(res, requireView());
++            GAMECLIENT.setCaptureHold(std::nullopt);
++        } else if(cmd == "step")
++        {
++            requireView();
++            const int n = getInt(req, "n", 1);
++            if(n < 0 || n > 1000000)
++                throw CommandError("'n' must be in [0, 1000000]");
++            const json::value* draw = req.if_contains("draw");
++            if(draw && !draw->is_bool())
++                throw CommandError("'draw' must be a bool");
++            const unsigned target = GAMECLIENT.getGFNumber() + static_cast<unsigned>(n);
++            GAMECLIENT.setCaptureHold(target);
++            server->pending = Pending{Pending::Kind::Step, res, target, !draw || draw->as_bool(), {}};
++            return false;
++        } else if(cmd == "camera")
++        {
++            GameWorldView& view = requireView();
++            if(const auto pt = getPair(req, "pt"))
++            {
++                const auto mapSize = view.getWorld().getSize();
++                if(pt->first < 0 || pt->second < 0 || pt->first >= mapSize.x || pt->second >= mapSize.y)
++                    throw CommandError("'pt' outside of the map");
++                view.moveToMapPt(MapPoint(static_cast<MapCoord>(pt->first), static_cast<MapCoord>(pt->second)));
++            } else if(const auto offset = getPair(req, "offset"))
++                view.moveTo(DrawPoint(offset->first, offset->second));
++            else
++                throw CommandError("'camera' needs 'pt': [x, y] (map point) or 'offset': [x, y] (pixels)");
++            addGameInfo(res, view);
++        } else if(cmd == "zoom")
++        {
++            GameWorldView& view = requireView();
++            const int level = getInt(req, "level");
++            if(level < 0 || level >= static_cast<int>(ZOOM_FACTORS.size()))
++                throw CommandError("'level' must be in [0, " + std::to_string(ZOOM_FACTORS.size() - 1) + "]");
++            view.setZoomFactor(ZOOM_FACTORS[level], false);
++            res["zoom"] = ZOOM_FACTORS[level];
++            res["zoom_level"] = level;
++            addGameInfo(res, view);
++        } else if(cmd == "frame")
++        {
++            const json::value* path = req.if_contains("path");
++            if(!path || !path->is_string() || path->as_string().empty())
++                throw CommandError("missing 'path'");
++            server->pending = Pending{Pending::Kind::Frame, res, 0, true, std::string(path->as_string())};
++            return false;
++        } else if(cmd == "quit")
++            GLOBALVARS.notdone = false;
++        else
++            throw CommandError("unknown command '" + cmd + "'");
++        return true;
++    }
++
++    void handleLine(const std::string& line)
++    {
++        json::object res;
++        res["ok"] = true;
++        res["v"] = PROTOCOL_VERSION;
++        try
++        {
++            json::value parsed = json::parse(line);
++            json::object* req = parsed.if_object();
++            if(!req)
++                throw CommandError("request must be a JSON object");
++            if(const json::value* id = req->if_contains("id"))
++                res["id"] = *id;
++            if(!execute(*req, res))
++                return;
++        } catch(const std::exception& e)
++        {
++            res["ok"] = false;
++            res["error"] = e.what();
++        }
++        send(res);
++    }
++} // namespace
++
++bool isActive()
++{
++    return server != nullptr;
++}
++
++#ifndef _WIN32
++bool start(const std::string& socketPath)
++{
++    sockaddr_un addr{};
++    addr.sun_family = AF_UNIX;
++    if(socketPath.empty() || socketPath.size() >= sizeof(addr.sun_path))
++    {
++        LOG.write("Capture mode: socket path must have 1 to %1% characters: %2%\n") % (sizeof(addr.sun_path) - 1)
++          % socketPath;
++        return false;
++    }
++    std::strncpy(addr.sun_path, socketPath.c_str(), sizeof(addr.sun_path) - 1);
++    unlink(socketPath.c_str()); // Stale socket of a previous run
++
++    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if(fd < 0 || bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || listen(fd, 4) != 0
++       || fcntl(fd, F_SETFL, O_NONBLOCK) != 0)
++    {
++        LOG.write("Capture mode: cannot open control socket %1%: %2%\n") % socketPath % std::strerror(errno);
++        if(fd >= 0)
++            close(fd);
++        return false;
++    }
++    server = std::make_unique<Server>();
++    server->socketPath = socketPath;
++    server->listenFd = fd;
++    VIDEODRIVER.setTickCountOverride([]() -> std::optional<unsigned> {
++        if(GAMECLIENT.getState() != ClientState::Game)
++            return std::nullopt;
++        return TICK_BASE + GAMECLIENT.getGameTime();
++    });
++    LOG.write("Capture mode: control socket %1% (protocol v%2%)\n") % socketPath % PROTOCOL_VERSION;
++    return true;
++}
++
++void stop()
++{
++    if(!server)
++        return;
++    closeClient();
++    close(server->listenFd);
++    unlink(server->socketPath.c_str());
++    VIDEODRIVER.setTickCountOverride(nullptr);
++    server.reset();
++}
++
++void poll()
++{
++    if(!server)
++        return;
++    if(server->clientFd < 0)
++    {
++        const int fd = accept(server->listenFd, nullptr, nullptr);
++        if(fd < 0)
++            return;
++        fcntl(fd, F_SETFL, O_NONBLOCK);
++        server->clientFd = fd;
++    }
++    char buffer[4096];
++    while(server->clientFd >= 0)
++    {
++        const ssize_t n = recv(server->clientFd, buffer, sizeof(buffer), 0);
++        if(n > 0)
++            server->inBuffer.append(buffer, static_cast<size_t>(n));
++        else if(n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
++        {
++            // Controller disconnected. Requests already received are still executed.
++            close(server->clientFd);
++            server->clientFd = -1;
++        } else
++            break;
++    }
++    // One request after another: the next one waits until a pending one is answered
++    size_t lineEnd;
++    while(!server->pending && (lineEnd = server->inBuffer.find('\n')) != std::string::npos)
++    {
++        const std::string line = server->inBuffer.substr(0, lineEnd);
++        server->inBuffer.erase(0, lineEnd + 1);
++        if(line.find_first_not_of(" \t\r") != std::string::npos)
++            handleLine(line);
++    }
++    if(server->clientFd < 0 && !server->pending)
++        server->inBuffer.clear();
++}
++#else
++bool start(const std::string&)
++{
++    LOG.write("Capture mode: control socket is not supported on Windows\n");
++    return false;
++}
++void stop() {}
++void poll() {}
++#endif
++
++bool skipDraw()
++{
++    if(!server || !server->pending || server->pending->kind != Pending::Kind::Step || server->pending->drawSteps)
++        return false;
++    // Draw the frame of the target GF, and draw when the game stops advancing so afterDraw can report it
++    return GAMECLIENT.getGFNumber() < server->pending->targetGF && !GAMECLIENT.isPaused() && getView();
++}
++
++void afterDraw()
++{
++    if(!server || !server->pending)
++        return;
++    Pending& pending = *server->pending;
++    json::object& res = pending.response;
++    try
++    {
++        if(pending.kind == Pending::Kind::Step)
++        {
++            // The frame just drawn shows the target GF
++            const GameWorldView* view = getView();
++            if(!view)
++                throw CommandError("game ended while stepping");
++            if(GAMECLIENT.getGFNumber() < pending.targetGF)
++            {
++                // A paused game does not advance anymore (end of a replay)
++                if(!GAMECLIENT.isPaused())
++                    return;
++                throw CommandError(helpers::format("game paused at GF %u before reaching GF %u (end of replay?)",
++                                                   GAMECLIENT.getGFNumber(), pending.targetGF));
++            }
++            addGameInfo(res, *view);
++        } else
++            captureFrame(res, pending.path);
++    } catch(const std::exception& e)
++    {
++        res["ok"] = false;
++        res["error"] = e.what();
++    }
++    send(res);
++    server->pending.reset();
++}
++
++} // namespace capture
+diff --git a/libs/s25main/CaptureControl.h b/libs/s25main/CaptureControl.h
+new file mode 100644
+index 000000000..168c7c100
+--- /dev/null
++++ b/libs/s25main/CaptureControl.h
+@@ -0,0 +1,40 @@
++// Copyright (C) 2026 s2RttFuture
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <string>
++
++/// Capture mode: a control channel through which an external harness drives the game deterministically
++/// (hold/step GFs, set camera and zoom, dump frames). Enabled with --control <socket path>.
++///
++/// Protocol: newline-delimited JSON over a Unix domain socket, exactly one response line per request.
++/// Request:  {"cmd": "step", "n": 8, "id": <optional, echoed>}
++/// Response: {"ok": true, "v": PROTOCOL_VERSION, ...} or {"ok": false, "error": "..."}
++/// Requests are processed one after another. Commands that need the game to advance (step, frame) answer only
++/// when they are done; further requests wait in the socket until then.
++///
++/// While active, the game does not depend on the wall clock: GFs only advance on request, animations and
++/// GetTickCount are derived from the GF and random seeds are fixed.
++///
++/// Only built with the CMake option RTTR_CAPTURE_MODE (needs zlib and Boost.JSON). Without it
++/// CaptureControlDisabled.cpp provides these functions: the mode is never active and start() fails.
++namespace capture {
++
++constexpr unsigned PROTOCOL_VERSION = 1;
++/// Seed for new games and for rand() in capture mode (savegames bring their own seed)
++constexpr unsigned RANDOM_SEED = 0;
++
++bool isActive();
++/// Opens the control socket and enables the capture mode. Returns false on error.
++bool start(const std::string& socketPath);
++void stop();
++/// Once per main loop iteration before the game runs: accept connections and execute requests
++void poll();
++/// True while a step with "draw": false fast-forwards: the main loop then runs the game without drawing
++bool skipDraw();
++/// After the frame has been drawn completely, before the buffers are swapped
++void afterDraw();
++
++} // namespace capture
+diff --git a/libs/s25main/CaptureControlDisabled.cpp b/libs/s25main/CaptureControlDisabled.cpp
+new file mode 100644
+index 000000000..f9954f720
+--- /dev/null
++++ b/libs/s25main/CaptureControlDisabled.cpp
+@@ -0,0 +1,34 @@
++// Copyright (C) 2026 s2RttFuture
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Built instead of CaptureControl.cpp when RTTR_CAPTURE_MODE is off: the capture mode is never active,
++// so every hook in the game behaves exactly as without it.
++
++#include "CaptureControl.h"
++#include "s25util/Log.h"
++
++namespace capture {
++
++bool isActive()
++{
++    return false;
++}
++
++bool start(const std::string&)
++{
++    LOG.write("Capture mode (--control) is not available: this build was configured without RTTR_CAPTURE_MODE\n");
++    return false;
++}
++
++void stop() {}
++void poll() {}
++
++bool skipDraw()
++{
++    return false;
++}
++
++void afterDraw() {}
++
++} // namespace capture
+diff --git a/libs/s25main/GameManager.cpp b/libs/s25main/GameManager.cpp
+index 42c6e4b52..4e925dced 100644
+--- a/libs/s25main/GameManager.cpp
++++ b/libs/s25main/GameManager.cpp
+@@ -8,6 +8,7 @@
+ #include "RTTR_Assert.h"
+ #include "RttrConfig.h"
+ #include "Settings.h"
++#include "CaptureControl.h"
+ #include "WindowManager.h"
+ #include "desktops/dskLobby.h"
+ #include "desktops/dskMainMenu.h"
+@@ -100,6 +101,7 @@ bool GameManager::run()
+         GLOBALVARS.notdone = false;
+ 
+     LOBBYCLIENT.run();
++    capture::poll();
+ 
+     // Get this before the run so we know if we are currently skipping
+     const unsigned targetSkipGF = GAMECLIENT.skiptogf;
+@@ -143,10 +145,11 @@ bool GameManager::run()
+                 log_.write(_("jump to gf %1% complete\n")) % targetSkipGF;
+             }
+         }
+-    } else
++    } else if(!capture::skipDraw())
+     {
+         videoDriver_.clearScreen();
+         windowManager_.draw();
++        capture::afterDraw();
+         videoDriver_.swapBuffers();
+     }
+     gfCounter_.update();
+diff --git a/libs/s25main/desktops/Desktop.cpp b/libs/s25main/desktops/Desktop.cpp
+index a87a5b2a0..ee2f398c3 100644
+--- a/libs/s25main/desktops/Desktop.cpp
++++ b/libs/s25main/desktops/Desktop.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "Desktop.h"
++#include "CaptureControl.h"
+ #include "Loader.h"
+ #include "Settings.h"
+ #include "controls/ctrlText.h"
+@@ -22,7 +23,8 @@ Desktop::Desktop(glArchivItem_Bitmap* background)
+     : Window(nullptr, 0, DrawPoint::all(0), VIDEODRIVER.getRenderSize()), background(background), lastFPS_(0)
+ {
+     setScale(true);
+-    setFpsDisplay(true);
++    // The frame rate depends on the wall clock, the capture mode needs identical frames
++    setFpsDisplay(!capture::isActive());
+     // By default limit the maximum frame rate to 60 FPS - used for main menu
+     if(SETTINGS.video.framerate < 0)
+         VIDEODRIVER.setTargetFramerate(60);
+diff --git a/libs/s25main/desktops/dskGameInterface.h b/libs/s25main/desktops/dskGameInterface.h
+index 9e4bbc82d..4d3b8b578 100644
+--- a/libs/s25main/desktops/dskGameInterface.h
++++ b/libs/s25main/desktops/dskGameInterface.h
+@@ -51,6 +51,8 @@ public:
+     void LC_Status_Error(const std::string& error) override;
+ 
+     RoadBuildMode getRoadMode() const { return road.mode; }
++    /// Used by the capture mode (CaptureControl) to set camera and zoom
++    GameWorldView& getWorldView() { return gwv; }
+ 
+     void CI_PlayerLeft(unsigned playerId) override;
+     void CI_GGSChanged(const GlobalGameSettings& ggs) override;
+diff --git a/libs/s25main/drivers/VideoDriverWrapper.cpp b/libs/s25main/drivers/VideoDriverWrapper.cpp
+index 162037e6c..8ac11d798 100644
+--- a/libs/s25main/drivers/VideoDriverWrapper.cpp
++++ b/libs/s25main/drivers/VideoDriverWrapper.cpp
+@@ -359,6 +359,11 @@ bool VideoDriverWrapper::loadAllExtensions()
+ 
+ unsigned VideoDriverWrapper::getTickCount()
+ {
++    if(tickOverride_)
++    {
++        if(const auto ticks = tickOverride_())
++            return *ticks;
++    }
+     if(!videodriver)
+         return (unsigned)time(nullptr);
+ 
+diff --git a/libs/s25main/drivers/VideoDriverWrapper.h b/libs/s25main/drivers/VideoDriverWrapper.h
+index 9c2512fe2..cd1773992 100644
+--- a/libs/s25main/drivers/VideoDriverWrapper.h
++++ b/libs/s25main/drivers/VideoDriverWrapper.h
+@@ -11,7 +11,9 @@
+ #include "driver/VideoInterface.h"
+ #include "driver/VideoMode.h"
+ #include "s25util/Singleton.h"
++#include <functional>
+ #include <memory>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -102,6 +104,11 @@ public:
+     void showErrorMessage(const std::string& title, const std::string& message);
+ 
+     unsigned getTickCount();
++    /// Replace the time source of GetTickCount while the function returns a value (capture mode, see CaptureControl)
++    void setTickCountOverride(std::function<std::optional<unsigned>()> tickOverride)
++    {
++        tickOverride_ = std::move(tickOverride);
++    }
+     /// Set framerate target (FPS)
+     /// negative for unlimited, 0 for hardware VSync
+     void setTargetFramerate(int target);
+@@ -136,6 +143,7 @@ private:
+ 
+     std::vector<unsigned> texture_list;
+     unsigned texture_current;
++    std::function<std::optional<unsigned>()> tickOverride_;
+ };
+ 
+ #define VIDEODRIVER VideoDriverWrapper::inst()
+diff --git a/libs/s25main/network/GameClient.cpp b/libs/s25main/network/GameClient.cpp
+index 7e7389b7d..9e32dd570 100644
+--- a/libs/s25main/network/GameClient.cpp
++++ b/libs/s25main/network/GameClient.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "GameClient.h"
++#include "CaptureControl.h"
+ #include "CreateServerInfo.h"
+ #include "EventManager.h"
+ #include "Game.h"
+@@ -53,6 +54,7 @@
+ #include "s25util/strFuncs.h"
+ #include "s25util/utf8.h"
+ #include <boost/filesystem.hpp>
++#include <cstdlib>
+ #include <helpers/chronoIO.h>
+ #include <memory>
+ 
+@@ -250,6 +252,7 @@ void GameClient::stop()
+ 
+     aiBattlePlayers_.clear();
+     autoStart_ = false;
++    captureHoldGF_.reset();
+ }
+ 
+ std::shared_ptr<GameLobby> GameClient::getGameLobby()
+@@ -1281,6 +1284,15 @@ void GameClient::executeGameFrame()
+ 
+     FramesInfo::UsedClock::time_point currentTime = FramesInfo::UsedClock::now();
+ 
++    // Capture mode: stop exactly at the hold GF and show it without interpolation
++    const bool isCaptureHold = capture::isActive() && captureHoldGF_;
++    if(isCaptureHold && getGFNumber() >= *captureHoldGF_)
++    {
++        framesinfo.lastTime = currentTime;
++        framesinfo.frameTime = std::chrono::milliseconds::zero();
++        return;
++    }
++
+     if(framesinfo.forcePauseLen.count())
+     {
+         if(currentTime - framesinfo.forcePauseStart > framesinfo.forcePauseLen)
+@@ -1290,7 +1302,8 @@ void GameClient::executeGameFrame()
+     }
+ 
+     const unsigned curGF = getGFNumber();
+-    const bool isSkipping = skiptogf > curGF;
++    // Stepping towards the capture hold GF works like skipping: one GF per call, independent of real time
++    const bool isSkipping = skiptogf > curGF || isCaptureHold;
+     // Is it time for the next GF? If we are skipping, it is always time for the next GF
+     if(isSkipping || (currentTime - framesinfo.lastTime) >= framesinfo.gf_length)
+     {
+@@ -1305,6 +1318,11 @@ void GameClient::executeGameFrame()
+                 // Advance simulation time (lastTime) by 1 GF
+                 framesinfo.lastTime += framesinfo.gf_length;
+             }
++            // Capture mode: rand() is also called while drawing (e.g. nofBuilder, nofPigbreeder), and the number of
++            // frames drawn while held depends on the wall clock. Reseeding per GF keeps the rand() calls of the game
++            // logic (flag and carrier animations) independent of that.
++            if(capture::isActive())
++                std::srand(capture::RANDOM_SEED + curGF);
+             if(replayMode)
+             {
+                 // In replay mode we have all commands in the file -> Execute them
+@@ -1321,6 +1339,9 @@ void GameClient::executeGameFrame()
+                     // -> Don't execute GF, don't autosave etc.
+                     if(!nwfInfo->isReady())
+                     {
++                        // Capture mode: simply retry in the next loop (no random wait, keeps rand() sequence intact)
++                        if(isCaptureHold)
++                            return;
+                         // If a player is a few GFs behind, he will never catch up and always lag
+                         // Hence, pause up to 4 GFs randomly before trying again to execute this NWF
+                         // Do not reset frameTime or lastTime as this will mess up interpolation for drawing
+@@ -1432,10 +1453,18 @@ void GameClient::writePlayerInfo(SavedFile& file)
+         file.addPlayer(getPlayer(i));
+ }
+ 
++unsigned GameClient::getGameTime() const
++{
++    return static_cast<unsigned>((getGFNumber() * framesinfo.gf_length + framesinfo.frameTime) / 1ms);
++}
++
+ void GameClient::onGameStart()
+ {
+     if(state == ClientState::Loaded)
+     {
++        // Capture mode starts held at the first GF, the controller decides when the game advances
++        if(capture::isActive())
++            captureHoldGF_ = getGFNumber();
+         GAMEMANAGER.resetAverageGFPS();
+         framesinfo.lastTime = FramesInfo::UsedClock::now();
+         state = ClientState::Game;
+@@ -1443,7 +1472,8 @@ void GameClient::onGameStart()
+             ci->CI_GameStarted();
+     } else if(state == ClientState::Game && !game->isStarted())
+     {
+-        framesinfo.isPaused = replayMode;
++        // Replays start paused, in capture mode the hold does that instead (a pause would block every step)
++        framesinfo.isPaused = replayMode && !capture::isActive();
+         game->start(!!mapinfo.savegame);
+     }
+ }
+@@ -1572,8 +1602,11 @@ unsigned GameClient::getGlobalAnimation(const unsigned short max, const unsigned
+     // every frame of an 8-part animation anymore.
+     // An animation runs fully in (factor_numerator / factor_denumerator) multiples of 630ms
+     const unsigned unit = 630 /*ms*/ * factor_numerator / factor_denumerator;
++    // In capture mode the animation phase is derived from the GF instead of the wall clock
+     const auto currenttime =
+-      static_cast<unsigned>((framesinfo.lastTime + framesinfo.frameTime).time_since_epoch() / 1ms);
++      capture::isActive() ?
++        getGameTime() :
++        static_cast<unsigned>((framesinfo.lastTime + framesinfo.frameTime).time_since_epoch() / 1ms);
+     return ((currenttime % unit) * max / unit + offset) % max;
+ }
+ 
+@@ -1753,6 +1786,11 @@ unsigned GameClient::getLastReplayGF() const
+     return replayinfo ? replayinfo->replay.getLastGF() : 0u;
+ }
+ 
++std::optional<unsigned> GameClient::getReplayDesyncGF() const
++{
++    return replayinfo ? replayinfo->desyncGF : std::nullopt;
++}
++
+ bool GameClient::addGC(gc::GameCommandPtr gc)
+ {
+     // Nicht in der Pause oder wenn er besiegt wurde
+diff --git a/libs/s25main/network/GameClient.h b/libs/s25main/network/GameClient.h
+index d0c0d678b..4288f7ed6 100644
+--- a/libs/s25main/network/GameClient.h
++++ b/libs/s25main/network/GameClient.h
+@@ -21,6 +21,7 @@
+ #include "gameTypes/VisualSettings.h"
+ #include "s25util/Singleton.h"
+ #include <memory>
++#include <optional>
+ #include <vector>
+ 
+ namespace AI {
+@@ -112,6 +113,8 @@ public:
+     std::chrono::milliseconds getGFLength() const { return framesinfo.gf_length; }
+     unsigned getNWFLength() const { return framesinfo.nwf_length; }
+     std::chrono::milliseconds getFrameTime() const { return framesinfo.frameTime; }
++    /// Game time in ms derived from GF and frame time (independent of the wall clock)
++    unsigned getGameTime() const;
+     unsigned getGlobalAnimation(unsigned short max, unsigned char factor_numerator, unsigned char factor_denumerator,
+                                 unsigned offset);
+     unsigned interpolate(unsigned maxVal, const GameEvent* ev) const;
+@@ -145,6 +148,11 @@ public:
+     void setAutoStart(bool autoStart) { autoStart_ = autoStart; }
+     bool isAutoStartOn() const { return autoStart_; }
+ 
++    /// Capture mode (see CaptureControl): GFs are only executed up to this GF, without real-time pacing.
++    /// No value: the game runs in real time.
++    void setCaptureHold(std::optional<unsigned> gf) { captureHoldGF_ = gf; }
++    std::optional<unsigned> getCaptureHold() const { return captureHoldGF_; }
++
+     void setPause(bool pause);
+     void togglePause() { setPause(!framesinfo.isPaused); }
+     /// Hide or show the fog-of-war. Only in replay mode
+@@ -153,6 +161,8 @@ public:
+     bool isReplayFOWDisabled() const;
+     /// Gibt Replay-Ende (GF) zurück
+     unsigned getLastReplayGF() const;
++    /// First GF in which the replay was not in sync with the original match, if any
++    std::optional<unsigned> getReplayDesyncGF() const;
+     /// Wandelt eine GF-Angabe in eine Zeitangabe um (HH:MM:SS oder MM:SS wenn Stunden = 0)
+     std::string formatGFTime(unsigned gf) const override;
+ 
+@@ -327,6 +337,7 @@ private:
+     /// Configured players for an AI battle.
+     std::vector<AI::Info> aiBattlePlayers_;
+     bool autoStart_ = false;
++    std::optional<unsigned> captureHoldGF_;
+ };
+ 
+ ///////////////////////////////////////////////////////////////////////////////
+diff --git a/libs/s25main/network/GameClientGF_Replay.cpp b/libs/s25main/network/GameClientGF_Replay.cpp
+index 9f05b0fbd..0a5f342e5 100644
+--- a/libs/s25main/network/GameClientGF_Replay.cpp
++++ b/libs/s25main/network/GameClientGF_Replay.cpp
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "CaptureControl.h"
+ #include "GameManager.h"
+ #include "ReplayInfo.h"
+ #include "ReplayPlayback.h"
+@@ -37,8 +38,9 @@ void GameClient::executeGameFrameReplay()
+           % desync.actual.randChecksum % desync.expected.objCt % desync.actual.objCt % desync.expected.objIdCt
+           % desync.actual.objIdCt;
+ 
+-        // and pause the game for further investigation
+-        framesinfo.isPaused = true;
++        // and pause the game for further investigation. Not in capture mode: the replay stays
++        // deterministic from run to run, it just deviates from the original match
++        framesinfo.isPaused = !capture::isActive();
+         if(skiptogf)
+             skiptogf = 0;
+     }
+diff --git a/libs/s25main/network/GameServer.cpp b/libs/s25main/network/GameServer.cpp
+index 37edb2d71..cb6267791 100644
+--- a/libs/s25main/network/GameServer.cpp
++++ b/libs/s25main/network/GameServer.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "GameServer.h"
++#include "CaptureControl.h"
+ #include "Debug.h"
+ #include "GameMessage.h"
+ #include "GameMessage_GameCommand.h"
+@@ -536,6 +537,8 @@ bool GameServer::startGame()
+     unsigned random_init;
+     if(mapinfo.type == MapType::Savegame)
+         random_init = 0;
++    else if(capture::isActive())
++        random_init = capture::RANDOM_SEED;
+     else
+         random_init = static_cast<unsigned>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+ 
+@@ -677,7 +680,9 @@ void GameServer::executeGameFrame()
+     const auto currentTime = FramesInfo::UsedClock::now();
+     const auto passedTime = currentTime - framesinfo.lastTime;
+ 
+-    const bool isSkipping = skiptogf > currentGF;
++    // In capture mode the server runs as fast as the player commands allow, the client holds the game (see
++    // GameClient::setCaptureHold)
++    const bool isSkipping = skiptogf > currentGF || capture::isActive();
+     // Check if GF has passed
+     if(passedTime >= framesinfo.gf_length || isSkipping)
+     {

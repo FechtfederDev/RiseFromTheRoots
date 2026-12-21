@@ -1,0 +1,180 @@
+From 221345398792741a1e8a56815e06308bbecb053e Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 598/677] Graphics mod: the world look owns the pass of the
+ colour balance
+
+The program and the copy of the image of the colour balance belong to an object of
+the pass instead of a static state of the module. The world look holds it and
+releases it with its chain when the GL context goes away. Same pass, same pictures.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/graphicsMod/WorldLook.cpp        |  4 +-
+ .../colourbalance/ColourBalance.cpp           | 48 +++++++++----------
+ .../graphicsMod/colourbalance/ColourBalance.h | 28 +++++++++--
+ 3 files changed, 52 insertions(+), 28 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index db6a0b7ee..bdab7d9b9 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -57,6 +57,7 @@ namespace {
+         /// The passes of the light after the objects, with their GL objects
+         graphicsMod::objectShadow::Pass objectShadowPass;
+         graphicsMod::cloudShadow::Pass cloudShadowPass;
++        graphicsMod::colourBalance::Pass colourBalancePass;
+         /// Water reflections in this frame and the world position at the centre of the view
+         bool waterReflection = false;
+         PointF reflectionCenter;
+@@ -89,6 +90,7 @@ namespace {
+             (void)s.chain.release(); // NOLINT(bugprone-unused-return-value): its context is gone, only forget it
+         s.objectShadowPass.release();
+         s.cloudShadowPass.release();
++        s.colourBalancePass.release();
+     }
+     /// What the features read of the look (shown, suppressed, drawing, mood)
+     graphicsMod::frame::FrameContext& context() { return graphicsMod::frame::detail::edit(); }
+@@ -822,7 +824,7 @@ void DrawScope::finish()
+         {
+             const graphicsMod::frameProfile::Scope profileBalance(graphicsMod::frameProfile::ColourBalance);
+             const auto size = s.chain->getSize();
+-            graphicsMod::colourBalance::apply(s.chain->getMaskTexture(), size[0], size[1]);
++            s.colourBalancePass.apply(s.chain->getMaskTexture(), size[0], size[1]);
+         }
+         // The chain leaves texture 0 bound on unit 0: keep the texture cache of the video driver in sync
+         VIDEODRIVER.bindTexture(0);
+diff --git a/libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp b/libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
+index a7469d5c9..8c068158e 100644
+--- a/libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
++++ b/libs/s25main/graphicsMod/colourbalance/ColourBalance.cpp
+@@ -6,7 +6,6 @@
+ #include "graphicsMod/GraphicsModSettings.h"
+ #include "graphicsMod/LandscapeChoice.h"
+ #include "graphicsMod/core/Fallback.h"
+-#include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
+ #include "graphicsMod/core/GlProgram.h"
+ #include "graphicsMod/core/Glsl.h"
+@@ -16,12 +15,23 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <memory>
+ #include <mygettext/mygettext.h>
+ #include <optional>
+ #include <stdexcept>
+ 
+ namespace graphicsMod::colourBalance {
+ 
++struct Pass::Gl
++{
++    bool tried = false;
++    gl::Program program;
++    gl::Texture image;
++    int imageWidth = 0, imageHeight = 0;
++    GLint invSize = -1, shadow = -1, contrast = -1, saturation = -1, hueCos = -1, hueSin = -1, median = -1,
++          darkEnd = -1;
++};
++
+ namespace {
+     using ClassKeys = std::array<std::array<reg::Key, NUM_PARAMS>, NUM_CLASSES>;
+     /// Rows of the register per landscape, class and parameter
+@@ -69,27 +79,7 @@ namespace {
+     constexpr int SUGGESTED_BUILDING_SATURATION_PERCENT = -36;
+     constexpr std::array<int, NUM_LANDSCAPES> SUGGESTED_FOLIAGE_HUE_DEGREES = {-15, 0, 0};
+ 
+-    struct Gl
+-    {
+-        bool tried = false;
+-        gl::Program program;
+-        gl::Texture image;
+-        int imageWidth = 0, imageHeight = 0;
+-        GLint invSize = -1, shadow = -1, contrast = -1, saturation = -1, hueCos = -1, hueSin = -1, median = -1,
+-              darkEnd = -1;
+-    };
+-
+-    void releaseGl(bool /*contextCurrent*/);
+-
+-    Gl& gl()
+-    {
+-        static Gl g;
+-        static const bool registered = (glContext::addReleaser(releaseGl), true);
+-        (void)registered;
+-        return g;
+-    }
+-
+-    void releaseGl(bool /*contextCurrent*/) { gl() = Gl(); }
++    using Gl = Pass::Gl;
+ 
+     const graphicsMod::glsl::Source VERTEX_SHADER("light/ObjectShadow.vert.glsl");
+     const graphicsMod::glsl::Source FRAGMENT_SHADER("colourbalance/ColourBalance.frag.glsl");
+@@ -257,11 +247,21 @@ bool isWanted()
+     return false;
+ }
+ 
+-void apply(unsigned maskTexture, unsigned width, unsigned height)
++Pass::Pass() = default;
++Pass::~Pass() = default;
++
++void Pass::release() noexcept
++{
++    gl_.reset();
++}
++
++void Pass::apply(unsigned maskTexture, unsigned width, unsigned height)
+ {
+     if(!maskTexture || !width || !height || !isWanted())
+         return;
+-    Gl& g = gl();
++    if(!gl_)
++        gl_ = std::make_unique<Gl>();
++    Gl& g = *gl_;
+     if(!ensureProgram(g))
+         return;
+     const ClassKeys& keys = getKeys();
+diff --git a/libs/s25main/graphicsMod/colourbalance/ColourBalance.h b/libs/s25main/graphicsMod/colourbalance/ColourBalance.h
+index a0131c32d..c31a0234f 100644
+--- a/libs/s25main/graphicsMod/colourbalance/ColourBalance.h
++++ b/libs/s25main/graphicsMod/colourbalance/ColourBalance.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include "graphicsMod/Register.h"
++#include <memory>
+ #include <string>
+ 
+ struct GraphicsModSettings;
+@@ -78,8 +79,29 @@ std::string getValueText(Param param, int value);
+ /// True if the next frame wants the pass: a value is not 0 and the pass is available
+ bool isWanted();
+ 
+-/// worldLook::DrawScope::finish: changes the colours of the world just drawn into the bound framebuffer (viewport at 0,
+-/// 0, size width x height) by the mask of the look (maskTexture). Does nothing if no value is set or unavailable.
+-void apply(unsigned maskTexture, unsigned width, unsigned height);
++/// The pass with its GL objects (program, copy of the image), created on first use. The world look owns it and
++/// releases it with its GL context.
++class Pass
++{
++public:
++    Pass();
++    ~Pass();
++    Pass(const Pass&) = delete;
++    Pass& operator=(const Pass&) = delete;
++
++    /// worldLook::DrawScope::finish: changes the colours of the world just drawn into the bound framebuffer (viewport
++    /// at 0, 0, size width x height) by the mask of the look (maskTexture). Does nothing if no value is set or
++    /// unavailable.
++    void apply(unsigned maskTexture, unsigned width, unsigned height);
++    /// Deletes the GL objects (only forgets them if their context is gone). The next apply creates them again, a
++    /// program that failed is tried again.
++    void release() noexcept;
++
++    /// GL objects of the pass (defined in the source)
++    struct Gl;
++
++private:
++    std::unique_ptr<Gl> gl_;
++};
+ 
+ } // namespace graphicsMod::colourBalance

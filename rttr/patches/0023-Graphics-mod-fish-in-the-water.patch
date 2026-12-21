@@ -1,0 +1,900 @@
+From 02ae8fb3c2332ad7141a4ffda0866f11eab2f92e Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 023/677] Graphics mod: fish in the water
+
+---
+ libs/s25main/graphicsMod/WaterFish.cpp        | 450 ++++++++++++++++++
+ libs/s25main/graphicsMod/WaterFish.h          | 137 ++++++
+ .../graphicsMod/water/WaterFish.frag.glsl     | 101 ++++
+ .../graphicsMod/water/WaterFish.vert.glsl     |  15 +
+ libs/s25main/graphicsMod/water/switches.inc   |   3 +
+ tests/s25Main/simple/testWaterFish.cpp        | 134 ++++++
+ 6 files changed, 840 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/WaterFish.cpp
+ create mode 100644 libs/s25main/graphicsMod/WaterFish.h
+ create mode 100644 libs/s25main/graphicsMod/water/WaterFish.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/water/WaterFish.vert.glsl
+ create mode 100644 tests/s25Main/simple/testWaterFish.cpp
+
+diff --git a/libs/s25main/graphicsMod/WaterFish.cpp b/libs/s25main/graphicsMod/WaterFish.cpp
+new file mode 100644
+index 000000000..2e47a42c3
+--- /dev/null
++++ b/libs/s25main/graphicsMod/WaterFish.cpp
+@@ -0,0 +1,450 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/WaterFish.h"
++#include "CaptureMask.h"
++#include "graphicsMod/GameTime.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "helpers/MaxEnumValue.h"
++#include "world/GameWorldBase.h"
++#include "world/GameWorldViewer.h"
++#include "gameTypes/Direction.h"
++#include "gameData/MapConsts.h"
++#include "gameData/TerrainDesc.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++#include <string>
++
++namespace graphicsMod::waterFish {
++
++namespace {
++    /// Texture unit of the copy of the water
++    constexpr unsigned IMAGE_UNIT = 13;
++
++    struct Gl
++    {
++        bool tried = false;
++        gl::Program program;
++        GLint time = -1, imageOrigin = -1, imageSize = -1;
++        /// Copy of the water drawn so far (the fish darken it, refracted)
++        gl::Texture image;
++        int imageWidth = 0, imageHeight = 0;
++    };
++
++    struct State
++    {
++        std::string error;
++        /// This frame draws the fish (beginFrame), time of the frame
++        bool frame = false;
++        double seconds = 0.;
++        std::vector<Fish> fish;
++        unsigned numDrawn = 0;
++        NodeCounts counts;
++        /// Kind of water per node of the world it was found for (255: not yet known)
++        const GameWorldBase* world = nullptr;
++        std::vector<uint8_t> kinds;
++        Gl gl;
++    };
++
++    void releaseGl(bool /*contextCurrent*/);
++
++    State& state()
++    {
++        static State s;
++        static const bool registered = (glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return s;
++    }
++
++    void releaseGl(bool /*contextCurrent*/)
++    {
++        State& s = state();
++        s.gl = Gl();
++    }
++
++    float toUnit(uint32_t h) { return static_cast<float>(h >> 8) / static_cast<float>(1u << 24); }
++
++    /// Slot of time of a node (each node starts its slots at its own offset)
++    struct TimeSlot
++    {
++        uint32_t index;
++        /// Seconds since the start of the slot
++        double elapsed;
++    };
++
++    TimeSlot slotOf(MapPoint pt, double seconds, float slotLength)
++    {
++        const double t = seconds + static_cast<double>(toUnit(hashNode(pt, 0x51u)) * slotLength);
++        const double slot = std::floor(t / slotLength);
++        return {static_cast<uint32_t>(static_cast<int64_t>(slot)), t - slot * slotLength};
++    }
++
++    Water findKind(const GameWorldBase& world, const MapPoint pt)
++    {
++        if(!world.isWaterPoint(pt))
++            return Water::None;
++        bool allWater = true, walkable = false;
++        for(const MapPoint nb : world.getNeighbours(pt))
++        {
++            if(world.isWaterPoint(nb))
++                continue;
++            allWater = false;
++            if(world.hasTerrain(nb, [](const auto& desc) { return desc.is(ETerrain::Walkable); }))
++                walkable = true;
++        }
++        if(allWater)
++        {
++            // Water several nodes around it (whales and monsters need room)
++            for(int dy = -DEEP_RADIUS; dy <= DEEP_RADIUS; dy++)
++                for(int dx = -DEEP_RADIUS; dx <= DEEP_RADIUS; dx++)
++                    if(!world.isWaterPoint(world.makeMapPoint(Position(pt) + Position(dx, dy))))
++                        return Water::Open;
++            return Water::Deep;
++        }
++        return walkable ? Water::Shore : Water::None;
++    }
++
++    Water kindOf(State& s, const GameWorldBase& world, const MapPoint pt)
++    {
++        const size_t size = static_cast<size_t>(world.getWidth()) * world.getHeight();
++        if(s.world != &world || s.kinds.size() != size)
++        {
++            s.world = &world;
++            s.kinds.assign(size, 255u);
++        }
++        uint8_t& kind = s.kinds[world.getIdx(pt)];
++        if(kind == 255u)
++            kind = static_cast<uint8_t>(findKind(world, pt));
++        return static_cast<Water>(kind);
++    }
++
++    const graphicsMod::glsl::Source VERTEX_SHADER("water/WaterFish.vert.glsl");
++
++    // Soft silhouette of a fish under the water surface
++    const graphicsMod::glsl::Source FRAGMENT_SHADER("water/WaterFish.frag.glsl");
++
++    gl::Program link()
++    {
++        return glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "water fish shader", "water fish shader",
++                                "water fish program");
++    }
++
++    bool ensureProgram(State& s)
++    {
++        if(s.gl.tried)
++            return s.gl.program.isValid();
++        s.gl.tried = true;
++        try
++        {
++            fallback::require(glCreateShader && glUseProgram && glActiveTexture, "OpenGL 2.0 functions are missing");
++            s.gl.program = link();
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::water_fish, e.what());
++            s.error = e.what();
++            LOG.write("Fish in the water are not available: %1%\n") % s.error;
++            return false;
++        }
++        s.gl.time = glGetUniformLocation(s.gl.program.get(), "time");
++        s.gl.imageOrigin = glGetUniformLocation(s.gl.program.get(), "imageOrigin");
++        s.gl.imageSize = glGetUniformLocation(s.gl.program.get(), "imageSize");
++        glUseProgram(s.gl.program.get());
++        glUniform1i(glGetUniformLocation(s.gl.program.get(), "image"), static_cast<GLint>(IMAGE_UNIT));
++        glUseProgram(0);
++        return true;
++    }
++} // namespace
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::water_fish).maxValue);
++void setLevel(unsigned level)
++{
++    reg::set(reg::Key::water_fish, static_cast<int>(std::min(level, MAX_LEVEL)));
++}
++
++unsigned getLevel()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::water_fish));
++}
++
++uint32_t hashNode(const MapPoint pt, const uint32_t salt)
++{
++    uint32_t h = (static_cast<uint32_t>(pt.x) * 0x8da6b343u) ^ (static_cast<uint32_t>(pt.y) * 0xd8163841u)
++                 ^ (salt * 0xcb1ab31fu + 0x9e3779b9u);
++    h ^= h >> 16;
++    h *= 0x7feb352du;
++    h ^= h >> 15;
++    h *= 0x846ca68bu;
++    h ^= h >> 16;
++    return h;
++}
++
++namespace {
++    /// A whale or a sea monster passing a deep node (level 2): a large, dark, slow shadow just under the surface that
++    /// drifts in a line through the node, the whale breaks the surface with its back once, the monster is a long
++    /// winding shadow whose humps come and go
++    void getBigOne(std::vector<Fish>& out, const MapPoint pt, const PointF& home, const double seconds)
++    {
++        const auto [slot, inSlot] = slotOf(pt, seconds, WHALE_SLOT);
++        if(toUnit(hashNode(pt, slot ^ 0x77u)) >= WHALE_CHANCE)
++            return;
++        const bool monster = toUnit(hashNode(pt, slot ^ 0x78u)) < MONSTER_SHARE;
++        const float f = static_cast<float>(inSlot) / WHALE_SLOT;
++        const float envelope = math::smoothstep(0.f, 6.f, static_cast<float>(inSlot))
++                               * math::smoothstep(WHALE_SLOT, WHALE_SLOT - 6.f, static_cast<float>(inSlot));
++        if(envelope <= 0.f)
++            return;
++        const float angle = 2.f * math::PI * toUnit(hashNode(pt, slot ^ 0x79u));
++        const PointF dir(std::cos(angle), std::sin(angle));
++        const float span = monster ? 90.f : 120.f;
++        const float along = (f - 0.5f) * span;
++        const float wobble = 5.f * std::sin(static_cast<float>(inSlot) * 0.35f);
++        const PointF g(dir.x * along - dir.y * wobble, dir.y * along + dir.x * wobble);
++        // Heading of the drift including the sideways wobble
++        const float dWobble = 5.f * 0.35f * std::cos(static_cast<float>(inSlot) * 0.35f) * WHALE_SLOT / span;
++        Fish fish;
++        fish.pos = PointF(home.x + g.x, home.y + g.y * ISO);
++        fish.heading = angle + std::atan2(dWobble, 1.f);
++        fish.length = (monster ? MONSTER_LENGTH : WHALE_LENGTH) * (0.9f + 0.2f * toUnit(hashNode(pt, slot ^ 0x7au)));
++        fish.opacity = (monster ? 0.55f : 0.7f) * envelope;
++        fish.phase = toUnit(hashNode(pt, slot ^ 0x7bu));
++        fish.softness = (monster ? 0.2f : 0.3f) + 0.3f * (1.f - envelope);
++        fish.shape = monster ? Shape::Monster : Shape::Whale;
++        fish.surface = monster ? 1.f : math::smoothstep(0.3f, 0.38f, f) * math::smoothstep(0.52f, 0.44f, f);
++        out.push_back(fish);
++    }
++} // namespace
++
++void getNodeFish(std::vector<Fish>& out, Water kind, const unsigned amount, const MapPoint pt, const PointF& home,
++                 const PointF* neighbour, const double seconds, const unsigned level)
++{
++    if(kind == Water::Deep)
++    {
++        if(level >= 2)
++            getBigOne(out, pt, home, seconds);
++        kind = Water::Open;
++    }
++    if(kind == Water::None || (kind == Water::Shore && amount == 0))
++        return;
++    const bool shore = kind == Water::Shore;
++    const bool more = !shore && level >= 2;
++    const float slotLength = shore ? SHORE_SLOT : OPEN_SLOT;
++    const auto [slot, inSlot] = slotOf(pt, seconds, slotLength);
++    const float chance =
++      shore ? SHORE_CHANCE_PER_FISH * static_cast<float>(std::min(amount, 4u)) : (more ? OPEN_CHANCE_2 : OPEN_CHANCE);
++    if(toUnit(hashNode(pt, slot)) >= chance)
++        return;
++    const uint32_t h = hashNode(pt, slot ^ 0x2c1b3c6du);
++    const float u = toUnit(h);
++    unsigned count = 1;
++    if(shore && u >= 0.55f)
++        count = (u < 0.9f || amount < 3) ? 2 : 3;
++    // A group may swim to the neighbour and back during the slot (only nodes with fish, see addNode)
++    const bool travel = shore && neighbour && (h & 1u);
++    const PointF toNeighbour = travel ? PointF(neighbour->x - home.x, (neighbour->y - home.y) / ISO) : PointF(0, 0);
++    // Loop around the node on the ground (world pixels, y not squeezed)
++    const float radius = shore ? 9.f : 16.f;
++    const float speed = shore ? 1.f : 0.5f;
++    const float w1 = speed * (0.33f + 0.14f * toUnit(hashNode(pt, slot + 11u)));
++    const float w2 = speed * (0.25f + 0.12f * toUnit(hashNode(pt, slot + 12u)));
++    const float p1 = 2.f * math::PI * toUnit(hashNode(pt, 13u));
++    const float p2 = 2.f * math::PI * toUnit(hashNode(pt, 14u));
++    const auto groundAt = [&](double t, double sinceStart) {
++        PointF g(radius * std::sin(w1 * static_cast<float>(std::fmod(t, 3600.)) + p1),
++                 radius * std::sin(w2 * static_cast<float>(std::fmod(t, 3600.)) + p2));
++        if(travel)
++        {
++            const float f =
++              0.5f
++              - 0.5f
++                  * std::cos(2.f * math::PI * std::clamp(static_cast<float>(sinceStart), 0.f, slotLength) / slotLength);
++            g += toNeighbour * f;
++        }
++        return g;
++    };
++    const float envelope = math::smoothstep(0.f, FADE, static_cast<float>(inSlot))
++                           * math::smoothstep(slotLength, slotLength - FADE, static_cast<float>(inSlot));
++    if(envelope <= 0.f)
++        return;
++    const float length =
++      (shore ? SHORE_LENGTH : (more ? OPEN_LENGTH_2 : OPEN_LENGTH)) * (0.85f + 0.3f * toUnit(hashNode(pt, slot + 15u)));
++    for(unsigned i = 0; i < count; i++)
++    {
++        // The others follow the first a bit later, a little to the side
++        const double lag = 0.8 * i;
++        const PointF side(4.f * (toUnit(hashNode(pt, slot + 20u + i)) - 0.5f),
++                          4.f * (toUnit(hashNode(pt, slot + 30u + i)) - 0.5f));
++        const PointF g = groundAt(seconds - lag, inSlot - lag) + side;
++        const PointF ahead =
++          groundAt(seconds - lag + 0.1, inSlot - lag + 0.1) - groundAt(seconds - lag - 0.1, inSlot - lag - 0.1);
++        Fish fish;
++        fish.pos = PointF(home.x + g.x, home.y + g.y * ISO);
++        fish.heading = std::atan2(ahead.y, ahead.x);
++        fish.length = length * (i ? 0.85f + 0.2f * toUnit(hashNode(pt, slot + 40u + i)) : 1.f);
++        fish.opacity = (shore ? SHORE_OPACITY : (more ? OPEN_OPACITY_2 : OPEN_OPACITY)) * envelope;
++        fish.phase = toUnit(hashNode(pt, 50u + i));
++        // Coming up and going down: softer while faint
++        fish.softness = (shore ? 0.12f : 0.2f) + 0.25f * (1.f - envelope);
++        if(more && !i)
++        {
++            // Every third fish comes up to the surface for a while: ripple of the fin
++            const float f = static_cast<float>(inSlot) / slotLength;
++            if(toUnit(hashNode(pt, slot ^ 0x7cu)) < 0.34f)
++                fish.surface = math::smoothstep(0.2f, 0.3f, f) * math::smoothstep(0.75f, 0.65f, f);
++        }
++        out.push_back(fish);
++    }
++}
++
++bool beginFrame(const frame::FrameContext& context)
++{
++    State& s = state();
++    s.fish.clear();
++    if(!captureMask::isActive())
++        s.numDrawn = 0;
++    s.frame =
++      getLevel() > 0 && !reg::isFailed(reg::Key::water_fish) && context.isLookActive() && !captureMask::isActive();
++    s.seconds = gameTime::getSeconds();
++    if(s.frame)
++        s.counts = NodeCounts();
++    return s.frame;
++}
++
++void addNode(const GameWorldViewer& viewer, const MapPoint pt, const PointF& pos)
++{
++    State& s = state();
++    if(!s.frame)
++        return;
++    const GameWorldBase& world = viewer.getWorld();
++    const Water kind = kindOf(s, world, pt);
++    if(kind == Water::None || viewer.getVisibility(pt) != Visibility::Visible)
++        return;
++    unsigned amount = 0;
++    PointF neighbourPos;
++    const PointF* neighbour = nullptr;
++    if(kind == Water::Shore)
++    {
++        const Resource res = world.getNode(pt).resources;
++        amount = res.has(ResourceType::Fish) ? res.getAmount() : 0u;
++        if(!amount)
++        {
++            s.counts.shoreEmpty++;
++            return;
++        }
++        s.counts.shore++;
++        // The neighbour the group of this slot may swim to: only water with fish the player sees
++        const uint32_t slot = slotOf(pt, s.seconds, SHORE_SLOT).index;
++        const auto dir = static_cast<Direction>(hashNode(pt, slot * 2u + 1u) % helpers::NumEnumValues_v<Direction>);
++        const MapPoint nb = world.getNeighbour(pt, dir);
++        if(world.getNode(nb).resources.has(ResourceType::Fish) && world.isWaterPoint(nb)
++           && viewer.getVisibility(nb) == Visibility::Visible)
++        {
++            Position delta = world.getNodePos(nb) - world.getNodePos(pt);
++            const int width = world.getWidth() * TR_W, height = world.getHeight() * TR_H;
++            if(delta.x > width / 2)
++                delta.x -= width;
++            else if(delta.x < -width / 2)
++                delta.x += width;
++            if(delta.y > height / 2)
++                delta.y -= height;
++            else if(delta.y < -height / 2)
++                delta.y += height;
++            neighbourPos = pos + PointF(delta);
++            neighbour = &neighbourPos;
++        }
++    }
++    if(kind == Water::Open || kind == Water::Deep)
++        s.counts.open++;
++    getNodeFish(s.fish, kind, amount, pt, pos, neighbour, s.seconds, getLevel());
++}
++
++void draw()
++{
++    State& s = state();
++    if(!s.frame || s.fish.empty() || !ensureProgram(s))
++        return;
++    GLint viewport[4] = {0, 0, 0, 0};
++    glGetIntegerv(GL_VIEWPORT, viewport);
++    if(viewport[2] <= 0 || viewport[3] <= 0)
++        return;
++    // Copy of the water drawn so far (on an own unit, its binding is restored afterwards)
++    glActiveTexture(GL_TEXTURE0 + IMAGE_UNIT);
++    GLint boundBefore = 0;
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &boundBefore);
++    if(!s.gl.image.isValid())
++        s.gl.image.create();
++    glBindTexture(GL_TEXTURE_2D, s.gl.image.get());
++    if(s.gl.imageWidth != viewport[2] || s.gl.imageHeight != viewport[3])
++    {
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, viewport[2], viewport[3], 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        s.gl.imageWidth = viewport[2];
++        s.gl.imageHeight = viewport[3];
++    }
++    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, viewport[0], viewport[1], viewport[2], viewport[3]);
++    glActiveTexture(GL_TEXTURE0);
++    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_CURRENT_BIT);
++    glEnable(GL_BLEND);
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    glDisable(GL_ALPHA_TEST);
++    glDisable(GL_CULL_FACE);
++    glUseProgram(s.gl.program.get());
++    glUniform1f(s.gl.time, static_cast<float>(std::fmod(s.seconds, 3600.)));
++    glUniform2f(s.gl.imageOrigin, static_cast<float>(viewport[0]), static_cast<float>(viewport[1]));
++    glUniform2f(s.gl.imageSize, static_cast<float>(viewport[2]), static_cast<float>(viewport[3]));
++    // Quad around the fish in its own units (half the length is 1), squeezed on the screen like the ground
++    constexpr float ALONG = 1.5f, ACROSS = 0.8f;
++    glBegin(GL_QUADS);
++    for(const Fish& fish : s.fish)
++    {
++        const float half = 0.5f * fish.length;
++        const PointF f(std::cos(fish.heading) * half, std::sin(fish.heading) * half * ISO);
++        const PointF g(-std::sin(fish.heading) * half, std::cos(fish.heading) * half * ISO);
++        // Blue: kind of the shape (0 fish, 0.3 whale, 0.6 monster) plus a fifth of the surfacing
++        glColor4f(fish.phase, fish.softness, 0.3f * static_cast<float>(fish.shape) + 0.2f * std::min(fish.surface, 1.f),
++                  fish.opacity);
++        for(const auto& c :
++            {PointF(-ALONG, -ACROSS), PointF(ALONG, -ACROSS), PointF(ALONG, ACROSS), PointF(-ALONG, ACROSS)})
++        {
++            glTexCoord2f(c.x, c.y);
++            glVertex2f(fish.pos.x + f.x * c.x + g.x * c.y, fish.pos.y + f.y * c.x + g.y * c.y);
++        }
++    }
++    glEnd();
++    glUseProgram(0);
++    glPopAttrib();
++    glActiveTexture(GL_TEXTURE0 + IMAGE_UNIT);
++    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(boundBefore));
++    glActiveTexture(GL_TEXTURE0);
++    s.numDrawn = static_cast<unsigned>(s.fish.size());
++}
++
++unsigned getNumDrawn()
++{
++    return state().numDrawn;
++}
++
++NodeCounts getNodeCounts()
++{
++    return state().counts;
++}
++
++const char* getError()
++{
++    return state().error.c_str();
++}
++
++} // namespace graphicsMod::waterFish
+diff --git a/libs/s25main/graphicsMod/WaterFish.h b/libs/s25main/graphicsMod/WaterFish.h
+new file mode 100644
+index 000000000..46a1eb63c
+--- /dev/null
++++ b/libs/s25main/graphicsMod/WaterFish.h
+@@ -0,0 +1,137 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "gameTypes/MapCoordinates.h"
++#include <cstdint>
++#include <vector>
++
++namespace graphicsMod::frame {
++struct FrameContext;
++}
++
++class GameWorldViewer;
++
++/// Fish under the water surface (graphics mod, prototype): dark, soft silhouettes that show the fish of the
++/// nodes the fishers can reach.
++///
++/// Shore: a water node with fish (MapNode::resources, ResourceType::Fish) next to land that can be walked on. Few of
++/// them show a small group (mostly 1 or 2 fish) at a time, the more likely the more fish the node has, never one
++/// without fish. A group may swim to a neighbouring node and back, but only if that node has fish too (checked every
++/// frame, so it keeps off a node as soon as it is empty). Open water (no node around that is not water): now and then
++/// a larger fish, only for the mood, whatever the resource. Only on nodes the player sees (the fog of war hides the
++/// fish of the others). The fish swim in loops around their node and turn now and then; their shape is shifted a bit
++/// by the waves above them (refraction). They darken the water drawn so far (a copy of it, so foam and glints stay
++/// bright), after the water layer of the coast and under the edges, the roads, the swash, the objects, the figures and
++/// the ships.
++///
++/// Display only: the fish only read the resource and the visibility, they never use the random numbers of the game
++/// (a hash per node and slot of time, see getNodeFish) and change nothing in game state, savegames, replays or
++/// network. Drawn only while the world look is shown (not in the mask pass) and the switch (setting
++/// "water_fish") is on. Without it, nothing changes.
++namespace graphicsMod::waterFish {
++
++/// Setting "water_fish": 0 off (default), 1 on (prototype), 2 as 1 with more, larger open water fish plus now
++/// and then a whale and, very rarely, a sea monster to be guessed at (prototype)
++constexpr unsigned MAX_LEVEL = 2;
++void setLevel(unsigned level);
++unsigned getLevel();
++
++/// Kind of a water node for the fish
++enum class Water : uint8_t
++{
++    /// No fish (land, water next to land without fish, water next to land that cannot be walked on)
++    None,
++    /// Water next to land that can be walked on (the fishers reach it): fish only if the node has fish
++    Shore,
++    /// Water with only water around it: larger fish now and then, whatever the resource
++    Open,
++    /// Open water with water several nodes around it (level 2: a whale or a sea monster may pass)
++    Deep
++};
++
++/// Squeeze of the vertical axis of the ground in the iso view (rows TR_H apart, an equilateral grid would have them
++/// TR_W * sqrt(3) / 2 apart)
++constexpr float ISO = 0.57735f;
++/// Length of a fish (world pixels) at the shore and in the open water
++constexpr float SHORE_LENGTH = 10.f;
++constexpr float OPEN_LENGTH = 19.f;
++/// Share of the slots of time in which a shore node shows a group, per fish of the node (4 fish: 4 times as often)
++constexpr float SHORE_CHANCE_PER_FISH = 0.035f;
++/// Share of the slots in which an open water node shows a large fish
++constexpr float OPEN_CHANCE = 0.004f;
++/// Length of a slot of time (seconds) at the shore and in the open water, time to fade in and out at its ends
++constexpr float SHORE_SLOT = 18.f;
++constexpr float OPEN_SLOT = 28.f;
++constexpr float FADE = 2.5f;
++/// Opacity of the silhouettes (the open water fish swim deeper)
++constexpr float SHORE_OPACITY = 0.55f;
++constexpr float OPEN_OPACITY = 0.7f;
++/// Level 2: open water fish 50 % more often, larger and darker; whales and sea monsters
++constexpr float OPEN_CHANCE_2 = 0.006f;
++constexpr float OPEN_LENGTH_2 = 25.f;
++constexpr float OPEN_OPACITY_2 = 0.82f;
++/// Nodes of open water around a node (in the grid) for a whale or a monster
++constexpr int DEEP_RADIUS = 3;
++/// Share of the slots of a deep node with a whale (about one in thirty of the events of the open water fish), a fifth
++/// of them is a monster instead
++constexpr float WHALE_CHANCE = 0.0004f;
++constexpr float MONSTER_SHARE = 0.2f;
++constexpr float WHALE_SLOT = 50.f;
++constexpr float WHALE_LENGTH = 72.f;
++constexpr float MONSTER_LENGTH = 120.f;
++/// Kind of a fish to draw
++enum class Shape : uint8_t
++{
++    Fish,
++    Whale,
++    Monster
++};
++
++/// One fish to draw: position (world pixels, as the vertices of the terrain), heading on the ground (radians, 0 east,
++/// pi/2 south), length (world pixels), opacity 0..1, phase of the beat of the tail 0..1, softness of the outline
++struct Fish
++{
++    PointF pos;
++    float heading = 0.f;
++    float length = 0.f;
++    float opacity = 0.f;
++    float phase = 0.f;
++    float softness = 0.f;
++    Shape shape = Shape::Fish;
++    /// 0..1: breaks the surface (ripple of the fin or the back, level 2)
++    float surface = 0.f;
++};
++
++/// Hash of a node and a number (e.g. the slot of time), 0..2^32-1
++uint32_t hashNode(MapPoint pt, uint32_t salt);
++/// The fish of one node at this time (seconds of graphicsMod::gameTime) appended to out. home is the position of the
++/// node, neighbour that of a neighbouring node with fish the group may swim to (nullptr: none; only used at the
++/// shore). amount is the fish of the node (only the shore reads it: 0 never shows a fish).
++void getNodeFish(std::vector<Fish>& out, Water kind, unsigned amount, MapPoint pt, const PointF& home,
++                 const PointF* neighbour, double seconds, unsigned level = 1);
++
++/// TerrainHook::beginFrame: true if this frame draws the fish (switched on, look shown, not the mask pass); the fish
++/// of the last frame are dropped
++bool beginFrame(const frame::FrameContext& context);
++/// TerrainHook::addNode: a visible node of the view at pos (world pixels, as the vertices of the terrain, including
++/// the offset it is drawn with)
++void addNode(const GameWorldViewer& viewer, MapPoint pt, const PointF& pos);
++/// TerrainHook::drawOverlays: draws the fish collected in this frame (alpha blending on, matrices of the terrain)
++void draw();
++/// Fish drawn in the last frame (control channel)
++unsigned getNumDrawn();
++/// Visible water nodes of the last frame drawn with the fish (control channel): at the shore with and without fish,
++/// open water
++struct NodeCounts
++{
++    unsigned shore = 0, shoreEmpty = 0, open = 0;
++};
++NodeCounts getNodeCounts();
++/// Last error (empty: none); after an error the switch stays without effect
++const char* getError();
++
++} // namespace graphicsMod::waterFish
+diff --git a/libs/s25main/graphicsMod/water/WaterFish.frag.glsl b/libs/s25main/graphicsMod/water/WaterFish.frag.glsl
+new file mode 100644
+index 000000000..4025d6b62
+--- /dev/null
++++ b/libs/s25main/graphicsMod/water/WaterFish.frag.glsl
+@@ -0,0 +1,101 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform float time;
++uniform sampler2D image;  // copy of the water drawn so far
++uniform vec2 imageOrigin; // viewport in the framebuffer
++uniform vec2 imageSize;
++varying vec2 local;
++varying vec4 params;
++varying vec2 world;
++void main()
++{
++    vec2 p = local;
++    float kind = floor(params.b / 0.3 + 0.01); // 0 fish, 1 whale, 2 sea monster
++    float surf = clamp((params.b - kind * 0.3) * 5.0, 0.0, 1.0);
++    // Refraction: the waves above shift the silhouette a little
++    vec2 wave = vec2(0.05 * sin(world.y * 0.29 + time * 1.6),
++                     0.09 * sin(world.x * 0.21 + world.y * 0.37 + time * 1.9)
++                       + 0.05 * sin(world.y * 0.17 - world.x * 0.33 + time * 2.7));
++    p += wave * (kind > 0.5 ? 0.5 : 1.0);
++    float x = p.x;
++    float hump = 1.0;
++    float hw;
++    float soft = params.g;
++    if(kind > 1.5)
++    {
++        // Sea monster: a long, winding, narrow shadow, its humps come and go
++        float ph = params.r * 6.2832;
++        p.y -= 0.24 * sin(x * 3.2 + time * 0.4 + ph) * (0.4 + 0.6 * smoothstep(-1.0, -0.2, x));
++        float along = smoothstep(-1.0, -0.55, x) * smoothstep(1.0, 0.8, x);
++        hump = 0.45 + 0.55 * smoothstep(-0.6, 0.6, sin(x * 7.0 - time * 0.6 + ph));
++        hw = (0.06 + 0.04 * smoothstep(0.55, 0.85, x)) * along * (0.75 + 0.5 * hump);
++        soft *= 0.55;
++    }
++    else
++    {
++        // Beat of the tail: the body bends more towards the tail
++        float tail = clamp((0.7 - x) / 1.7, 0.0, 1.0);
++        p.y -= (kind > 0.5 ? 0.08 : 0.2) * tail * tail * sin(time * (kind > 0.5 ? 1.5 : 6.0) + params.r * 6.2832 - x * 2.5);
++        // Half width: a spindle, widest a bit before the middle, then the fin of the tail (a whale: stout, wide flukes)
++        float e = (x - 0.12) / 0.88;
++        float body = (kind > 0.5 ? 0.3 : 0.38) * sqrt(max(0.0, 1.0 - e * e));
++        float fin = x < -0.55 ? mix(0.08, kind > 0.5 ? 0.42 : 0.34, smoothstep(-0.6, -1.0, x)) : 0.0;
++        hw = max(body, fin);
++    }
++    float d = max(abs(p.y) - hw, max(x - 1.0, -1.0 - x));
++    float a = 1.0 - smoothstep(-soft, soft, d);
++    // Darker along the back, light of the caustics over it
++    float core = 1.0 - smoothstep(0.0, hw + 0.001, abs(p.y));
++    a *= 0.84 + 0.16 * sin(world.x * 0.5 + time * 2.3) * sin(world.y * 0.7 - time * 1.7);
++    a *= params.a * hump;
++    // The water over the fish, a bit refracted: darker and greener, foam and glints on top stay as they are
++    vec2 uv = (gl_FragCoord.xy - imageOrigin + 2.0 * wave * vec2(1.0, -1.0)) / imageSize;
++    vec3 water = texture2D(image, (gl_FragCoord.xy - imageOrigin) / imageSize).rgb;
++    vec3 over = texture2D(image, uv).rgb;
++    float lum = dot(water, vec3(0.299, 0.587, 0.114));
++    float clear = 1.0 - smoothstep(0.5, 0.8, lum);
++    a *= clear;
++    vec3 tint = mix(vec3(0.34, 0.46, 0.47), vec3(0.18, 0.27, 0.3), core);
++    vec3 col = over * tint;
++    float alpha = a;
++    if(surf > 0.0 && kind < 1.5)
++    {
++        float light = 0.0;
++        if(kind < 0.5)
++        {
++            // Bow ripple of a fish near the surface: a small arc ahead of the head and two faint,
++            // opening lace trails behind it. Soft and short-lived, no hard line (in the fish's own, unrefracted frame).
++            vec2 q = local;
++            float ay = abs(q.y);
++            float bowS = q.x - (1.32 - 2.2 * q.y * q.y);
++            float bow = exp(-bowS * bowS / 0.0030) * (1.0 - smoothstep(0.2, 0.4, ay));
++            float armY = 0.40 + 0.2 * (1.0 - q.x);
++            float armD = ay - armY;
++            float armW = 0.03 + 0.04 * max(0.0, 1.0 - q.x);
++            float arm = exp(-armD * armD / (armW * armW)) * smoothstep(-0.6, 0.2, q.x) * (1.0 - smoothstep(0.75, 0.95, q.x));
++            // Lace: the trail breaks into fine threads that drift slowly backwards
++            float thread = 0.5 + 0.5 * sin(q.x * 34.0 + time * 1.8 + params.r * 6.2832 + q.y * 9.0);
++            thread *= 0.55 + 0.45 * sin(q.x * 13.0 - time * 1.1 + q.y * 17.0);
++            arm *= 0.25 + 0.75 * smoothstep(0.25, 0.8, thread);
++            // A faint sheen between the arms, where the surface is disturbed
++            float sheen = (1.0 - smoothstep(armY - 0.12, armY, ay)) * smoothstep(-0.5, 0.3, q.x) * (1.0 - smoothstep(0.7, 1.0, q.x));
++            light = 0.26 * bow + 0.22 * arm + 0.05 * sheen;
++        }
++        else
++        {
++            // Back of the whale: wet and a little lighter, no outline
++            float back = core * smoothstep(-0.1, 0.25, x) * smoothstep(0.75, 0.4, x) * smoothstep(0.0, 0.7, hw);
++            light = back * 0.22;
++            col = mix(col, vec3(0.3, 0.4, 0.42), back * surf * 0.45);
++        }
++        float rr = light * surf * params.a * clear;
++        col = mix(col, vec3(0.74, 0.84, 0.84), rr / max(rr + alpha, 0.001));
++        alpha = alpha + rr * (1.0 - alpha);
++    }
++    if(alpha <= 0.002)
++        discard;
++    gl_FragColor = vec4(col, alpha);
++}
+diff --git a/libs/s25main/graphicsMod/water/WaterFish.vert.glsl b/libs/s25main/graphicsMod/water/WaterFish.vert.glsl
+new file mode 100644
+index 000000000..c385c0f16
+--- /dev/null
++++ b/libs/s25main/graphicsMod/water/WaterFish.vert.glsl
+@@ -0,0 +1,15 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++varying vec2 local;  // x along the body: -1 end of the tail .. 1 head; y across (same units)
++varying vec4 params; // r phase of the tail, g softness of the outline, a opacity
++varying vec2 world;
++void main()
++{
++    gl_Position = ftransform();
++    local = gl_MultiTexCoord0.xy;
++    params = gl_Color;
++    world = gl_Vertex.xy;
++}
+diff --git a/libs/s25main/graphicsMod/water/switches.inc b/libs/s25main/graphicsMod/water/switches.inc
+index 298cb308e..c6fd545a1 100644
+--- a/libs/s25main/graphicsMod/water/switches.inc
++++ b/libs/s25main/graphicsMod/water/switches.inc
+@@ -54,6 +54,9 @@ GM_SWITCH(water_toxic, Water, false, true, 0, 5, 0, 5, 5, Switch, Accepted, "202
+ GM_SWITCH(water_wake, Water, false, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Water decoration"), "water",
+           gettext_noop("Wake behind ships"))
++GM_SWITCH(water_fish, Water, false, true, 0, 2, 0, 2, 2, Switch, Accepted, "2026-10-24",
++          gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Water decoration"), "water",
++          gettext_noop("Fish in the water"))
+ GM_SWITCH(water_route_alpha, Water, false, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
+           gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Water"), "water",
+           gettext_noop("Subtle waterway line"))
+diff --git a/tests/s25Main/simple/testWaterFish.cpp b/tests/s25Main/simple/testWaterFish.cpp
+new file mode 100644
+index 000000000..478aedf1e
+--- /dev/null
++++ b/tests/s25Main/simple/testWaterFish.cpp
+@@ -0,0 +1,134 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/WaterFish.h"
++#include <boost/test/unit_test.hpp>
++#include <cmath>
++#include <vector>
++
++using namespace graphicsMod::waterFish;
++
++BOOST_AUTO_TEST_SUITE(WaterFishSuite)
++
++namespace {
++/// Share of the samples (nodes and times) that show a fish, and the most fish of one node
++std::pair<double, size_t> sample(Water kind, unsigned amount, const PointF* neighbour = nullptr)
++{
++    unsigned shown = 0, total = 0;
++    size_t most = 0;
++    std::vector<Fish> fish;
++    for(MapCoord x = 0; x < 200; x++)
++    {
++        for(double t = 0; t < 600; t += 3.7)
++        {
++            fish.clear();
++            getNodeFish(fish, kind, amount, MapPoint(x, 7), PointF(100, 50), neighbour, t);
++            shown += fish.empty() ? 0 : 1;
++            most = std::max(most, fish.size());
++            total++;
++        }
++    }
++    return {static_cast<double>(shown) / total, most};
++}
++} // namespace
++
++BOOST_AUTO_TEST_CASE(NoFishWithoutFish)
++{
++    // A node without fish at the shore never shows one, nor land
++    BOOST_TEST(sample(Water::Shore, 0).first == 0.);
++    BOOST_TEST(sample(Water::None, 4).first == 0.);
++}
++
++BOOST_AUTO_TEST_CASE(FewFishMoreWithMoreFish)
++{
++    const auto one = sample(Water::Shore, 1);
++    const auto four = sample(Water::Shore, 4);
++    BOOST_TEST(one.first > 0.);
++    BOOST_TEST(four.first > one.first);
++    // Sparse: mostly no fish on a node, at most a small group
++    BOOST_TEST(four.first < 0.35);
++    BOOST_TEST(four.second <= 3u);
++    BOOST_TEST(one.second <= 2u);
++    // Open water: rare, single, whatever the resource
++    const auto open = sample(Water::Open, 0);
++    BOOST_TEST(open.first > 0.);
++    BOOST_TEST(open.first < four.first);
++    BOOST_TEST(open.second == 1u);
++}
++
++BOOST_AUTO_TEST_CASE(FishStayAtTheirNodeOrSwimToTheNeighbour)
++{
++    const PointF home(100, 50), neighbour(156, 50);
++    std::vector<Fish> fish;
++    for(MapCoord x = 0; x < 60; x++)
++    {
++        for(double t = 0; t < 300; t += 1.3)
++        {
++            fish.clear();
++            getNodeFish(fish, Water::Shore, 4, MapPoint(x, 3), home, &neighbour, t);
++            for(const Fish& f : fish)
++            {
++                BOOST_TEST(f.opacity > 0.f);
++                BOOST_TEST(f.opacity <= SHORE_OPACITY);
++                // Around the node (loop and group) or on the way to the neighbour, never beyond it
++                BOOST_TEST(f.pos.x >= home.x - 13.f);
++                BOOST_TEST(f.pos.x <= neighbour.x + 13.f);
++                BOOST_TEST(std::abs(f.pos.y - home.y) <= 8.f);
++            }
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(SameNodeAndTimeSameFish)
++{
++    std::vector<Fish> a, b;
++    for(double t = 0; t < 400; t += 2.1)
++    {
++        getNodeFish(a, Water::Shore, 3, MapPoint(5, 9), PointF(0, 0), nullptr, t);
++        getNodeFish(b, Water::Shore, 3, MapPoint(5, 9), PointF(0, 0), nullptr, t);
++    }
++    BOOST_TEST_REQUIRE(a.size() == b.size());
++    for(size_t i = 0; i < a.size(); i++)
++    {
++        BOOST_TEST(a[i].pos.x == b[i].pos.x);
++        BOOST_TEST(a[i].pos.y == b[i].pos.y);
++        BOOST_TEST(a[i].heading == b[i].heading);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(Level2MoreOpenFishAndRareWhales)
++{
++    // Level 1 is unchanged: Deep behaves like Open and shows no whale
++    std::vector<Fish> fish;
++    unsigned open1 = 0, open2 = 0, whales = 0, monsters = 0, total = 0;
++    for(MapCoord x = 0; x < 250; x++)
++    {
++        for(double t = 0; t < 4000; t += 11.3)
++        {
++            fish.clear();
++            getNodeFish(fish, Water::Open, 0, MapPoint(x, 7), PointF(0, 0), nullptr, t, 1);
++            open1 += fish.empty() ? 0 : 1;
++            fish.clear();
++            getNodeFish(fish, Water::Deep, 0, MapPoint(x, 7), PointF(0, 0), nullptr, t, 1);
++            for(const Fish& f : fish)
++                BOOST_TEST((f.shape == Shape::Fish));
++            fish.clear();
++            getNodeFish(fish, Water::Deep, 0, MapPoint(x, 7), PointF(0, 0), nullptr, t, 2);
++            for(const Fish& f : fish)
++            {
++                whales += f.shape == Shape::Whale;
++                monsters += f.shape == Shape::Monster;
++                open2 += f.shape == Shape::Fish;
++            }
++            total++;
++        }
++    }
++    BOOST_TEST(open2 > open1 * 1.3);
++    BOOST_TEST(open2 < open1 * 1.8);
++    BOOST_TEST(whales > 0u);
++    BOOST_TEST(whales + monsters < open2 / 8u);
++    BOOST_TEST(monsters < whales);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

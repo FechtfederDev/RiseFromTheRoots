@@ -1,0 +1,227 @@
+From 38eb8159d5a596d2e115d1ad745852d0a76fe93a Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 220/677] Graphics mod: clamp the edge texture while the water
+ shader draws it
+
+The edge textures of the terrain have their row 0 along the border of the triangle. Repeated along t, the filter
+blends that row with the last, transparent one, and the land shone through as a light line along the border wherever
+the water shader drew such an edge over the land. While the shader draws an edge, the texture is clamped along t and
+its wrap restored afterwards.
+---
+ libs/s25main/graphicsMod/TerrainHookWater.cpp |  1 +
+ libs/s25main/graphicsMod/WaterSurface.cpp     | 35 ++++++++
+ libs/s25main/graphicsMod/WaterSurface.h       | 23 ++++++
+ tests/s25Main/simple/testWaterSurface.cpp     | 81 +++++++++++++++++++
+ 4 files changed, 140 insertions(+)
+
+diff --git a/libs/s25main/graphicsMod/TerrainHookWater.cpp b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+index e15d980e4..1b78df148 100644
+--- a/libs/s25main/graphicsMod/TerrainHookWater.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+@@ -105,6 +105,7 @@ void TerrainHook::Water::openEdgeScope(std::optional<waterSurface::DrawScope>& s
+             {
+                 scope.emplace(frame(), *shore(), getTexture(renderer_, t), period_, textureColorDivisor_,
+                               getWaterLandscape(desc, t), false, &map_.floeIce);
++                scope->clampEdgeTexture();
+                 break;
+             }
+         }
+diff --git a/libs/s25main/graphicsMod/WaterSurface.cpp b/libs/s25main/graphicsMod/WaterSurface.cpp
+index 6fed20a18..922bc2e90 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.cpp
++++ b/libs/s25main/graphicsMod/WaterSurface.cpp
+@@ -1096,6 +1096,41 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+     active_ = true;
+ }
+ 
++EdgeRowClamp::EdgeRowClamp()
++{
++    GLint unit = GL_TEXTURE0;
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++    glActiveTexture(GL_TEXTURE0);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture_);
++    if(texture_ != 0)
++    {
++        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &prevWrap_);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    }
++    glActiveTexture(static_cast<GLenum>(unit));
++}
++
++EdgeRowClamp::~EdgeRowClamp()
++{
++    if(texture_ == 0)
++        return;
++    GLint unit = GL_TEXTURE0;
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
++    glActiveTexture(GL_TEXTURE0);
++    GLint bound = 0;
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
++    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(texture_));
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, prevWrap_);
++    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(bound));
++    glActiveTexture(static_cast<GLenum>(unit));
++}
++
++void DrawScope::clampEdgeTexture()
++{
++    if(active_ && !edgeClamp_)
++        edgeClamp_.emplace();
++}
++
+ DrawScope::~DrawScope()
+ {
+     if(!active_)
+diff --git a/libs/s25main/graphicsMod/WaterSurface.h b/libs/s25main/graphicsMod/WaterSurface.h
+index 354bf5107..e07860b62 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.h
++++ b/libs/s25main/graphicsMod/WaterSurface.h
+@@ -6,6 +6,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -842,6 +843,24 @@ struct Info
+ };
+ Info getInfo();
+ 
++/// While it exists, the 2D texture bound on texture unit 0 does not repeat along its columns (GL_TEXTURE_WRAP_T is
++/// GL_CLAMP_TO_EDGE): the edge textures of the terrain have their row 0 along the border of the triangle, repeated the
++/// filter blends it with their last, transparent row (a light seam along the border). The wrap of that texture before
++/// is restored; the active unit and the bindings stay as they are
++class EdgeRowClamp
++{
++public:
++    EdgeRowClamp();
++    ~EdgeRowClamp();
++    EdgeRowClamp(const EdgeRowClamp&) = delete;
++    EdgeRowClamp& operator=(const EdgeRowClamp&) = delete;
++
++private:
++    /// The clamped texture (0: none was bound) and its wrap before
++    int texture_ = 0;
++    int prevWrap_ = 0;
++};
++
+ /// While it exists, drawing the water terrain uses the shader (inactive when not shown, see above).
+ /// Needs the vertex arrays of the terrain bound (position, texture coordinates, color) and the texture of what is drawn
+ /// on unit 0 (its alpha is kept, e.g. for edges). Binds its own program and the array of texture unit 1 and restores
+@@ -873,6 +892,9 @@ public:
+                        bool swash = false) const;
+     /// The surf is on (water_surf > 0 in this landscape): the swash needs its own pass after the roads
+     bool hasSurf() const { return surfArray_ != nullptr && surfOn_; }
++    /// What is drawn are edge textures of the water over the land (bound on unit 0): clamped while the scope is open
++    /// (see EdgeRowClamp)
++    void clampEdgeTexture();
+ 
+ private:
+     /// Sets the vertex arrays of the water layer of the coast (base: the address of the first vertex, or 0 in the bound
+@@ -897,6 +919,7 @@ private:
+     /// The texture of the ice of the floes is bound on its unit (the texture bound there before is restored)
+     bool floeBound_ = false;
+     int prevFloeTexture_ = 0;
++    std::optional<EdgeRowClamp> edgeClamp_;
+     /// Parts of the program in use (see Part)
+     unsigned parts_ = 0;
+ };
+diff --git a/tests/s25Main/simple/testWaterSurface.cpp b/tests/s25Main/simple/testWaterSurface.cpp
+index 4913f5fad..018ce02e6 100644
+--- a/tests/s25Main/simple/testWaterSurface.cpp
++++ b/tests/s25Main/simple/testWaterSurface.cpp
+@@ -15,6 +15,7 @@
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include "gameData/MapConsts.h"
++#include <glad/glad.h>
+ #include <boost/test/unit_test.hpp>
+ #include <algorithm>
+ #include <array>
+@@ -1835,4 +1836,84 @@ BOOST_AUTO_TEST_CASE(ShaderConstantsMatchTheCode)
+     }
+ }
+ 
++namespace {
++/// A GL driver without a context for the wrap of the textures: the active unit, the 2D texture bound per unit and the
++/// wrap along t per texture
++struct FakeWrapGl
++{
++    static GLenum activeUnit;
++    static std::map<GLenum, GLuint> bound;
++    static std::map<GLuint, GLint> wrapT;
++
++    static void APIENTRY activeTexture(GLenum unit) { activeUnit = unit; }
++    static void APIENTRY bindTexture(GLenum, GLuint texture) { bound[activeUnit] = texture; }
++    static void APIENTRY getInteger(GLenum name, GLint* value)
++    {
++        *value = name == GL_ACTIVE_TEXTURE ? static_cast<GLint>(activeUnit) : static_cast<GLint>(bound[activeUnit]);
++    }
++    static void APIENTRY getParameter(GLenum, GLenum, GLint* value) { *value = wrapT[bound[activeUnit]]; }
++    static void APIENTRY parameter(GLenum, GLenum, GLint value) { wrapT[bound[activeUnit]] = value; }
++};
++GLenum FakeWrapGl::activeUnit = GL_TEXTURE0;
++std::map<GLenum, GLuint> FakeWrapGl::bound;
++std::map<GLuint, GLint> FakeWrapGl::wrapT;
++
++/// The fake driver in the glad pointers, the real ones back after the test
++struct FakeWrapGlFixture
++{
++    PFNGLACTIVETEXTUREPROC activeTexture = glad_glActiveTexture;
++    PFNGLBINDTEXTUREPROC bindTexture = glad_glBindTexture;
++    PFNGLGETINTEGERVPROC getIntegerv = glad_glGetIntegerv;
++    PFNGLGETTEXPARAMETERIVPROC getTexParameteriv = glad_glGetTexParameteriv;
++    PFNGLTEXPARAMETERIPROC texParameteri = glad_glTexParameteri;
++
++    FakeWrapGlFixture()
++    {
++        glad_glActiveTexture = &FakeWrapGl::activeTexture;
++        glad_glBindTexture = &FakeWrapGl::bindTexture;
++        glad_glGetIntegerv = &FakeWrapGl::getInteger;
++        glad_glGetTexParameteriv = &FakeWrapGl::getParameter;
++        glad_glTexParameteri = &FakeWrapGl::parameter;
++    }
++    ~FakeWrapGlFixture()
++    {
++        glad_glActiveTexture = activeTexture;
++        glad_glBindTexture = bindTexture;
++        glad_glGetIntegerv = getIntegerv;
++        glad_glGetTexParameteriv = getTexParameteriv;
++        glad_glTexParameteri = texParameteri;
++    }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_CASE(EdgeTextureIsClampedWhileTheClampExists, FakeWrapGlFixture)
++{
++    using namespace graphicsMod::waterSurface;
++    // The texture on unit 0 is clamped along t while the clamp exists, then repeats as before; the active unit and the
++    // bindings stay as they are, also when another texture was bound on unit 0 meanwhile
++    FakeWrapGl::activeUnit = GL_TEXTURE3;
++    FakeWrapGl::bound = {{GL_TEXTURE0, 7u}, {GL_TEXTURE3, 9u}};
++    FakeWrapGl::wrapT = {{7u, GL_REPEAT}, {8u, GL_REPEAT}, {9u, GL_REPEAT}};
++    {
++        const EdgeRowClamp clamp;
++        BOOST_TEST(FakeWrapGl::wrapT[7u] == GL_CLAMP_TO_EDGE);
++        BOOST_TEST(FakeWrapGl::wrapT[9u] == GL_REPEAT);
++        BOOST_TEST(FakeWrapGl::activeUnit == static_cast<GLenum>(GL_TEXTURE3));
++        FakeWrapGl::bound[GL_TEXTURE0] = 8u;
++    }
++    BOOST_TEST(FakeWrapGl::wrapT[7u] == GL_REPEAT);
++    BOOST_TEST(FakeWrapGl::wrapT[8u] == GL_REPEAT);
++    BOOST_TEST(FakeWrapGl::bound[GL_TEXTURE0] == 8u);
++    BOOST_TEST(FakeWrapGl::bound[GL_TEXTURE3] == 9u);
++    BOOST_TEST(FakeWrapGl::activeUnit == static_cast<GLenum>(GL_TEXTURE3));
++
++    // Nothing bound on unit 0: no texture changes
++    FakeWrapGl::bound[GL_TEXTURE0] = 0u;
++    {
++        const EdgeRowClamp clamp;
++    }
++    BOOST_TEST(FakeWrapGl::wrapT.count(0u) == 0u);
++    BOOST_TEST(FakeWrapGl::wrapT[7u] == GL_REPEAT);
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

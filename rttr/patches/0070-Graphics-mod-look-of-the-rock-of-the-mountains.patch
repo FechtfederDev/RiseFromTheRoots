@@ -1,0 +1,1392 @@
+From 8387b3ef66c596df451346c98156849d8a104840 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 070/677] Graphics mod: look of the rock of the mountains
+
+The rock of the mountains (mountain 1 to 4 and the flat mountain) follows
+the switch "mountain_look", looked up by its key (off without it):
+1 the seam, 2 the material, 3 both (graphicsMod/terrain/MountainLook).
+
+Seam: the soft transition at the border of the rock to the land around it
+gets the rock attribute of the overlay vertices (the unused fourth
+component of unit 5): wider, broken up by patches of the land on the rock
+and a few flecks of rock on the land. The ground decoration puts a few
+angular stones rolled down from the rock on the land at its foot (mostly
+small, some large) and lets the tufts of the land grow a node up the
+rock. The mountain meadow does not count as land: its texture has rock of
+its own.
+
+Material: the field of the heights of the snow layer is built for the rock
+as well, with an edge zone towards the land only and the strength of the
+material instead of the shade (SnowLayer::getRockAttributes). The terrain
+surface shader makes the rock lighter up and darker down by its exposure,
+tops and ridges lighter and bare, hollows and the foot darker scree and
+gives steep slopes layers along the contour lines. Brightness and tone
+only, the pattern of the ground texture stays. It fades out towards water,
+lava, ice and the swamp, whose edges of the original have no material.
+
+Without the switch (stage 0) nothing changes: the uniform stays 0, the rock
+attribute 0 and the profiles of the decoration as they were.
+---
+ libs/s25main/graphicsMod/TerrainHook.layers.h |   3 +
+ .../s25main/graphicsMod/TerrainHookGround.cpp |  50 ++-
+ libs/s25main/graphicsMod/TerrainSurface.cpp   |   9 +-
+ libs/s25main/graphicsMod/TerrainSurface.h     |  11 +-
+ .../graphicsMod/terrain/DecorationLayer.cpp   |  43 ++-
+ .../terrain/GroundDecoration.frag.glsl        |  24 +-
+ .../s25main/graphicsMod/terrain/GroundState.h |   2 +
+ .../graphicsMod/terrain/MountainLook.cpp      | 290 ++++++++++++++++++
+ .../graphicsMod/terrain/MountainLook.glsl     | 119 +++++++
+ .../graphicsMod/terrain/MountainLook.h        |  78 +++++
+ .../s25main/graphicsMod/terrain/SnowLayer.cpp |  34 +-
+ libs/s25main/graphicsMod/terrain/SnowLayer.h  |  16 +-
+ .../terrain/TerrainSurface.frag.glsl          |  33 +-
+ .../terrain/TerrainSurface.vert.glsl          |   6 +-
+ tests/s25Main/simple/testMountainLook.cpp     | 183 +++++++++++
+ tests/s25Main/simple/testTerrainSurface.cpp   |   4 +-
+ 16 files changed, 867 insertions(+), 38 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/terrain/MountainLook.cpp
+ create mode 100644 libs/s25main/graphicsMod/terrain/MountainLook.glsl
+ create mode 100644 libs/s25main/graphicsMod/terrain/MountainLook.h
+ create mode 100644 tests/s25Main/simple/testMountainLook.cpp
+
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index a900bd57f..d18adf6d3 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -175,6 +175,7 @@ public:
+     bool isShown() const override { return surface_ != nullptr; }
+     /// The data was built with the snow look and the map has snow terrain; the looks per terrain
+     bool hasSnow() const override;
++    bool hasRock() const override;
+     const std::vector<terrainMountain::Look>& getMountainLooks() const override;
+     /// The terrain is the cobble ground at the lava (terrainLavaGround)
+     bool isLavaGround(unsigned terrain) const override;
+@@ -225,6 +226,8 @@ private:
+     TerrainSurfaceData* surface_ = nullptr;
+     bool softTransitions_ = false;
+     bool coast_ = false;
++    /// This frame: the border of the rock wider with tufts (mountainLook seam, with the soft transitions)
++    bool rockSeam_ = false;
+     /// The swamp is drawn as water (with the coast, waterSurface::getSwamp)
+     bool swamp_ = false;
+     bool swampShown_ = false;
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index 73470001e..7caf59e13 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -12,6 +12,7 @@
+ #include "graphicsMod/core/ColorMatrix.h"
+ #include "graphicsMod/core/TriangleBorder.h"
+ #include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/terrain/MountainLook.h"
+ #include "graphicsMod/terrain/NodeCache.h"
+ #include "hd/HdAssets.h"
+ #include "hd/HdPackages.h"
+@@ -74,6 +75,9 @@ struct TerrainSurfaceData
+     std::array<std::vector<float>, 2> sandShare;
+     /// Coast: per node 1 where beach and land meet close to water (the border gets wider with tufts, appendOverlay)
+     std::vector<float> beachBorder;
++    /// Per node 1 where rock and other land meet and next to it (mountainLook::getBorder): the border of the rock with
++    /// patches and flecks
++    std::vector<float> rockBorder;
+     std::vector<waterSurface::ShoreEdgeVertex> shoreVertices;
+     /// Calm zone of the fine detail (terrainDetail::getCalmZone): per vertex of the arrays of the renderer (3 per
+     /// triangle, the edges stay 0) the calm attribute and per node its state (calmNodes) in the frame calmStamp
+@@ -96,7 +100,7 @@ struct TerrainSurfaceData
+     /// for all nodes (set of transitions, calm zone, snow look and its version)
+     std::unique_ptr<nodeCache::NodeCache> overlayCache, shoreCache;
+     std::vector<float> builtCalm;
+-    std::array<unsigned, 4> cacheKey = {};
++    std::array<unsigned, 5> cacheKey = {};
+ };
+ 
+ TerrainHook::Ground::Ground(Map& map, const Water* water) : Layer(map), water_(water) {}
+@@ -138,6 +142,7 @@ void TerrainHook::Ground::beginFrame(const frame::FrameContext& context)
+              && water_->getWaterShore() && waterSurface::isShown(context);
+     // (and the swamp as water: only with the coast, which makes its edges soft)
+     swamp_ = coast_ && water_->getSwampShore() && waterSurface::getSwamp() > 0;
++    rockSeam_ = softTransitions_ && mountainLook::hasSeam() && !surface_->rockBorder.empty();
+     map_.swamp = swamp_;
+     // (the mask pass shows no water surface: the G-buffer marks the swamp as the frame drawn in colour showed it)
+     if(!captureMask::isActive())
+@@ -229,9 +234,10 @@ void TerrainHook::Ground::prepareCaches()
+     const unsigned width = r.size.x;
+     // The inputs that are the same for all nodes changed: all vertices again (room in the buffer objects for those of
+     // the whole map in this set of transitions, at most 64 MB each)
+-    const bool snow = snow_ && snow_->isShown();
+-    const std::array<unsigned, 4> key = {
+-      {blendSet_ + 1u, calmZone_ ? 1u : 0u, snow ? 1u : 0u, snow ? snow_->getVersion() : 0u}};
++    const bool field = snow_ && (snow_->isShown() || snow_->isRockShown());
++    const std::array<unsigned, 5> key = {{blendSet_ + 1u, calmZone_ ? 1u : 0u,
++                                          snow_ ? (snow_->isShown() ? 1u : 0u) | (snow_->isRockShown() ? 2u : 0u) : 0u,
++                                          field ? snow_->getVersion() : 0u, rockSeam_ ? 1u : 0u}};
+     if(key != s.cacheKey)
+     {
+         s.cacheKey = key;
+@@ -325,6 +331,13 @@ bool TerrainHook::Ground::hasSnow() const
+     return surfaceData_ && surfaceData_->hasSnow;
+ }
+ 
++bool TerrainHook::Ground::hasRock() const
++{
++    return surfaceData_ && helpers::containsIf(surfaceData_->mountainLooks, [](const terrainMountain::Look& look) {
++               return look.rock;
++           });
++}
++
+ const std::vector<terrainMountain::Look>& TerrainHook::Ground::getMountainLooks() const
+ {
+     return surfaceData_->mountainLooks;
+@@ -360,6 +373,8 @@ void TerrainHook::Ground::openScope(std::optional<terrainSurface::DrawScope>& te
+             calm.emplace(surface->calm.data());
+         if(snow_ && snow_->isShown() && *surface->materials[t.value] == terrainSurface::Material::Snow)
+             mount.emplace(snow_->getAttributes().data());
++        else if(look.rock)
++            mount.emplace(snow_->getRockAttributes().data());
+     }
+ }
+ 
+@@ -742,6 +757,9 @@ void TerrainHook::Ground::buildSurface(const MapView& desc, unsigned numTriangle
+             return layerOrder[a] < layerOrder[b];
+         return family[a] != family[b] ? family[a] < family[b] : a < b;
+     });
++    // Border of the rock to the land around it (mountainLook seam: wider, with tufts)
++    if(helpers::containsIf(data->mountainLooks, [](const terrainMountain::Look& look) { return look.rock; }))
++        data->rockBorder = mountainLook::getBorder(r, mountainLook::getRockTriangles(r));
+     data->transitions[0].build(size.x, size.y, ids, soft, std::vector<bool>(),
+                                (snowLook || desertEdge) ? layerOrder : std::vector<uint8_t>(), std::vector<uint8_t>(),
+                                family);
+@@ -975,7 +993,10 @@ terrainMountain::Look TerrainHook::Ground::getMountainLook(MapIdx<MapTerrain> t)
+         snow.meanColor = snow_ && snow_->isShown() ? look.meanColor : std::array<float, 3>{{-1.f, -1.f, -1.f}};
+         return snow;
+     }
+-    return terrainMountain::Look();
++    // Rock with its material: the field of the heights is bound for it
++    terrainMountain::Look rock;
++    rock.rock = look.rock && snow_ && snow_->isRockShown();
++    return rock;
+ }
+ 
+ void TerrainHook::Ground::addOverlays(unsigned triangle, const MapPos& posOffset,
+@@ -1038,24 +1059,31 @@ void TerrainHook::Ground::addOverlays(unsigned triangle, const MapPos& posOffset
+             tex[i] = {{coords[i].x, coords[i].y}};
+             color[i] = r.color(triangle, i);
+         }
+-        std::array<float, 3> beachBorder = {{0.f, 0.f, 0.f}};
+-        if(coast_)
++        std::array<float, 3> beachBorder = {{0.f, 0.f, 0.f}}, rockBorder = {{0.f, 0.f, 0.f}};
++        if(coast_ || rockSeam_)
+         {
+             const auto corners = terrainSurface::getCorners(r.size.x, r.size.y, triangle);
+             for(unsigned i = 0; i < 3; i++)
+-                beachBorder[i] = surface->beachBorder[corners[i]];
++            {
++                beachBorder[i] = coast_ ? surface->beachBorder[corners[i]] : 0.f;
++                rockBorder[i] = rockSeam_ ? surface->rockBorder[corners[i]] : 0.f;
++            }
+         }
+         std::array<float, 3> calm = {{0.f, 0.f, 0.f}};
+         if(calmZone_)
+             calm = {{surface->calm[triangle * 3], surface->calm[triangle * 3 + 1], surface->calm[triangle * 3 + 2]}};
+         std::array<std::array<float, 4>, 3> mount = {};
+-        if(snow_ && snow_->isShown())
++        if(snow_ && (snow_->isShown() || snow_->isRockShown()))
+         {
++            // (rock with its material: the field of the rock, see SnowLayer::getRockAttributes)
++            const std::vector<float>& field = snow_->isRockShown() && surface->mountainLooks[overlay->terrain].rock ?
++                                                snow_->getRockAttributes() :
++                                                snow_->getAttributes();
+             for(unsigned i = 0; i < 3; i++)
+-                std::copy_n(&snow_->getAttributes()[(triangle * 3 + i) * 4], 4, mount[i].begin());
++                std::copy_n(&field[(triangle * 3 + i) * 4], 4, mount[i].begin());
+         }
+         terrainSurface::appendOverlay((*overlays)[overlay->terrain], *overlay, pos, tex, color, beachBorder, calm,
+-                                      mount);
++                                      mount, rockBorder);
+     }
+ }
+ } // namespace graphicsMod
+diff --git a/libs/s25main/graphicsMod/TerrainSurface.cpp b/libs/s25main/graphicsMod/TerrainSurface.cpp
+index 438788f4c..917bfb472 100644
+--- a/libs/s25main/graphicsMod/TerrainSurface.cpp
++++ b/libs/s25main/graphicsMod/TerrainSurface.cpp
+@@ -19,6 +19,7 @@
+ #include "graphicsMod/core/StreamArrays.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/terrain/HdGround.h"
++#include "graphicsMod/terrain/MountainLook.h"
+ #include "s25util/Log.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+@@ -564,7 +565,8 @@ static_assert(sizeof(OverlayVertex) == 33 * sizeof(float), "OverlayVertex is rea
+ void appendOverlay(std::vector<OverlayVertex>& out, const Transitions::Overlay& overlay,
+                    const std::array<std::array<float, 2>, 3>& pos, const std::array<std::array<float, 2>, 3>& tex,
+                    const std::array<std::array<float, 3>, 3>& color, const std::array<float, 3>& beach,
+-                   const std::array<float, 3>& calm, const std::array<std::array<float, 4>, 3>& mount)
++                   const std::array<float, 3>& calm, const std::array<std::array<float, 4>, 3>& mount,
++                   const std::array<float, 3>& rock)
+ {
+     // Quadratic parts per edge (opposite corner i): value in the middle minus the mean of the end corners
+     const auto bumps = [](const std::array<float, 3>& corner, const std::array<float, 3>& edge) {
+@@ -598,7 +600,7 @@ void appendOverlay(std::vector<OverlayVertex>& out, const Transitions::Overlay&
+         v.bary0 = i == 0 ? 1.f : 0.f;
+         v.bary1 = i == 1 ? 1.f : 0.f;
+         v.beach = beach[i];
+-        v.rock = 0.f;
++        v.rock = rock[i];
+         v.calm = calm[i];
+         v.mount = mount[i];
+         out.push_back(v);
+@@ -617,7 +619,7 @@ const char* getFragmentShader()
+     static graphicsMod::glsl::Joined source([] {
+         return std::string("#version 120\n") + NOISE_GLSL.text() + terrainDetail::getGlsl() + terrainMountain::getGlsl()
+                + terrainSnow::getGlsl() + terrainLavaGround::getGlsl() + terrainMountainMeadow::getGlsl()
+-               + hdGround::getGlsl() + FRAGMENT_SHADER.text();
++               + hdGround::getGlsl() + mountainLook::getGlsl() + FRAGMENT_SHADER.text();
+     });
+     return source.text();
+ }
+@@ -702,6 +704,7 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, Material m
+     terrainLavaGround::apply(prog->program.get(), lavaGround, edges ? std::array<float, 2>{{0.f, 0.f}} : textureExtent);
+     terrainMountainMeadow::apply(prog->program.get(), edges ? nullptr : meadow, period);
+     hdGround::apply(prog->program.get(), isHd ? hd : nullptr, period);
++    mountainLook::apply(prog->program.get(), mountain.rock && !edges);
+     active_ = true;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/TerrainSurface.h b/libs/s25main/graphicsMod/TerrainSurface.h
+index 620392f66..7ac57965f 100644
+--- a/libs/s25main/graphicsMod/TerrainSurface.h
++++ b/libs/s25main/graphicsMod/TerrainSurface.h
+@@ -228,7 +228,7 @@ float getMaskSoftness(bool sharp);
+ /// unit 1 the corner values (value, below, family, total), on units 2 to 5 the quadratic parts of value, below, family
+ /// and total (per edge opposite corner i: its value minus the mean of its end corners, the same at all corners), with
+ /// the barycentric coordinates in the 4th component of units 2 and 3, the beach (appendOverlay) in that of unit 4 and
+-/// 0 in that of unit 5 (unused, the layout is kept)
++/// the border of the rock in that of unit 5
+ struct OverlayVertex
+ {
+     float x, y;
+@@ -242,7 +242,7 @@ struct OverlayVertex
+     std::array<float, 3> bumpFamily;
+     float beach;
+     std::array<float, 3> bumpTotal;
+-    float rock; ///< unused, 0 (4th component of unit 5)
++    float rock; ///< border of the rock (appendOverlay, 4th component of unit 5)
+     float calm; ///< calm attribute of the fine detail (terrainDetail::CalmScope; own pointer, unit CALM_UNIT)
+     /// Field of the mountain look (terrainMountain::NodeField; own pointer, unit ATTRIBUTE_UNIT)
+     std::array<float, 4> mount;
+@@ -250,13 +250,16 @@ struct OverlayVertex
+ /// Append the 3 vertices of an overlay triangle: positions, texture coordinates and colors per corner. beach per corner
+ /// (0..1, on unit 4 as 4th component): the transition is a beach (sand next to the land close to water), its
+ /// border gets wider with single tufts of the land on the
+-/// sand and flecks of sand in the land, its middle stays where it is
++/// sand and flecks of sand in the land, its middle stays where it is. rock per corner (0..1, on unit 5 as 4th
++/// component): the border of the rock to the land around it (mountainLook seam), a little wider with patches of the
++/// land on the rock and flecks of rock on the land
+ void appendOverlay(std::vector<OverlayVertex>& out, const Transitions::Overlay& overlay,
+                    const std::array<std::array<float, 2>, 3>& pos, const std::array<std::array<float, 2>, 3>& tex,
+                    const std::array<std::array<float, 3>, 3>& color,
+                    const std::array<float, 3>& beach = std::array<float, 3>{{0.f, 0.f, 0.f}},
+                    const std::array<float, 3>& calm = std::array<float, 3>{{0.f, 0.f, 0.f}},
+-                   const std::array<std::array<float, 4>, 3>& mount = {});
++                   const std::array<std::array<float, 4>, 3>& mount = {},
++                   const std::array<float, 3>& rock = std::array<float, 3>{{0.f, 0.f, 0.f}});
+ 
+ /// GLSL sources (GLSL 1.20), exposed for tests and benchmarks
+ const char* getVertexShader();
+diff --git a/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp b/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp
+index 9bfc7bc6a..04c267260 100644
+--- a/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp
++++ b/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp
+@@ -12,6 +12,7 @@
+ #include "graphicsMod/terrain/ClumpOrder.h"
+ #include "graphicsMod/terrain/GroundState.h"
+ #include "graphicsMod/terrain/MapGame.h"
++#include "graphicsMod/terrain/MountainLook.h"
+ #include "graphicsMod/terrain/TerrainKinds.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+@@ -121,8 +122,9 @@ DecorationLayer::~DecorationLayer() = default;
+ 
+ unsigned DecorationLayer::getKey() const
+ {
+-    // (built again when deco_bare switched the profile of the second desert of the greenland)
+-    return groundDecoration::getBare() > 0 ? 1u : 0u;
++    // (built again when deco_bare switched the profile of the second desert of the greenland or the seam of the rock
++    // its stones at the foot)
++    return (groundDecoration::getBare() > 0 ? 1u : 0u) | (mountainLook::hasSeam() ? 2u : 0u);
+ }
+ 
+ void DecorationLayer::build()
+@@ -251,6 +253,11 @@ void DecorationLayer::buildDecoration(const MapView& desc)
+     const auto profileOf = [&](unsigned tri) { return profiles[terrain[tri / 2][tri % 2].value]; };
+     data->nodes.resize(static_cast<size_t>(size.x) * size.y);
+     std::vector<bool> nodeDecorated(data->nodes.size());
++    // Stones rolled down from the rock onto the land at its foot (mountainLook seam): density and size of the stones
++    // of the profile (groundDecoration::PROFILE_FLOATS: grass, stones, cracks, dust | height, dry, flowers, size)
++    constexpr unsigned PROFILE_GRASS = 0, PROFILE_STONES = 1, PROFILE_STONE_SIZE = 7;
++    const std::vector<bool> rock = mountainLook::hasSeam() ? mountainLook::getRockTriangles(r) : std::vector<bool>();
++    const std::vector<float> foot = rock.empty() ? std::vector<float>() : mountainLook::getFootCloseness(r, rock);
+     bool any = false;
+     GRAPHICS_MOD_FOREACH_NODE(size)
+     {
+@@ -265,6 +272,14 @@ void DecorationLayer::buildDecoration(const MapView& desc)
+             p[k] = profileOf(around[k]);
+         data->nodes[idx] = groundDecoration::getNodeProfile(p);
+         groundDecoration::addPatches(data->nodes[idx], pt.x, pt.y);
++        if(!foot.empty() && foot[idx] > 0.f)
++        {
++            auto& profile = data->nodes[idx];
++            profile[PROFILE_GRASS] *= mountainLook::getFootGrass(foot[idx]);
++            profile[PROFILE_STONES] = std::max(profile[PROFILE_STONES], mountainLook::getFootStones(foot[idx]));
++            profile[PROFILE_STONE_SIZE] =
++              std::max(profile[PROFILE_STONE_SIZE], mountainLook::getFootStoneSize(foot[idx]));
++        }
+         // Nodes at water, lava, the swamp or ice get none: the decoration ends before the shore (its wet band and the
+         // edge textures of the water lie there) and the rim of the lava
+         for(const unsigned t : around)
+@@ -282,6 +297,30 @@ void DecorationLayer::buildDecoration(const MapView& desc)
+         nodeDecorated[idx] = n[0] > 0.f || n[1] > 0.f || n[2] > 0.f || n[3] > 0.f;
+         any = any || nodeDecorated[idx];
+     }
++    // Tufts of the land a little way up the rock (mountainLook seam): the profile of the foot next to it, with fewer
++    // tufts
++    if(!rock.empty())
++    {
++        const std::vector<bool> side = mountainLook::getRockSide(r, rock);
++        const auto before = data->nodes;
++        GRAPHICS_MOD_FOREACH_NODE(size)
++        {
++            const unsigned idx = r.vertexIdx(pt);
++            if(!side[idx])
++                continue;
++            for(const MapDir dir : MAP_DIRS)
++            {
++                const unsigned nb = r.vertexIdx(r.neighbour(pt, dir));
++                if(foot[nb] < 1.f
++                   || before[nb][PROFILE_GRASS] * mountainLook::ROCK_SIDE_GRASS <= data->nodes[idx][PROFILE_GRASS])
++                    continue;
++                data->nodes[idx] = before[nb];
++                data->nodes[idx][PROFILE_GRASS] *= mountainLook::ROCK_SIDE_GRASS;
++                nodeDecorated[idx] = true;
++                any = true;
++            }
++        }
++    }
+     if(!any)
+         return;
+     // Drawn on land and mountains with a decorated corner (so tufts growing over the edge of a decorated terrain are
+diff --git a/libs/s25main/graphicsMod/terrain/GroundDecoration.frag.glsl b/libs/s25main/graphicsMod/terrain/GroundDecoration.frag.glsl
+index 8787970ae..da62f926d 100644
+--- a/libs/s25main/graphicsMod/terrain/GroundDecoration.frag.glsl
++++ b/libs/s25main/graphicsMod/terrain/GroundDecoration.frag.glsl
+@@ -39,6 +39,13 @@ uniform vec2 uCalm;
+ #endif
+ uniform sampler2D uGrassRandom;
+ uniform sampler2D uStoneRandom;
++// Stones rolled down from the rock (mountainLook): sizes where they start to be such stones and where they are full
++// (the scree of the flat mountain is 1.5 at most), how much lighter they are, how much their outline breaks and
++// their facets
++const vec2 ROCK_STONE_SIZE = vec2(1.6, 2.2);
++const float ROCK_STONE_LIGHT = 1.2;
++const float ROCK_STONE_EDGES = 0.16;
++const float ROCK_STONE_FACETS = 5.0;
+ uniform sampler2D uCrackRandom;
+ varying vec2 vWorld;
+ varying vec3 vShadeFree;
+@@ -226,7 +233,9 @@ void main()
+                    || abs(d.y) > 3.5)
+                     continue;
+                 vec4 g = cellRandom(uStoneRandom, c, uStoneCells, 1.0);
+-                float rx = (0.6 + 1.5 * h.z * h.z) * (0.7 + 0.5 * vLook.w);
++                // (stones rolled down from the rock: mostly small, a few large ones, angular and faceted)
++                float rock = smoothstep(ROCK_STONE_SIZE.x, ROCK_STONE_SIZE.y, vLook.w);
++                float rx = mix(0.6 + 1.5 * h.z * h.z, 0.45 + 1.75 * h.z * h.z * h.z, rock) * (0.7 + 0.5 * vLook.w);
+                 float ry = rx * (0.55 + 0.15 * g.x);
+                 d.x += d.y * (g.y - 0.5) * 0.9;
+                 // (the shadow of the top of the stone, about 0.8 rx high)
+@@ -234,12 +243,25 @@ void main()
+                 over(vec3(0.0), 0.32 * (1.0 - smoothstep(0.55, 1.0, length(ds))) * CALM_ALPHA);
+                 vec2 e = d / vec2(rx, ry);
+                 float r = length(e);
++                if(rock > 0.0 && r > 1e-3)
++                {
++                    float a = atan(e.y, e.x);
++                    r *= 1.0
++                         + rock * ROCK_STONE_EDGES
++                             * (0.6 * cos(3.0 * a + 6.283 * g.x) + 0.4 * cos(5.0 * a + 6.283 * g.y));
++                    float step = 6.283 / ROCK_STONE_FACETS;
++                    float af = (floor((a - 6.283 * g.z) / step) + 0.5) * step + 6.283 * g.z;
++                    e = mix(e, length(e) * vec2(cos(af), sin(af)), 0.7 * rock);
++                }
+                 float cov = clamp((1.0 - r) * ry / fp + 0.5, 0.0, 1.0);
+                 if(cov <= 0.0)
+                     continue;
+                 vec3 n = normalize(vec3(e * 0.9, sqrt(max(1.0 - r * r, 0.0)) + 0.25));
+                 float light = max(dot(n, normalize(SUN_LIGHT)), 0.0);
+                 vec3 tone = uStone * (0.8 + 0.4 * g.z) * vec3(1.0 + 0.1 * (g.w - 0.5), 1.0, 1.0 - 0.1 * (g.w - 0.5));
++                // (stones rolled down from the rock, larger than the pebbles and the scree: lighter, as the rock, and
++                // more varied in their tone)
++                tone *= mix(1.0, ROCK_STONE_LIGHT * (0.85 + 0.3 * h.y), rock);
+                 over(tone * (0.55 + 0.6 * light) * shade, cov * CALM_ALPHA);
+             }
+         }
+diff --git a/libs/s25main/graphicsMod/terrain/GroundState.h b/libs/s25main/graphicsMod/terrain/GroundState.h
+index 0e0b8de66..8baabaaa6 100644
+--- a/libs/s25main/graphicsMod/terrain/GroundState.h
++++ b/libs/s25main/graphicsMod/terrain/GroundState.h
+@@ -26,6 +26,8 @@ public:
+     virtual bool isShown() const = 0;
+     /// The data was built with the snow look and the map has snow terrain; the looks per terrain
+     virtual bool hasSnow() const = 0;
++    /// The data was built and the map has rock (terrainMountain::Look::rock)
++    virtual bool hasRock() const = 0;
+     virtual const std::vector<terrainMountain::Look>& getMountainLooks() const = 0;
+     /// The terrain is the cobble ground at the lava (terrainLavaGround)
+     virtual bool isLavaGround(unsigned terrain) const = 0;
+diff --git a/libs/s25main/graphicsMod/terrain/MountainLook.cpp b/libs/s25main/graphicsMod/terrain/MountainLook.cpp
+new file mode 100644
+index 000000000..78d76f605
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/MountainLook.cpp
+@@ -0,0 +1,290 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/terrain/MountainLook.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/terrain/MapView.h"
++#include "graphicsMod/terrain/TerrainKinds.h"
++#include "helpers/containerUtils.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <array>
++
++namespace graphicsMod::mountainLook {
++
++namespace {
++    const graphicsMod::glsl::Source GLSL("terrain/MountainLook.glsl");
++
++    /// Material per stage (see getMaterial): the strong slope light of stage 5 for comparison
++    constexpr std::array<Material, MAX_STAGE + 1> MATERIALS = {{
++      {.strength = 0.f, .contrast = 1.f, .tint = 0.f},
++      {.strength = 0.f, .contrast = 1.f, .tint = 0.f},
++      {.strength = 1.f, .contrast = 0.8f, .tint = 0.3f},
++      {.strength = 2.f, .contrast = 0.6f, .tint = 0.6f},
++      {.strength = 3.f, .contrast = 0.5f, .tint = 0.8f},
++      {.strength = 2.f, .contrast = 1.8f, .tint = 1.f},
++    }};
++    /// Stones at the foot: density right at the rock (about one stone in every fourth cell of the pebbles there) and
++    /// size (1: pebbles of 1 to 3 pixels; the stones rolled down are about twice that)
++    constexpr float FOOT_STONE_DENSITY = 0.25f;
++    constexpr float FOOT_STONE_SIZE = 2.5f;
++    /// Grass at the foot: share of the tufts left out right at the rock (the stones stay visible)
++    constexpr float FOOT_GRASS_THIN = 0.25f;
++
++    /// The 6 triangles around a node: its own two, the second of the west neighbour, both of the north west one and
++    /// the first of the north east one
++    std::array<unsigned, 6> getTrianglesAround(const MapView& view, MapPt pt)
++    {
++        const auto tri = [&](MapDir dir, unsigned j) { return (view.vertexIdx(view.neighbour(pt, dir)) * 2) + j; };
++        const unsigned idx = view.vertexIdx(pt);
++        return {{idx * 2, (idx * 2) + 1, tri(MapDir::West, 1), tri(MapDir::NorthWest, 0), tri(MapDir::NorthWest, 1),
++                 tri(MapDir::NorthEast, 0)}};
++    }
++
++    /// Land next to the rock: not the mountain meadow (its texture has rock of its own), water, lava, ice or the swamp
++    bool isOtherLand(const MapView& view, MapIdx<MapTerrain> t)
++    {
++        return view.get(t).kind == MapTerrainKind::Land && !terrainKinds::isIceTerrain(view, t)
++               && !terrainKinds::isSwampTerrain(view, t);
++    }
++
++    /// Ground the rock keeps the edges of the original against: water, lava, ice and the swamp
++    bool isHardGround(const MapView& view, MapIdx<MapTerrain> t)
++    {
++        const MapTerrainKind kind = view.get(t).kind;
++        return kind == MapTerrainKind::Water || kind == MapTerrainKind::Lava || terrainKinds::isIceTerrain(view, t)
++               || terrainKinds::isSwampTerrain(view, t);
++    }
++
++    /// Per node: rock and ground the rock keeps its edges against around it
++    std::vector<bool> getHardNodes(const MapView& view, const std::vector<bool>& rock)
++    {
++        const MapPt size = view.size;
++        std::vector<bool> hard(static_cast<size_t>(size.x) * size.y, false);
++        GRAPHICS_MOD_FOREACH_NODE(size)
++        {
++            bool hasRock = false, hasHard = false;
++            for(const unsigned tri : getTrianglesAround(view, pt))
++            {
++                RTTR_Assert(tri < rock.size());
++                hasRock = hasRock || rock[tri];
++                hasHard = hasHard || (!rock[tri] && isHardGround(view, view.terrain[tri / 2][tri % 2]));
++            }
++            hard[view.vertexIdx(pt)] = hasRock && hasHard;
++        }
++        return hard;
++    }
++
++    /// Per node: rock and other land around it (the foot of the rock)
++    std::vector<bool> getFootNodes(const MapView& view, const std::vector<bool>& rock)
++    {
++        const MapPt size = view.size;
++        std::vector<bool> foot(static_cast<size_t>(size.x) * size.y, false);
++        GRAPHICS_MOD_FOREACH_NODE(size)
++        {
++            bool hasRock = false, hasLand = false;
++            for(const unsigned tri : getTrianglesAround(view, pt))
++            {
++                RTTR_Assert(tri < rock.size());
++                hasRock = hasRock || rock[tri];
++                hasLand = hasLand || (!rock[tri] && isOtherLand(view, view.terrain[tri / 2][tri % 2]));
++            }
++            foot[view.vertexIdx(pt)] = hasRock && hasLand;
++        }
++        return foot;
++    }
++} // namespace
++
++unsigned getStage()
++{
++    // The switch is looked up by its key, without it the look is off
++    static const reg::Entry* const entry = reg::find("mountain_look");
++    return entry ? std::min(static_cast<unsigned>(reg::value(reg::keyOf(*entry))), MAX_STAGE) : 0u;
++}
++
++bool hasSeam()
++{
++    return getStage() >= 1;
++}
++
++bool hasMaterial()
++{
++    return getMaterial(getStage()).strength > 0.f;
++}
++
++Material getMaterial(unsigned stage)
++{
++    return MATERIALS[std::min(stage, MAX_STAGE)];
++}
++
++std::vector<bool> getRockTriangles(const MapView& view)
++{
++    std::vector<bool> rock(view.terrain.size() * 2, false);
++    for(unsigned tri = 0; tri < rock.size(); tri++)
++    {
++        const MapTerrain& td = view.get(view.terrain[tri / 2][tri % 2]);
++        rock[tri] = td.kind == MapTerrainKind::Mountain && terrainKinds::isRockTerrain(td.s2Id);
++    }
++    return rock;
++}
++
++std::vector<float> getFootCloseness(const MapView& view, const std::vector<bool>& rock)
++{
++    const MapPt size = view.size;
++    const std::vector<bool> foot = getFootNodes(view, rock);
++    // Distance in nodes from the foot over the nodes with land around them (breadth first)
++    constexpr unsigned FAR = FOOT_NODES + 1;
++    std::vector<unsigned> dist(foot.size(), FAR);
++    std::vector<MapPt> front;
++    GRAPHICS_MOD_FOREACH_NODE(size)
++    {
++        if(foot[view.vertexIdx(pt)])
++        {
++            dist[view.vertexIdx(pt)] = 0;
++            front.push_back(pt);
++        }
++    }
++    for(unsigned d = 1; d < FAR && !front.empty(); d++)
++    {
++        std::vector<MapPt> next;
++        for(const MapPt pt : front)
++        {
++            for(const MapDir dir : MAP_DIRS)
++            {
++                const MapPt nb = view.neighbour(pt, dir);
++                const unsigned i = view.vertexIdx(nb);
++                if(dist[i] <= d)
++                    continue;
++                const auto around = getTrianglesAround(view, nb);
++                const bool onLand = helpers::containsIf(around, [&](unsigned tri) {
++                    return !rock[tri] && isOtherLand(view, view.terrain[tri / 2][tri % 2]);
++                });
++                if(!onLand)
++                    continue;
++                dist[i] = d;
++                next.push_back(nb);
++            }
++        }
++        front = std::move(next);
++    }
++    std::vector<float> closeness(foot.size(), 0.f);
++    for(unsigned i = 0; i < closeness.size(); i++)
++        closeness[i] = 1.f - (static_cast<float>(dist[i]) / static_cast<float>(FAR));
++    return closeness;
++}
++
++std::vector<float> getBorder(const MapView& view, const std::vector<bool>& rock)
++{
++    const MapPt size = view.size;
++    const std::vector<bool> foot = getFootNodes(view, rock);
++    std::vector<float> border(foot.size(), 0.f);
++    GRAPHICS_MOD_FOREACH_NODE(size)
++    {
++        bool near = foot[view.vertexIdx(pt)];
++        for(const MapDir dir : MAP_DIRS)
++            near = near || foot[view.vertexIdx(view.neighbour(pt, dir))];
++        border[view.vertexIdx(pt)] = near ? 1.f : 0.f;
++    }
++    return border;
++}
++
++std::vector<float> getMaterialShare(const MapView& view, const std::vector<bool>& rock)
++{
++    const MapPt size = view.size;
++    std::vector<float> share(static_cast<size_t>(size.x) * size.y, 0.f);
++    GRAPHICS_MOD_FOREACH_NODE(size)
++    {
++        unsigned count = 0;
++        for(const unsigned tri : getTrianglesAround(view, pt))
++        {
++            RTTR_Assert(tri < rock.size());
++            if(rock[tri] || !isOtherLand(view, view.terrain[tri / 2][tri % 2]))
++                count++;
++        }
++        share[view.vertexIdx(pt)] = static_cast<float>(count) / 6.f;
++    }
++    return share;
++}
++
++std::vector<float> getMaterialStrength(const MapView& view, const std::vector<bool>& rock)
++{
++    const MapPt size = view.size;
++    const std::vector<bool> hard = getHardNodes(view, rock);
++    std::vector<float> strength(hard.size(), 1.f);
++    GRAPHICS_MOD_FOREACH_NODE(size)
++    {
++        const unsigned i = view.vertexIdx(pt);
++        if(hard[i])
++        {
++            strength[i] = 0.f;
++            continue;
++        }
++        for(const MapDir dir : MAP_DIRS)
++        {
++            if(hard[view.vertexIdx(view.neighbour(pt, dir))])
++                strength[i] = 0.5f;
++        }
++    }
++    return strength;
++}
++
++std::vector<bool> getRockSide(const MapView& view, const std::vector<bool>& rock)
++{
++    const MapPt size = view.size;
++    const std::vector<bool> foot = getFootNodes(view, rock);
++    std::vector<bool> side(foot.size(), false);
++    GRAPHICS_MOD_FOREACH_NODE(size)
++    {
++        const auto around = getTrianglesAround(view, pt);
++        if(helpers::containsIf(around, [&](unsigned tri) { return !rock[tri]; }))
++            continue;
++        for(const MapDir dir : MAP_DIRS)
++        {
++            if(foot[view.vertexIdx(view.neighbour(pt, dir))])
++                side[view.vertexIdx(pt)] = true;
++        }
++    }
++    return side;
++}
++
++float getFootStones(float closeness)
++{
++    return FOOT_STONE_DENSITY * closeness * closeness;
++}
++
++float getFootGrass(float closeness)
++{
++    return 1.f - (FOOT_GRASS_THIN * closeness);
++}
++
++float getFootStoneSize(float closeness)
++{
++    return 1.f + ((FOOT_STONE_SIZE - 1.f) * closeness);
++}
++
++const char* getGlsl()
++{
++    return GLSL;
++}
++
++void apply(unsigned program, bool material)
++{
++    static unsigned cachedProgram = 0;
++    static GLint on = -1, light = -1;
++    if(cachedProgram != program)
++    {
++        cachedProgram = program;
++        on = glGetUniformLocation(program, "uMountainLookOn");
++        light = glGetUniformLocation(program, "uMountainLight");
++    }
++    const Material m = material ? getMaterial(getStage()) : MATERIALS[0];
++    if(on >= 0)
++        glUniform1f(on, m.strength);
++    if(light >= 0)
++        glUniform2f(light, m.contrast, m.tint);
++}
++
++} // namespace graphicsMod::mountainLook
+diff --git a/libs/s25main/graphicsMod/terrain/MountainLook.glsl b/libs/s25main/graphicsMod/terrain/MountainLook.glsl
+new file mode 100644
+index 000000000..567d80fa7
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/MountainLook.glsl
+@@ -0,0 +1,119 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++
++// Material of the rock of the mountains (mountainLook) from the field of the heights per vertex (vMount: height in
++// world pixels, exposure 0 low .. 1 high, strength of the material, steepness 0 flat .. 1 at 45 degrees): lighter,
++// cooler bare rock on tops and ridges, layers of rock along the contour lines on slopes, darker scree in hollows and
++// at the foot (the field damps exposure and steepness at the border of the rock). It changes brightness and tone of
++// the ground color only, so the pattern of the texture stays. The amounts are in stops (factor 2 per stop), times the
++// gain of the strength. vMount.z is the strength of the material here (mountainLook::getMaterialStrength), not the
++// shade of the snow.
++#include "core/glsl/noise.glsl"
++#include "core/glsl/sun.glsl"
++// Strength of the material: 0 off, 1 medium, 2 strong, 3 very strong
++uniform float uMountainLookOn;
++// Slope light on the rock: contrast on the shading of the original (1 as it is) and share of the warm light and the
++// cool shade (0 none)
++uniform vec2 uMountainLight;
++const vec3 MOUNTAIN_LUMA = vec3(0.299, 0.587, 0.114);
++// Gain of the amounts at the strengths medium, strong and very strong
++const vec3 MOUNTAIN_GAIN = vec3(1.0, 1.6, 2.3);
++// Height: lighter with the exposure over the whole rock (low to high), stops from the middle to the ends
++const float MOUNTAIN_RAMP = 0.4;
++// Tops and ridges: exposure where they start and where they are full, lighter by, share towards a cool grey
++const vec2 MOUNTAIN_TOP = vec2(0.5, 0.78);
++const float MOUNTAIN_TOP_LIGHT = 0.4;
++const float MOUNTAIN_TOP_BARE = 0.3;
++const vec3 MOUNTAIN_TOP_GREY = vec3(0.94, 0.98, 1.05);
++// Scree: exposure where it is full and where it ends, darker by, its grit, its tone
++const vec2 MOUNTAIN_SCREE = vec2(0.12, 0.45);
++const float MOUNTAIN_SCREE_DARK = 0.7;
++const float MOUNTAIN_SCREE_GRIT = 0.3;
++const vec3 MOUNTAIN_SCREE_TONE = vec3(1.05, 0.98, 0.88);
++// Grit of the scree: size of its grains in world pixels
++const float MOUNTAIN_GRIT_PX = 2.6;
++// Layers: height of one layer in world pixels, steepness where they start and where they are full, spread of the
++// tone of the layers, darker by at the lower edge of each layer (the joint), lighter towards its upper edge
++const float MOUNTAIN_LAYER_PX = 10.0;
++const vec2 MOUNTAIN_LAYER_STEEP = vec2(0.03, 0.18);
++const float MOUNTAIN_LAYER_TONE = 0.25;
++const float MOUNTAIN_LAYER_JOINT = 0.7;
++// Steepness where the joints start and where they are full
++const vec2 MOUNTAIN_JOINT_STEEP = vec2(0.08, 0.25);
++const float MOUNTAIN_LAYER_RISE = 0.2;
++// Width of the shade of a joint (share of the layer below its ledge)
++const float MOUNTAIN_JOINT_WIDTH = 0.45;
++// How far the layers wave along the slope, in world pixels of height
++const float MOUNTAIN_LAYER_WAVE = 5.0;
++// Slope light: tone of the light and of the shade at full deviation
++const vec3 MOUNTAIN_LIGHT_WARM = vec3(1.08, 1.0, 0.86);
++const vec3 MOUNTAIN_LIGHT_COOL = vec3(0.86, 0.95, 1.12);
++
++float mountainLookGain()
++{
++    return uMountainLookOn < 1.5 ? MOUNTAIN_GAIN.x : (uMountainLookOn < 2.5 ? MOUNTAIN_GAIN.y : MOUNTAIN_GAIN.z);
++}
++
++// Brightness by stops: darker as a factor, lighter towards white (no clipping of the texture)
++vec3 mountainLookStops(vec3 c, float stops)
++{
++    return stops < 0.0 ? c * exp2(stops) : 1.0 - (1.0 - min(c, 1.0)) * exp2(-stops);
++}
++
++vec3 mountainLookMaterial(vec3 base, vec2 g)
++{
++    float gain = mountainLookGain();
++    vec3 color = min(base, 1.0);
++    float footprint = max(fwidth(g.x), 1e-3);
++    // (the fields vary a little along the ground: tops and scree do not follow the triangles)
++    float exposure = vMount.y + 0.06 * lnoise(g, 7) + 0.04 * lnoise(g, 8);
++    // Layers along the contour lines: the height, wavy, in layers; each layer its own tone, a dark joint at its lower
++    // edge and a little lighter towards its upper edge, faded out where a layer is narrower than a few pixels
++    float t = (vMount.x + MOUNTAIN_LAYER_WAVE * (0.7 * lnoise(g, 8) + 0.3 * lnoise(g, 9))) / MOUNTAIN_LAYER_PX;
++    float layer = floor(t);
++    float f = t - layer;
++    float ft = max(fwidth(t), 1e-4);
++    float layers = smoothstep(MOUNTAIN_LAYER_STEEP.x, MOUNTAIN_LAYER_STEEP.y, vMount.w)
++                   * (1.0 - smoothstep(0.15, 0.35, ft));
++    // (the tone changes softly from one layer to the next; the joint only on the steeper slopes)
++    float next = smoothstep(0.75, 1.0, f);
++    float tone = MOUNTAIN_LAYER_TONE
++                 * (2.0 * mix(hashUnit(vec2(layer, 17.0)), hashUnit(vec2(layer + 1.0, 17.0)), next) - 1.0);
++    float joint = MOUNTAIN_LAYER_JOINT * smoothstep(MOUNTAIN_JOINT_STEEP.x, MOUNTAIN_JOINT_STEEP.y, vMount.w)
++                  * (1.0 - smoothstep(0.0, max(MOUNTAIN_JOINT_WIDTH, 2.0 * ft), f)) * smoothstep(0.0, 0.08, f);
++    float rise = MOUNTAIN_LAYER_RISE * (f - 0.5) * (1.0 - next);
++    float stops = layers * (tone - joint + rise);
++    // Height: lower darker, higher lighter, over the whole rock
++    stops += 2.0 * MOUNTAIN_RAMP * (clamp(exposure, 0.1, 0.9) - 0.5);
++    // Scree in hollows and at the foot: darker, browner, with grit of single grains (faded out where a grain is
++    // smaller than a pixel)
++    float scree = 1.0 - smoothstep(MOUNTAIN_SCREE.x, MOUNTAIN_SCREE.y, exposure);
++    vec2 world = vec2(g.x, g.y / GROUND_Y_SCALE) / MOUNTAIN_GRIT_PX;
++    float grit = valueNoise(world) - 0.5;
++    float gritFade = 1.0 - smoothstep(0.6, 1.4, footprint * 2.0 / MOUNTAIN_GRIT_PX);
++    stops -= scree * (MOUNTAIN_SCREE_DARK - 2.0 * MOUNTAIN_SCREE_GRIT * grit * gritFade);
++    color = mountainLookStops(color, gain * stops);
++    color = mix(color, color * MOUNTAIN_SCREE_TONE, min(gain * scree, 1.0));
++    // Tops and ridges: lighter, towards a cool grey (bare, weathered)
++    float top = smoothstep(MOUNTAIN_TOP.x, MOUNTAIN_TOP.y, exposure);
++    float luma = dot(color, MOUNTAIN_LUMA);
++    color = mix(color, luma * MOUNTAIN_TOP_GREY, min(gain * MOUNTAIN_TOP_BARE * top, 1.0));
++    color = mountainLookStops(color, gain * MOUNTAIN_TOP_LIGHT * top);
++    // (faded out towards water, lava, ice and the swamp: the edges of the original there have no material)
++    return mix(base, color, clamp(vMount.z, 0.0, 1.0));
++}
++
++// Slope light on the rock: the shading of the original (1 flat, shade per vertex) with another contrast (below 1
++// calmer, above 1 stronger), warm in the light and cool in the shade by the share tint. Returns the factor on the
++// color of the texture (the shading itself stays applied).
++vec3 mountainLookLight(float shade, float contrast, float tint)
++{
++    float s = max(shade, 0.05);
++    float dev = clamp(s - 1.0, -0.6, 0.6);
++    float target = max(1.0 + contrast * dev, 0.15);
++    vec3 tone = dev > 0.0 ? mix(vec3(1.0), MOUNTAIN_LIGHT_WARM, min(2.0 * tint * dev, 1.0))
++                          : mix(vec3(1.0), MOUNTAIN_LIGHT_COOL, min(-2.0 * tint * dev, 1.0));
++    return mix(vec3(1.0), tone * target / s, clamp(vMount.z, 0.0, 1.0));
++}
+diff --git a/libs/s25main/graphicsMod/terrain/MountainLook.h b/libs/s25main/graphicsMod/terrain/MountainLook.h
+new file mode 100644
+index 000000000..58df15fc8
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/MountainLook.h
+@@ -0,0 +1,78 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <vector>
++
++namespace graphicsMod {
++class MapView;
++} // namespace graphicsMod
++
++/// Look of the rock of the mountains of the graphics mod, two parts that can be shown alone or together:
++///  - seam: the border of the rock to the land around it gets wider with tufts of the land on the rock and flecks of
++///    rock on the land (the soft transition of the terrain surface, as at beaches), and stones rolled down from the
++///    rock lie on the land at its foot (the pebbles of the ground decoration, denser and larger close to the rock);
++///  - material: the rock by its height and slope, from the field of the heights (terrainMountain::Field): lighter,
++///    bare rock on tops and ridges, layers of rock along the contour lines on steep slopes, darker scree in hollows and
++///    at the foot towards the land. Brightness and tone only, the pattern of the ground texture stays.
++/// Display only: what the game shows does not change.
++namespace graphicsMod::mountainLook {
++
++/// Stage of the switch "mountain_look", looked up by its key (0 without it): 0 off, 1 the seam, 2 to 4 the seam and the
++/// material medium, strong and very strong, 5 the seam, the material strong and a strong slope light
++constexpr unsigned MAX_STAGE = 5;
++unsigned getStage();
++bool hasSeam();
++bool hasMaterial();
++
++/// Material of a stage: strength (0 off, 1 medium, 2 strong, 3 very strong) and the slope light of the original on the
++/// rock: its contrast (1 as it is, below 1 calmer) and the share of warm light and cool shade (0 none)
++struct Material
++{
++    float strength;
++    float contrast;
++    float tint;
++};
++Material getMaterial(unsigned stage);
++
++/// Rock: the terrains of mountain 1 to 4 and the flat mountain (terrainKinds::isRockTerrain)
++std::vector<bool> getRockTriangles(const MapView& view);
++/// Per node: closeness to the foot of the rock on the land around it, 1 at a node with rock and other land around it,
++/// falling to 0 at FOOT_NODES nodes from it; 0 on nodes with only rock or nothing but water, lava and ice around them.
++/// rock per triangle (getRockTriangles)
++std::vector<float> getFootCloseness(const MapView& view, const std::vector<bool>& rock);
++/// Per node 1 where rock and other land meet and next to it, else 0: the border of the soft transition there is a
++/// little wider with patches and flecks (the rock attribute of terrainSurface::appendOverlay)
++std::vector<float> getBorder(const MapView& view, const std::vector<bool>& rock);
++/// Nodes on the land the stones reach from the foot of the rock
++constexpr unsigned FOOT_NODES = 2;
++
++/// Material at the border of the rock. Against water, lava, ice and the swamp the rock keeps the edges of the original
++/// (no soft transition), they are drawn without the material, so it fades out there. Per node: the share of the 6
++/// triangles around it that are not other land (rock, such ground, the mountain meadow; the edge zone of the field
++/// from it: the foot gets darker towards the land only, the mountain meadow has rock of its own) and the strength of
++/// the material (0 next to such ground, 1 two nodes away from it)
++std::vector<float> getMaterialShare(const MapView& view, const std::vector<bool>& rock);
++std::vector<float> getMaterialStrength(const MapView& view, const std::vector<bool>& rock);
++
++/// Stones at the foot of the rock: density (0..1, groundDecoration::Profile::stones) and size at a closeness
++float getFootStones(float closeness);
++float getFootStoneSize(float closeness);
++/// Factor on the density of the grass at a closeness (fewer tufts on the scree at the foot)
++float getFootGrass(float closeness);
++/// Per node 1 on the rock next to its foot (only rock around it, a node of the foot next to it), else 0: tufts of the
++/// land grow a little way up the rock there
++std::vector<bool> getRockSide(const MapView& view, const std::vector<bool>& rock);
++/// Factor on the density of the grass of the foot next to it on the rock side (getRockSide)
++constexpr float ROCK_SIDE_GRASS = 0.8f;
++
++/// GLSL 1.20: the uniform and the function of the material (mountainLookMaterial(color, ground position), reads the
++/// field of the heights vMount), placed before main of the terrain surface
++const char* getGlsl();
++/// Material of the current stage on (the caller binds the field of the heights per vertex) or off for the terrain drawn
++/// next
++void apply(unsigned program, bool material);
++
++} // namespace graphicsMod::mountainLook
+diff --git a/libs/s25main/graphicsMod/terrain/SnowLayer.cpp b/libs/s25main/graphicsMod/terrain/SnowLayer.cpp
+index 93b0ad9f5..d13304365 100644
+--- a/libs/s25main/graphicsMod/terrain/SnowLayer.cpp
++++ b/libs/s25main/graphicsMod/terrain/SnowLayer.cpp
+@@ -5,6 +5,7 @@
+ #include "graphicsMod/terrain/SnowLayer.h"
+ #include "graphicsMod/TerrainSnow.h"
+ #include "graphicsMod/TerrainSurface.h"
++#include "graphicsMod/terrain/MountainLook.h"
+ #include <algorithm>
+ 
+ // The snow layer of the terrain hook: the field of the heights for the snow look (graphicsMod/TerrainMountain,
+@@ -12,11 +13,17 @@
+ 
+ namespace graphicsMod {
+ 
++unsigned SnowLayer::getKey() const
++{
++    return (ground_.getGeneration() * 2u) + (mountainLook::hasMaterial() ? 1u : 0u);
++}
++
+ void SnowLayer::build()
+ {
+-    // With each build of the ground: the field only if the map has snow terrain built with the snow look
++    // With each build of the ground: the field only if the map has snow terrain built with the snow look or rock shown
++    // with its material
+     data_ = Data();
+-    if(ground_.hasSnow())
++    if(ground_.hasSnow() || (mountainLook::hasMaterial() && ground_.hasRock()))
+         buildMountain(nullptr);
+ }
+ 
+@@ -24,7 +31,8 @@ void SnowLayer::beginFrame(const frame::FrameContext& /*context*/)
+ {
+     // Snow look: the field again where the game changed the height of nodes (the field around them)
+     snow_ = ground_.isShown() && ground_.hasSnow() && terrainSnow::isOn() && !data_.mountainField.empty();
+-    if(snow_)
++    rock_ = ground_.isShown() && mountainLook::hasMaterial() && !data_.mountainField.empty();
++    if(snow_ || rock_)
+     {
+         std::vector<unsigned> changed;
+         for(unsigned i = 0; i < data_.mountNodeY.size(); i++)
+@@ -84,6 +92,12 @@ void SnowLayer::buildMountain(std::vector<unsigned>* changed)
+             s.rockShare[r.vertexIdx(pt)] = static_cast<float>(rock) / 6.f;
+         }
+         s.edgeZone = terrainMountain::getEdgeZone(size.x, size.y, s.rockShare);
++        if(mountainLook::hasMaterial())
++        {
++            const std::vector<bool> rock = mountainLook::getRockTriangles(r);
++            s.rockZone = terrainMountain::getEdgeZone(size.x, size.y, mountainLook::getMaterialShare(r, rock));
++            s.rockStrength = mountainLook::getMaterialStrength(r, rock);
++        }
+     }
+     fillMountainAttributes();
+ }
+@@ -97,6 +111,7 @@ void SnowLayer::fillMountainAttributes()
+     // Per vertex of the triangles of the map (not the edges)
+     version_++;
+     s.mount.assign(r.numTriangles * 12u, 0.f);
++    s.rockMount.assign(s.rockZone.empty() ? 0u : r.numTriangles * 12u, 0.f);
+     if(s.mountainField.empty())
+         return;
+     for(unsigned tri = 0; tri < 2 * n; tri++)
+@@ -104,7 +119,18 @@ void SnowLayer::fillMountainAttributes()
+         const auto corners = terrainSurface::getCorners(size.x, size.y, tri);
+         for(unsigned k = 0; k < 3; k++)
+         {
+-            terrainMountain::NodeField f = s.mountainField.get(corners[k]);
++            const terrainMountain::NodeField field = s.mountainField.get(corners[k]);
++            if(corners[k] < s.rockZone.size())
++            {
++                terrainMountain::NodeField f = field;
++                terrainMountain::applyEdgeZone(f, s.rockZone[corners[k]]);
++                float* v = &s.rockMount[((tri * 3) + k) * 4];
++                v[0] = f.height;
++                v[1] = f.exposure;
++                v[2] = s.rockStrength[corners[k]];
++                v[3] = f.steep;
++            }
++            terrainMountain::NodeField f = field;
+             if(corners[k] < s.edgeZone.size())
+                 terrainMountain::applyEdgeZone(f, s.edgeZone[corners[k]]);
+             float* v = &s.mount[(tri * 3 + k) * 4];
+diff --git a/libs/s25main/graphicsMod/terrain/SnowLayer.h b/libs/s25main/graphicsMod/terrain/SnowLayer.h
+index 699ec75c3..1247bc550 100644
+--- a/libs/s25main/graphicsMod/terrain/SnowLayer.h
++++ b/libs/s25main/graphicsMod/terrain/SnowLayer.h
+@@ -16,15 +16,20 @@ class SnowLayer final : public MapLayer
+ {
+ public:
+     SnowLayer(const TerrainMap& map, const GroundState& ground) : MapLayer(map), ground_(ground) {}
+-    /// The build of the ground
+-    unsigned getKey() const override { return ground_.getGeneration(); }
++    /// The build of the ground and whether the material of the rock is shown (it needs the field too)
++    unsigned getKey() const override;
+     void build() override;
+     void beginFrame(const frame::FrameContext& context) override;
+ 
+     /// This frame: snow look shown (the field of the heights is bound for it)
+     bool isShown() const { return snow_; }
++    /// This frame: the material of the rock is shown (mountainLook; the field is bound for the rock as well)
++    bool isRockShown() const { return rock_; }
+     /// Per vertex of the arrays of the renderer (3 per triangle, the edges stay 0) the field as 4 floats
+     const std::vector<float>& getAttributes() const { return data_.mount; }
++    /// The same for the rock and its overlays (mountainLook material): the edge zone towards the land only and the
++    /// strength of the material instead of the shade (mountainLook::getMaterialStrength); empty without the material
++    const std::vector<float>& getRockAttributes() const { return data_.rockMount; }
+     /// Counts the fills of getAttributes (with each build and change of heights)
+     unsigned getVersion() const { return version_; }
+ 
+@@ -36,7 +41,8 @@ private:
+ 
+     /// The field per node, per vertex the field as 4 floats, the screen y of each node it was built for (the game
+     /// changes heights, e.g. levelling for a building); per node the share of rock among the 6 triangles around it and
+-    /// the edge zone of the rock (terrainMountain::getEdgeZone)
++    /// the edge zone of the rock (terrainMountain::getEdgeZone); for the material of the rock its vertices, edge zone
++    /// and strength per node
+     struct Data
+     {
+         terrainMountain::Field mountainField;
+@@ -44,10 +50,14 @@ private:
+         std::vector<float> mountNodeY;
+         std::vector<float> rockShare;
+         std::vector<float> edgeZone;
++        std::vector<float> rockMount;
++        std::vector<float> rockZone;
++        std::vector<float> rockStrength;
+     };
+     const GroundState& ground_;
+     Data data_;
+     bool snow_ = false;
++    bool rock_ = false;
+     unsigned version_ = 0;
+ };
+ 
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+index 3751e2c12..d4756ca29 100644
+--- a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+@@ -31,7 +31,7 @@ varying vec4 vLayer;
+ varying vec4 vBump0;
+ varying vec4 vBump1;
+ varying vec4 vBump2;
+-varying float vBeach;
++varying vec2 vBorder;
+ 
+ const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+ // Ice: how far it goes towards a pale, cold blue; glints: cell size in world pixels, share of cells with one, strength
+@@ -43,6 +43,12 @@ const float GLINT_STRENGTH = 0.4;
+ // flecks of sand in the land (shift of the transition value), cells of the tufts (terrain noise layers)
+ const float BEACH_WIDEN = 2.0;
+ const float BEACH_TUFTS = 0.26;
++// Border of the rock: this much wider, patches of the land on the rock, flecks of rock on the land, share of the
++// overlay where the patches start to fade and where they are gone
++const float ROCK_WIDEN = 1.0;
++const float ROCK_PATCHES = 0.9;
++const float ROCK_FLECKS = 0.15;
++const vec2 ROCK_OPEN = vec2(0.6, 0.95);
+ 
+ void main()
+ {
+@@ -72,6 +78,13 @@ void main()
+     // Cobble ground at the lava (terrainLavaGround): tone, local contrast, relief and scorch towards the lava
+     if(uLavaGround > 0.5)
+         tex.rgb = terrainLavaGround(uTexture, tex.rgb, vTex, vGround, max(fwidth(vGround.x), 1e-3));
++    // Rock of the mountains by height and slope (mountainLook)
++    if(uMountainLookOn > 0.5)
++    {
++        tex.rgb = mountainLookMaterial(tex.rgb, vGround);
++        if(uMountainLight != vec2(1.0, 0.0))
++            tex.rgb *= mountainLookLight(vColor.g * uShadeScale, uMountainLight.x, uMountainLight.y);
++    }
+     vec3 color = min(tex.rgb * vColor * uShadeScale * shade, 1.0);
+     float alpha = tex.a;
+     if(uOverlay > 0.5)
+@@ -100,7 +113,7 @@ void main()
+         // Ground only walked on (desert): a narrower border, beaches keep theirs
+         if(uNarrow < 1.0)
+         {
+-            float k = mix(uNarrow, 1.0, clamp(vBeach, 0.0, 1.0));
++            float k = mix(uNarrow, 1.0, clamp(vBorder.x, 0.0, 1.0));
+             x = share + 0.65 * vColorKeep.a * middle + k * uMaskAmp * n;
+             soft *= k;
+         }
+@@ -112,11 +125,21 @@ void main()
+         }
+         // Beach: a wider, softer border, broken up by single tufts of grass on the sand and flecks of sand in the
+         // grass (both ways alike, so the middle of the border stays where it was: buildable ground stays readable)
+-        if(vBeach > 0.0)
++        if(vBorder.x > 0.0)
+         {
+-            soft *= 1.0 + BEACH_WIDEN * vBeach;
++            soft *= 1.0 + BEACH_WIDEN * vBorder.x;
+             float t = 0.6 * lnoise(vGround + vec2(31.0, 7.0), 9) + 0.4 * lnoise(vGround + vec2(3.0, 19.0), 8);
+-            x += vBeach * BEACH_TUFTS * (smoothstep(0.2, 0.5, t) - smoothstep(0.2, 0.5, -t));
++            x += vBorder.x * BEACH_TUFTS * (smoothstep(0.2, 0.5, t) - smoothstep(0.2, 0.5, -t));
++        }
++        // Rock (mountainLook seam): wider, broken up by patches of the land on the rock and a few flecks of rock on
++        // the land. The patches fade where the overlay covers (almost) all: a patch could only show the ground below
++        // up to the edges of its triangle there
++        if(vBorder.y > 0.0)
++        {
++            soft *= 1.0 + ROCK_WIDEN * vBorder.y;
++            float t = 0.55 * lnoise(vGround + vec2(17.0, 41.0), 9) + 0.45 * lnoise(vGround + vec2(29.0, 11.0), 8);
++            float open = 1.0 - smoothstep(ROCK_OPEN.x, ROCK_OPEN.y, share);
++            x += vBorder.y * (ROCK_FLECKS * smoothstep(0.1, 0.4, t) - ROCK_PATCHES * open * smoothstep(0.1, 0.4, -t));
+         }
+         float c = smoothstep(0.5 - soft, 0.5 + soft, x);
+         float den = fam * (1.0 - c) + s * c;
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainSurface.vert.glsl b/libs/s25main/graphicsMod/terrain/TerrainSurface.vert.glsl
+index 8075643ef..268c85078 100644
+--- a/libs/s25main/graphicsMod/terrain/TerrainSurface.vert.glsl
++++ b/libs/s25main/graphicsMod/terrain/TerrainSurface.vert.glsl
+@@ -17,8 +17,8 @@ varying vec4 vLayer;
+ varying vec4 vBump0;
+ varying vec4 vBump1;
+ varying vec4 vBump2;
+-// Beach (terrainSurface::appendOverlay): wider border with tufts
+-varying float vBeach;
++// Border of an overlay (terrainSurface::appendOverlay): beach (wider border with tufts) and rock (patches and flecks)
++varying vec2 vBorder;
+ // Calm zone of the fine detail around objects on the ground (terrainDetail::CalmScope, unit 6 = CALM_UNIT; 0 where no
+ // array is bound)
+ varying float vCalm;
+@@ -40,7 +40,7 @@ void main()
+     vBump0 = vec4(gl_MultiTexCoord2.xyz, gl_MultiTexCoord3.x);
+     vBump1 = vec4(gl_MultiTexCoord3.yz, gl_MultiTexCoord4.xy);
+     vBump2 = vec4(gl_MultiTexCoord4.z, gl_MultiTexCoord5.xyz);
+-    vBeach = gl_MultiTexCoord4.w;
++    vBorder = vec2(gl_MultiTexCoord4.w, gl_MultiTexCoord5.w);
+     vCalm = gl_MultiTexCoord6.x;
+     vMount = gl_MultiTexCoord7;
+ }
+diff --git a/tests/s25Main/simple/testMountainLook.cpp b/tests/s25Main/simple/testMountainLook.cpp
+new file mode 100644
+index 000000000..07671a6bc
+--- /dev/null
++++ b/tests/s25Main/simple/testMountainLook.cpp
+@@ -0,0 +1,183 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/terrain/MapView.h"
++#include "graphicsMod/terrain/MountainLook.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++
++using graphicsMod::MapIdx;
++using graphicsMod::MapLandscape;
++using graphicsMod::MapPt;
++using graphicsMod::MapTerrain;
++using graphicsMod::MapTerrainKind;
++using graphicsMod::MapView;
++namespace mountainLook = graphicsMod::mountainLook;
++
++namespace {
++constexpr uint16_t WIDTH = 16, HEIGHT = 8;
++/// Columns of the nodes whose triangles are rock
++constexpr uint16_t ROCK_BEGIN = 4, ROCK_END = 12;
++
++MapTerrain makeTerrain(MapTerrainKind kind, uint8_t s2Id)
++{
++    MapTerrain terrain;
++    terrain.kind = kind;
++    terrain.s2Id = s2Id;
++    return terrain;
++}
++
++/// A greenland map: a band of rock (mountain 1) in the middle, the ground given left and right of it
++MapView makeView(MapTerrainKind otherKind, uint8_t otherS2Id)
++{
++    MapView view;
++    view.size = MapPt(WIDTH, HEIGHT);
++    view.landscapes.push_back(MapLandscape());
++    view.terrains.push_back(makeTerrain(MapTerrainKind::Mountain, 0x01));
++    view.terrains.push_back(makeTerrain(otherKind, otherS2Id));
++    for(uint16_t y = 0; y < HEIGHT; y++)
++    {
++        for(uint16_t x = 0; x < WIDTH; x++)
++        {
++            const MapIdx<MapTerrain> t(x >= ROCK_BEGIN && x < ROCK_END ? 0 : 1);
++            view.terrain.push_back({{t, t}});
++        }
++    }
++    return view;
++}
++
++MapView makeMeadowView()
++{
++    return makeView(MapTerrainKind::Land, 0x08);
++}
++
++unsigned idx(const MapView& view, uint16_t x, uint16_t y)
++{
++    return view.vertexIdx(MapPt(x, y));
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(MountainLookSuite)
++
++/// Rock are the triangles of mountain 1 to 4 and the flat mountain, not the land and not the mountain meadow
++BOOST_AUTO_TEST_CASE(RockIsTheMountainWithoutTheMeadow)
++{
++    const MapView view = makeView(MapTerrainKind::Mountain, 0x12);
++    const std::vector<bool> rock = mountainLook::getRockTriangles(view);
++    BOOST_TEST_REQUIRE(rock.size() == view.terrain.size() * 2u);
++    BOOST_TEST(rock[idx(view, 8, 3) * 2]);
++    BOOST_TEST(rock[idx(view, 8, 3) * 2 + 1]);
++    BOOST_TEST(!rock[idx(view, 1, 3) * 2]);
++}
++
++/// The stones and the grass of the foot lie on the land next to the rock, fading away from it; none deep in the rock,
++/// none far out on the land
++BOOST_AUTO_TEST_CASE(FootOnTheLandNextToTheRock)
++{
++    const MapView view = makeMeadowView();
++    const std::vector<float> closeness = mountainLook::getFootCloseness(view, mountainLook::getRockTriangles(view));
++    BOOST_TEST_REQUIRE(closeness.size() == static_cast<size_t>(WIDTH) * HEIGHT);
++    for(uint16_t y = 0; y < HEIGHT; y++)
++    {
++        BOOST_TEST(closeness[idx(view, 8, y)] == 0.f);
++        BOOST_TEST(closeness[idx(view, 0, y)] == 0.f);
++        // (away from the rock towards the west: not closer)
++        for(uint16_t x = 1; x <= ROCK_BEGIN; x++)
++            BOOST_TEST(closeness[idx(view, x - 1, y)] <= closeness[idx(view, x, y)]);
++    }
++    BOOST_TEST(*std::max_element(closeness.begin(), closeness.end()) == 1.f);
++    BOOST_TEST(mountainLook::getFootStones(0.f) == 0.f);
++    BOOST_TEST(mountainLook::getFootStones(1.f) > mountainLook::getFootStones(0.5f));
++    BOOST_TEST(mountainLook::getFootGrass(1.f) < 1.f);
++    BOOST_TEST(mountainLook::getFootStoneSize(1.f) > mountainLook::getFootStoneSize(0.f));
++}
++
++/// The mountain meadow has rock in its texture: no seam towards it (no stones, no tufts, no wider border)
++BOOST_AUTO_TEST_CASE(NoSeamTowardsTheMountainMeadow)
++{
++    const MapView view = makeView(MapTerrainKind::Mountain, 0x12);
++    const std::vector<bool> rock = mountainLook::getRockTriangles(view);
++    const std::vector<float> closeness = mountainLook::getFootCloseness(view, rock);
++    BOOST_TEST(std::all_of(closeness.begin(), closeness.end(), [](float c) { return c == 0.f; }));
++    const std::vector<float> border = mountainLook::getBorder(view, rock);
++    BOOST_TEST(std::all_of(border.begin(), border.end(), [](float b) { return b == 0.f; }));
++    const std::vector<bool> side = mountainLook::getRockSide(view, rock);
++    BOOST_TEST(std::none_of(side.begin(), side.end(), [](bool s) { return s; }));
++}
++
++/// Tufts grow up the rock only on the rock next to its foot
++BOOST_AUTO_TEST_CASE(TuftsOnTheRockNextToTheFoot)
++{
++    const MapView view = makeMeadowView();
++    const std::vector<bool> rock = mountainLook::getRockTriangles(view);
++    const std::vector<bool> side = mountainLook::getRockSide(view, rock);
++    const std::vector<float> closeness = mountainLook::getFootCloseness(view, rock);
++    BOOST_TEST(std::any_of(side.begin(), side.end(), [](bool s) { return s; }));
++    for(uint16_t y = 0; y < HEIGHT; y++)
++    {
++        BOOST_TEST(!side[idx(view, 8, y)]);
++        for(uint16_t x = 0; x < WIDTH; x++)
++        {
++            // (on the rock: no land around it, so not on the foot)
++            if(side[idx(view, x, y)])
++                BOOST_TEST(closeness[idx(view, x, y)] == 0.f);
++        }
++    }
++}
++
++/// The material fades out at ground the rock keeps its edges against (lava, water) and stays full towards the land
++BOOST_AUTO_TEST_CASE(MaterialFadesAtTheLavaOnly)
++{
++    const MapView meadow = makeMeadowView();
++    const std::vector<float> full = mountainLook::getMaterialStrength(meadow, mountainLook::getRockTriangles(meadow));
++    BOOST_TEST(std::all_of(full.begin(), full.end(), [](float s) { return s == 1.f; }));
++
++    const MapView lava = makeView(MapTerrainKind::Lava, 0x03);
++    const std::vector<bool> rock = mountainLook::getRockTriangles(lava);
++    const std::vector<float> strength = mountainLook::getMaterialStrength(lava, rock);
++    BOOST_TEST(*std::min_element(strength.begin(), strength.end()) == 0.f);
++    for(uint16_t y = 0; y < HEIGHT; y++)
++        BOOST_TEST(strength[idx(lava, 8, y)] == 1.f);
++    // (the lava counts as rock for the edge zone: the foot gets darker towards the land only)
++    const std::vector<float> share = mountainLook::getMaterialShare(lava, rock);
++    BOOST_TEST(std::all_of(share.begin(), share.end(), [](float s) { return s == 1.f; }));
++    const std::vector<float> meadowShare =
++      mountainLook::getMaterialShare(meadow, mountainLook::getRockTriangles(meadow));
++    BOOST_TEST(*std::min_element(meadowShare.begin(), meadowShare.end()) == 0.f);
++    // (no dark foot towards the mountain meadow either: it has rock of its own)
++    const MapView mountainMeadow = makeView(MapTerrainKind::Mountain, 0x12);
++    const std::vector<float> mountainMeadowShare =
++      mountainLook::getMaterialShare(mountainMeadow, mountainLook::getRockTriangles(mountainMeadow));
++    BOOST_TEST(std::all_of(mountainMeadowShare.begin(), mountainMeadowShare.end(), [](float s) { return s == 1.f; }));
++}
++
++BOOST_AUTO_TEST_CASE(StagesGrowInStrengthAndCalmTheSlopeLight)
++{
++    // Off and the seam alone: no material, the slope light as it is
++    for(unsigned stage = 0; stage <= 1; stage++)
++    {
++        const mountainLook::Material m = mountainLook::getMaterial(stage);
++        BOOST_TEST(m.strength == 0.f);
++        BOOST_TEST(m.contrast == 1.f);
++        BOOST_TEST(m.tint == 0.f);
++    }
++    // Medium to very strong: each stronger, with a calmer slope light
++    for(unsigned stage = 2; stage <= 4; stage++)
++    {
++        const mountainLook::Material m = mountainLook::getMaterial(stage);
++        BOOST_TEST(m.strength == static_cast<float>(stage - 1));
++        BOOST_TEST(m.contrast < 1.f);
++        BOOST_TEST(m.tint > 0.f);
++        if(stage > 2)
++            BOOST_TEST(m.contrast < mountainLook::getMaterial(stage - 1).contrast);
++    }
++    // The strong slope light: the material strong, more contrast than the original
++    const mountainLook::Material light = mountainLook::getMaterial(mountainLook::MAX_STAGE);
++    BOOST_TEST(light.strength == mountainLook::getMaterial(3).strength);
++    BOOST_TEST(light.contrast > 1.f);
++    // (stages above the last as the last)
++    BOOST_TEST(mountainLook::getMaterial(mountainLook::MAX_STAGE + 1).contrast == light.contrast);
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testTerrainSurface.cpp b/tests/s25Main/simple/testTerrainSurface.cpp
+index de01b67d7..d526bf648 100644
+--- a/tests/s25Main/simple/testTerrainSurface.cpp
++++ b/tests/s25Main/simple/testTerrainSurface.cpp
+@@ -361,10 +361,10 @@ BOOST_AUTO_TEST_CASE(MaterialsAndSwitch)
+                           - offsetof(graphicsMod::terrainSurface::OverlayVertex, bumpFamily)
+                         == 3 * sizeof(float),
+                       "the beach is the 4th component of unit 4");
+-        // (the vertex shader reads unit 4 and hands the beach to the fragment shader)
++        // (the vertex shader reads unit 4 and hands the beach, with the rock of unit 5, to the fragment shader)
+         const glslTest::Interface vs = glslTest::parse(graphicsMod::terrainSurface::getVertexShader());
+         BOOST_TEST(vs.uses("gl_MultiTexCoord4"));
+-        BOOST_TEST((vs.varyings.at("vBeach") == glslTest::Variable{"float"}));
++        BOOST_TEST((vs.varyings.at("vBorder") == glslTest::Variable{"vec2"}));
+     }
+     const bool prev = graphicsMod::terrainSurface::isEnabled();
+     graphicsMod::terrainSurface::setEnabled(false);

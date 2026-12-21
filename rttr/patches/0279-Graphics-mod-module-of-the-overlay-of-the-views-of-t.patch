@@ -1,0 +1,584 @@
+From cea25a06b8e54e0847c39aa0be5051de722daaa3 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 279/677] Graphics mod: module of the overlay of the views of
+ the far view, aura and lines of the reach on the ground (prototype)
+
+---
+ .../graphicsMod/farview/FarViewMilitary.cpp   |  16 +-
+ .../graphicsMod/farview/FarViewMilitary.h     |  16 +-
+ .../graphicsMod/farview/FarViewOverlay.cpp    | 109 +++++++++++
+ .../graphicsMod/farview/FarViewOverlay.glsl   | 169 ++++++++++++++++++
+ .../graphicsMod/farview/FarViewOverlay.h      |  52 ++++++
+ .../graphicsMod/farview/FarViewRenderer.cpp   |   3 +-
+ .../graphicsMod/farview/FarViewRenderer.h     |  17 +-
+ tests/s25Main/simple/testFarViewOverlay.cpp   |  95 ++++++++++
+ 8 files changed, 469 insertions(+), 8 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewOverlay.h
+ create mode 100644 tests/s25Main/simple/testFarViewOverlay.cpp
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitary.cpp b/libs/s25main/graphicsMod/farview/FarViewMilitary.cpp
+index 8f80a5879..ed749f575 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMilitary.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitary.cpp
+@@ -23,10 +23,20 @@ std::vector<Spot> MilitaryRenderer::getSpots(const BuildingFacts& building) cons
+         return spots;
+     const float centreY = building.y - BUILDING_CENTRE_UP;
+     const float strength = getMilitaryStrength(building.soldiersByRank);
+-    if(strength > 0.f)
+-        spots.push_back(Spot{building.x, centreY, heatRadiusNodes_ * NODE_WIDTH, strength * opacity_, building.color});
++    if(look_ == MilitaryLook::Tint)
++    {
++        if(strength > 0.f)
++            spots.push_back(
++              Spot{building.x, centreY, heatRadiusNodes_ * NODE_WIDTH, strength * opacity_, building.color});
++    } else
++    {
++        // The size is the reach of the land of the type, never the number of soldiers: a fortress with one soldier
++        // holds all of its land. The strength only gives the colour (Aura) or the number of lines.
++        spots.push_back(Spot{building.x, building.y, static_cast<float>(building.reachNodes), strength, 0u,
++                             look_ == MilitaryLook::Aura ? SpotKind::Aura : SpotKind::Lines});
++    }
+     spots.push_back(Spot{building.x, centreY, COIN_MARK_RADIUS, building.coinsAccepted ? 1.f : 0.5f,
+-                         building.coinsAccepted ? COIN_ON_COLOR : COIN_OFF_COLOR});
++                         building.coinsAccepted ? COIN_ON_COLOR : COIN_OFF_COLOR, SpotKind::Mark});
+     return spots;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitary.h b/libs/s25main/graphicsMod/farview/FarViewMilitary.h
+index cd6aaa860..2a461b8c7 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMilitary.h
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitary.h
+@@ -24,17 +24,29 @@ constexpr float BUILDING_CENTRE_UP = 20.f;
+ /// square root of it so a few soldiers still show (a fortress full of generals is the strongest)
+ float getMilitaryStrength(const std::array<unsigned, NUM_RANKS>& soldiersByRank);
+ 
++/// How the military view shows the strength (register far_view_military_look)
++enum class MilitaryLook : unsigned
++{
++    Tint,  ///< a soft spot in the colour of the owner (as the first prototype, now on the ground only)
++    Lines, ///< lines of the strength like contour lines, one per step, the outermost at the reach of the land
++    Aura   ///< an aura the size of the reach of the land, its colour the glow of the strength, a bright edge
++};
++constexpr unsigned NUM_MILITARY_LOOKS = 3;
++
+ /// The military view: a heat spot of the strength under every military building in the colour of its owner, a small
+ /// mark for its coins
+ class MilitaryRenderer final : public Renderer
+ {
+ public:
+-    /// radius of the heat in nodes, opacity from 0 to 1
+-    MilitaryRenderer(float heatRadiusNodes, float opacity) : heatRadiusNodes_(heatRadiusNodes), opacity_(opacity) {}
++    /// radius of the heat in nodes, opacity from 0 to 1, the look of the strength
++    MilitaryRenderer(float heatRadiusNodes, float opacity, MilitaryLook look = MilitaryLook::Tint)
++        : heatRadiusNodes_(heatRadiusNodes), opacity_(opacity), look_(look)
++    {}
+     std::vector<Spot> getSpots(const BuildingFacts& building) const override;
+ 
+ private:
+     float heatRadiusNodes_, opacity_;
++    MilitaryLook look_;
+ };
+ 
+ } // namespace graphicsMod::farView
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp b/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+new file mode 100644
+index 000000000..6f18801cc
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+@@ -0,0 +1,109 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewOverlay.h"
++#include "graphicsMod/GameTime.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/DevConfig.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++
++namespace graphicsMod::farView::overlay {
++
++namespace {
++    std::vector<Spot>& spots()
++    {
++        static std::vector<Spot> list;
++        return list;
++    }
++
++    constexpr float NODE_HEIGHT = 28.f;
++    /// Colours of the glow at the power 0, a third, two thirds and 1
++    constexpr std::array<std::array<float, 3>, 4> GLOW = {
++      {{0.38f, 0.07f, 0.05f}, {0.90f, 0.36f, 0.07f}, {1.00f, 0.74f, 0.22f}, {1.00f, 0.96f, 0.82f}}};
++
++    double getSeconds()
++    {
++        using Clock = std::chrono::steady_clock;
++        static const Clock::time_point start = Clock::now();
++        return devConfig::isReproducible() ? gameTime::getSeconds()
++                                           : std::chrono::duration<double>(Clock::now() - start).count();
++    }
++
++    float getShare(const reg::Key key) { return static_cast<float>(reg::value(key)) / 100.f; }
++} // namespace
++
++Params getParams()
++{
++    return Params{static_cast<float>(reg::value(reg::Key::far_view_aura_edge_px)),
++                  getShare(reg::Key::far_view_aura_fill_percent), getShare(reg::Key::far_view_aura_flicker_percent),
++                  getShare(reg::Key::far_view_aura_merge_percent)};
++}
++
++void begin()
++{
++    spots().clear();
++}
++
++void add(const Spot& spot)
++{
++    if(spots().size() < MAX_SPOTS)
++        spots().push_back(spot);
++}
++
++const std::vector<Spot>& getSpots()
++{
++    return spots();
++}
++
++std::array<float, 3> getGlowColour(const float power)
++{
++    const float p = std::clamp(power, 0.f, 1.f);
++    const float scaled = p * 3.f;
++    const auto step = std::min(static_cast<size_t>(scaled), size_t{2});
++    const float t = scaled - static_cast<float>(step);
++    std::array<float, 3> colour{};
++    for(size_t i = 0; i < 3; i++)
++        colour[i] = GLOW[step][i] + (GLOW[step + 1][i] - GLOW[step][i]) * t;
++    return colour;
++}
++
++unsigned getNumLines(const float power)
++{
++    return 1u + std::min(static_cast<unsigned>(std::clamp(power, 0.f, 1.f) * static_cast<float>(MAX_LINES - 1) + 0.01f),
++                         MAX_LINES - 1);
++}
++
++float getReachDistance(const float dx, const float dy)
++{
++    const float v = std::abs(dy) / NODE_HEIGHT;
++    const float h = (std::abs(dx) + std::abs(dy)) / (2.f * NODE_HEIGHT);
++    return std::sqrt(std::sqrt((v * v * v * v) + (h * h * h * h)));
++}
++
++void upload(const unsigned program, const DrawPoint& mapOffset)
++{
++    const auto count = static_cast<GLint>(spots().size());
++    glUniform1i(glGetUniformLocation(program, "fvCount"), count);
++    if(count == 0)
++        return;
++    std::vector<GLfloat> a, b;
++    for(const Spot& spot : spots())
++    {
++        a.insert(a.end(), {spot.x + static_cast<float>(mapOffset.x), spot.y + static_cast<float>(mapOffset.y),
++                           spot.radius, spot.strength});
++        b.insert(b.end(), {static_cast<float>((spot.color >> 16) & 0xFF) / 255.f,
++                           static_cast<float>((spot.color >> 8) & 0xFF) / 255.f,
++                           static_cast<float>(spot.color & 0xFF) / 255.f, static_cast<float>(spot.kind)});
++    }
++    glUniform4fv(glGetUniformLocation(program, "fvA"), count, a.data());
++    glUniform4fv(glGetUniformLocation(program, "fvB"), count, b.data());
++    const Params p = getParams();
++    glUniform4f(glGetUniformLocation(program, "fvP"), p.edgePx, p.fill, p.flicker, p.merge);
++    glUniform1f(glGetUniformLocation(program, "fvTime"), static_cast<float>(std::fmod(getSeconds(), 1000.0)));
++}
++
++} // namespace graphicsMod::farView::overlay
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+new file mode 100644
+index 000000000..11f09bcbf
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+@@ -0,0 +1,169 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Overlay of the views of the far view (FarViewOverlay.h), included by the colour pass of the map look. It needs
++// planOrigin and planScale (the pixel of the map at a pixel of the screen) and the sampler cover.
++// Spots: fvA = (x, y in pixels of the map, radius, strength), fvB = (colour rgb, kind). Kinds: 0 a soft round light
++// on
++// the ground (radius in pixels), 1 lines of the strength (radius = reach in nodes), 2 an aura of the reach (nodes),
++// 3 a mark that shines over everything (pixels).
++#ifndef GRAPHICS_MOD_FAR_VIEW_OVERLAY_GLSL
++#define GRAPHICS_MOD_FAR_VIEW_OVERLAY_GLSL
++
++#define FV_MAX 96
++uniform int fvCount;
++uniform vec4 fvA[FV_MAX];
++uniform vec4 fvB[FV_MAX];
++// Width of the edge in pixels of the map, colour inside of it, flicker, merge (0 maximum, 1 sum of the field)
++uniform vec4 fvP;
++uniform float fvTime;
++
++// Value of the aura field at its rim, and the ln of it (the field falls as T ^ (r ^ 4) with r the distance in reaches)
++const float FV_RIM = 0.4;
++const float FV_LN_RIM = 0.9163;
++
++float fvHash(vec2 p)
++{
++    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
++}
++
++float fvNoise(vec2 p)
++{
++    vec2 i = floor(p);
++    vec2 f = fract(p);
++    f = f * f * (3.0 - 2.0 * f);
++    return mix(mix(fvHash(i), fvHash(i + vec2(1.0, 0.0)), f.x), mix(fvHash(i + vec2(0.0, 1.0)), fvHash(i + vec2(1.0, 1.0)), f.x), f.y);
++}
++
++// Glow of a power: dark red matt, orange, gold, white hot (the brightness only rises; FarViewOverlay::getGlowColour)
++vec3 fvGlow(float power)
++{
++    float p = clamp(power, 0.0, 1.0) * 3.0;
++    vec3 c0 = vec3(0.38, 0.07, 0.05);
++    vec3 c1 = vec3(0.90, 0.36, 0.07);
++    vec3 c2 = vec3(1.00, 0.74, 0.22);
++    vec3 c3 = vec3(1.00, 0.96, 0.82);
++    if(p < 1.0)
++        return mix(c0, c1, p);
++    if(p < 2.0)
++        return mix(c1, c2, p - 1.0);
++    return mix(c2, c3, p - 2.0);
++}
++
++// Distance in nodes as a rounded hexagon (the reach of the land), its gradient in nodes per pixel in g
++float fvReach(vec2 d, out vec2 g)
++{
++    vec2 a = abs(d);
++    float v = a.y / 28.0;
++    float h = (a.x + a.y) / 56.0;
++    float s = v * v * v * v + h * h * h * h;
++    float r = sqrt(sqrt(s));
++    float r3 = max(r * r * r, 1e-4);
++    g = vec2(h * h * h * sign(d.x) / 56.0, (v * v * v / 28.0 + h * h * h / 56.0) * sign(d.y)) / r3;
++    return r;
++}
++
++// Layer over: premultiplied top over the layers below
++vec4 fvOver(vec4 below, vec3 colour, float alpha)
++{
++    return vec4(colour * alpha + below.rgb * (1.0 - alpha), alpha + below.a * (1.0 - alpha));
++}
++
++// The overlay at the pixel w of the map: ink (premultiplied colour, opacity) laid over the ground, add the light added
++// onto it, mark the light of the marks added onto everything
++void fvOverlay(vec2 w, out vec4 ink, out vec3 add, out vec3 mark)
++{
++    ink = vec4(0.0);
++    add = vec3(0.0);
++    mark = vec3(0.0);
++    float edge = fvP.x;
++    // Aura: sum and maximum of the fields, the power of the strongest and the mean by field
++    float fSum = 0.0, fMax = 0.0, pWeighted = 0.0, pMax = 0.0;
++    // Lines: the nearest building by its reach
++    float nearR = 1e9, nearPower = 0.0, nearReach = 1.0;
++    vec2 nearGrad = vec2(0.0);
++    for(int i = 0; i < FV_MAX; i++)
++    {
++        if(i >= fvCount)
++            break;
++        vec4 a = fvA[i];
++        vec4 b = fvB[i];
++        vec2 d = w - a.xy;
++        int kind = int(b.w + 0.5);
++        if(kind == 0 || kind == 3)
++        {
++            float rr = dot(d, d) / (a.z * a.z);
++            if(rr < 1.0)
++            {
++                float f = (1.0 - rr) * (1.0 - rr);
++                if(kind == 0)
++                    add = max(add, b.rgb * a.w * f);
++                else
++                    mark = max(mark, b.rgb * a.w * f);
++            }
++            continue;
++        }
++        if(abs(d.x) > 80.0 * a.z || abs(d.y) > 40.0 * a.z)
++            continue;
++        vec2 g;
++        float r = fvReach(d, g) / a.z;
++        if(kind == 2)
++        {
++            float f = exp(-FV_LN_RIM * r * r * r * r);
++            fSum += f;
++            fMax = max(fMax, f);
++            pWeighted += f * a.w;
++            if(r < 1.15)
++                pMax = max(pMax, a.w);
++        } else if(r < nearR)
++        {
++            nearR = r;
++            nearPower = a.w;
++            nearReach = a.z;
++            nearGrad = g;
++        }
++    }
++    // (the derivatives are taken for every pixel, outside of the branches)
++    float merge = fvP.w;
++    float field = mix(fMax, fSum, merge);
++    float slope = length(vec2(dFdx(field), dFdy(field)));
++    if(fSum > 0.01)
++    {
++        // Distance to the rim in pixels of the map, positive inside; the rim breathes a little like embers
++        float sd = (field - FV_RIM) / max(slope, 1e-6) * abs(planScale.x);
++        sd = clamp(sd, -4.0 * edge, 4.0 * edge);
++        float power = mix(pMax, pWeighted / max(fSum, 1e-4), merge);
++        if(pMax <= 0.0)
++            power = pWeighted / max(fSum, 1e-4);
++        float lively = 0.5 + power;
++        float n = fvNoise(w / 90.0 + vec2(fvTime * 0.12 * lively, -fvTime * 0.07 * lively));
++        float n2 = fvNoise(w / 37.0 + vec2(-fvTime * 0.31 * lively, fvTime * 0.19));
++        float flicker = fvP.z * (0.6 + 0.6 * power);
++        sd += edge * 0.35 * flicker * (2.0 * n - 1.0);
++        vec3 glow = fvGlow(power);
++        float inside = smoothstep(0.0, edge * 0.2, sd);
++        float fillA = fvP.y * smoothstep(0.0, edge * 0.6, sd);
++        float rimA = inside * (1.0 - smoothstep(edge * 0.2, edge, sd)) * 0.9 * (1.0 - flicker * 0.3 * n2);
++        float saumA = 0.7 * smoothstep(-edge * 0.9, -edge * 0.05, sd) * (1.0 - smoothstep(0.0, edge * 0.3, sd));
++        vec3 rimColour = mix(glow, vec3(1.0, 0.95, 0.8), 0.2 + 0.2 * power) * (1.0 + 0.3 * power);
++        ink = fvOver(ink, glow, fillA);
++        ink = fvOver(ink, vec3(0.07, 0.03, 0.02), saumA);
++        ink = fvOver(ink, rimColour, rimA);
++    }
++    if(nearR < 1.3)
++    {
++        // Lines like contour lines: one per step of the strength, the outermost at the reach of the land
++        float count = 1.0 + floor(clamp(nearPower, 0.0, 1.0) * 5.0 + 0.01);
++        float t = nearR * count;
++        float line = clamp(floor(t + 0.5), 1.0, count);
++        float qPx = abs(t - line) / max(count * length(nearGrad) / nearReach, 1e-6);
++        float coreA = 1.0 - smoothstep(edge * 0.12, edge * 0.3, qPx);
++        float saumA = 0.7 * (1.0 - smoothstep(edge * 0.3, edge * 0.8, qPx));
++        vec3 core = mix(fvGlow(nearPower), vec3(1.0, 0.95, 0.8), 0.35);
++        ink = fvOver(ink, vec3(0.07, 0.03, 0.02), saumA);
++        ink = fvOver(ink, core, coreA);
++    }
++}
++
++#endif
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.h b/libs/s25main/graphicsMod/farview/FarViewOverlay.h
+new file mode 100644
+index 000000000..f58c1cced
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.h
+@@ -0,0 +1,52 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "DrawPoint.h"
++#include "graphicsMod/farview/FarViewRenderer.h"
++#include <array>
++#include <vector>
++
++/// The overlay of the views of the far view: the spots of a frame (FarViewGame collects them) are drawn by the colour
++/// pass of the map look (FarViewOverlay.glsl) over the ground only: buildings, trees, rocks and figures are not
++/// touched, the marks (coins) shine over them. Display only: reads nothing of the game but what FarViewGame gave.
++namespace graphicsMod::farView::overlay {
++
++/// Most spots the shader holds (the rest of a frame is dropped)
++constexpr unsigned MAX_SPOTS = 96;
++
++/// The values of the settings in their units
++struct Params
++{
++    float edgePx;       ///< "far_view_aura_edge_px": width of the bright edge in pixels of the world
++    float fill;         ///< "far_view_aura_fill_percent" as a share: colour inside of the edge
++    float flicker;      ///< "far_view_aura_flicker_percent" as a share
++    float merge;        ///< "far_view_aura_merge_percent" as a share: 0 maximum of the single auras, 1 sum of the field
++};
++Params getParams();
++
++/// A new frame of objects starts: the spots of the frame before are gone
++void begin();
++/// A spot of this frame (centre as the objects draw it)
++void add(const Spot& spot);
++/// Spots collected in this frame
++const std::vector<Spot>& getSpots();
++
++/// Colour of the glow of a power from 0 (dark red, matt) over orange and gold to 1 (white hot): the brightness only
++/// rises with the power, so it reads without telling the hues apart. The shader has the same ramp.
++std::array<float, 3> getGlowColour(float power);
++/// Number of lines of the lines look for a power from 0 to 1: one for the weakest, MAX_LINES for the strongest
++constexpr unsigned MAX_LINES = 6;
++unsigned getNumLines(float power);
++/// The distance of a map offset (dx, dy in world pixels) to the centre of a building in nodes: the reach of the land
++/// as a rounded hexagon (a node is 56 pixels wide and 28 high, the rows stand half a node apart). The shader has the
++/// same measure.
++float getReachDistance(float dx, float dy);
++
++/// Sets the uniforms of the overlay of this frame in the colour program (bound): the spots moved by mapOffset (the
++/// objects are drawn this far before the map), the values of the settings and the time. No spots: only the count 0.
++void upload(unsigned program, const DrawPoint& mapOffset);
++
++} // namespace graphicsMod::farView::overlay
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp b/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
+index dae268caf..bbd5ae916 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewRenderer.cpp
+@@ -22,7 +22,8 @@ const Renderer* getRenderer(const View view)
+     switch(view)
+     {
+         case View::Military:
+-            military = MilitaryRenderer(static_cast<float>(reg::value(reg::Key::far_view_heat_radius)), getOpacity());
++            military = MilitaryRenderer(static_cast<float>(reg::value(reg::Key::far_view_heat_radius)), getOpacity(),
++                                        static_cast<MilitaryLook>(reg::value(reg::Key::far_view_military_look)));
+             return &military;
+         case View::Economy:
+             economy = EconomyRenderer(static_cast<float>(reg::value(reg::Key::far_view_spot_radius)), getOpacity());
+diff --git a/libs/s25main/graphicsMod/farview/FarViewRenderer.h b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+index b397337ab..240dfff57 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewRenderer.h
++++ b/libs/s25main/graphicsMod/farview/FarViewRenderer.h
+@@ -32,16 +32,29 @@ struct BuildingFacts
+     unsigned color = 0;
+     std::array<unsigned, NUM_RANKS> soldiersByRank{};
+     bool coinsAccepted = false;
++    /// Reach of the land of the building in nodes as the game gives it (fixed per type, not by the soldiers)
++    unsigned reachNodes = 8;
+     /// Productivity in per cent as the window of the building shows it (0 to 100)
+     unsigned productivity = 0;
+ };
+ 
+-/// A round light of a view, drawn into the glow of the far view: centre and radius in world pixels, strength 0 to 1,
+-/// colour 0xAARRGGBB (alpha ignored)
++/// What a Spot looks like on the map
++enum class SpotKind : unsigned
++{
++    Round, ///< a soft round light of the colour, on the ground only (radius in world pixels)
++    Lines, ///< lines of the strength round the building like contour lines, on the ground only (radius in nodes)
++    Aura,  ///< an aura of the reach with a bright edge, on the ground only (radius in nodes)
++    Mark   ///< a small mark that shines over the building too (radius in world pixels)
++};
++
++/// A mark of a view on the map, drawn by the overlay of the far view (FarViewOverlay): centre in world pixels, radius
++/// (pixels or nodes by the kind), strength 0 to 1 (the power of the building for Lines and Aura), colour 0xAARRGGBB
++/// (alpha ignored)
+ struct Spot
+ {
+     float x, y, radius, strength;
+     unsigned color;
++    SpotKind kind = SpotKind::Round;
+ };
+ 
+ /// The graphic side of a view: what it draws for a building. It knows nothing of how the view got chosen (FarViewMode,
+diff --git a/tests/s25Main/simple/testFarViewOverlay.cpp b/tests/s25Main/simple/testFarViewOverlay.cpp
+new file mode 100644
+index 000000000..14494d21c
+--- /dev/null
++++ b/tests/s25Main/simple/testFarViewOverlay.cpp
+@@ -0,0 +1,95 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewMilitary.h"
++#include "graphicsMod/farview/FarViewOverlay.h"
++#include <boost/test/unit_test.hpp>
++
++namespace farView = graphicsMod::farView;
++namespace overlay = graphicsMod::farView::overlay;
++
++namespace {
++float getBrightness(const std::array<float, 3>& c)
++{
++    return (0.2126f * c[0]) + (0.7152f * c[1]) + (0.0722f * c[2]);
++}
++
++farView::BuildingFacts makeFortress(unsigned reach, unsigned soldiers)
++{
++    farView::BuildingFacts facts;
++    facts.kind = farView::BuildingFacts::Kind::Military;
++    facts.soldiersByRank = {soldiers, 0, 0, 0, 0};
++    facts.reachNodes = reach;
++    return facts;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(FarViewOverlaySuite)
++
++BOOST_AUTO_TEST_CASE(GlowRisesInBrightnessWithThePower)
++{
++    // Readable without telling hues apart: the brightness never falls as the power rises
++    float last = -1.f;
++    for(unsigned i = 0; i <= 100; i++)
++    {
++        const float brightness = getBrightness(overlay::getGlowColour(static_cast<float>(i) / 100.f));
++        BOOST_TEST(brightness >= last);
++        last = brightness;
++    }
++    // No green: the red always leads
++    for(unsigned i = 0; i <= 10; i++)
++    {
++        const auto colour = overlay::getGlowColour(static_cast<float>(i) / 10.f);
++        BOOST_TEST(colour[0] >= colour[1]);
++        BOOST_TEST(colour[1] >= colour[2]);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(NumberOfLinesGrowsWithThePower)
++{
++    BOOST_TEST(overlay::getNumLines(0.f) == 1u);
++    BOOST_TEST(overlay::getNumLines(1.f) == overlay::MAX_LINES);
++    unsigned last = 0;
++    for(unsigned i = 0; i <= 100; i++)
++    {
++        const unsigned lines = overlay::getNumLines(static_cast<float>(i) / 100.f);
++        BOOST_TEST(lines >= last);
++        last = lines;
++    }
++}
++
++BOOST_AUTO_TEST_CASE(ReachDistanceInNodes)
++{
++    BOOST_TEST(overlay::getReachDistance(0.f, 0.f) == 0.f);
++    // Along a row a node is 56 pixels, up the rows 28
++    BOOST_TEST(overlay::getReachDistance(56.f * 5.f, 0.f) == 5.f, boost::test_tools::tolerance(0.001));
++    BOOST_TEST(overlay::getReachDistance(0.f, 28.f * 5.f) == 5.f, boost::test_tools::tolerance(0.01));
++    BOOST_TEST(overlay::getReachDistance(-56.f, 0.f) == overlay::getReachDistance(56.f, 0.f));
++}
++
++BOOST_AUTO_TEST_CASE(SizeIsTheReachOfTheTypeNeverTheSoldiers)
++{
++    const farView::MilitaryRenderer renderer(6.f, 1.f, farView::MilitaryLook::Aura);
++    const auto few = renderer.getSpots(makeFortress(11, 1));
++    const auto many = renderer.getSpots(makeFortress(11, 12));
++    BOOST_REQUIRE_EQUAL(few.size(), 2u);
++    BOOST_CHECK(few[0].kind == farView::SpotKind::Aura);
++    BOOST_TEST(few[0].radius == 11.f);
++    BOOST_TEST(many[0].radius == few[0].radius);
++    BOOST_TEST(many[0].strength > few[0].strength);
++    // The mark of the coins shines over the building
++    BOOST_CHECK(few[1].kind == farView::SpotKind::Mark);
++}
++
++BOOST_AUTO_TEST_CASE(OverlayHoldsAtMostItsSpots)
++{
++    overlay::begin();
++    for(unsigned i = 0; i < overlay::MAX_SPOTS + 5; i++)
++        overlay::add(farView::Spot{0.f, 0.f, 1.f, 1.f, 0u});
++    BOOST_TEST(overlay::getSpots().size() == overlay::MAX_SPOTS);
++    overlay::begin();
++    BOOST_TEST(overlay::getSpots().empty());
++}
++
++BOOST_AUTO_TEST_SUITE_END()

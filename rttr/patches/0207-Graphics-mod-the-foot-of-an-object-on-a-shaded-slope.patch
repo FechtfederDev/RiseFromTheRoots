@@ -1,0 +1,141 @@
+From fa80a3a9fd89de1c058dae1a6b4aba3e19d3cafb Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 207/677] Graphics mod: the foot of an object on a shaded slope
+ in its shade, fading out upwards
+
+---
+ libs/s25main/graphicsMod/WallLight.cpp | 38 ++++++++++++++++++++++++--
+ libs/s25main/graphicsMod/WallLight.h   | 15 ++++++++++
+ tests/s25Main/simple/testWallLight.cpp | 22 +++++++++++++++
+ 3 files changed, 73 insertions(+), 2 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/WallLight.cpp b/libs/s25main/graphicsMod/WallLight.cpp
+index cad166627..c63d047c9 100644
+--- a/libs/s25main/graphicsMod/WallLight.cpp
++++ b/libs/s25main/graphicsMod/WallLight.cpp
+@@ -322,6 +322,24 @@ SlopeEffect getFullShadowEffect(unsigned slopeLevel)
+     return getSlopeEffect(groundStops(groundShade(0)), slopeLevel);
+ }
+ 
++float getSlopeFootHeight()
++{
++    static const reg::Entry* const entry = reg::find("wall_light_slope_foot");
++    return entry ? static_cast<float>(reg::value(reg::keyOf(*entry))) : 0.f;
++}
++
++SlopeFoot getSlopeFoot(const float groundStops, const unsigned slopeLevel, const float height)
++{
++    SlopeFoot foot;
++    if(!(height > 0.f))
++        return foot;
++    foot.effect = getSlopeEffect(groundStops, slopeLevel);
++    // Shadow at the foot (lit 0 at h = 0), the sun from the height up (lit 1)
++    foot.center = height / 2.f;
++    foot.ramp = height;
++    return foot;
++}
++
+ NodeScope::NodeScope(const frame::FrameContext& context, const GameWorldBase& world, const MapPoint pt,
+                      const float footY)
+     : set_(state().recording)
+@@ -447,6 +465,13 @@ bool getMaskBody(uint8_t layer, GLfloat minAlpha, maskProgram::Values& values, G
+     const float sunRamp = sun ? getSunRamp(*sun, getSunHeight()) : 0.f;
+     const float sunCenter = sun ? getSunCenter(*sun, getSunHeight()) : 0.f;
+     const bool sunShades = sun && sunCenter > -sunRamp / 2.f;
++    // With the sun height an object on a shaded slope that the terrain does not hide keeps the shade of the slope at
++    // its foot (wall_light_slope_foot)
++    const SlopeFoot foot = sun && !sunShades ?
++                             getSlopeFoot(groundStopsAtNode(*s.world, s.node), getSlope(), getSlopeFootHeight()) :
++                             SlopeFoot{};
++    const float footSteps = toSteps(foot.effect);
++    const bool footShades = footSteps <= -0.5f;
+     SlopeEffect slope;
+     float offsetSteps = 0.f;
+     lightTexture = s.lightTexture;
+@@ -458,8 +483,9 @@ bool getMaskBody(uint8_t layer, GLfloat minAlpha, maskProgram::Values& values, G
+             return false;
+         if(sun)
+         {
+-            // With the sun height: only where the terrain may hide some of it
+-            if(!sunShades || !(toSteps(getFullShadowEffect(getSlope())) <= -0.5f))
++            // With the sun height: only where the terrain may hide some of it or the foot stands on a shaded slope
++            const bool sunDarkens = sunShades && toSteps(getFullShadowEffect(getSlope())) <= -0.5f;
++            if(!sunDarkens && !footShades)
+                 return false;
+         } else
+         {
+@@ -501,6 +527,14 @@ bool getMaskBody(uint8_t layer, GLfloat minAlpha, maskProgram::Values& values, G
+         values.shadow = {sunCenter, sunRamp};
+         values.steps = static_cast<float>(SUN_STEPS[getSunHeight()]);
+         values.full = {full.sunScale, toSteps(full)};
++    } else if(footShades)
++    {
++        // The foot as an object whose foot the terrain hides, with the effect of the slope as the full shadow
++        values.mode = maskProgram::Mode::Sun;
++        values.foot = s.footY;
++        values.shadow = {foot.center, foot.ramp};
++        values.steps = 0.f;
++        values.full = {foot.effect.sunScale, footSteps};
+     } else
+     {
+         values.mode = maskProgram::Mode::Light;
+diff --git a/libs/s25main/graphicsMod/WallLight.h b/libs/s25main/graphicsMod/WallLight.h
+index 99cfb85a0..94f3c28df 100644
+--- a/libs/s25main/graphicsMod/WallLight.h
++++ b/libs/s25main/graphicsMod/WallLight.h
+@@ -134,6 +134,21 @@ SlopeEffect getSlopeEffect(float groundStops, unsigned level);
+ /// (groundShade(0)) with the strength of wall_light_slope; at strength 0.6 the -1.9 stops of the ground at
+ /// terrain_shadow level 2
+ SlopeEffect getFullShadowEffect(unsigned slopeLevel);
++/// Setting "wall_light_slope_foot": with wall_light_sun_height an object on a shaded slope that the terrain does not
++/// hide takes on the shade of the slope (wall_light_slope) at its foot, fading out up to this height above the foot in
++/// world pixels; 0 off (it stays in the sun). Read by its key: without the setting 0.
++float getSlopeFootHeight();
++/// Foot of an object on a shaded slope (wall_light_slope_foot): the effect of the slope at the foot and the ramp up to
++/// the sun as the mask shader takes it for the sun height (getObjectLit with this center and width, level 1)
++struct SlopeFoot
++{
++    SlopeEffect effect;
++    float center = 0.f;
++    float ramp = 0.f;
++};
++/// That of an object on ground with this light in stops (groundStops) for a height of the ramp; no effect on flat
++/// ground, on sunny slopes and for a height of 0
++SlopeFoot getSlopeFoot(float groundStops, unsigned slopeLevel, float height);
+ /// GameWorldView::drawObject: the node of the object drawn now (mean ground of the node and its neighbours west,
+ /// north west and north east, where big buildings stand) and its foot. Only stored while the mask pass records the
+ /// light.
+diff --git a/tests/s25Main/simple/testWallLight.cpp b/tests/s25Main/simple/testWallLight.cpp
+index 46d445e1f..10165ff67 100644
+--- a/tests/s25Main/simple/testWallLight.cpp
++++ b/tests/s25Main/simple/testWallLight.cpp
+@@ -260,6 +260,28 @@ BOOST_AUTO_TEST_CASE(ObjectInTheSunOnOpenGround)
+     }
+ }
+ 
++BOOST_AUTO_TEST_CASE(FootOnAShadedSlope)
++{
++    // Off without the setting and for a height of 0; flat ground and sunny slopes stay as they are
++    BOOST_TEST(wl::getSlopeFootHeight() == 0.f);
++    const float shaded = wl::groundStops(wl::groundShade(0));
++    BOOST_TEST(wl::getSlopeFoot(shaded, 2, 0.f).effect.offset == 0.f);
++    BOOST_TEST(wl::getSlopeFoot(0.f, 2, 24.f).effect.offset == 0.f);
++    // On a shaded slope the foot takes the effect of the slope, fading out up to the height
++    const wl::SlopeFoot foot = wl::getSlopeFoot(shaded, 2, 24.f);
++    const wl::SlopeEffect slope = wl::getSlopeEffect(shaded, 2);
++    BOOST_TEST(foot.effect.offset == slope.offset);
++    BOOST_TEST(foot.effect.sunScale == slope.sunScale);
++    BOOST_TEST(foot.effect.offset < 0.f);
++    // Share of the sun as the mask shader takes it (mode Sun, no steps)
++    const auto lit = [&](float h) { return std::clamp((std::max(h, 0.f) - foot.center) / foot.ramp + 0.5f, 0.f, 1.f); };
++    BOOST_TEST(lit(-5.f) == 0.f);
++    BOOST_TEST(lit(0.f) == 0.f);
++    BOOST_TEST(lit(12.f) == 0.5f);
++    BOOST_TEST(lit(24.f) == 1.f);
++    BOOST_TEST(lit(40.f) == 1.f);
++}
++
+ BOOST_AUTO_TEST_CASE(SunMaskValue)
+ {
+     const wl::SlopeEffect full = wl::getFullShadowEffect(2);

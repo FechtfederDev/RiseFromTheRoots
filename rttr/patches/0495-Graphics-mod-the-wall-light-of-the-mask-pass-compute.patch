@@ -1,0 +1,207 @@
+From 54147d09a2be3a21c0ae4055ddea3bdb094f62e6 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 495/677] Graphics mod: the wall light of the mask pass
+ computes what the node gives its sprites once per node
+
+---
+ libs/s25main/graphicsMod/WallLight.cpp | 96 ++++++++++++++++++++------
+ 1 file changed, 76 insertions(+), 20 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/WallLight.cpp b/libs/s25main/graphicsMod/WallLight.cpp
+index 060079627..d75aaf381 100644
+--- a/libs/s25main/graphicsMod/WallLight.cpp
++++ b/libs/s25main/graphicsMod/WallLight.cpp
+@@ -17,6 +17,7 @@
+ #include "s25util/Log.h"
+ #include <algorithm>
+ #include <cmath>
++#include <optional>
+ #include <stdexcept>
+ #include <string>
+ 
+@@ -33,6 +34,23 @@ namespace {
+         gl::Texture neutralTexture;
+     };
+ 
++    /// What getMaskBody takes from the node drawn now, the same for each of its sprites: computed by the first of them
++    struct NodeBody
++    {
++        Curve curve{};
++        float range = 0.f;
++        bool slopeOn = false;
++        /// Ground light under the object in stops (groundStopsAtNode), 0 without the slope
++        float ground = 0.f;
++        /// Shadow of the terrain at the node with the sun height, nullptr without it
++        const terrainShadow::NodeShadow* sun = nullptr;
++        float sunRamp = 0.f;
++        float sunCenter = 0.f;
++        bool sunShades = false;
++        /// Shade of the slope at the foot of an object in the sun (with the sun height)
++        SlopeFoot foot;
++    };
++
+     struct State
+     {
+         int k = 0;
+@@ -56,6 +74,8 @@ namespace {
+         unsigned lightTexture = 0;
+         PointF lightScale = PointF(1.f, 1.f);
+         unsigned sprites = 0;
++        /// getMaskBody of the node drawn now: for the layers the sun height shades, for figures and flags
++        std::array<std::optional<NodeBody>, 2> nodeBodies;
+         Stats stats;
+         Gl gl;
+     };
+@@ -168,6 +188,40 @@ namespace {
+           / 4.f;
+         return groundStops(shade);
+     }
++
++    /// The body of the node drawn now for the sprites of a layer the sun height shades (sunLayer) or not, computed once
++    /// per node
++    const NodeBody& nodeBody(State& s, const bool sunLayer)
++    {
++        std::optional<NodeBody>& cached = s.nodeBodies[sunLayer ? 0 : 1];
++        if(cached)
++            return *cached;
++        NodeBody& body = cached.emplace();
++        body.curve = getEffectiveCurve();
++        body.range = hdAssets::getLightRange();
++        body.slopeOn = getSlope() && s.world && body.curve.dark > 0.f;
++        if(!body.slopeOn)
++            return body;
++        body.ground = groundStopsAtNode(*s.world, s.node);
++        // Sun height: the shadow of the terrain at the node replaces the slope (only with the field of this map;
++        // without it the slope stays)
++        if(sunLayer && getSunHeight())
++            body.sun = nodeShadow(s.shadowField, *s.world, s.node);
++        if(!body.sun)
++            return body;
++        // The terrain may hide some of the object (lit < 1 at its foot), else it is all in the sun
++        body.sunRamp = getSunRamp(*body.sun, getSunHeight());
++        body.sunCenter = getSunCenter(*body.sun, getSunHeight());
++        body.sunShades = body.sunCenter > -body.sunRamp / 2.f;
++        // With the sun height an object on a shaded slope that the terrain does not hide keeps the shade of the slope
++        // at its foot (wall_light_slope_foot)
++        if(!body.sunShades)
++            body.foot = getSlopeFoot(body.ground, getSlope(), getSlopeFootHeight());
++        return body;
++    }
++
++    /// The node drawn now changed: getMaskBody computes its body again
++    void forgetNodeBodies(State& s) { s.nodeBodies = {}; }
+ } // namespace
+ 
+ static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::wall_light).maxValue);
+@@ -184,6 +238,7 @@ unsigned getLevel()
+ void setK(int hundredths)
+ {
+     state().k = std::clamp(hundredths, -MAX_K, MAX_K);
++    forgetNodeBodies(state());
+ }
+ 
+ int getK()
+@@ -221,6 +276,7 @@ float getK(unsigned level, int hundredths)
+ void setFarKeep(float keep)
+ {
+     state().farKeep = keep;
++    forgetNodeBodies(state());
+ }
+ 
+ Curve getEffectiveCurve()
+@@ -367,13 +423,17 @@ NodeScope::NodeScope(const frame::FrameContext& context, const GameWorldBase& wo
+         state().shadowField = context.world.shadowField;
+         state().node = pt;
+         state().footY = footY;
++        forgetNodeBodies(state());
+     }
+ }
+ 
+ NodeScope::~NodeScope()
+ {
+     if(set_)
++    {
+         state().world = nullptr;
++        forgetNodeBodies(state());
++    }
+ }
+ 
+ void setView(bool on)
+@@ -420,6 +480,7 @@ bool beginMask()
+     s.sprites = s.slopeSprites = s.objectSprites = s.sunSprites = 0;
+     s.slopeMin = 0.f;
+     s.world = nullptr;
++    forgetNodeBodies(s);
+     if(!isWanted() || !ensurePrograms())
+         return false;
+     s.recording = true;
+@@ -437,6 +498,7 @@ void endMask()
+     s.stats.objectSprites = s.objectSprites;
+     s.stats.sunSprites = s.sunSprites;
+     s.world = nullptr;
++    forgetNodeBodies(s);
+     s.stats.shown = false;
+ }
+ 
+@@ -463,30 +525,24 @@ bool getMaskBody(uint8_t layer, GLfloat minAlpha, maskProgram::Values& values, G
+     State& s = state();
+     if(!s.recording)
+         return false;
+-    const Curve curve = getEffectiveCurve();
+-    const bool slopeOn = getSlope() && s.world && curve.dark > 0.f;
+-    const float range = hdAssets::getLightRange();
++    // (not for figures and flags)
++    const bool sunLayer = layer != static_cast<uint8_t>(captureMask::Layer::Figure)
++                          && layer != static_cast<uint8_t>(captureMask::Layer::Flag);
++    const NodeBody& body = nodeBody(s, sunLayer);
++    const Curve& curve = body.curve;
++    const bool slopeOn = body.slopeOn;
++    const float range = body.range;
+     // Slope in steps of the mask (one step = 2/127 of the range), offset divided by k of the shadow side so that the
+     // darkening in the image is strength * ground light
+     const auto toSteps = [&](const SlopeEffect& e) {
+         const float steps = range > 0.f ? e.offset / curve.dark * 127.f / (2.f * range) : 0.f;
+         return std::isfinite(steps) ? steps : 0.f;
+     };
+-    // Sun height: the shadow of the terrain at the node replaces the slope (not for figures and flags, and only with
+-    // the field of this map; without it the slope stays)
+-    const terrainShadow::NodeShadow* sun = nullptr;
+-    if(slopeOn && getSunHeight() && layer != static_cast<uint8_t>(captureMask::Layer::Figure)
+-       && layer != static_cast<uint8_t>(captureMask::Layer::Flag))
+-        sun = nodeShadow(s.shadowField, *s.world, s.node);
+-    // The terrain may hide some of the object (lit < 1 at its foot), else it is all in the sun
+-    const float sunRamp = sun ? getSunRamp(*sun, getSunHeight()) : 0.f;
+-    const float sunCenter = sun ? getSunCenter(*sun, getSunHeight()) : 0.f;
+-    const bool sunShades = sun && sunCenter > -sunRamp / 2.f;
+-    // With the sun height an object on a shaded slope that the terrain does not hide keeps the shade of the slope at
+-    // its foot (wall_light_slope_foot)
+-    const SlopeFoot foot = sun && !sunShades ?
+-                             getSlopeFoot(groundStopsAtNode(*s.world, s.node), getSlope(), getSlopeFootHeight()) :
+-                             SlopeFoot{};
++    const terrainShadow::NodeShadow* sun = body.sun;
++    const float sunRamp = body.sunRamp;
++    const float sunCenter = body.sunCenter;
++    const bool sunShades = body.sunShades;
++    const SlopeFoot& foot = body.foot;
+     const float footSteps = toSteps(foot.effect);
+     const bool footShades = footSteps <= -0.5f;
+     SlopeEffect slope;
+@@ -506,7 +562,7 @@ bool getMaskBody(uint8_t layer, GLfloat minAlpha, maskProgram::Values& values, G
+                 return false;
+         } else
+         {
+-            slope = getSlopeEffect(groundStopsAtNode(*s.world, s.node), getSlope());
++            slope = getSlopeEffect(body.ground, getSlope());
+             offsetSteps = toSteps(slope);
+             // Rounded to no step the mask would say neutral, the same as no light
+             if(!(offsetSteps <= -0.5f))
+@@ -522,7 +578,7 @@ bool getMaskBody(uint8_t layer, GLfloat minAlpha, maskProgram::Values& values, G
+         // Slope: the mean ground under the object (not with the sun height: an object in the sun stays as it is)
+         if(slopeOn && !sun)
+         {
+-            const float g = groundStopsAtNode(*s.world, s.node);
++            const float g = body.ground;
+             slope = getSlopeEffect(g, getSlope());
+             if(g < 0.f)
+             {

@@ -1,0 +1,517 @@
+From 5d915d8334c1321e16c8594c8f82a5ecbad15253 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 544/677] Graphics mod: colour of the mountains per landscape
+
+Hue in degrees, saturation and brightness in percent per landscape change the colour drawn for the rock terrains
+(surface, soft transitions and edges) in CIE Lab, while the mountain look is on, so the rock can be brought closer
+to the colours of the original. The values stand on the page of values Colour of the mountains of the developer
+menu. With all values 0 (default) the shader skips the change and the picture stays bit for bit.
+
+The functions of CIE Lab move from the colour balance into core/glsl/color.glsl, shared by both.
+---
+ libs/s25main/graphicsMod/GraphicsModMenu.cpp  |  12 ++
+ .../s25main/graphicsMod/TerrainHookGround.cpp |   8 +-
+ libs/s25main/graphicsMod/TerrainMountain.h    |   3 +-
+ libs/s25main/graphicsMod/TerrainSurface.cpp   |   4 +-
+ .../colourbalance/ColourBalance.frag.glsl     |  21 ---
+ libs/s25main/graphicsMod/core/glsl/color.glsl |  20 +++
+ .../graphicsMod/terrain/MountainColour.cpp    |  81 ++++++++++
+ .../graphicsMod/terrain/MountainColour.glsl   |  24 +++
+ .../graphicsMod/terrain/MountainColour.h      |  47 ++++++
+ .../terrain/TerrainSurface.frag.glsl          |   3 +
+ tests/s25Main/simple/testMountainColour.cpp   | 143 ++++++++++++++++++
+ 11 files changed, 341 insertions(+), 25 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/terrain/MountainColour.cpp
+ create mode 100644 libs/s25main/graphicsMod/terrain/MountainColour.glsl
+ create mode 100644 libs/s25main/graphicsMod/terrain/MountainColour.h
+ create mode 100644 tests/s25Main/simple/testMountainColour.cpp
+
+diff --git a/libs/s25main/graphicsMod/GraphicsModMenu.cpp b/libs/s25main/graphicsMod/GraphicsModMenu.cpp
+index 5536172a3..9c52c5f03 100644
+--- a/libs/s25main/graphicsMod/GraphicsModMenu.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModMenu.cpp
+@@ -398,6 +398,18 @@ namespace graphicsMod { namespace menu {
+            {{gettext_noop("Direction of the sun (degrees)"), gettext_noop("Height of the sun (degrees)"),
+              gettext_noop("Wall light strength"), gettext_noop("Foot on a shaded slope"),
+              gettext_noop("Grass colour of the colour world")}}},
++          {gettext_noop("Colour of the mountains"),
++           Key::mountain_look,
++           {{Key::mountain_colour_hue_deg, Key::mountain_colour_saturation_percent,
++             Key::mountain_colour_brightness_percent, Key::mountain_colour_wasteland_hue_deg,
++             Key::mountain_colour_wasteland_saturation_percent, Key::mountain_colour_wasteland_brightness_percent,
++             Key::mountain_colour_winter_hue_deg, Key::mountain_colour_winter_saturation_percent,
++             Key::mountain_colour_winter_brightness_percent}},
++           {{gettext_noop("Greenland: hue"), gettext_noop("Greenland: saturation"),
++             gettext_noop("Greenland: brightness"), gettext_noop("Wasteland: hue"),
++             gettext_noop("Wasteland: saturation"), gettext_noop("Wasteland: brightness"),
++             gettext_noop("Winter world: hue"), gettext_noop("Winter world: saturation"),
++             gettext_noop("Winter world: brightness")}}},
+           {gettext_noop("Lava glow"),
+            Key::lava_glow,
+            {{Key::lava_glow_reach_nodes, Key::lava_glow_strength_percent, Key::lava_glow_flicker_percent,
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index b7562375d..1fadd41b3 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -405,10 +405,13 @@ void TerrainHook::Ground::openEdgeScope(std::optional<terrainSurface::DrawScope>
+     if(!look)
+         return;
+     const MapIdx<MapTerrain> t = look->terrain;
++    // (the edges of the rock get the colour of the mountains, not the field of its material)
++    terrainMountain::Look mountain;
++    mountain.isRockTerrain = surface->mountainLooks[t.value].rock;
+     // (the edge textures of the cobble ground get its tone and scorch, not the contrast and the relief)
+     terrain.emplace(frame(), *surface->materials[t.value], period_, textureColorDivisor_, true,
+-                    surface->details[t.value], std::array<float, 2>{{0.f, 0.f}}, terrainMountain::Look(),
+-                    surface->lavaGround[t.value], nullptr, look->isHd ? getHdPaint(t) : nullptr);
++                    surface->details[t.value], std::array<float, 2>{{0.f, 0.f}}, mountain, surface->lavaGround[t.value],
++                    nullptr, look->isHd ? getHdPaint(t) : nullptr);
+ }
+ 
+ namespace {
+@@ -1041,6 +1044,7 @@ terrainMountain::Look TerrainHook::Ground::getMountainLook(MapIdx<MapTerrain> t)
+     // Rock with its material: the field of the heights is bound for it
+     terrainMountain::Look rock;
+     rock.rock = look.rock && snow_ && snow_->isRockShown();
++    rock.isRockTerrain = look.rock;
+     return rock;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/TerrainMountain.h b/libs/s25main/graphicsMod/TerrainMountain.h
+index 1fa28435d..d95ce1c26 100644
+--- a/libs/s25main/graphicsMod/TerrainMountain.h
++++ b/libs/s25main/graphicsMod/TerrainMountain.h
+@@ -97,7 +97,8 @@ private:
+ /// Look of a terrain for terrainSurface::DrawScope (the snow look takes the mean color of the snow texture)
+ struct Look
+ {
+-    bool rock = false; ///< rock (not the mountain meadow): the edge zone of the field
++    bool rock = false;          ///< rock (not the mountain meadow): the edge zone of the field
++    bool isRockTerrain = false; ///< a rock terrain, also without the field: the colour of the mountains acts on it
+     std::array<float, 3> meanColor = {{0.5f, 0.5f, 0.5f}}; ///< mean color of its texture (0..1)
+ };
+ 
+diff --git a/libs/s25main/graphicsMod/TerrainSurface.cpp b/libs/s25main/graphicsMod/TerrainSurface.cpp
+index 9fc27a489..edc81b7e4 100644
+--- a/libs/s25main/graphicsMod/TerrainSurface.cpp
++++ b/libs/s25main/graphicsMod/TerrainSurface.cpp
+@@ -20,6 +20,7 @@
+ #include "graphicsMod/core/StreamArrays.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/terrain/HdGround.h"
++#include "graphicsMod/terrain/MountainColour.h"
+ #include "graphicsMod/terrain/MountainLook.h"
+ #include "s25util/Log.h"
+ #include <glad/glad.h>
+@@ -656,7 +657,7 @@ const char* getFragmentShader()
+         return std::string("#version 120\n") + NOISE_GLSL.text() + terrainNoiseMap::getGlsl() + terrainDetail::getGlsl()
+                + terrainMountain::getGlsl() + terrainSnow::getGlsl() + terrainLavaGround::getGlsl()
+                + terrainMountainMeadow::getGlsl() + hdGround::getGlsl() + mountainLook::getGlsl()
+-               + FRAGMENT_SHADER.text();
++               + mountainColour::getGlsl() + FRAGMENT_SHADER.text();
+     });
+     return source.text();
+ }
+@@ -739,6 +740,7 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, Material m
+     terrainMountainMeadow::apply(prog->program.get(), edges ? nullptr : meadow, period);
+     hdGround::apply(prog->program.get(), isHd ? hd : nullptr, period);
+     mountainLook::apply(prog->program.get(), mountain.rock && !edges);
++    mountainColour::apply(prog->program.get(), mountain.isRockTerrain);
+     active_ = true;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/colourbalance/ColourBalance.frag.glsl b/libs/s25main/graphicsMod/colourbalance/ColourBalance.frag.glsl
+index 9b98b570b..8ee7d48ce 100644
+--- a/libs/s25main/graphicsMod/colourbalance/ColourBalance.frag.glsl
++++ b/libs/s25main/graphicsMod/colourbalance/ColourBalance.frag.glsl
+@@ -23,27 +23,6 @@ const float TERRAIN = 1.0;
+ // A pixel with a cast shadow of this strength (of 255) or more belongs to no class: light, not material
+ const float SHADOW_LIMIT = 32.0;
+ const float DARK_LIMIT = 8.0;
+-const vec3 WHITE = vec3(0.95047, 1.0, 1.08883);
+-const mat3 TO_XYZ = mat3(0.4124564, 0.2126729, 0.0193339, 0.3575761, 0.7151522, 0.1191920, 0.1804375, 0.0721750,
+-                         0.9503041);
+-const mat3 FROM_XYZ = mat3(3.2404542, -0.9692660, 0.0556434, -1.5371385, 1.8760108, -0.2040259, -0.4985314, 0.0415560,
+-                           1.0572252);
+-
+-vec3 toLab(vec3 rgb)
+-{
+-    vec3 xyz = TO_XYZ * toLinear(rgb) / WHITE;
+-    vec3 f = mix((24389.0 / 27.0 * xyz + 16.0) / 116.0, pow(xyz, vec3(1.0 / 3.0)), step(vec3(216.0 / 24389.0), xyz));
+-    return vec3(116.0 * f.y - 16.0, 500.0 * (f.x - f.y), 200.0 * (f.y - f.z));
+-}
+-
+-vec3 fromLab(vec3 lab)
+-{
+-    float fy = (lab.x + 16.0) / 116.0;
+-    vec3 f = vec3(fy + lab.y / 500.0, fy, fy - lab.z / 200.0);
+-    vec3 f3 = f * f * f;
+-    vec3 xyz = mix((116.0 * f - 16.0) / (24389.0 / 27.0), f3, step(vec3(216.0 / 24389.0), f3)) * WHITE;
+-    return toSrgb(clamp(FROM_XYZ * xyz, 0.0, 1.0));
+-}
+ 
+ // Class of a pixel of the mask: 0 building, 1 foliage, 2 ground, -1 none
+ int classAt(vec2 uv)
+diff --git a/libs/s25main/graphicsMod/core/glsl/color.glsl b/libs/s25main/graphicsMod/core/glsl/color.glsl
+index a4af19a60..833a819e7 100644
+--- a/libs/s25main/graphicsMod/core/glsl/color.glsl
++++ b/libs/s25main/graphicsMod/core/glsl/color.glsl
+@@ -13,4 +13,24 @@ vec3 toSrgb(vec3 c)
+ {
+     return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+ }
++// CIE Lab (D65 white, sRGB primaries) of an sRGB colour and back; the way back clamps to the colours sRGB can show
++const vec3 LAB_WHITE = vec3(0.95047, 1.0, 1.08883);
++const mat3 LAB_TO_XYZ = mat3(0.4124564, 0.2126729, 0.0193339, 0.3575761, 0.7151522, 0.1191920, 0.1804375, 0.0721750,
++                             0.9503041);
++const mat3 LAB_FROM_XYZ = mat3(3.2404542, -0.9692660, 0.0556434, -1.5371385, 1.8760108, -0.2040259, -0.4985314,
++                               0.0415560, 1.0572252);
++vec3 toLab(vec3 rgb)
++{
++    vec3 xyz = LAB_TO_XYZ * toLinear(rgb) / LAB_WHITE;
++    vec3 f = mix((24389.0 / 27.0 * xyz + 16.0) / 116.0, pow(xyz, vec3(1.0 / 3.0)), step(vec3(216.0 / 24389.0), xyz));
++    return vec3(116.0 * f.y - 16.0, 500.0 * (f.x - f.y), 200.0 * (f.y - f.z));
++}
++vec3 fromLab(vec3 lab)
++{
++    float fy = (lab.x + 16.0) / 116.0;
++    vec3 f = vec3(fy + lab.y / 500.0, fy, fy - lab.z / 200.0);
++    vec3 f3 = f * f * f;
++    vec3 xyz = mix((116.0 * f - 16.0) / (24389.0 / 27.0), f3, step(vec3(216.0 / 24389.0), f3)) * LAB_WHITE;
++    return toSrgb(clamp(LAB_FROM_XYZ * xyz, 0.0, 1.0));
++}
+ #endif
+diff --git a/libs/s25main/graphicsMod/terrain/MountainColour.cpp b/libs/s25main/graphicsMod/terrain/MountainColour.cpp
+new file mode 100644
+index 000000000..dcc7e5bb4
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/MountainColour.cpp
+@@ -0,0 +1,81 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/terrain/MountainColour.h"
++#include "graphicsMod/LandscapeChoice.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/terrain/MountainLook.h"
++#include <glad/glad.h>
++#include <array>
++#include <cmath>
++
++namespace graphicsMod::mountainColour {
++
++namespace {
++    using reg::Key;
++
++    const graphicsMod::glsl::Source GLSL("terrain/MountainColour.glsl");
++
++    constexpr float RADIANS_PER_DEGREE = math::PI / 180.f;
++    constexpr float PER_PERCENT = 0.01f;
++
++    struct Keys
++    {
++        Key hue;
++        Key saturation;
++        Key brightness;
++    };
++    /// Rows of the register per landscape: greenland, wasteland, winter world
++    constexpr std::array<Keys, 3> KEYS = {{
++      {Key::mountain_colour_hue_deg, Key::mountain_colour_saturation_percent, Key::mountain_colour_brightness_percent},
++      {Key::mountain_colour_wasteland_hue_deg, Key::mountain_colour_wasteland_saturation_percent,
++       Key::mountain_colour_wasteland_brightness_percent},
++      {Key::mountain_colour_winter_hue_deg, Key::mountain_colour_winter_saturation_percent,
++       Key::mountain_colour_winter_brightness_percent},
++    }};
++} // namespace
++
++Change getChange(const unsigned landscape)
++{
++    const Keys& keys = KEYS[landscape < KEYS.size() ? landscape : 0u];
++    return {reg::value(keys.hue), reg::value(keys.saturation), reg::value(keys.brightness)};
++}
++
++Change getChange()
++{
++    if(!mountainLook::hasSeam())
++        return {};
++    return getChange(landscapeChoice::getLandscape().value_or(0u));
++}
++
++Uniforms getUniforms(const Change& change)
++{
++    const float hue = static_cast<float>(change.hueDeg) * RADIANS_PER_DEGREE;
++    return {std::cos(hue), std::sin(hue), 1.f + static_cast<float>(change.saturationPercent) * PER_PERCENT,
++            1.f + static_cast<float>(change.brightnessPercent) * PER_PERCENT};
++}
++
++const char* getGlsl()
++{
++    return GLSL;
++}
++
++void apply(unsigned program, bool rock)
++{
++    static unsigned cachedProgram = 0;
++    static GLint location = -1;
++    if(cachedProgram != program)
++    {
++        cachedProgram = program;
++        location = glGetUniformLocation(program, "uMountainColour");
++    }
++    if(location < 0)
++        return;
++    const Uniforms u = getUniforms(rock ? getChange() : Change{});
++    glUniform4f(location, u.hueCos, u.hueSin, u.chroma, u.lightness);
++}
++
++} // namespace graphicsMod::mountainColour
+diff --git a/libs/s25main/graphicsMod/terrain/MountainColour.glsl b/libs/s25main/graphicsMod/terrain/MountainColour.glsl
+new file mode 100644
+index 000000000..456d774b7
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/MountainColour.glsl
+@@ -0,0 +1,24 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++
++// Colour of the rock of the mountains (mountainColour): the hue turned, the chroma and L* scaled in CIE Lab, like the
++// colour balance does it
++#include "core/glsl/color.glsl"
++// Cosine and sine of the hue turn, factor on the chroma, factor on L*; (1, 0, 1, 1) leaves the colour as it is
++uniform vec4 uMountainColour;
++const vec4 MOUNTAIN_COLOUR_NEUTRAL = vec4(1.0, 0.0, 1.0, 1.0);
++
++bool hasMountainColour()
++{
++    return uMountainColour != MOUNTAIN_COLOUR_NEUTRAL;
++}
++
++vec3 mountainColour(vec3 color)
++{
++    vec3 lab = toLab(clamp(color, 0.0, 1.0));
++    vec2 ab = uMountainColour.z * vec2(lab.y * uMountainColour.x - lab.z * uMountainColour.y,
++                                       lab.y * uMountainColour.y + lab.z * uMountainColour.x);
++    return fromLab(vec3(clamp(lab.x * uMountainColour.w, 0.0, 100.0), ab));
++}
+diff --git a/libs/s25main/graphicsMod/terrain/MountainColour.h b/libs/s25main/graphicsMod/terrain/MountainColour.h
+new file mode 100644
+index 000000000..8df1a06f8
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/MountainColour.h
+@@ -0,0 +1,47 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++/// Colour of the rock of the mountains (graphics mod), per landscape of the game: hue turned in degrees, saturation and
++/// brightness changed in percent, in CIE Lab like the colour balance (graphicsMod::colourBalance). It changes the
++/// colour drawn for the rock terrains (texture and shading; terrainKinds::isRockTerrain) while the mountain look is on,
++/// so the rock can be brought closer to the colours of the original. With all values of a landscape 0 the shader leaves
++/// the colour as it is. Display only: what the game shows does not change.
++namespace graphicsMod::mountainColour {
++
++/// Values of a landscape: hue in degrees, saturation and brightness in percent (0 each: unchanged)
++struct Change
++{
++    int hueDeg = 0;
++    int saturationPercent = 0;
++    int brightnessPercent = 0;
++
++    bool isNeutral() const { return hueDeg == 0 && saturationPercent == 0 && brightnessPercent == 0; }
++};
++
++/// Values of a landscape of the game (0 greenland, 1 wasteland, 2 winter world; the landscapes of add-ons as the
++/// greenland)
++Change getChange(unsigned landscape);
++/// Values that apply: those of the landscape of the game (the greenland outside of a game), none while the mountain
++/// look is off
++Change getChange();
++
++/// Values of the shader: the hue turn as its cosine and sine, the factors on the chroma and on L*
++struct Uniforms
++{
++    float hueCos;
++    float hueSin;
++    float chroma;
++    float lightness;
++};
++Uniforms getUniforms(const Change& change);
++
++/// GLSL 1.20: the uniform and the function of the colour (mountainColour(color)), placed before main of the terrain
++/// surface
++const char* getGlsl();
++/// Colour of the current landscape on for the terrain drawn next if it is rock, else unchanged
++void apply(unsigned program, bool rock);
++
++} // namespace graphicsMod::mountainColour
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+index 85844bf46..6a472309a 100644
+--- a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+@@ -243,6 +243,9 @@ void main()
+             color = mix(color, vec3(0.95, 0.98, 1.0), GLINT_STRENGTH * uIce * glint);
+         }
+     }
++    // Colour of the rock of the mountains per landscape (mountainColour), over all of the above
++    if(hasMountainColour())
++        color = mountainColour(color);
+     color *= 1.0 - iceRim;
+     gl_FragColor = vec4(color, alpha);
+ }
+diff --git a/tests/s25Main/simple/testMountainColour.cpp b/tests/s25Main/simple/testMountainColour.cpp
+new file mode 100644
+index 000000000..23c697a8a
+--- /dev/null
++++ b/tests/s25Main/simple/testMountainColour.cpp
+@@ -0,0 +1,143 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GlslInterface.h"
++#include "graphicsMod/GraphicsModMenu.h"
++#include "graphicsMod/LandscapeChoice.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/TerrainSurface.h"
++#include "graphicsMod/terrain/MountainColour.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <array>
++
++namespace mc = graphicsMod::mountainColour;
++namespace reg = graphicsMod::reg;
++using reg::Key;
++
++namespace {
++/// The rows per landscape (greenland, wasteland, winter world): hue, saturation, brightness
++constexpr std::array<std::array<Key, 3>, 3> KEYS = {{
++  {{Key::mountain_colour_hue_deg, Key::mountain_colour_saturation_percent, Key::mountain_colour_brightness_percent}},
++  {{Key::mountain_colour_wasteland_hue_deg, Key::mountain_colour_wasteland_saturation_percent,
++    Key::mountain_colour_wasteland_brightness_percent}},
++  {{Key::mountain_colour_winter_hue_deg, Key::mountain_colour_winter_saturation_percent,
++    Key::mountain_colour_winter_brightness_percent}},
++}};
++
++struct DefaultsFixture
++{
++    DefaultsFixture()
++    {
++        graphicsMod::landscapeChoice::leaveGame();
++        reg::resetToDefaults();
++    }
++    ~DefaultsFixture()
++    {
++        graphicsMod::landscapeChoice::leaveGame();
++        reg::resetToDefaults();
++    }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(MountainColourSuite, DefaultsFixture)
++
++/// By default the colour is unchanged in every landscape, and the shader gets exactly the values it skips
++BOOST_AUTO_TEST_CASE(UnchangedByDefault)
++{
++    for(unsigned landscape = 0; landscape < KEYS.size(); landscape++)
++    {
++        BOOST_TEST(mc::getChange(landscape).isNeutral());
++        graphicsMod::landscapeChoice::enterGame(landscape);
++        BOOST_TEST(mc::getChange().isNeutral());
++    }
++    const mc::Uniforms u = mc::getUniforms(mc::Change{});
++    BOOST_TEST(u.hueCos == 1.f);
++    BOOST_TEST(u.hueSin == 0.f);
++    BOOST_TEST(u.chroma == 1.f);
++    BOOST_TEST(u.lightness == 1.f);
++}
++
++/// Each landscape has its own values; the game takes those of its landscape, the add-ons those of the greenland
++BOOST_AUTO_TEST_CASE(ValuesOfTheLandscapeOfTheGame)
++{
++    for(unsigned landscape = 0; landscape < KEYS.size(); landscape++)
++    {
++        const int base = 10 * static_cast<int>(landscape + 1);
++        reg::set(KEYS[landscape][0], base);
++        reg::set(KEYS[landscape][1], -base);
++        reg::set(KEYS[landscape][2], base / 2);
++    }
++    for(unsigned landscape = 0; landscape < KEYS.size(); landscape++)
++    {
++        const int base = 10 * static_cast<int>(landscape + 1);
++        graphicsMod::landscapeChoice::enterGame(landscape);
++        const mc::Change change = mc::getChange();
++        BOOST_TEST(change.hueDeg == base);
++        BOOST_TEST(change.saturationPercent == -base);
++        BOOST_TEST(change.brightnessPercent == base / 2);
++    }
++    BOOST_TEST(mc::getChange(KEYS.size()).hueDeg == 10);
++    graphicsMod::landscapeChoice::leaveGame();
++    BOOST_TEST(mc::getChange().hueDeg == 10);
++}
++
++/// The colour belongs to the mountain look: with it off the rock keeps its colour
++BOOST_AUTO_TEST_CASE(OffWithTheMountainLook)
++{
++    reg::set(Key::mountain_colour_saturation_percent, -40);
++    BOOST_TEST(!mc::getChange().isNeutral());
++    reg::set(Key::mountain_look, 0);
++    BOOST_TEST(mc::getChange().isNeutral());
++}
++
++/// Degrees turn the hue, percent scale the chroma and L*
++BOOST_AUTO_TEST_CASE(UniformsInUnits)
++{
++    const mc::Uniforms quarter = mc::getUniforms({90, -100, 20});
++    BOOST_TEST(quarter.hueCos == 0.f, boost::test_tools::tolerance(1e-6f));
++    BOOST_TEST(quarter.hueSin == 1.f, boost::test_tools::tolerance(1e-6f));
++    BOOST_TEST(quarter.chroma == 0.f, boost::test_tools::tolerance(1e-6f));
++    BOOST_TEST(quarter.lightness == 1.2f, boost::test_tools::tolerance(1e-6f));
++    const mc::Uniforms back = mc::getUniforms({-30, 50, -30});
++    BOOST_TEST(back.hueSin == -0.5f, boost::test_tools::tolerance(1e-6f));
++    BOOST_TEST(back.chroma == 1.5f, boost::test_tools::tolerance(1e-6f));
++    BOOST_TEST(back.lightness == 0.7f, boost::test_tools::tolerance(1e-6f));
++}
++
++/// The terrain surface takes the uniform of the colour and the functions of CIE Lab
++BOOST_AUTO_TEST_CASE(ShaderOfTheTerrainSurface)
++{
++    const glslTest::Interface colour = glslTest::parse(mc::getGlsl());
++    BOOST_TEST((colour.uniforms.at("uMountainColour") == glslTest::Variable{"vec4"}));
++    BOOST_TEST(colour.functions.count("mountainColour") == 1u);
++    BOOST_TEST(colour.functions.count("toLab") == 1u);
++    BOOST_TEST(colour.functions.count("fromLab") == 1u);
++    const glslTest::Interface fragment = glslTest::parse(graphicsMod::terrainSurface::getFragmentShader());
++    BOOST_TEST((fragment.uniforms.at("uMountainColour") == glslTest::Variable{"vec4"}));
++    BOOST_TEST(fragment.uses("mountainColour"));
++}
++
++/// The values stand on a page of values of the developer menu, under the switch of the mountain look, not as items
++BOOST_AUTO_TEST_CASE(PageOfValues)
++{
++    const auto& pages = graphicsMod::menu::getValuePages();
++    const auto page = std::find_if(pages.begin(), pages.end(), [](const graphicsMod::menu::ValuePage& p) {
++        return p.toggle == Key::mountain_look && !p.values.empty() && p.values[0] == Key::mountain_colour_hue_deg;
++    });
++    BOOST_TEST_REQUIRE((page != pages.end()));
++    BOOST_TEST(page->values.size() == 9u);
++    for(const auto& keys : KEYS)
++    {
++        for(const Key key : keys)
++        {
++            BOOST_TEST_INFO(reg::entry(key).key);
++            BOOST_TEST(std::count(page->values.begin(), page->values.end(), key) == 1);
++            BOOST_TEST(!graphicsMod::menu::findItem(key));
++            BOOST_TEST(reg::entry(key).defaultValue == 0);
++        }
++    }
++}
++
++BOOST_AUTO_TEST_SUITE_END()

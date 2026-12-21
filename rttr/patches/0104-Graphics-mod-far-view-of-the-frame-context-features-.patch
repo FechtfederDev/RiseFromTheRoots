@@ -1,0 +1,720 @@
+From 7b614d53230b46d36bb7a4288e6afc159acc586b Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 104/677] Graphics mod: far view of the frame context, features
+ fade out far out
+
+Display only. The frame context gets the far view: the zoom of a 3840 x 2160
+screen that shows as much of the map as the view drawn now (its zoom scaled by
+the square root of the ratio of the areas, high DPI included), and the share
+of the far view between the zooms of the settings map_look_start and
+map_look_full, smooth in between, and the share of its glow, which sets in and
+is full a stage of the table further in. The settings are stages of a table of zooms
+of that screen (200 down to 25 percent). They are looked up by their keys:
+without them (and with map_look at 0) nothing changes.
+
+While the far view is on:
+- Every level of the far zoom simplification follows its keep (wall light,
+  tall grass, plants, ground decoration, ground detail) instead of the fixed
+  zooms of far_zoom_lod.
+- The cast shadows, the object shadows and the water reflections
+  fade with it. At the full far view the frame is silent: the shadows of the
+  original stay left out, nothing is collected or drawn.
+- The mask of the look gets the share of neutral ground spread by an ordered
+  dither (aligned 32 x 32 Bayer stipple), after everything that reads the mask
+  per pixel; the passes read it in blocks, so its features fade evenly. At the
+  full far view the world is not drawn a second time for the mask, the chain
+  keeps its textures (PostChain::continueMask binds the mask again).
+The graphics mod builds the sources of graphicsMod/maplook.
+---
+ libs/s25main/CMakeLists.txt                   |   1 +
+ libs/s25main/graphicsMod/CastShadow.cpp       |  27 ++-
+ libs/s25main/graphicsMod/ObjectShadow.cpp     |   4 +-
+ libs/s25main/graphicsMod/ObjectShadow.h       |   5 +-
+ libs/s25main/graphicsMod/WaterReflection.cpp  |   5 +-
+ libs/s25main/graphicsMod/WaterReflection.h    |   6 +-
+ libs/s25main/graphicsMod/WorldLook.cpp        | 154 ++++++++++++++++--
+ libs/s25main/graphicsMod/WorldLook.h          |   5 +
+ libs/s25main/graphicsMod/core/PostChain.cpp   |   7 +
+ libs/s25main/graphicsMod/core/PostChain.h     |   2 +
+ .../graphicsMod/frame/FrameContext.cpp        |  79 +++++++++
+ libs/s25main/graphicsMod/frame/FrameContext.h |  62 ++++++-
+ tests/s25Main/simple/testObjectShadow.cpp     |   2 +-
+ 13 files changed, 329 insertions(+), 30 deletions(-)
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index b9b2d6d83..e436f2c03 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -75,6 +75,7 @@ AddDirectory(gameTypes)
+ AddDirectory(graphicsMod)
+ AddDirectory(graphicsMod/clouds)
+ AddDirectory(graphicsMod/frame)
++AddDirectory(graphicsMod/maplook)
+ AddDirectory(graphicsMod/terrain)
+ AddDirectory(graphicsMod/ui)
+ AddDirectory(graphicsMod/water)
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index f69652987..0875d8c55 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -135,6 +135,10 @@ namespace {
+     struct State
+     {
+         bool active = false;
++        /// Share of the darkness kept in the far view of this frame (frame::FrameContext::farViewKeep); at 0 the frame
++        /// is silent: the shadows of the original stay left out, nothing is collected or drawn
++        float farKeep = 1.f;
++        bool silent = false;
+         /// A Caster exists: sprites drawn now cast with this foot
+         bool casterOn = false;
+         DrawPoint casterFoot;
+@@ -429,10 +433,10 @@ namespace {
+     void collect(const frame::SpriteTexture& texture, const frame::SpriteArrays* arrays, const DrawPoint& foot,
+                  bool flat, float darkness, bool body = false)
+     {
++        State& s = state();
+         const auto [vp, tp] = spriteArrays(arrays);
+-        if(!vp || !tp)
++        if(!vp || !tp || s.silent)
+             return;
+-        State& s = state();
+         Quad q;
+         q.texture = texture.texture;
+         std::copy_n(static_cast<const GLfloat*>(vp), 8, q.v.begin());
+@@ -473,7 +477,7 @@ namespace {
+                          const frame::SpriteArrays* arrays)
+     {
+         const auto [vp, tp] = spriteArrays(arrays);
+-        if(!vp || !tp || numVertices <= 0)
++        if(!vp || !tp || numVertices <= 0 || s.silent)
+             return;
+         const auto n = static_cast<size_t>(numVertices);
+         s.receivers.push_back(
+@@ -788,7 +792,8 @@ namespace {
+     void renderShadows(State& s, const GLint* viewport)
+     {
+         Gl& gl = s.gl;
+-        const Params p = getParams();
++        Params p = getParams();
++        p.strength *= s.farKeep;
+         const int width = viewport[2], height = viewport[3];
+         GLint prevFbo = 0;
+         glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
+@@ -1046,10 +1051,18 @@ void beginObjects(const frame::FrameContext& context)
+ {
+     State& s = state();
+     s.active = false;
++    s.silent = false;
+     s.quads.clear();
+     clearReceivers(s);
+     if(!isShown(context))
+         return;
++    s.farKeep = context.farViewKeep();
++    if(s.farKeep <= 0.f)
++    {
++        s.active = true;
++        s.silent = true;
++        return;
++    }
+     GLint viewport[4];
+     glGetIntegerv(GL_VIEWPORT, viewport);
+     if(viewport[0] != 0 || viewport[1] != 0 || viewport[2] <= 0 || viewport[3] <= 0)
+@@ -1072,6 +1085,12 @@ void endObjects()
+     s.active = false;
+     s.casterOn = false;
+     s.receiverOn = false;
++    if(s.silent)
++    {
++        s.silent = false;
++        s.stats.casters = 0;
++        return;
++    }
+     const auto start = Clock::now();
+     GLint viewport[4];
+     glGetIntegerv(GL_VIEWPORT, viewport);
+diff --git a/libs/s25main/graphicsMod/ObjectShadow.cpp b/libs/s25main/graphicsMod/ObjectShadow.cpp
+index cba694185..0323e33e1 100644
+--- a/libs/s25main/graphicsMod/ObjectShadow.cpp
++++ b/libs/s25main/graphicsMod/ObjectShadow.cpp
+@@ -131,7 +131,7 @@ float occlusion(float casterHeight, float rayHeight, float t)
+     return above * thick;
+ }
+ 
+-void apply(unsigned maskTexture, unsigned width, unsigned height)
++void apply(unsigned maskTexture, unsigned width, unsigned height, const float keep)
+ {
+     State& s = state();
+     s.stats = Stats();
+@@ -152,7 +152,7 @@ void apply(unsigned maskTexture, unsigned width, unsigned height)
+     glUniform1f(s.gl.margin, static_cast<float>(target.margin));
+     glUniform2f(s.gl.ray, -castShadow::SUN_X * target.screenPerWorld,
+                 -(1.f - castShadow::SUN_Y) * target.screenPerWorld);
+-    const float strength = getStrength(getLevel());
++    const float strength = getStrength(getLevel()) * keep;
+     glUniform1f(s.gl.strength, strength);
+     glActiveTexture(GL_TEXTURE1);
+     glBindTexture(GL_TEXTURE_2D, maskTexture);
+diff --git a/libs/s25main/graphicsMod/ObjectShadow.h b/libs/s25main/graphicsMod/ObjectShadow.h
+index 6a4c766c9..e1fd233a9 100644
+--- a/libs/s25main/graphicsMod/ObjectShadow.h
++++ b/libs/s25main/graphicsMod/ObjectShadow.h
+@@ -51,8 +51,9 @@ float occlusion(float casterHeight, float rayHeight, float t);
+ 
+ /// worldLook::DrawScope::finish: multiplies the shadows onto the world just drawn into the bound framebuffer. The
+ /// G-buffer must come from the mask pass of the same frame, maskTexture is the mask of the look (layers, player
+-/// colors), width and height the size of the world (viewport at 0, 0). Does nothing if switched off or unavailable.
+-void apply(unsigned maskTexture, unsigned width, unsigned height);
++/// colors), width and height the size of the world (viewport at 0, 0), keep the share of the strength kept far out
++/// (frame::FrameContext::farViewKeep). Does nothing if switched off or unavailable.
++void apply(unsigned maskTexture, unsigned width, unsigned height, float keep);
+ 
+ /// Last error (empty: none); after an error the switch stays without effect
+ const char* getError();
+diff --git a/libs/s25main/graphicsMod/WaterReflection.cpp b/libs/s25main/graphicsMod/WaterReflection.cpp
+index 6ab86c14d..c2c8f9599 100644
+--- a/libs/s25main/graphicsMod/WaterReflection.cpp
++++ b/libs/s25main/graphicsMod/WaterReflection.cpp
+@@ -149,7 +149,8 @@ bool beginFrame(const float screenPerWorld)
+            && getZoomFade(screenPerWorld, getLevel()) > 0.f;
+ }
+ 
+-void apply(unsigned maskTexture, unsigned width, unsigned height, const PointF& worldCenter, unsigned mapHeight)
++void apply(unsigned maskTexture, unsigned width, unsigned height, const PointF& worldCenter, unsigned mapHeight,
++           const float keep)
+ {
+     State& s = state();
+     s.shown = false;
+@@ -158,7 +159,7 @@ void apply(unsigned maskTexture, unsigned width, unsigned height, const PointF&
+     gbuffer::Target target{};
+     if(!gbuffer::getTarget(target) || !ensureProgram(s))
+         return;
+-    const float strength = STRENGTH * getZoomFade(target.screenPerWorld, getLevel());
++    const float strength = STRENGTH * getZoomFade(target.screenPerWorld, getLevel()) * keep;
+     if(strength <= 0.f)
+         return;
+     glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_VIEWPORT_BIT);
+diff --git a/libs/s25main/graphicsMod/WaterReflection.h b/libs/s25main/graphicsMod/WaterReflection.h
+index e9027e054..8521b36a9 100644
+--- a/libs/s25main/graphicsMod/WaterReflection.h
++++ b/libs/s25main/graphicsMod/WaterReflection.h
+@@ -70,8 +70,10 @@ bool beginFrame(float screenPerWorld);
+ /// worldLook::DrawScope::finish: mirrors the shore into the water of the world just drawn into the bound framebuffer.
+ /// The G-buffer must come from the mask pass of the same frame, maskTexture is the mask of the look, width and height
+ /// the size of the world (viewport at 0, 0), worldCenter the world position (pixels) at the centre of the view,
+-/// mapHeight the rows of the map. Does nothing if switched off or unavailable.
+-void apply(unsigned maskTexture, unsigned width, unsigned height, const PointF& worldCenter, unsigned mapHeight);
++/// mapHeight the rows of the map, keep the share of the strength kept far out (frame::FrameContext::farViewKeep).
++/// Does nothing if switched off or unavailable.
++void apply(unsigned maskTexture, unsigned width, unsigned height, const PointF& worldCenter, unsigned mapHeight,
++           float keep);
+ /// Last error (empty: none); after an error the switch stays without effect
+ const char* getError();
+ /// The pass ran in the last frame drawn with the look (control channel)
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index 1479784eb..1cf35b701 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -53,6 +53,8 @@ namespace {
+         bool waterReflection = false;
+         PointF reflectionCenter;
+         unsigned reflectionMapHeight = 0;
++        /// Share of their strength the passes after the mask pass keep in the far view of this frame
++        float farKeep = 1.f;
+         /// Folder of the package and the mood wanted (setting); its moods (sub folders mood1..moodN) and the one shown
+         /// are in the frame context
+         std::string dir;
+@@ -141,6 +143,83 @@ namespace {
+         return cloudView;
+     }
+ 
++    /// Side of the dither pattern of the far view in the mask (the pattern of glPolygonStipple)
++    constexpr unsigned DITHER_SIDE = 32;
++    /// Rank of the pixel (x, y) of the ordered dither (Bayer matrix) of side DITHER_SIDE: every aligned square block
++    /// of a power of two holds ranks spread evenly over [0, DITHER_SIDE^2), so the share of the pixels below a rank is
++    /// the same in each block the passes of the look average over
++    unsigned getDitherRank(const unsigned x, const unsigned y)
++    {
++        unsigned rank = 0;
++        for(unsigned bit = 1; bit < DITHER_SIDE; bit <<= 1)
++            rank = (rank << 2) | (((x & bit) ^ (y & bit)) != 0 ? 2u : 0u) | ((y & bit) != 0 ? 1u : 0u);
++        return rank;
++    }
++
++    /// Mask value of the ground without anything on it (red = layer, green = player, blue = shadow strength)
++    constexpr std::array<GLfloat, 4> NEUTRAL_MASK = {static_cast<float>(captureMask::Layer::Terrain) / 255.f, 0.f, 0.f,
++                                                     1.f};
++
++    /// Far view: the share of the pixels of the mask bound now (width x height at the origin) becomes neutral ground,
++    /// evenly spread by an ordered dither. The passes of the look read the mask in blocks, so its features fade evenly.
++    void drawNeutralMask(const float share, const unsigned width, const unsigned height)
++    {
++        if(share >= 1.f)
++        {
++            glPushAttrib(GL_COLOR_BUFFER_BIT | GL_SCISSOR_BIT);
++            glDisable(GL_SCISSOR_TEST);
++            glClearColor(NEUTRAL_MASK[0], NEUTRAL_MASK[1], NEUTRAL_MASK[2], NEUTRAL_MASK[3]);
++            glClear(GL_COLOR_BUFFER_BIT);
++            glPopAttrib();
++            return;
++        }
++        constexpr unsigned numRanks = DITHER_SIDE * DITHER_SIDE;
++        const auto threshold = static_cast<unsigned>(share * static_cast<float>(numRanks));
++        // glPolygonStipple: DITHER_SIDE rows from the bottom, each the bits of its pixels from the left, the first
++        // pixel in the highest bit of the first byte
++        std::array<GLubyte, numRanks / 8> pattern{};
++        for(unsigned y = 0; y < DITHER_SIDE; y++)
++        {
++            for(unsigned x = 0; x < DITHER_SIDE; x++)
++            {
++                if(getDitherRank(x, y) < threshold)
++                    pattern[((y * DITHER_SIDE) + x) / 8] |= static_cast<GLubyte>(0x80u >> (x % 8));
++            }
++        }
++        glPushAttrib(GL_ENABLE_BIT | GL_POLYGON_STIPPLE_BIT | GL_CURRENT_BIT | GL_COLOR_BUFFER_BIT | GL_VIEWPORT_BIT
++                     | GL_PIXEL_MODE_BIT);
++        glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++        glPixelStorei(GL_UNPACK_LSB_FIRST, GL_FALSE);
++        glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
++        glDisable(GL_TEXTURE_2D);
++        glDisable(GL_BLEND);
++        glDisable(GL_ALPHA_TEST);
++        glDisable(GL_SCISSOR_TEST);
++        glEnable(GL_POLYGON_STIPPLE);
++        glPolygonStipple(pattern.data());
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        glColor4fv(NEUTRAL_MASK.data());
++        glMatrixMode(GL_PROJECTION);
++        glPushMatrix();
++        glLoadIdentity();
++        glMatrixMode(GL_MODELVIEW);
++        glPushMatrix();
++        glLoadIdentity();
++        glBegin(GL_QUADS);
++        glVertex2f(-1.f, -1.f);
++        glVertex2f(1.f, -1.f);
++        glVertex2f(1.f, 1.f);
++        glVertex2f(-1.f, 1.f);
++        glEnd();
++        glPopMatrix();
++        glMatrixMode(GL_PROJECTION);
++        glPopMatrix();
++        glMatrixMode(GL_MODELVIEW);
++        glPopClientAttrib();
++        glPopAttrib();
++    }
++
+     /// Show the mood wanted (or the highest the package has): load its description, the chain is set up on first use
+     void applyMood()
+     {
+@@ -339,13 +418,19 @@ bool readMask(std::vector<uint8_t>& rgba, unsigned& width, unsigned& height)
+     return true;
+ }
+ 
+-DrawScope::DrawScope(GameWorldView& view) : view_(view), active_(false), prevViewer_(context().world.viewer)
++DrawScope::DrawScope(GameWorldView& view)
++    : view_(view), active_(false), prevViewer_(context().world.viewer), prevZoom_(context().world.zoom),
++      prevScreenArea_(context().world.screenArea), prevScreenPerView_(context().world.screenPerView)
+ {
+     // The ground decoration of the terrain leaves out what the game shows on the ground in this view
+     graphicsMod::frame::FrameContext& ctx = context();
+     ctx.world.viewer = &view.getViewer();
+-    // The far zoom simplification follows the zoom of this view (FrameContext::farZoomKeep)
++    // The far zoom simplification follows the zoom of this view (FrameContext::farZoomKeep), the far view also its
++    // size on the screen (FrameContext::farViewShare)
+     ctx.world.zoom = view.getZoomFactor();
++    const auto viewOnScreen = VIDEODRIVER.getGuiScale().viewToScreen<PointF>(view.getSize());
++    ctx.world.screenArea = viewOnScreen.x * viewOnScreen.y;
++    ctx.world.screenPerView = VIDEODRIVER.getDpiScale();
+     graphicsMod::wallLight::setFarKeep(ctx.farZoomKeep(1));
+     // The frame profiler reports the time per pass of the frame (graphicsMod::frame::getPasses)
+     static const bool profileGroups = [] {
+@@ -370,17 +455,23 @@ DrawScope::DrawScope(GameWorldView& view) : view_(view), active_(false), prevVie
+     std::optional<graphicsMod::frameProfile::Scope> profileSetup;
+     profileSetup.emplace(graphicsMod::frameProfile::LookSetup);
+     chain->setVariant(world.getDescription().get(world.getLandscapeType()).name);
++    // Far view: its share of the mask is neutral, at full share the world is not drawn a second time and nothing that
++    // needs the mask pass is drawn (all of it has faded out by then)
++    const float farShare = ctx.farViewShare();
++    const bool farFull = farShare >= 1.f;
+     // Wall light: needs the mask pass, also if the look itself does not read the mask
+-    const bool wallLight = graphicsMod::wallLight::isWanted();
++    const bool wallLight = !farFull && graphicsMod::wallLight::isWanted();
+     // The G-buffer is drawn in the mask pass too, also for the object shadows that read it
+-    const bool objectShadow = graphicsMod::objectShadow::isWanted();
++    const bool objectShadow = !farFull && graphicsMod::objectShadow::isWanted();
+     // Water reflections only where the zoom shows them: far out neither the pass nor the figures in the G-buffer
+     const float screenPerWorld = view.getZoomFactor() * VIDEODRIVER.getDpiScale();
+-    const bool waterReflection = graphicsMod::waterReflection::beginFrame(screenPerWorld);
+-    const bool gbuffer = graphicsMod::gbuffer::isWanted() || objectShadow || waterReflection;
++    const bool waterReflection = !farFull && graphicsMod::waterReflection::beginFrame(screenPerWorld);
++    const bool gbuffer = !farFull && (graphicsMod::gbuffer::isWanted() || objectShadow || waterReflection);
+     s.objectShadow = false;
+     s.waterReflection = false;
+-    chain->setMaskWanted(wallLight || gbuffer);
++    // (kept as it was while the far view is full: changing it recreates the textures of the chain)
++    if(!farFull)
++        chain->setMaskWanted(wallLight || gbuffer);
+     chain->setSourceFilter(nullptr);
+     try
+     {
+@@ -402,6 +493,7 @@ DrawScope::DrawScope(GameWorldView& view) : view_(view), active_(false), prevVie
+                   objectShadow,
+                   waterReflection,
+                   screenPerWorld,
++                  farShare,
+                   static_cast<unsigned>(viewport[2]),
+                   static_cast<unsigned>(viewport[3]),
+                   {},
+@@ -409,7 +501,8 @@ DrawScope::DrawScope(GameWorldView& view) : view_(view), active_(false), prevVie
+         glGetFloatv(GL_PROJECTION_MATRIX, mask.projection.data());
+         glGetFloatv(GL_MODELVIEW_MATRIX, mask.modelview.data());
+         mask_ = mask;
+-        graphicsMod::objectList::request();
++        if(!farFull)
++            graphicsMod::objectList::request();
+     }
+     ctx.lookDrawing = true;
+     active_ = true;
+@@ -422,6 +515,15 @@ void DrawScope::drawMask(const Mask& mask)
+     graphicsMod::PostChain* chain = s.chain.get();
+     GameWorldView& view = view_;
+     const GameWorldBase& world = view.getWorld();
++    if(mask.farShare >= 1.f)
++    {
++        // Far view in full: the mask is neutral ground, the world is not drawn again
++        const graphicsMod::frameProfile::Scope profileClear(graphicsMod::frameProfile::MaskClear);
++        chain->bindMask();
++        drawNeutralMask(mask.farShare, mask.width, mask.height);
++        chain->endMask();
++        return;
++    }
+     // The world is drawn again from the matrices of the frame (GameWorldView::Draw has moved them for the image)
+     std::array<float, 16> projection{}, modelview{};
+     glGetFloatv(GL_PROJECTION_MATRIX, projection.data());
+@@ -481,16 +583,31 @@ void DrawScope::drawMask(const Mask& mask)
+                 s.reflectionMapHeight = world.getHeight();
+                 s.objectShadowSize[0] = mask.width;
+                 s.objectShadowSize[1] = mask.height;
++                s.farKeep = 1.f - mask.farShare;
+             }
+         }
+         ctx.world.reflectingNodes = nullptr;
+         if(recordLight)
+-        {
+             graphicsMod::wallLight::endMask();
++        // Filter of the image before the passes: the wall light, then (after everything else that reads the mask
++        // per pixel) the share of the far view as neutral ground of the mask the passes read
++        const bool farDither = mask.farShare > 0.f;
++        if(recordLight || farDither)
++        {
+             const unsigned width = mask.width, height = mask.height;
+-            chain->setSourceFilter([width, height](unsigned image, unsigned maskTexture) {
+-                graphicsMod::wallLight::filterImage(image, maskTexture, width, height);
+-            });
++            const float farShare = mask.farShare;
++            chain->setSourceFilter(
++              [recordLight, farDither, farShare, width, height](unsigned image, unsigned maskTexture) {
++                  if(recordLight)
++                      graphicsMod::wallLight::filterImage(image, maskTexture, width, height);
++                  graphicsMod::PostChain* const filtered = state().chain.get();
++                  if(farDither && filtered)
++                  {
++                      filtered->continueMask();
++                      drawNeutralMask(farShare, width, height);
++                      filtered->endMask();
++                  }
++              });
+         }
+         chain->endMask();
+     } catch(const std::exception& e)
+@@ -511,8 +628,12 @@ void DrawScope::drawMask(const Mask& mask)
+ DrawScope::~DrawScope()
+ {
+     finish();
+-    context().world.viewer = prevViewer_;
+-    context().world.zoom = 1.f;
++    // (the mask pass draws the world again in a scope of its own: the view of this scope stays for what follows it)
++    graphicsMod::frame::World& world = context().world;
++    world.viewer = prevViewer_;
++    world.zoom = prevZoom_;
++    world.screenArea = prevScreenArea_;
++    world.screenPerView = prevScreenPerView_;
+ }
+ 
+ void DrawScope::finish()
+@@ -535,7 +656,8 @@ void DrawScope::finish()
+         {
+             s.objectShadow = false;
+             const graphicsMod::frameProfile::Scope profileObjectShadow(graphicsMod::frameProfile::ObjectShadow);
+-            graphicsMod::objectShadow::apply(s.chain->getMaskTexture(), s.objectShadowSize[0], s.objectShadowSize[1]);
++            graphicsMod::objectShadow::apply(s.chain->getMaskTexture(), s.objectShadowSize[0], s.objectShadowSize[1],
++                                             s.farKeep);
+         }
+         // Shadows of the clouds over the whole world, with its objects and their shadows
+         if(graphicsMod::cloudShadow::isWanted())
+@@ -550,7 +672,7 @@ void DrawScope::finish()
+             s.waterReflection = false;
+             const graphicsMod::frameProfile::Scope profileReflection(graphicsMod::frameProfile::WaterReflection);
+             graphicsMod::waterReflection::apply(s.chain->getMaskTexture(), s.objectShadowSize[0], s.objectShadowSize[1],
+-                                                s.reflectionCenter, s.reflectionMapHeight);
++                                                s.reflectionCenter, s.reflectionMapHeight, s.farKeep);
+         }
+         s.chain->finish();
+         // The chain leaves texture 0 bound on unit 0: keep the texture cache of the video driver in sync
+diff --git a/libs/s25main/graphicsMod/WorldLook.h b/libs/s25main/graphicsMod/WorldLook.h
+index 0da2c71c5..40d9f4ebe 100644
+--- a/libs/s25main/graphicsMod/WorldLook.h
++++ b/libs/s25main/graphicsMod/WorldLook.h
+@@ -124,6 +124,9 @@ private:
+     {
+         bool wallLight, gbuffer, objectShadow, waterReflection;
+         float screenPerWorld;
++        /// Share of the far view (frame::FrameContext::farViewShare): that share of the pixels of the mask is neutral
++        /// ground; at 1 the world is not drawn again
++        float farShare;
+         unsigned width, height;
+         /// Matrices of the frame before GameWorldView::Draw changes them (the mask pass draws the world again)
+         std::array<float, 16> projection, modelview;
+@@ -133,6 +136,8 @@ private:
+     GameWorldView& view_;
+     bool active_;
+     const GameWorldViewer* prevViewer_;
++    /// View of the frame context before this scope (graphicsMod::frame::World): restored by the destructor
++    float prevZoom_, prevScreenArea_, prevScreenPerView_;
+     std::optional<Mask> mask_;
+ };
+ 
+diff --git a/libs/s25main/graphicsMod/core/PostChain.cpp b/libs/s25main/graphicsMod/core/PostChain.cpp
+index c6f75dce7..a3a5b7e78 100644
+--- a/libs/s25main/graphicsMod/core/PostChain.cpp
++++ b/libs/s25main/graphicsMod/core/PostChain.cpp
+@@ -455,6 +455,13 @@ void PostChain::bindMask()
+         glEnable(GL_SCISSOR_TEST);
+ }
+ 
++void PostChain::continueMask()
++{
++    if(!maskFramebuffer_.isValid())
++        throw std::logic_error("the look has no mask");
++    gl_->bindFramebuffer(FRAMEBUFFER, maskFramebuffer_.get());
++}
++
+ void PostChain::endMask()
+ {
+     gl_->bindFramebuffer(FRAMEBUFFER, static_cast<GLuint>(prevFramebuffer_));
+diff --git a/libs/s25main/graphicsMod/core/PostChain.h b/libs/s25main/graphicsMod/core/PostChain.h
+index b2d5a7b82..e2b40d6a0 100644
+--- a/libs/s25main/graphicsMod/core/PostChain.h
++++ b/libs/s25main/graphicsMod/core/PostChain.h
+@@ -108,6 +108,8 @@ public:
+     /// Bind the framebuffer of the mask (same size as the image) and clear it. Call between begin and finish,
+     /// followed by endMask when the mask is drawn.
+     void bindMask();
++    /// Bind the framebuffer of the mask again after it was drawn, keeping its content; followed by endMask
++    void continueMask();
+     void endMask();
+     /// Texture of the mask (0 without mask): the G-buffer (graphicsMod::gbuffer) draws the mask pass into its own,
+     /// larger framebuffer and copies the visible part into it, instead of bindMask
+diff --git a/libs/s25main/graphicsMod/frame/FrameContext.cpp b/libs/s25main/graphicsMod/frame/FrameContext.cpp
+index a95c2edb4..cfe42605e 100644
+--- a/libs/s25main/graphicsMod/frame/FrameContext.cpp
++++ b/libs/s25main/graphicsMod/frame/FrameContext.cpp
+@@ -3,7 +3,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/frame/FrameContext.h"
++#include "RTTR_Assert.h"
+ #include "graphicsMod/Register.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "gameData/GuiConsts.h"
+ #include <algorithm>
+ #include <cmath>
+ 
+@@ -35,8 +38,84 @@ bool FrameContext::isLookAvailable() const
+     return lookLoaded || (reg::value(reg::Key::shaders) != 0);
+ }
+ 
++float getFarViewExponent(const int stage)
++{
++    return static_cast<float>(std::max(stage, 0)) * FAR_VIEW_EXPONENT_STEP;
++}
++
++float getFarViewOnset(const int stage)
++{
++    return std::pow(FAR_VIEW_ONSET_STEP, static_cast<float>(FAR_VIEW_MIDDLE_ONSET_STAGE - stage));
++}
++
++FarViewRange getFarViewRange(const float screenPerView, const float screenArea, const float exponent, const float onset)
++{
++    RTTR_Assert(screenPerView > 0.f && onset > 0.f);
++    const float ratio = screenArea > 0.f ? FAR_VIEW_REFERENCE_AREA / screenArea : 1.f;
++    FarViewRange range;
++    range.start = FAR_VIEW_START_ZOOM * onset / (screenPerView * std::pow(ratio, exponent));
++    range.full = std::min(ZOOM_FACTORS.front() * FAR_VIEW_FULL_AHEAD, range.start / FAR_VIEW_MIN_RANGE);
++    return range;
++}
++
++FarViewRange getFarViewGlowRange(const FarViewRange& range)
++{
++    FarViewRange glow;
++    glow.start = range.start * FAR_VIEW_GLOW_LEAD;
++    glow.full = range.full * FAR_VIEW_GLOW_LEAD;
++    return glow;
++}
++
++float getFarViewShare(const float zoom, const FarViewRange& range)
++{
++    RTTR_Assert(range.full > 0.f && range.start > range.full);
++    if(zoom <= range.full)
++        return 1.f;
++    if(zoom >= range.start)
++        return 0.f;
++    return math::smoothstep(std::log(range.start), std::log(range.full), std::log(zoom));
++}
++
++namespace {
++    /// Value of a switch looked up by its key, fallback without it (the far view has no effect then)
++    int valueOf(const reg::Entry* entry, const int fallback)
++    {
++        return entry ? reg::value(reg::keyOf(*entry)) : fallback;
++    }
++} // namespace
++
++unsigned FrameContext::farViewStage() const
++{
++    static const reg::Entry* const stage = reg::find("map_look");
++    return static_cast<unsigned>(std::max(valueOf(stage, 0), 0));
++}
++
++FarViewRange FrameContext::farViewRange() const
++{
++    // (the switches are looked up by their keys: their defaults without them)
++    static const reg::Entry* const exponent = reg::find("map_look_exponent");
++    static const reg::Entry* const onset = reg::find("map_look_onset");
++    return getFarViewRange(world.screenPerView, world.screenArea,
++                           getFarViewExponent(valueOf(exponent, FAR_VIEW_DEFAULT_EXPONENT_STAGE)),
++                           getFarViewOnset(valueOf(onset, FAR_VIEW_MIDDLE_ONSET_STAGE)));
++}
++
++float FrameContext::farViewShare() const
++{
++    return farViewStage() == 0 ? 0.f : getFarViewShare(world.zoom, farViewRange());
++}
++
++float FrameContext::farViewGlowShare() const
++{
++    if(farViewStage() == 0)
++        return 0.f;
++    return getFarViewShare(world.zoom, getFarViewGlowRange(farViewRange()));
++}
++
+ float FrameContext::farZoomKeep(unsigned level) const
+ {
++    if(farViewStage() > 0)
++        return farViewKeep();
+     // (the switch is looked up by its key: without it, e.g. after it was removed, nothing is simplified)
+     static const reg::Entry* const entry = reg::find("far_zoom_lod");
+     if(!entry || world.zoom >= FAR_ZOOM_FADE || reg::value(reg::keyOf(*entry)) < static_cast<int>(level))
+diff --git a/libs/s25main/graphicsMod/frame/FrameContext.h b/libs/s25main/graphicsMod/frame/FrameContext.h
+index 799c7aee9..6cc1fef85 100644
+--- a/libs/s25main/graphicsMod/frame/FrameContext.h
++++ b/libs/s25main/graphicsMod/frame/FrameContext.h
+@@ -68,6 +68,10 @@ struct World
+     unsigned reflectingWidth = 0;
+     /// Zoom factor of the view drawn now (GameWorldView::getZoomFactor), 1 outside a view
+     float zoom = 1.f;
++    /// Area of the view drawn now on the screen in screen pixels (0 outside a view) and the screen pixels per pixel of
++    /// the view (high DPI screens): where the far view starts (getFarViewRange)
++    float screenArea = 0.f;
++    float screenPerView = 1.f;
+     /// The terrain drawn now has HD ground textures (hdGround) for some of its terrains
+     bool hdGround = false;
+ };
+@@ -77,6 +81,50 @@ struct World
+ constexpr float FAR_ZOOM_FADE = 0.75f;
+ constexpr float FAR_ZOOM_GONE = 0.6f;
+ 
++/// Far view (setting map_look): far out the world is drawn as a map, the features too small to be seen fade out and
++/// are left out. It starts at the zoom where a screen of this many pixels, 3840 x 2160, starts it, on another screen
++/// at that zoom times (area of the reference / area of the screen) to the power of the setting map_look_exponent: a
++/// smaller screen shows less of the map at the same zoom and starts further in.
++constexpr float FAR_VIEW_REFERENCE_AREA = 3840.f * 2160.f;
++/// Zoom of the reference screen where the far view starts with the onset in the middle of the menu
++constexpr float FAR_VIEW_START_ZOOM = 1.5f;
++/// Factor of that zoom per stage of the setting map_look_onset from its middle stage, earlier stages start further in
++constexpr float FAR_VIEW_ONSET_STEP = 1.25f;
++/// The middle stage of map_look_onset, its default
++constexpr int FAR_VIEW_MIDDLE_ONSET_STAGE = 2;
++/// Exponent of the ratio of the areas per stage of the setting map_look_exponent: 0 starts at the same zoom on every
++/// screen, 0.5 where the same part of the map is shown
++constexpr float FAR_VIEW_EXPONENT_STEP = 0.05f;
++/// Its default stage, 0.35: fitted to the zooms the map look was chosen to start at on a 4K screen (1.45) and on one
++/// of 1280 x 800 (0.7); the area alone (0.5) would start it there at 0.53
++constexpr int FAR_VIEW_DEFAULT_EXPONENT_STAGE = 7;
++/// The far view is full this factor further in than the smallest zoom of the game (ZOOM_FACTORS), on every screen
++constexpr float FAR_VIEW_FULL_AHEAD = 1.05f;
++/// It starts at least this factor further in than where it is full: no sudden change also where it would start near
++/// the smallest zoom (small screens, later onsets)
++constexpr float FAR_VIEW_MIN_RANGE = 1.4f;
++/// Factor of the zooms the glow of the far view starts and is full at, further in than its colours: the borders light
++/// up before the world grows paler
++constexpr float FAR_VIEW_GLOW_LEAD = 1.25f;
++/// Zooms of the view where the far view starts (0 above) and is full (1 below), start above full
++struct FarViewRange
++{
++    float start = 0.f;
++    float full = 0.f;
++};
++/// Exponent of the ratio of the areas at a stage of map_look_exponent
++float getFarViewExponent(int stage);
++/// Factor of the zoom where the far view starts at a stage of map_look_onset (1 at FAR_VIEW_MIDDLE_ONSET_STAGE)
++float getFarViewOnset(int stage);
++/// Zooms where the far view starts and is full in a view of screenArea screen pixels (as the reference without an area)
++/// with screenPerView screen pixels per pixel of the view
++FarViewRange getFarViewRange(float screenPerView, float screenArea, float exponent, float onset);
++/// The range of the glow: both zooms FAR_VIEW_GLOW_LEAD times further in
++FarViewRange getFarViewGlowRange(const FarViewRange& range);
++/// Share of the far view at zoom: 0 from the start of the range in, 1 from its full out, smooth over the logarithm of
++/// the zoom in between (each step of the wheel changes it by as much)
++float getFarViewShare(float zoom, const FarViewRange& range);
++
+ struct FrameContext
+ {
+     /// A look package is loaded (worldLook::load)
+@@ -110,8 +158,20 @@ struct FrameContext
+     bool isMaskPass() const { return lookDrawing && maskActive; }
+     /// Far zoom simplification: share of its detail a feature of the level (1 hardly visible far out, 2 more visible)
+     /// keeps at the zoom of the view drawn now. 1 near (zoom >= FAR_ZOOM_FADE) and while the setting far_zoom_lod is
+-    /// below the level, 0 far out (zoom <= FAR_ZOOM_GONE), smooth in between.
++    /// below the level, 0 far out (zoom <= FAR_ZOOM_GONE), smooth in between. While the far view is on, its keep for
++    /// every level (farViewKeep).
+     float farZoomKeep(unsigned level) const;
++    /// Stage of the far view (setting map_look, looked up by its key: 0 without it)
++    unsigned farViewStage() const;
++    /// Zooms where the far view starts and is full in the view drawn now (getFarViewRange with the settings
++    /// map_look_exponent and map_look_onset, their defaults without them)
++    FarViewRange farViewRange() const;
++    /// Share of the far view at the zoom of the view drawn now (getFarViewShare in farViewRange), 0 while it is off
++    float farViewShare() const;
++    /// Share of the glow of the far view: as farViewShare in its glow range (getFarViewGlowRange)
++    float farViewGlowShare() const;
++    /// Share of their detail the features of the far view keep: 1 - farViewShare. At 0 they are left out.
++    float farViewKeep() const { return 1.f - farViewShare(); }
+     /// The look draws the image of the world, its mask pass follows (worldLook::isImageBeforeMaskPass)
+     bool isImageBeforeMaskPass() const { return lookDrawing && !maskActive; }
+ };
+diff --git a/tests/s25Main/simple/testObjectShadow.cpp b/tests/s25Main/simple/testObjectShadow.cpp
+index 1a442e3dd..483d83c96 100644
+--- a/tests/s25Main/simple/testObjectShadow.cpp
++++ b/tests/s25Main/simple/testObjectShadow.cpp
+@@ -24,7 +24,7 @@ BOOST_AUTO_TEST_CASE(LevelsAndStrengths)
+     BOOST_TEST(os::getLevel() == os::MAX_LEVEL);
+     os::setLevel(0);
+     // Off: no pass, no statistics
+-    os::apply(1, 64, 64);
++    os::apply(1, 64, 64, 1.f);
+     BOOST_TEST(!os::getStats().shown);
+ }
+ 

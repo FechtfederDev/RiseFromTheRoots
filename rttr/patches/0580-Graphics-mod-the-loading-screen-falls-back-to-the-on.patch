@@ -1,0 +1,1052 @@
+From 09622e877d5cc6ec9d5b8ca5181a0420b0d848fc Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 580/677] Graphics mod: the loading screen falls back to the
+ one of RttR without its picture in HD and keeps the durations of plausible
+ loadings only
+
+The new loading screen is chosen when a loading begins: with its switch, the tree of the main menu and the picture of
+the loading screen in the HD package. Without the new look, without HD graphics or without this picture the screen of
+RttR stays, so the picture is never drawn pixelated in the frame. The choice holds while the switch stays on, also when
+the world of the game holds the HD graphics back while it is put together. Fewer lines of the steps than before on the
+same desktop begin a new loading. Drawing from inside a step only draws.
+
+Durations that are not finite or longer than ten minutes for a part (a sleeping computer, a debugger) are neither read
+nor written, a broken file is replaced by the next loading. Reproducible runs expect the defaults. The log line of a
+loading tells the largest step of the bar from one drawing to the next.
+
+HD textures differ in size a lot: an image of 2000x2000 pixels takes as long as hundreds of small ones. The HD assets
+report their work in thousands of pixels instead of textures, so the bar follows the time instead of leaping three
+quarters of the way. The file of the durations keeps units of work (format 2), the defaults are measured anew. The
+first drawings wait for the textures made before them; the pause after a drawing follows the quickest drawing so far
+and lasts at most half a second, so a slow one does not hold the bar still for seconds.
+---
+ .../s25main/graphicsMod/core/LoadProgress.cpp |  53 ++--
+ libs/s25main/graphicsMod/core/LoadProgress.h  |  29 +-
+ .../graphicsMod/ui/UiLoadingScreen.cpp        |  71 +++--
+ libs/s25main/graphicsMod/ui/UiLoadingScreen.h |  22 +-
+ libs/s25main/graphicsMod/ui/UiMenus.cpp       |   3 +-
+ libs/s25main/hd/HdAssets.cpp                  |  49 +++-
+ .../UI/testUiLoadingScreenFallback.cpp        | 254 ++++++++++++++++++
+ tests/s25Main/simple/testLoadProgress.cpp     |  83 ++++--
+ tests/s25Main/simple/testUiLoadingScreen.cpp  |  53 +++-
+ 9 files changed, 529 insertions(+), 88 deletions(-)
+ create mode 100644 tests/s25Main/UI/testUiLoadingScreenFallback.cpp
+
+diff --git a/libs/s25main/graphicsMod/core/LoadProgress.cpp b/libs/s25main/graphicsMod/core/LoadProgress.cpp
+index 1c2d7f70e..e0b43d868 100644
+--- a/libs/s25main/graphicsMod/core/LoadProgress.cpp
++++ b/libs/s25main/graphicsMod/core/LoadProgress.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "LoadProgress.h"
+ #include <algorithm>
++#include <cmath>
+ #include <istream>
+ #include <locale>
+ #include <ostream>
+@@ -14,15 +15,15 @@
+ namespace graphicsMod::loadProgress {
+ 
+ namespace {
+-    constexpr const char* FORMAT = "rttr-loading-times 1";
++    constexpr const char* FORMAT = "rttr-loading-times 2";
+     /// Names of the parts in the text of write(), in the order of Part
+     constexpr std::array<const char*, NUM_PARTS> PART_NAMES{"archives", "hd_textures", "packing", "world"};
+ 
+-    /// Loading a savegame of five nations with an HD package of about 3300 graphics on a desktop PC (Ryzen 7
+-    /// 5800X, Radeon RX 9070 XT, NVMe, 3840x2160): 893 HD textures to make. Only the shares count, a slower computer
+-    /// takes longer in each.
+-    constexpr std::array<float, NUM_PARTS> DEFAULT_MS{70.f, 7000.f, 850.f, 350.f};
+-    constexpr unsigned DEFAULT_HD_TEXTURES = 893;
++    /// Loading a savegame of five nations with HD packages of about 3300 graphics on a desktop PC (Ryzen 7 5800X,
++    /// Radeon RX 9070 XT, NVMe, 3840x2160): 1175 HD textures of 134 million pixels to make. Only the shares count, a
++    /// slower computer takes longer in each.
++    constexpr std::array<float, NUM_PARTS> DEFAULT_MS{105.f, 6000.f, 740.f, 535.f};
++    constexpr unsigned DEFAULT_HD_UNITS = 133653;
+ 
+     /// The innermost scope, the one the reports go to
+     Scope* activeScope = nullptr;
+@@ -34,11 +35,17 @@ Durations getDefaultDurations()
+ {
+     Durations d;
+     d.ms = DEFAULT_MS;
+-    d.numHdTextures = DEFAULT_HD_TEXTURES;
+-    d.msPerHdTexture = d.at(Part::HdTextures) / static_cast<float>(DEFAULT_HD_TEXTURES);
++    d.numHdUnits = DEFAULT_HD_UNITS;
++    d.msPerHdUnit = d.at(Part::HdTextures) / static_cast<float>(DEFAULT_HD_UNITS);
+     return d;
+ }
+ 
++bool isPlausible(const Durations& durations)
++{
++    const auto isPlausibleMs = [](const float ms) { return std::isfinite(ms) && ms >= 0.f && ms <= MAX_PART_MS; };
++    return std::all_of(durations.ms.begin(), durations.ms.end(), isPlausibleMs) && isPlausibleMs(durations.msPerHdUnit);
++}
++
+ std::optional<Durations> read(std::istream& in)
+ {
+     std::string line;
+@@ -60,12 +67,12 @@ std::optional<Durations> read(std::istream& in)
+         const auto index = static_cast<unsigned>(it - PART_NAMES.begin());
+         words >> d.ms[index];
+         if(index == static_cast<unsigned>(Part::HdTextures))
+-            words >> d.numHdTextures >> d.msPerHdTexture;
+-        if(words.fail() || d.ms[index] < 0.f || d.msPerHdTexture < 0.f)
++            words >> d.numHdUnits >> d.msPerHdUnit;
++        if(words.fail())
+             return std::nullopt;
+         isRead[index] = true;
+     }
+-    if(!std::all_of(isRead.begin(), isRead.end(), [](bool b) { return b; }))
++    if(!std::all_of(isRead.begin(), isRead.end(), [](bool b) { return b; }) || !isPlausible(d))
+         return std::nullopt;
+     return d;
+ }
+@@ -78,25 +85,24 @@ void write(std::ostream& out, const Durations& durations)
+     {
+         out << PART_NAMES[i] << ' ' << durations.ms[i];
+         if(i == static_cast<unsigned>(Part::HdTextures))
+-            out << ' ' << durations.numHdTextures << ' ' << durations.msPerHdTexture;
++            out << ' ' << durations.numHdUnits << ' ' << durations.msPerHdUnit;
+         out << '\n';
+     }
+ }
+ 
+ Tracker::Tracker(const Durations& expected, Clock::time_point start) : expected_(expected), partStart_(start)
+ {
+-    // A loading without HD textures keeps the time per texture of the last one that made any
+-    measured_.numHdTextures = expected.numHdTextures;
+-    measured_.msPerHdTexture = expected.msPerHdTexture;
++    // A loading without HD textures keeps the time per unit of the last one that made any
++    measured_.numHdUnits = expected.numHdUnits;
++    measured_.msPerHdUnit = expected.msPerHdUnit;
+ }
+ 
+ float Tracker::getExpectedMs(const Part part) const
+ {
+     if(part != Part::HdTextures || !hasHdTotal_)
+         return expected_.at(part);
+-    const float perTexture =
+-      expected_.msPerHdTexture > 0.f ? expected_.msPerHdTexture : getDefaultDurations().msPerHdTexture;
+-    return perTexture * static_cast<float>(hdTotal_);
++    const float perUnit = expected_.msPerHdUnit > 0.f ? expected_.msPerHdUnit : getDefaultDurations().msPerHdUnit;
++    return perUnit * static_cast<float>(hdTotal_);
+ }
+ 
+ void Tracker::closePart(const Clock::time_point now)
+@@ -106,8 +112,8 @@ void Tracker::closePart(const Clock::time_point now)
+     measured_.at(*current_) += toMs(now - partStart_);
+     if(*current_ == Part::HdTextures && hdTotal_ > 0)
+     {
+-        measured_.numHdTextures = hdTotal_;
+-        measured_.msPerHdTexture = measured_.at(Part::HdTextures) / static_cast<float>(hdTotal_);
++        measured_.numHdUnits = hdTotal_;
++        measured_.msPerHdUnit = measured_.at(Part::HdTextures) / static_cast<float>(hdTotal_);
+     }
+ }
+ 
+@@ -200,11 +206,12 @@ void Scope::redrawIfDue()
+         return;
+     lastFraction_ = tracker_.getFraction();
+     redraw_();
+-    // The pause after a drawing is long enough that drawing takes at most its share of the time
++    // The pause after a drawing is long enough that the quickest drawing so far takes at most its share of the time
+     const Clock::time_point end = Clock::now();
++    quickestRedraw_ = std::min(quickestRedraw_.value_or(end - start), end - start);
+     const auto pause =
+-      std::chrono::duration_cast<Clock::duration>((end - start) * (1.f - MAX_REDRAW_SHARE) / MAX_REDRAW_SHARE);
+-    nextRedraw_ = end + std::max<Clock::duration>(REDRAW_INTERVAL, pause);
++      std::chrono::duration_cast<Clock::duration>(*quickestRedraw_ * (1.f - MAX_REDRAW_SHARE) / MAX_REDRAW_SHARE);
++    nextRedraw_ = end + std::clamp<Clock::duration>(pause, REDRAW_INTERVAL, MAX_REDRAW_PAUSE);
+ }
+ 
+ void enter(const Part part)
+diff --git a/libs/s25main/graphicsMod/core/LoadProgress.h b/libs/s25main/graphicsMod/core/LoadProgress.h
+index cdbd58019..58013553a 100644
+--- a/libs/s25main/graphicsMod/core/LoadProgress.h
++++ b/libs/s25main/graphicsMod/core/LoadProgress.h
+@@ -37,11 +37,11 @@ struct Durations
+ {
+     /// Milliseconds of each part in the order of Part
+     std::array<float, NUM_PARTS> ms{};
+-    /// HD textures made in the part HdTextures and the milliseconds one took, from the last loading that made any:
+-    /// their number changes with the nations and the landscape of a map, so that part is expected to take its time
+-    /// per texture once the number is known
+-    unsigned numHdTextures = 0;
+-    float msPerHdTexture = 0.f;
++    /// Units of work done in the part HdTextures and the milliseconds one took, from the last loading that made any HD
++    /// textures: the work changes with the nations and the landscape of a map, so that part is expected to take its
++    /// time per unit once the work is known. A unit is a thousand pixels of HD images, textures differ in size a lot.
++    unsigned numHdUnits = 0;
++    float msPerHdUnit = 0.f;
+ 
+     float& at(Part part) { return ms[static_cast<unsigned>(part)]; }
+     float at(Part part) const { return ms[static_cast<unsigned>(part)]; }
+@@ -49,7 +49,13 @@ struct Durations
+ 
+ /// Durations assumed before a game was loaded once
+ Durations getDefaultDurations();
+-/// Reads durations as write() puts them, nothing if the text is not such or a value is negative
++/// No part of loading a game takes this long when nothing holds the game up
++constexpr float MAX_PART_MS = 10.f * 60.f * 1000.f;
++/// The durations can be expected again: none is negative or not finite and no part took longer than MAX_PART_MS.
++/// Durations of a loading that was held up (a sleeping computer, a debugger) would let the bar stand still for most of
++/// the next loading.
++bool isPlausible(const Durations& durations);
++/// Reads durations as write() puts them, nothing if the text is not such or the durations are not plausible
+ std::optional<Durations> read(std::istream& in);
+ void write(std::ostream& out, const Durations& durations);
+ 
+@@ -62,7 +68,7 @@ public:
+ 
+     /// The part begins at the time, the parts before it are done
+     void enter(Part part, Clock::time_point now);
+-    /// Of the textures of the part HdTextures, done of total are made
++    /// Of the units of work of the part HdTextures, done of total are done
+     void count(unsigned done, unsigned total);
+     /// All parts are done at the time
+     void finish(Clock::time_point now);
+@@ -93,7 +99,9 @@ private:
+ 
+ /// While a scope lives, the reports of the loading (enter, count) go to its tracker. After a report that moved the bar
+ /// it calls its function to draw the screen again: at most once in each REDRAW_INTERVAL, and so rarely that drawing
+-/// takes at most MAX_REDRAW_SHARE of the time.
++/// takes at most MAX_REDRAW_SHARE of the time, reckoned with the quickest drawing so far, but at least once in
++/// MAX_REDRAW_PAUSE. Single drawings may be slow (the first ones wait for the textures made before them) and would
++/// hold the bar still for seconds.
+ class Scope
+ {
+ public:
+@@ -115,6 +123,7 @@ private:
+     /// The next drawing is due from this time on
+     Clock::time_point nextRedraw_;
+     float lastFraction_;
++    std::optional<Clock::duration> quickestRedraw_;
+ };
+ 
+ /// The loading screen is drawn again from inside a step at most this often, often enough for an even bar
+@@ -122,9 +131,11 @@ constexpr std::chrono::milliseconds REDRAW_INTERVAL(50);
+ /// Part of the time of the loading that drawing the screen in between may take at most: a slow computer draws less
+ /// often instead of loading longer
+ constexpr float MAX_REDRAW_SHARE = 0.04f;
++/// The loading screen is drawn again from inside a step at least this often while the bar moves
++constexpr std::chrono::milliseconds MAX_REDRAW_PAUSE(500);
+ 
+ /// Reports of the loading to the innermost scope, nothing outside of one: the part begins now (see Tracker::enter),
+-/// done of total HD textures are made (see Tracker::count)
++/// done of total units of work of the HD textures are done (see Tracker::count)
+ void enter(Part part);
+ void count(unsigned done, unsigned total);
+ 
+diff --git a/libs/s25main/graphicsMod/ui/UiLoadingScreen.cpp b/libs/s25main/graphicsMod/ui/UiLoadingScreen.cpp
+index b4827e459..117533d41 100644
+--- a/libs/s25main/graphicsMod/ui/UiLoadingScreen.cpp
++++ b/libs/s25main/graphicsMod/ui/UiLoadingScreen.cpp
+@@ -17,6 +17,7 @@
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/DevConfig.h"
++#include "hd/HdAssets.h"
+ #include "ogl/FontStyle.h"
+ #include "ogl/glArchivItem_Bitmap.h"
+ #include "ogl/glFont.h"
+@@ -72,6 +73,9 @@ namespace {
+ 
+     loadProgress::Durations readDurations()
+     {
++        // Reproducible frames do not depend on an earlier loading
++        if(devConfig::isReproducible())
++            return loadProgress::getDefaultDurations();
+         boost::nowide::ifstream file(RTTRCONFIG.expandPath(DURATIONS_FILE));
+         if(file)
+         {
+@@ -93,11 +97,20 @@ namespace {
+         return picture.getHeight() ? static_cast<float>(picture.getWidth()) / static_cast<float>(picture.getHeight()) :
+                                      1.f;
+     }
++
++    bool isSwitchedOn() { return reg::value(reg::Key::ui_loading_screen) != 0 && uiMenuTree::isShown(); }
+ } // namespace
+ 
+-bool isShown()
++bool isShown(const libsiedler2::ArchivItem_BitmapBase& picture)
+ {
+-    return reg::value(reg::Key::ui_loading_screen) != 0 && uiMenuTree::isShown();
++    return isSwitchedOn() && hdAssets::getDirectTexture(picture);
++}
++
++int getPercent(const loadProgress::Tracker& tracker)
++{
++    if(tracker.isFinished())
++        return 100;
++    return std::min(99, static_cast<int>(tracker.getFraction() * 100.f));
+ }
+ 
+ Layout getLayout(const RectF& room, const float columnLeft, const float canvasScale, const float pictureAspect)
+@@ -131,15 +144,25 @@ namespace {
+     /// The loading followed on the loading screen now
+     struct Session
+     {
+-        explicit Session(const Desktop& loader) : loader(&loader), tracker(readDurations(), Clock::now()) {}
++        Session(const Desktop& loader, const bool isNew)
++            : loader(&loader), isNew(isNew), tracker(readDurations(), Clock::now())
++        {}
+ 
+         /// Only to know the desktop again, never used through
+         const Desktop* loader;
++        /// The new screen was chosen when the loading began
++        bool isNew;
+         loadProgress::Tracker tracker;
+         /// Takes the reports of the HD textures and draws the screen in between while the loading runs
+         std::optional<loadProgress::Scope> scope;
++        /// Lines of the steps shown when the screen was followed last
++        unsigned numLinesSeen = 0;
+         loadProgress::Clock::duration drawTime{};
+         unsigned numDrawn = 0;
++        /// Part of the loading the bar showed when it was drawn last, and the largest step it made from one drawing to
++        /// the next
++        float lastShown = 0.f;
++        float largestStep = 0.f;
+     };
+ 
+     std::unique_ptr<Session>& session()
+@@ -150,6 +173,9 @@ namespace {
+ 
+     bool isDrawingInBetween = false;
+ 
++    /// The new screen is shown as long as its switch stays on
++    bool isShownNow(const Session& s) { return s.isNew && isSwitchedOn(); }
++
+     /// Lines of the steps the loading screen of RttR shows now
+     unsigned getNumLinesDone(const Desktop& loader)
+     {
+@@ -167,7 +193,7 @@ namespace {
+     void drawInBetween(Session& s)
+     {
+         // Reproducible frames come from the main loop only
+-        if(isDrawingInBetween || !isShown() || devConfig::isReproducible())
++        if(isDrawingInBetween || !isShownNow(s) || devConfig::isReproducible())
+             return;
+         Desktop* desktop = WINDOWMANAGER.getCurrentDesktop();
+         if(!desktop || desktop != s.loader)
+@@ -188,22 +214,25 @@ namespace {
+         s.tracker.finish(Clock::now());
+         const loadProgress::Durations& d = s.tracker.getMeasured();
+         LOG.write("Loading screen: archives %1% ms, HD textures %2% ms, packing %3% ms, world %4% ms; drawn %5% times "
+-                  "in between in %6% ms\n")
++                  "in between in %6% ms, largest step of the bar %7% per cent\n")
+           % std::lround(d.at(loadProgress::Part::Archives)) % std::lround(d.at(loadProgress::Part::HdTextures))
+           % std::lround(d.at(loadProgress::Part::Packing)) % std::lround(d.at(loadProgress::Part::World)) % s.numDrawn
+-          % std::lround(std::chrono::duration<float, std::milli>(s.drawTime).count());
+-        // Reproducible frames do not depend on an earlier loading
+-        if(isShown() && !devConfig::isReproducible())
++          % std::lround(std::chrono::duration<float, std::milli>(s.drawTime).count())
++          % std::lround(s.largestStep * 100.f);
++        // Reproducible frames do not depend on an earlier loading, the screen of RttR keeps no file
++        if(s.isNew && !devConfig::isReproducible() && loadProgress::isPlausible(d))
+             writeDurations(d);
+     }
+ 
+     /// Follows the loading shown by the desktop, a new loading begins a new session
+-    void followLoading(const Desktop& loader)
++    void followLoading(const Desktop& loader, const glArchivItem_Bitmap& picture)
+     {
+         const unsigned numDone = getNumLinesDone(loader);
+         std::unique_ptr<Session>& s = session();
+-        if(!s || s->loader != &loader || (s->tracker.isFinished() && !isLoaded(numDone)))
+-            s = std::make_unique<Session>(loader);
++        // The lines of one loading only come: fewer than before are another loading on a desktop at the same place
++        if(!s || s->loader != &loader || numDone < s->numLinesSeen)
++            s = std::make_unique<Session>(loader, isShown(picture));
++        s->numLinesSeen = numDone;
+         const std::optional<loadProgress::Part> current = s->tracker.getPart();
+         if(isLoaded(numDone))
+         {
+@@ -260,8 +289,11 @@ namespace {
+                             tok::withAlpha(HEAD_COLOR, alpha));
+     }
+ 
+-    void draw(const Desktop& loader, const glArchivItem_Bitmap& picture, const loadProgress::Tracker& tracker)
++    void draw(const Desktop& loader, const glArchivItem_Bitmap& picture, Session& s)
+     {
++        const loadProgress::Tracker& tracker = s.tracker;
++        s.largestStep = std::max(s.largestStep, tracker.getFraction() - s.lastShown);
++        s.lastShown = tracker.getFraction();
+         const RectF visible = uiMenuTree::getVisible(loader.getSize());
+         const float scale = uiPainter::getScale();
+         {
+@@ -294,13 +326,11 @@ namespace {
+                                        place);
+         drawBar(tracker, uiPainter::snap(layout.bar, scale), alpha);
+ 
+-        // The part done as a whole number of per cent, below 100 until the loading is done
+-        const auto percent = tracker.isFinished() ? 100 : std::min(99, static_cast<int>(tracker.getFraction() * 100.f));
+         const float size = PERCENT_SIZE * canvasScale;
+         uiTheme::drawLabel(uiFont::Face::Text, size,
+                            DrawPoint(static_cast<int>(layout.bar.right),
+                                      static_cast<int>(layout.bar.top - (PERCENT_GAP * canvasScale) - size)),
+-                           std::to_string(percent) + " %", FontStyle::RIGHT | FontStyle::TOP,
++                           std::to_string(getPercent(tracker)) + " %", FontStyle::RIGHT | FontStyle::TOP,
+                            tok::toArgb(tok::withAlpha(tok::TEXT_QUIET, alpha)));
+     }
+ 
+@@ -317,7 +347,7 @@ namespace {
+     }
+ } // namespace
+ 
+-bool follow(Desktop& desktop)
++bool follow(Desktop& desktop, const glArchivItem_Bitmap& picture)
+ {
+     if(!dynamic_cast<const dskGameLoader*>(&desktop))
+     {
+@@ -325,8 +355,11 @@ bool follow(Desktop& desktop)
+         session().reset();
+         return false;
+     }
+-    followLoading(desktop);
+-    const bool isNew = isShown();
++    // Drawing from inside a step only draws, the loading did not move on
++    if(!isDrawingInBetween)
++        followLoading(desktop, picture);
++    const std::unique_ptr<Session>& s = session();
++    const bool isNew = s && isShownNow(*s);
+     showTextsOfRttr(desktop, !isNew);
+     return isNew;
+ }
+@@ -334,7 +367,7 @@ bool follow(Desktop& desktop)
+ void draw(const Desktop& loader, const glArchivItem_Bitmap& picture)
+ {
+     if(const std::unique_ptr<Session>& s = session(); s && s->loader == &loader)
+-        draw(loader, picture, s->tracker);
++        draw(loader, picture, *s);
+ }
+ 
+ } // namespace graphicsMod::uiLoadingScreen
+diff --git a/libs/s25main/graphicsMod/ui/UiLoadingScreen.h b/libs/s25main/graphicsMod/ui/UiLoadingScreen.h
+index 6e74a2e13..668f15e01 100644
+--- a/libs/s25main/graphicsMod/ui/UiLoadingScreen.h
++++ b/libs/s25main/graphicsMod/ui/UiLoadingScreen.h
+@@ -10,6 +10,9 @@
+ 
+ class Desktop;
+ class glArchivItem_Bitmap;
++namespace libsiedler2 {
++class ArchivItem_BitmapBase;
++}
+ 
+ /// The loading screen of a game in the style of the main menu as a tree (switch ui_loading_screen): the tree at the
+ /// left, the name of the map above the column and the steps of the loading in it, the picture of the loading screen of
+@@ -19,8 +22,12 @@ class glArchivItem_Bitmap;
+ /// stays.
+ namespace graphicsMod::uiLoadingScreen {
+ 
+-/// The switch is on and the main menu shows its tree
+-bool isShown();
++/// The switch is on, the main menu shows its tree and the picture of the loading screen has its HD graphic. Without the
++/// new look, without HD graphics or without this picture in the HD package the screen of RttR stays.
++bool isShown(const libsiedler2::ArchivItem_BitmapBase& picture);
++
++/// The part of the loading done in whole per cent as the screen shows it: below 100 until the loading is done
++int getPercent(const loadProgress::Tracker& tracker);
+ 
+ /// Places of the picture and the bar on the visible part of the desktop
+ struct Layout
+@@ -41,11 +48,12 @@ std::optional<loadProgress::Part> getRunningPart(unsigned numLinesDone);
+ /// The game is loaded when the line of the world shows
+ bool isLoaded(unsigned numLinesDone);
+ 
+-/// For the hook of the background of a desktop (uiTheme::drawDesktopBackground). On the loading screen of a game it
+-/// follows the loading by the lines of its steps and the reports of the HD textures, draws the desktop again from
+-/// inside a long step and keeps the durations of the parts for the next loading. Returns whether the new screen is
+-/// shown on the desktop; then the texts of RttR are hidden.
+-bool follow(Desktop& desktop);
++/// For the hook of the background of a desktop (uiTheme::drawDesktopBackground), picture: its background. On the
++/// loading screen of a game it follows the loading by the lines of its steps and the reports of the HD textures, draws
++/// the desktop again from inside a long step and keeps the durations of the parts for the next loading. Whether the
++/// picture has its HD graphic is decided when the loading begins, so the screen does not change when a step holds the
++/// HD graphics back. Returns whether the new screen is shown on the desktop; then the texts of RttR are hidden.
++bool follow(Desktop& desktop, const glArchivItem_Bitmap& picture);
+ /// The new loading screen on the ground of the menus: the tree, the steps, the picture in its frame and the bar
+ void draw(const Desktop& loader, const glArchivItem_Bitmap& picture);
+ 
+diff --git a/libs/s25main/graphicsMod/ui/UiMenus.cpp b/libs/s25main/graphicsMod/ui/UiMenus.cpp
+index 7520276dd..3dbd014a7 100644
+--- a/libs/s25main/graphicsMod/ui/UiMenus.cpp
++++ b/libs/s25main/graphicsMod/ui/UiMenus.cpp
+@@ -375,7 +375,6 @@ void drawPlan(const RectF& room, float progress, float alpha)
+ namespace graphicsMod::uiTheme {
+ 
+ namespace {
+-    namespace tok = uiTokens;
+     using uiPainter::RectF;
+     using uiPainter::toRectF;
+     using Clock = std::chrono::steady_clock;
+@@ -427,7 +426,7 @@ namespace {
+ bool drawDesktopBackground(const Rect& rect, const glArchivItem_Bitmap& original)
+ {
+     // The loading screen of a game follows the loading also when the screen of RttR is shown
+-    if(Desktop* desktop = WINDOWMANAGER.getCurrentDesktop(); desktop && uiLoadingScreen::follow(*desktop))
++    if(Desktop* desktop = WINDOWMANAGER.getCurrentDesktop(); desktop && uiLoadingScreen::follow(*desktop, original))
+     {
+         uiMenus::drawDesktopGround(toRectF(rect), getFrameRect(rect), false, uiPainter::getScale());
+         uiLoadingScreen::draw(*desktop, original);
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 0e5eaeffe..e88cd5da3 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -34,6 +34,7 @@
+ #include <array>
+ #include <chrono>
+ #include <cmath>
++#include <cstdint>
+ #include <locale>
+ #include <memory>
+ #include <optional>
+@@ -1343,6 +1344,33 @@ namespace {
+         return static_cast<unsigned>(
+           helpers::countIf(specs, [file](const LayerSpec& spec) { return !(spec.*file).empty(); }));
+     }
++
++    /// Work of making the texture of a layer, for the progress of a loading: thousands of pixels of its HD image.
++    /// Reading and uploading take about that long, an image of 2000x2000 pixels as long as hundreds of small ones.
++    unsigned getWorkUnits(const LayerSpec& spec)
++    {
++        const uint64_t width = (static_cast<uint64_t>(spec.width) + 2u * spec.border) * spec.factor;
++        const uint64_t height = (static_cast<uint64_t>(spec.height) + 2u * spec.border) * spec.factor;
++        return std::max(1u, static_cast<unsigned>((width * height + 999) / 1000));
++    }
++
++    /// Work of making the textures of a sprite in the world: its layers in each variant and in-between image
++    unsigned getWorkUnits(const glSmartBitmap& sprite)
++    {
++        unsigned units = 0;
++        for(unsigned variant = 0; variant < numVariants(sprite, Area::World); variant++)
++        {
++            for(unsigned inBetween = 0; inBetween < numInBetween(sprite, Area::World); inBetween++)
++            {
++                for(const glBitmapItem& item : sprite.getItems())
++                {
++                    if(const LayerSpec* spec = findLayer(item.bmp, Area::World, variantSlot(variant, inBetween)))
++                        units += getWorkUnits(*spec);
++                }
++            }
++        }
++        return std::max(units, 1u);
++    }
+ } // namespace
+ 
+ const char* getAreaName(Area area)
+@@ -1802,10 +1830,17 @@ void repeatPreload()
+                 direct.emplace_back(area, entry);
+         }
+     }
+-    // A loading screen shows the progress texture by texture
+-    const auto numToMake = static_cast<unsigned>(withLayer.size() + direct.size());
+-    unsigned numMade = 0;
+-    graphicsMod::loadProgress::count(numMade, numToMake);
++    // A loading screen shows the progress by the work done
++    std::vector<unsigned> spriteUnits;
++    spriteUnits.reserve(withLayer.size());
++    unsigned unitsToDo = 0;
++    for(const glSmartBitmap* sprite : withLayer)
++        unitsToDo += spriteUnits.emplace_back(getWorkUnits(*sprite));
++    for(const auto& entry : direct)
++        unitsToDo += getWorkUnits(*entry.second.second);
++    unsigned unitsDone = 0;
++    graphicsMod::loadProgress::count(unitsDone, unitsToDo);
++    auto spriteUnit = spriteUnits.begin();
+     for(const glSmartBitmap* sprite : withLayer)
+     {
+         const auto it = s.textures[world].emplace(sprite, createTexture(*sprite, Area::World, 0)).first;
+@@ -1822,7 +1857,8 @@ void repeatPreload()
+                 numTextures += itVariant.first->second ? 1 : 0;
+             }
+         }
+-        graphicsMod::loadProgress::count(++numMade, numToMake);
++        unitsDone += *spriteUnit++;
++        graphicsMod::loadProgress::count(unitsDone, unitsToDo);
+     }
+     for(const auto& [area, entry] : direct)
+     {
+@@ -1832,7 +1868,8 @@ void repeatPreload()
+         if(it == textures.end())
+             it = textures.emplace(entry.first, createDirectTexture(*entry.first, *entry.second)).first;
+         numTextures += it->second ? 1 : 0;
+-        graphicsMod::loadProgress::count(++numMade, numToMake);
++        unitsDone += getWorkUnits(*entry.second);
++        graphicsMod::loadProgress::count(unitsDone, unitsToDo);
+     }
+     const auto ms =
+       std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+diff --git a/tests/s25Main/UI/testUiLoadingScreenFallback.cpp b/tests/s25Main/UI/testUiLoadingScreenFallback.cpp
+new file mode 100644
+index 000000000..d010639f6
+--- /dev/null
++++ b/tests/s25Main/UI/testUiLoadingScreenFallback.cpp
+@@ -0,0 +1,254 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Game.h"
++#include "GlobalGameSettings.h"
++#include "PlayerInfo.h"
++#include "RttrConfig.h"
++#include "controls/ctrlText.h"
++#include "desktops/dskGameLoader.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/ui/UiLoadingScreen.h"
++#include "graphicsMod/ui/UiMenuTree.h"
++#include "graphicsMod/ui/UiTheme.h"
++#include "hd/HdAssets.h"
++#include "hd/HdPng.h"
++#include "ogl/glArchivItem_Bitmap_Raw.h"
++#include "resources/ResourceId.h"
++#include "uiHelper/pngFiles.hpp"
++#include "uiHelper/uiHelpers.hpp"
++#include "libsiedler2/Archiv.h"
++#include "libsiedler2/PixelBufferBGRA.h"
++#include "rttr/test/LogAccessor.hpp"
++#include "rttr/test/TmpFolder.hpp"
++#include <boost/filesystem/operations.hpp>
++#include <boost/nowide/fstream.hpp>
++#include <boost/test/unit_test.hpp>
++#include <memory>
++#include <string>
++#include <vector>
++
++namespace bfs = boost::filesystem;
++namespace reg = graphicsMod::reg;
++namespace screen = graphicsMod::uiLoadingScreen;
++using libsiedler2::ColorBGRA;
++using libsiedler2::PixelBufferBGRA;
++
++namespace {
++/// A tree of the main menu without pictures: enough for the tree to be shown
++constexpr const char* TREE = "rttr-menu-tree 2\n"
++                             "canvas 3840 2160\n"
++                             "buttons 690 1744 720 77 108\n"
++                             "icon 40 22\n"
++                             "subtitle 436 568 42\n"
++                             "chronicle 2050 640 3610 1740\n"
++                             "wave 13\n"
++                             "sap 16 650 190\n"
++                             "height 1080\n"
++                             "image tree tree-1080.png 0 0 900 1080\n";
++/// Texts of the loading screen of RttR: the name of the map, then one line for each step
++constexpr unsigned ID_MAP_TITLE = 10;
++constexpr unsigned ID_FIRST_LINE = 11;
++/// Lines shown when the world is put together
++constexpr unsigned NUM_LINES_LOADED = 4;
++constexpr const char* DURATIONS_FILE = "LoadingTimes.txt";
++
++/// A picture of a loading screen in its archive, 4 x 3 pixels
++struct Picture
++{
++    libsiedler2::Archiv archive;
++    Picture()
++    {
++        auto bmp = std::make_unique<glArchivItem_Bitmap_Raw>();
++        BOOST_TEST_REQUIRE(bmp->create(PixelBufferBGRA(4, 3, ColorBGRA(0xFF102030))) == 0);
++        archive.alloc(1);
++        archive.set(0, std::move(bmp));
++    }
++    const glArchivItem_Bitmap& get() const { return dynamic_cast<const glArchivItem_Bitmap&>(*archive[0]); }
++};
++
++/// The new interface with the tree of the main menu, an HD package with the picture "loadpic" in the area of the
++/// interface and the folders of the program and the user in a temporary folder; all back after the test
++struct LoadingScreenFixture : uiHelper::Fixture
++{
++    rttr::test::TmpFolder dir;
++    rttr::test::LogAccessor logAcc;
++    const bfs::path oldRttr = RTTRCONFIG.expandPath("<RTTR_RTTR>");
++    const bfs::path oldUser = RTTRCONFIG.expandPath("<RTTR_USERDATA>");
++    Picture picture, otherPicture;
++
++    LoadingScreenFixture()
++    {
++        RTTRCONFIG.overridePathMapping("RTTR", dir.get() / "rttr");
++        RTTRCONFIG.overridePathMapping("USERDATA", dir.get() / "user");
++        bfs::create_directories(dir.get() / "rttr/menutree");
++        bfs::create_directories(dir.get() / "user");
++        bfs::create_directories(dir.get() / "hd");
++        boost::nowide::ofstream((dir.get() / "rttr/menutree/menutree.txt").string()) << TREE;
++        graphicsMod::uiTheme::setShown(true);
++        reg::set(reg::Key::ui_theme, 1);
++        reg::set(reg::Key::ui_menu_tree, 1);
++        reg::set(reg::Key::ui_menu_chronicle, 0);
++        graphicsMod::uiMenuTree::reload();
++        if(hdAssets::isPngSupported())
++        {
++            // 4 x 3 picture, factor 2
++            uiHelper::writePng(dir.get() / "hd/img.png", PixelBufferBGRA(8, 6, ColorBGRA(0xFF808080)));
++            boost::nowide::ofstream((dir.get() / "hd/hd.json").string())
++              << "{\"version\": 1, \"name\": \"test\", \"eintraege\": [{\"archiv\": \"loadpic\", \"index\": 0, "
++                 "\"faktor\": 2, \"nx\": 0, \"ny\": 0, \"groesse\": [4, 3], \"ebenen\": {\"bild\": \"img.png\"}, "
++                 "\"bereich\": \"ui\"}]}";
++            BOOST_TEST_REQUIRE(hdAssets::load((dir.get() / "hd").string()));
++            hdAssets::onArchiveLoaded(ResourceId("loadpic"), picture.archive);
++            hdAssets::onArchiveLoaded(ResourceId("otherpic"), otherPicture.archive);
++        }
++        logAcc.clearLog();
++    }
++    ~LoadingScreenFixture()
++    {
++        hdAssets::unload();
++        hdAssets::setShown(true);
++        RTTRCONFIG.overridePathMapping("USERDATA", oldUser);
++        RTTRCONFIG.overridePathMapping("RTTR", oldRttr);
++        graphicsMod::uiMenuTree::reload();
++        for(const reg::Key key :
++            {reg::Key::ui_loading_screen, reg::Key::ui_menu_chronicle, reg::Key::ui_menu_tree, reg::Key::ui_theme})
++            reg::set(key, reg::entry(key).defaultValue);
++    }
++
++    static std::unique_ptr<dskGameLoader> makeLoader()
++    {
++        return std::make_unique<dskGameLoader>(
++          std::make_shared<Game>(GlobalGameSettings(), 0u, std::vector<PlayerInfo>(1)));
++    }
++    /// The loading screen of RttR shows the lines of the first steps
++    static void showLines(dskGameLoader& loader, const unsigned numLines)
++    {
++        for(unsigned i = 0; i < NUM_LINES_LOADED + 1; ++i)
++            loader.getCtrl<ctrlText>(ID_FIRST_LINE + i)->setText(i < numLines ? "step" : "");
++    }
++    static bool areTextsOfRttrShown(const dskGameLoader& loader)
++    {
++        return loader.getCtrl<ctrlText>(ID_MAP_TITLE)->isVisible()
++               && loader.getCtrl<ctrlText>(ID_FIRST_LINE)->isVisible();
++    }
++    /// The loading screen logged the durations of a loading since the last call: nothing else writes to the log here
++    bool hasLoggedDurations() { return !logAcc.getLog().empty(); }
++    bool hasDurationsFile() const { return bfs::exists(dir.get() / "user" / DURATIONS_FILE); }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(UiLoadingScreenFallbackSuite, LoadingScreenFixture)
++
++BOOST_AUTO_TEST_CASE(TheNewScreenNeedsTheTreeAndThePictureInHd)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    BOOST_TEST(screen::isShown(picture.get()));
++    // A picture the HD package does not have
++    BOOST_TEST(!screen::isShown(otherPicture.get()));
++
++    reg::set(reg::Key::ui_loading_screen, 0);
++    BOOST_TEST(!screen::isShown(picture.get()));
++    reg::set(reg::Key::ui_loading_screen, 1);
++
++    // The original look by the main switch of the new look
++    graphicsMod::uiTheme::setShown(false);
++    BOOST_TEST(!screen::isShown(picture.get()));
++    graphicsMod::uiTheme::setShown(true);
++
++    // Without the tree of the main menu
++    reg::set(reg::Key::ui_menu_tree, 0);
++    BOOST_TEST(!screen::isShown(picture.get()));
++    reg::set(reg::Key::ui_menu_tree, 1);
++
++    // HD graphics switched off and without an HD package
++    hdAssets::setShown(false);
++    BOOST_TEST(!screen::isShown(picture.get()));
++    hdAssets::setShown(true);
++    BOOST_TEST(screen::isShown(picture.get()));
++    hdAssets::unload();
++    BOOST_TEST(!screen::isShown(picture.get()));
++}
++
++BOOST_AUTO_TEST_CASE(TheChoiceOfTheBeginningHoldsWhileTheSwitchStaysOn)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    const auto loader = makeLoader();
++    BOOST_TEST(screen::follow(*loader, picture.get()));
++    BOOST_TEST(!areTextsOfRttrShown(*loader));
++    // The world of the game holds the HD graphics back while it is put together: the screen stays
++    showLines(*loader, 2);
++    hdAssets::setShown(false);
++    showLines(*loader, 3);
++    BOOST_TEST(screen::follow(*loader, picture.get()));
++    hdAssets::setShown(true);
++    // Switched off, the screen of RttR comes back at once
++    reg::set(reg::Key::ui_loading_screen, 0);
++    BOOST_TEST(!screen::follow(*loader, picture.get()));
++    BOOST_TEST(areTextsOfRttrShown(*loader));
++}
++
++BOOST_AUTO_TEST_CASE(APictureWithoutHdKeepsTheScreenOfRttrAndNoFile)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    const auto loader = makeLoader();
++    BOOST_TEST(!screen::follow(*loader, otherPicture.get()));
++    BOOST_TEST(areTextsOfRttrShown(*loader));
++    for(unsigned numLines = 1; numLines <= NUM_LINES_LOADED; ++numLines)
++    {
++        showLines(*loader, numLines);
++        BOOST_TEST(!screen::follow(*loader, otherPicture.get()));
++    }
++    // The durations are logged but not kept
++    BOOST_TEST(hasLoggedDurations());
++    BOOST_TEST(!hasDurationsFile());
++}
++
++BOOST_AUTO_TEST_CASE(EachLoadingKeepsItsDurationsAndANewOneBeginsAgain)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    const auto loader = makeLoader();
++    for(unsigned numLines = 0; numLines <= NUM_LINES_LOADED; ++numLines)
++    {
++        showLines(*loader, numLines);
++        BOOST_TEST(screen::follow(*loader, picture.get()));
++    }
++    BOOST_TEST(hasLoggedDurations());
++    BOOST_TEST(hasDurationsFile());
++    // Once loaded, drawing it again logs nothing more
++    BOOST_TEST(screen::follow(*loader, picture.get()));
++    BOOST_TEST(!hasLoggedDurations());
++
++    // Fewer lines on the same desktop are another loading, followed from its beginning
++    bfs::remove(dir.get() / "user" / DURATIONS_FILE);
++    for(unsigned numLines = 0; numLines <= NUM_LINES_LOADED; ++numLines)
++    {
++        showLines(*loader, numLines);
++        BOOST_TEST(screen::follow(*loader, picture.get()));
++    }
++    BOOST_TEST(hasLoggedDurations());
++    BOOST_TEST(hasDurationsFile());
++}
++
++BOOST_AUTO_TEST_CASE(ABrokenFileOfDurationsIsReplacedByTheNextLoading)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    const bfs::path file = dir.get() / "user" / DURATIONS_FILE;
++    boost::nowide::ofstream(file.string()) << "rttr-loading-times 2\narchives x\n";
++    const auto loader = makeLoader();
++    for(unsigned numLines = 0; numLines <= NUM_LINES_LOADED; ++numLines)
++    {
++        showLines(*loader, numLines);
++        BOOST_TEST(screen::follow(*loader, picture.get()));
++    }
++    boost::nowide::ifstream in(file.string());
++    BOOST_TEST(graphicsMod::loadProgress::read(in).has_value());
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testLoadProgress.cpp b/tests/s25Main/simple/testLoadProgress.cpp
+index 2944eae4e..434c9f34d 100644
+--- a/tests/s25Main/simple/testLoadProgress.cpp
++++ b/tests/s25Main/simple/testLoadProgress.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "graphicsMod/core/LoadProgress.h"
+ #include <boost/test/unit_test.hpp>
++#include <limits>
+ #include <sstream>
+ #include <thread>
+ 
+@@ -20,8 +21,8 @@ progress::Durations lastLoading()
+ {
+     progress::Durations d;
+     d.ms = {100.f, 600.f, 100.f, 200.f};
+-    d.numHdTextures = 300;
+-    d.msPerHdTexture = 2.f;
++    d.numHdUnits = 300;
++    d.msPerHdUnit = 2.f;
+     return d;
+ }
+ 
+@@ -115,8 +116,8 @@ BOOST_AUTO_TEST_CASE(MeasuresTheTimeOfEachPartAndOfAnHdTexture)
+     BOOST_TEST(d.at(Part::HdTextures) == 500.f, boost::test_tools::tolerance(TOLERANCE));
+     BOOST_TEST(d.at(Part::Packing) == 50.f, boost::test_tools::tolerance(TOLERANCE));
+     BOOST_TEST(d.at(Part::World) == 350.f, boost::test_tools::tolerance(TOLERANCE));
+-    BOOST_TEST(d.numHdTextures == 50u);
+-    BOOST_TEST(d.msPerHdTexture == 10.f, boost::test_tools::tolerance(TOLERANCE));
++    BOOST_TEST(d.numHdUnits == 50u);
++    BOOST_TEST(d.msPerHdUnit == 10.f, boost::test_tools::tolerance(TOLERANCE));
+ }
+ 
+ BOOST_AUTO_TEST_CASE(ALoadingWithoutHdTexturesKeepsTheTimePerTextureOfTheLastOne)
+@@ -128,8 +129,8 @@ BOOST_AUTO_TEST_CASE(ALoadingWithoutHdTexturesKeepsTheTimePerTextureOfTheLastOne
+     tracker.finish(START + 200ms);
+     const progress::Durations& d = tracker.getMeasured();
+     BOOST_TEST(d.at(Part::HdTextures) == 1.f, boost::test_tools::tolerance(TOLERANCE));
+-    BOOST_TEST(d.numHdTextures == 300u);
+-    BOOST_TEST(d.msPerHdTexture == 2.f);
++    BOOST_TEST(d.numHdUnits == 300u);
++    BOOST_TEST(d.msPerHdUnit == 2.f);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(DurationsAreWrittenAndReadBack)
+@@ -139,33 +140,55 @@ BOOST_AUTO_TEST_CASE(DurationsAreWrittenAndReadBack)
+     const std::optional<progress::Durations> d = progress::read(text);
+     BOOST_TEST_REQUIRE(d.has_value());
+     BOOST_TEST((d->ms == lastLoading().ms));
+-    BOOST_TEST(d->numHdTextures == 300u);
+-    BOOST_TEST(d->msPerHdTexture == 2.f);
++    BOOST_TEST(d->numHdUnits == 300u);
++    BOOST_TEST(d->msPerHdUnit == 2.f);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(OtherTextsAreNotRead)
+ {
+     for(const char* text :
+-        {"", "rttr-loading-times 2\n", "rttr-loading-times 1\narchives 1\nhd_textures 2 3 4\npacking 5\n",
+-         "rttr-loading-times 1\narchives -1\nhd_textures 2 3 4\npacking 5\nworld 6\n",
+-         "rttr-loading-times 1\narchives 1\nhd_textures 2 3\npacking 5\nworld 6\n",
+-         "rttr-loading-times 1\narchives 1\nhd_textures 2 3 4\npacking 5\nworld 6\nother 7\n"})
++        {"", "rttr-loading-times 2\n", "rttr-loading-times 2\narchives 1\nhd_textures 2 3 4\npacking 5\n",
++         // Textures counted instead of units of work
++         "rttr-loading-times 1\narchives 1\nhd_textures 2 3 4\npacking 5\nworld 6\n",
++         "rttr-loading-times 2\narchives -1\nhd_textures 2 3 4\npacking 5\nworld 6\n",
++         "rttr-loading-times 2\narchives 1\nhd_textures 2 3\npacking 5\nworld 6\n",
++         "rttr-loading-times 2\narchives 1\nhd_textures 2 3 4\npacking 5\nworld 6\nother 7\n"})
+     {
+         std::istringstream in(text);
+         BOOST_TEST(!progress::read(in).has_value(), text);
+     }
+-    std::istringstream decimals("rttr-loading-times 1\narchives 1.5\nhd_textures 2 3 0.25\npacking 5\nworld 6\n");
++    std::istringstream decimals("rttr-loading-times 2\narchives 1.5\nhd_textures 2 3 0.25\npacking 5\nworld 6\n");
+     const std::optional<progress::Durations> d = progress::read(decimals);
+     BOOST_TEST_REQUIRE(d.has_value());
+     BOOST_TEST(d->at(Part::Archives) == 1.5f);
+-    BOOST_TEST(d->msPerHdTexture == 0.25f);
++    BOOST_TEST(d->msPerHdUnit == 0.25f);
+ }
+ 
+-BOOST_AUTO_TEST_CASE(TheDefaultsExpectHdTexturesAtTheirTimePerTexture)
++BOOST_AUTO_TEST_CASE(TheDurationsOfAHeldUpLoadingAreNotRead)
++{
++    BOOST_TEST(progress::isPlausible(lastLoading()));
++    BOOST_TEST(progress::isPlausible(progress::getDefaultDurations()));
++    // A computer that slept in the middle of the loading
++    for(const char* text : {"rttr-loading-times 2\narchives 1\nhd_textures 2 3 4\npacking 5\nworld 7200000\n",
++                            "rttr-loading-times 2\narchives 1\nhd_textures 2 3 900000\npacking 5\nworld 6\n",
++                            "rttr-loading-times 2\narchives 1e40\nhd_textures 2 3 4\npacking 5\nworld 6\n",
++                            "rttr-loading-times 2\narchives nan\nhd_textures 2 3 4\npacking 5\nworld 6\n"})
++    {
++        std::istringstream in(text);
++        BOOST_TEST(!progress::read(in).has_value(), text);
++    }
++    progress::Durations heldUp = lastLoading();
++    heldUp.at(Part::World) = progress::MAX_PART_MS * 2.f;
++    BOOST_TEST(!progress::isPlausible(heldUp));
++    heldUp.at(Part::World) = std::numeric_limits<float>::infinity();
++    BOOST_TEST(!progress::isPlausible(heldUp));
++}
++
++BOOST_AUTO_TEST_CASE(TheDefaultsExpectHdTexturesAtTheirTimePerUnit)
+ {
+     const progress::Durations d = progress::getDefaultDurations();
+-    BOOST_TEST_REQUIRE(d.numHdTextures > 0u);
+-    BOOST_TEST(d.msPerHdTexture * static_cast<float>(d.numHdTextures) == d.at(Part::HdTextures),
++    BOOST_TEST_REQUIRE(d.numHdUnits > 0u);
++    BOOST_TEST(d.msPerHdUnit * static_cast<float>(d.numHdUnits) == d.at(Part::HdTextures),
+                boost::test_tools::tolerance(TOLERANCE));
+ }
+ 
+@@ -219,6 +242,32 @@ BOOST_AUTO_TEST_CASE(SlowDrawingIsDoneMoreRarely)
+     std::this_thread::sleep_for(2 * progress::REDRAW_INTERVAL);
+     progress::count(20, 300);
+     BOOST_TEST(numRedraws == 1u);
++    // But the bar does not stand still for longer than the longest pause
++    std::this_thread::sleep_for(progress::MAX_REDRAW_PAUSE);
++    progress::count(30, 300);
++    BOOST_TEST(numRedraws == 2u);
++}
++
++BOOST_AUTO_TEST_CASE(ASlowFirstDrawingDoesNotHoldTheBarStill)
++{
++    progress::Tracker tracker(lastLoading(), START);
++    // The first drawing waits for the textures made before it, the others are quick
++    unsigned numRedraws = 0;
++    const progress::Scope scope(tracker, [&numRedraws]() {
++        if(++numRedraws == 1)
++            std::this_thread::sleep_for(4 * progress::REDRAW_INTERVAL);
++    });
++    progress::enter(Part::HdTextures);
++    std::this_thread::sleep_for(progress::REDRAW_INTERVAL + 10ms);
++    progress::count(10, 300);
++    BOOST_TEST(numRedraws == 1u);
++    std::this_thread::sleep_for(progress::MAX_REDRAW_PAUSE + 10ms);
++    progress::count(20, 300);
++    BOOST_TEST(numRedraws == 2u);
++    // Quick drawings are done once an interval again
++    std::this_thread::sleep_for(progress::REDRAW_INTERVAL + 10ms);
++    progress::count(30, 300);
++    BOOST_TEST(numRedraws == 3u);
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testUiLoadingScreen.cpp b/tests/s25Main/simple/testUiLoadingScreen.cpp
+index 699443796..900e716fa 100644
+--- a/tests/s25Main/simple/testUiLoadingScreen.cpp
++++ b/tests/s25Main/simple/testUiLoadingScreen.cpp
+@@ -49,13 +49,56 @@ struct Defaults
+ 
+ BOOST_FIXTURE_TEST_SUITE(UiLoadingScreen, Defaults)
+ 
+-BOOST_AUTO_TEST_CASE(OnByDefaultButShownWithTheTreeOfTheNewInterfaceOnly)
++BOOST_AUTO_TEST_CASE(OnByDefault)
+ {
++    // Shown only with the tree of the new interface and the picture in HD (UiLoadingScreenFallbackSuite)
+     BOOST_TEST(reg::entry(reg::Key::ui_loading_screen).defaultValue == 1);
+-    // The tests run without the new interface: the loading screen of RttR stays
+-    BOOST_TEST(!screen::isShown());
+-    reg::set(reg::Key::ui_loading_screen, 0);
+-    BOOST_TEST(!screen::isShown());
++}
++
++BOOST_AUTO_TEST_CASE(ThePercentStaysBelowAHundredUntilTheEnd)
++{
++    namespace progress = graphicsMod::loadProgress;
++    progress::Durations last;
++    last.ms = {100.f, 0.f, 0.f, 0.f};
++    const progress::Clock::time_point start{};
++    progress::Tracker tracker(last, start);
++    BOOST_TEST(screen::getPercent(tracker) == 0);
++    // All that was expected is done, the world is not yet put together
++    tracker.enter(progress::Part::World, start);
++    BOOST_TEST(tracker.getFraction() == 1.f);
++    BOOST_TEST(screen::getPercent(tracker) == 99);
++    tracker.finish(start);
++    BOOST_TEST(screen::getPercent(tracker) == 100);
++}
++
++BOOST_AUTO_TEST_CASE(ThePercentNeverGoesBack)
++{
++    namespace progress = graphicsMod::loadProgress;
++    const progress::Clock::time_point start{};
++    progress::Tracker tracker(progress::getDefaultDurations(), start);
++    int last = screen::getPercent(tracker);
++    const auto check = [&tracker, &last]() {
++        BOOST_TEST(screen::getPercent(tracker) >= last);
++        last = screen::getPercent(tracker);
++    };
++    tracker.enter(progress::Part::Archives, start);
++    check();
++    tracker.enter(progress::Part::HdTextures, start);
++    check();
++    // Far more work on HD textures than in the last loading: the share of the part grows, the bar waits
++    for(unsigned done = 0; done <= 500000; done += 25000)
++    {
++        tracker.count(done, 500000);
++        check();
++    }
++    tracker.enter(progress::Part::Packing, start);
++    check();
++    tracker.enter(progress::Part::World, start);
++    check();
++    BOOST_TEST(last <= 99);
++    tracker.finish(start);
++    check();
++    BOOST_TEST(last == 100);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(PictureKeepsItsAspectInTheRoomAndTheBarRunsBelowFromTheColumn)

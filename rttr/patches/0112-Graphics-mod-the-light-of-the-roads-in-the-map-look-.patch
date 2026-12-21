@@ -1,0 +1,551 @@
+From 980425ca42d7bfcf6cac7f5c46151ecbe94f8c70 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 112/677] Graphics mod: the light of the roads in the map look
+ follows their traffic
+
+The terrain renderer keeps the node of each road it prepares
+(TerrainRenderer::PreparedRoad::pt), the terrain hook weighs the pieces of
+road of the map look by the traffic of their roads (roadTraffic::FrameLights
+in TerrainHook::FrameScope::drawOverRoads) and the map look draws the light
+of each piece with its share (mapLook::addRoad): the cover target holds the
+share divided by the largest one, the light of the roads is multiplied by
+it. While the light follows the traffic its band is half as wide as that of
+a border (7.5 world pixels), so the borders read as the stronger lines.
+With map_look_traffic at 0 every share is 1 and the map look draws as
+before.
+
+Tests: busy carriers, a donkey and waiting wares weigh more, the weight never
+goes beyond 1; quiet roads keep a faint light, the busiest shine brighter,
+both more apart at the higher stages, stage 0 lights all fully; at the
+default stage a road of middling traffic stays below and the busiest reach
+one to two stages of map_look_roads more; the smoothed weight follows a
+jump without a step of more than 1 % per game frame, independent of the rate
+of updates, starts again after the game time went back and forgets old
+roads; in a world every piece of a road with a bend finds its road, a donkey
+road weighs more, and the pieces of a new road get the full light while the
+switch is off and the light of the quiet roads while it is on.
+---
+ libs/s25main/CMakeLists.txt                   |   1 +
+ libs/s25main/TerrainRenderer.cpp              |   2 +-
+ libs/s25main/TerrainRenderer.h                |   6 +-
+ libs/s25main/graphicsMod/TerrainHook.cpp      |   9 +-
+ libs/s25main/graphicsMod/TerrainHook.h        |   1 +
+ .../graphicsMod/languages/graphicsMod.pot     |   8 ++
+ libs/s25main/graphicsMod/languages/rttr-de.po |   8 ++
+ libs/s25main/graphicsMod/maplook/MapLook.cpp  |  47 +++++--
+ libs/s25main/graphicsMod/maplook/MapLook.h    |   5 +-
+ tests/s25Main/integration/testRoadTraffic.cpp |  90 ++++++++++++++
+ tests/s25Main/simple/testMapLook.cpp          |   4 +-
+ tests/s25Main/simple/testRoadTraffic.cpp      | 116 ++++++++++++++++++
+ 12 files changed, 274 insertions(+), 23 deletions(-)
+ create mode 100644 tests/s25Main/integration/testRoadTraffic.cpp
+ create mode 100644 tests/s25Main/simple/testRoadTraffic.cpp
+
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index f55f0f99f..93b37160d 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -77,6 +77,7 @@ AddDirectory(graphicsMod/apron)
+ AddDirectory(graphicsMod/clouds)
+ AddDirectory(graphicsMod/frame)
+ AddDirectory(graphicsMod/maplook)
++AddDirectory(graphicsMod/roadtraffic)
+ AddDirectory(graphicsMod/terrain)
+ AddDirectory(graphicsMod/ui)
+ AddDirectory(graphicsMod/water)
+diff --git a/libs/s25main/TerrainRenderer.cpp b/libs/s25main/TerrainRenderer.cpp
+index b2080986d..455ec99ba 100644
+--- a/libs/s25main/TerrainRenderer.cpp
++++ b/libs/s25main/TerrainRenderer.cpp
+@@ -995,7 +995,7 @@ void TerrainRenderer::prepareWaysPoint(PreparedRoads& sorted_roads, const GameWo
+             }
+         }
+ 
+-        sorted_roads[gfxRoadType].push_back(PreparedRoad(startPos, endPos, getColor(pt), getColor(ta), dir));
++        sorted_roads[gfxRoadType].push_back(PreparedRoad(startPos, endPos, getColor(pt), getColor(ta), pt, dir));
+     }
+ }
+ 
+diff --git a/libs/s25main/TerrainRenderer.h b/libs/s25main/TerrainRenderer.h
+index d8c4b245d..ce8a7b583 100644
+--- a/libs/s25main/TerrainRenderer.h
++++ b/libs/s25main/TerrainRenderer.h
+@@ -83,10 +83,12 @@ private:
+     {
+         Position pos, pos2;
+         float color1, color2;
++        /// Node the road goes from in direction dir
++        MapPoint pt;
+         RoadDir dir;
+ 
+-        PreparedRoad(Position pos, Position pos2, float color1, float color2, RoadDir dir)
+-            : pos(pos), pos2(pos2), color1(color1), color2(color2), dir(dir)
++        PreparedRoad(Position pos, Position pos2, float color1, float color2, MapPoint pt, RoadDir dir)
++            : pos(pos), pos2(pos2), color1(color1), color2(color2), pt(pt), dir(dir)
+         {}
+     };
+ 
+diff --git a/libs/s25main/graphicsMod/TerrainHook.cpp b/libs/s25main/graphicsMod/TerrainHook.cpp
+index 3d38750a9..142edcfac 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.cpp
++++ b/libs/s25main/graphicsMod/TerrainHook.cpp
+@@ -10,6 +10,7 @@
+ #include "graphicsMod/core/DevConfig.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/maplook/MapLook.h"
++#include "graphicsMod/roadtraffic/RoadTraffic.h"
+ #include "helpers/MaxEnumValue.h"
+ #include "ogl/glArchivItem_Bitmap.h"
+ #include "world/GameWorldViewer.h"
+@@ -323,7 +324,7 @@ Visibility TerrainHook::getVisibility(const GameWorldViewer& gwv, const MapPoint
+ 
+ TerrainHook::FrameScope::FrameScope(TerrainHook* hook, const GameWorldViewer& gwv, const Position& firstPt,
+                                     const Position& lastPt, TerrainRenderer::PreparedRoads& roads)
+-    : hook_(hook), firstPt_(firstPt), lastPt_(lastPt), roads_(roads),
++    : hook_(hook), gwv_(gwv), firstPt_(firstPt), lastPt_(lastPt), roads_(roads),
+       isImagePass_(frame::current().isImageBeforeMaskPass())
+ {
+     profile_.emplace(frameProfile::TerrainPrep);
+@@ -379,16 +380,18 @@ void TerrainHook::FrameScope::beginRoads()
+ void TerrainHook::FrameScope::drawOverRoads(const WorldDescription& desc)
+ {
+     RTTR_Assert(profile_); // after beginRoads
+-    // The roads keep most of their colours in the map look of the far view
++    // The roads keep most of their colours in the map look of the far view, their light follows their traffic
+     if(mapLook::beginRoads(frame::current()))
+     {
++        roadTraffic::FrameLights traffic(gwv_);
+         for(unsigned i = 0; i < roads_.size(); i++)
+         {
+             if(WaysScope::isWaterway(i))
+                 continue;
+             for(const auto& road : roads_[i])
+                 mapLook::addRoad(static_cast<float>(road.pos.x), static_cast<float>(road.pos.y),
+-                                 static_cast<float>(road.pos2.x), static_cast<float>(road.pos2.y));
++                                 static_cast<float>(road.pos2.x), static_cast<float>(road.pos2.y),
++                                 traffic.getShare(road.pt, road.dir));
+         }
+     }
+     if(hook_)
+diff --git a/libs/s25main/graphicsMod/TerrainHook.h b/libs/s25main/graphicsMod/TerrainHook.h
+index fb7e7343c..7582ace6d 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.h
++++ b/libs/s25main/graphicsMod/TerrainHook.h
+@@ -102,6 +102,7 @@ public:
+ 
+     private:
+         TerrainHook* hook_;
++        const GameWorldViewer& gwv_;
+         Position firstPt_, lastPt_;
+         TerrainRenderer::PreparedRoads& roads_;
+         bool isImagePass_;
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index e257aa13f..761a3efa1 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -643,6 +643,14 @@ msgstr ""
+ msgid "Light of the roads in the map look (0 none, 1 faint, 2 clear, 3 strong, 4 very strong)"
+ msgstr ""
+ 
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Map look traffic"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Light of the roads by their traffic (0 all alike, 1 slight, 2 clear, 3 strong difference)"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/SwitchHooks.cpp
+ msgid "much earlier"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 1fea2120b..f13230e80 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -643,6 +643,14 @@ msgstr "Kartenlook Wege"
+ msgid "Light of the roads in the map look (0 none, 1 faint, 2 clear, 3 strong, 4 very strong)"
+ msgstr "Licht der Wege im Kartenlook (0 keins, 1 schwach, 2 deutlich, 3 kräftig, 4 sehr kräftig)"
+ 
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Map look traffic"
++msgstr "Kartenlook Verkehr"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Light of the roads by their traffic (0 all alike, 1 slight, 2 clear, 3 strong difference)"
++msgstr "Licht der Wege nach ihrem Verkehr (0 alle gleich, 1 leichter, 2 deutlicher, 3 starker Unterschied)"
++
+ #: libs/s25main/graphicsMod/SwitchHooks.cpp
+ msgid "much earlier"
+ msgstr "viel früher"
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.cpp b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+index 0d96dc0ca..522cbe254 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.cpp
++++ b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+@@ -16,6 +16,7 @@
+ #include "graphicsMod/core/MathHelpers.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/frame/SpriteDraw.h"
++#include "graphicsMod/roadtraffic/RoadTraffic.h"
+ #include "helpers/containerUtils.h"
+ #include "s25util/Log.h"
+ #include <glad/glad.h>
+@@ -42,6 +43,9 @@ namespace {
+     constexpr std::array<float, 3> ROAD_LIGHT_TINT = {1.f, 0.86f, 0.62f};
+     /// Half the width of the body of a road in world pixels (its quads reach 3 to 4 pixels from the line)
+     constexpr float ROAD_BODY_RADIUS = 4.f;
++    /// Radius of the light of the roads in world pixels while it follows their traffic: half that of the band of a
++    /// border, so the borders read as the stronger lines
++    constexpr float TRAFFIC_ROAD_LIGHT_RADIUS = STONE_RADIUS / 2.f;
+     /// Saturation from which a pixel can be in the colour of a player, fully from the second
+     constexpr float PLAYER_FROM_SATURATION = 0.3f;
+     constexpr float PLAYER_FULL_SATURATION = 0.5f;
+@@ -85,15 +89,24 @@ namespace {
+         size_t count;
+     };
+ 
++    /// A piece of road from (x1, y1) to (x2, y2) and the share of the light of the roads it gets
++    struct RoadPiece
++    {
++        float x1, y1, x2, y2;
++        float lightShare;
++    };
++
+     struct State
+     {
+         std::vector<Light> lights;
+-        /// x1, y1, x2, y2 of each piece of road
+-        std::vector<GLfloat> roads;
++        std::vector<RoadPiece> roads;
+         bool roadsCollected = false;
+         /// Stage of the light of the roads of this frame (setting map_look_roads) and its radius in world pixels
+         unsigned roadStage = 0;
+         float roadLightRadius = ROAD_LIGHT_RADIUS;
++        /// Largest share of the light of a piece of road (roadTraffic::getLightScale): the cover target holds the
++        /// shares divided by it, the light of the roads is multiplied by it
++        float roadLightScale = 1.f;
+         /// Offset of the view: the objects are drawn this far before the map (and its roads)
+         DrawPoint mapOffset;
+         /// The objects of this frame are kept for the colours and the mask of the far view (isFarView at beginObjects
+@@ -381,17 +394,18 @@ namespace {
+     /// The roads into the cover target: their bodies flat into green, their light falling off into blue
+     void drawRoads(const Gl& g, State& s)
+     {
+-        for(size_t i = 0; i + 3 < s.roads.size(); i += 4)
++        for(const RoadPiece& road : s.roads)
+         {
+             Light piece{};
+-            piece.x = ((s.roads[i] + s.roads[i + 2]) / 2.f) - static_cast<float>(s.mapOffset.x);
+-            piece.y = ((s.roads[i + 1] + s.roads[i + 3]) / 2.f) - static_cast<float>(s.mapOffset.y);
+-            piece.dx = (s.roads[i + 2] - s.roads[i]) / 2.f;
+-            piece.dy = (s.roads[i + 3] - s.roads[i + 1]) / 2.f;
++            piece.x = ((road.x1 + road.x2) / 2.f) - static_cast<float>(s.mapOffset.x);
++            piece.y = ((road.y1 + road.y2) / 2.f) - static_cast<float>(s.mapOffset.y);
++            piece.dx = (road.x2 - road.x1) / 2.f;
++            piece.dy = (road.y2 - road.y1) / 2.f;
+             if(piece.dx == 0.f && piece.dy == 0.f)
+                 continue;
+             piece.radius = s.roadLightRadius;
+-            addLightQuad(s, piece, toBytes(0.f, 0.f, 1.f));
++            const auto light = toBytes(0.f, 0.f, road.lightShare / s.roadLightScale);
++            addLightQuad(s, piece, light);
+             // Round ends: where pieces meet at an angle the light goes on around the corner
+             for(const float side : {-1.f, 1.f})
+             {
+@@ -402,7 +416,7 @@ namespace {
+                                 .radius = piece.radius,
+                                 .strength = 1.f,
+                                 .color = 0u};
+-                addLightQuad(s, end, toBytes(0.f, 0.f, 1.f));
++                addLightQuad(s, end, light);
+             }
+             piece.radius = ROAD_BODY_RADIUS;
+             const size_t body = s.texCoords.size();
+@@ -737,19 +751,25 @@ bool beginRoads(const frame::FrameContext& context)
+     s.roadsCollected = isColouring(context);
+     s.roadStage = static_cast<unsigned>(reg::value(reg::Key::map_look_roads));
+     s.roadLightRadius = getRoadLightRadius(context.world.zoom * context.world.screenPerView, s.roadStage);
++    // With the light by the traffic the busiest roads shine brighter, all of them in a band narrower than the borders
++    const auto trafficStage = static_cast<unsigned>(reg::value(reg::Key::map_look_traffic));
++    s.roadLightScale = roadTraffic::getLightScale(trafficStage);
++    if(trafficStage > 0)
++        s.roadLightRadius = TRAFFIC_ROAD_LIGHT_RADIUS;
+     return s.roadsCollected;
+ }
+ 
+-void addRoad(const float x1, const float y1, const float x2, const float y2)
++void addRoad(const float x1, const float y1, const float x2, const float y2, const float lightShare)
+ {
+     State& s = state();
+     RTTR_Assert(s.roadsCollected);
+-    s.roads.insert(s.roads.end(), {x1, y1, x2, y2});
++    RTTR_Assert(lightShare >= 0.f && lightShare <= s.roadLightScale);
++    s.roads.push_back(RoadPiece{.x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2, .lightShare = lightShare});
+ }
+ 
+ size_t getNumRoads()
+ {
+-    return state().roads.size() / 4u;
++    return state().roads.size();
+ }
+ 
+ float getRoadLightRadius(const float screenPerWorld, const unsigned roadStage)
+@@ -846,7 +866,8 @@ void apply(const frame::FrameContext& context)
+         return;
+     }
+     const auto width = static_cast<unsigned>(viewport[2]), height = static_cast<unsigned>(viewport[3]);
+-    const Params p = getParams(context.farViewStage(), s.roadStage, context.farViewShare(), context.farViewGlowShare());
++    Params p = getParams(context.farViewStage(), s.roadStage, context.farViewShare(), context.farViewGlowShare());
++    p.roadGlow *= s.roadLightScale;
+     drawTargets(g, s, p, isColouring(context), static_cast<GLuint>(prevFbo));
+     drawColour(g, p, getLightColours(s.lights), width, height);
+     clearFrame(s);
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.h b/libs/s25main/graphicsMod/maplook/MapLook.h
+index c63ed09b6..8284bf7c7 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.h
++++ b/libs/s25main/graphicsMod/maplook/MapLook.h
+@@ -131,8 +131,9 @@ const std::vector<Light>& getLights();
+ /// The terrain of the image starts its roads: those of the frame before are gone. True if they are collected.
+ bool beginRoads(const frame::FrameContext& context);
+ /// A piece of road from (x1, y1) to (x2, y2) in pixels of the map as the terrain draws it, after beginRoads returned
+-/// true
+-void addRoad(float x1, float y1, float x2, float y2);
++/// true, with the share of the light of the roads it gets (1: the light of the stage of map_look_roads; at most
++/// roadTraffic::getLightScale of the stage of map_look_traffic)
++void addRoad(float x1, float y1, float x2, float y2, float lightShare);
+ /// Number of pieces of road collected in this frame
+ size_t getNumRoads();
+ /// Radius of the light of the roads of roadStage in world pixels at screenPerWorld screen pixels per world pixel (zoom
+diff --git a/tests/s25Main/integration/testRoadTraffic.cpp b/tests/s25Main/integration/testRoadTraffic.cpp
+new file mode 100644
+index 000000000..33099154f
+--- /dev/null
++++ b/tests/s25Main/integration/testRoadTraffic.cpp
+@@ -0,0 +1,90 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "RoadSegment.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/roadtraffic/RoadTraffic.h"
++#include "worldFixtures/WorldWithGCExecution.h"
++#include "world/GameWorldViewer.h"
++#include "nodeObjs/noFlag.h"
++#include <boost/test/unit_test.hpp>
++#include <vector>
++
++namespace reg = graphicsMod::reg;
++namespace roadTraffic = graphicsMod::roadTraffic;
++
++namespace {
++/// A road with a bend from a flag near the headquarters, its route and the nodes it passes
++struct RoadWorld : WorldWithGCExecution2P
++{
++    MapPoint flagPt = hqPos + MapPoint(-5, 4);
++    std::vector<Direction> route = {Direction::East, Direction::East, Direction::SouthEast, Direction::SouthEast,
++                                    Direction::East};
++    std::vector<MapPoint> nodes;
++    RoadSegment* road = nullptr;
++
++    RoadWorld()
++    {
++        reg::resetToDefaults();
++        nodes.push_back(flagPt);
++        for(const Direction dir : route)
++            nodes.push_back(world.getNeighbour(nodes.back(), dir));
++        SetFlag(flagPt);
++        SetFlag(nodes.back());
++        BuildRoad(flagPt, false, route);
++        auto* flag = world.getSpecObj<noFlag>(flagPt);
++        BOOST_TEST_REQUIRE(flag);
++        road = flag->getRoute(Direction::East);
++        BOOST_TEST_REQUIRE(road);
++    }
++    ~RoadWorld() { reg::resetToDefaults(); }
++};
++
++RoadDir roadDirOf(const Direction dir)
++{
++    BOOST_TEST_REQUIRE((dir == Direction::East || dir == Direction::SouthEast || dir == Direction::SouthWest));
++    return RoadDir(static_cast<unsigned>(dir) - 3u);
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(RoadTrafficWorldSuite)
++
++BOOST_FIXTURE_TEST_CASE(EveryPieceFindsItsRoad, RoadWorld)
++{
++    for(unsigned i = 0; i < route.size(); i++)
++        BOOST_TEST(roadTraffic::findRoad(world, nodes[i], roadDirOf(route[i])) == road);
++    // Beside the road there is none
++    BOOST_TEST(!roadTraffic::findRoad(world, flagPt + MapPoint(0, 4), RoadDir::East));
++}
++
++BOOST_FIXTURE_TEST_CASE(DonkeyRoadsWeighMore, RoadWorld)
++{
++    const GameWorldViewer viewer(0, world);
++    const roadTraffic::RoadLoad before = roadTraffic::getLoad(viewer, *road);
++    BOOST_TEST(!before.isDonkeyRoad);
++    road->upgradeDonkeyRoad();
++    const roadTraffic::RoadLoad after = roadTraffic::getLoad(viewer, *road);
++    BOOST_TEST(after.isDonkeyRoad);
++    BOOST_TEST(roadTraffic::getWeight(after) > roadTraffic::getWeight(before));
++}
++
++BOOST_FIXTURE_TEST_CASE(OffLightsEveryPieceFully, RoadWorld)
++{
++    const GameWorldViewer viewer(0, world);
++    // Off: the full light, as without the traffic
++    reg::set(reg::Key::map_look_traffic, 0);
++    {
++        roadTraffic::FrameLights lights(viewer);
++        for(unsigned i = 0; i < route.size(); i++)
++            BOOST_TEST(lights.getShare(nodes[i], roadDirOf(route[i])) == 1.f);
++    }
++    // On: the new road carries nothing yet, all of its pieces get the light of the quiet roads
++    reg::set(reg::Key::map_look_traffic, 2);
++    roadTraffic::FrameLights lights(viewer);
++    const float quiet = roadTraffic::getLightShare(2, 0.f);
++    for(unsigned i = 0; i < route.size(); i++)
++        BOOST_TEST(lights.getShare(nodes[i], roadDirOf(route[i])) == quiet);
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testMapLook.cpp b/tests/s25Main/simple/testMapLook.cpp
+index 624b72e67..4ee17af4f 100644
+--- a/tests/s25Main/simple/testMapLook.cpp
++++ b/tests/s25Main/simple/testMapLook.cpp
+@@ -277,8 +277,8 @@ BOOST_AUTO_TEST_CASE(RoadsAreCollectedOnlyWithTheColours)
+     reg::set(reg::Key::map_look, 3);
+     const frame::FrameContext far = contextAt(0.5f);
+     BOOST_TEST_REQUIRE(mapLook::beginRoads(far));
+-    mapLook::addRoad(0.f, 0.f, 56.f, 0.f);
+-    mapLook::addRoad(56.f, 0.f, 84.f, 28.f);
++    mapLook::addRoad(0.f, 0.f, 56.f, 0.f, 1.f);
++    mapLook::addRoad(56.f, 0.f, 84.f, 28.f, 0.35f);
+     BOOST_TEST(mapLook::getNumRoads() == 2u);
+     // The mask pass draws them again: the roads of the image stay
+     frame::FrameContext mask = far;
+diff --git a/tests/s25Main/simple/testRoadTraffic.cpp b/tests/s25Main/simple/testRoadTraffic.cpp
+new file mode 100644
+index 000000000..dcfe68d4d
+--- /dev/null
++++ b/tests/s25Main/simple/testRoadTraffic.cpp
+@@ -0,0 +1,116 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/Register.h"
++#include "graphicsMod/roadtraffic/RoadTraffic.h"
++#include <boost/test/unit_test.hpp>
++#include <cmath>
++
++namespace reg = graphicsMod::reg;
++namespace roadTraffic = graphicsMod::roadTraffic;
++
++namespace {
++/// Productivity of a carrier that hardly carries and of one that carries most of the time
++constexpr float IDLE = 0.1f;
++constexpr float BUSY = 0.9f;
++/// A road that carries nothing
++constexpr roadTraffic::RoadLoad QUIET{};
++/// Game frames of a minute at the normal speed of the game and the largest change of a weight per game frame without
++/// a visible jump
++constexpr unsigned MINUTE_GF = 1200;
++constexpr float MAX_STEP_PER_GF = 0.01f;
++constexpr unsigned ROAD_ID = 7;
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(RoadTrafficSuite)
++
++BOOST_AUTO_TEST_CASE(BusyRoadsWeighMore)
++{
++    BOOST_TEST(roadTraffic::getWeight(QUIET) == 0.f);
++    const roadTraffic::RoadLoad idle{.carrierProductivity = IDLE};
++    const roadTraffic::RoadLoad busy{.carrierProductivity = BUSY};
++    BOOST_TEST(roadTraffic::getWeight(busy) > roadTraffic::getWeight(idle));
++    // A donkey and waiting wares lift the weight, it never goes beyond 1
++    const roadTraffic::RoadLoad donkey{.carrierProductivity = BUSY, .isDonkeyRoad = true};
++    BOOST_TEST(roadTraffic::getWeight(donkey) > roadTraffic::getWeight(busy));
++    const roadTraffic::RoadLoad waiting{.carrierProductivity = IDLE, .numWaresWaiting = 4};
++    BOOST_TEST(roadTraffic::getWeight(waiting) > roadTraffic::getWeight(idle));
++    const roadTraffic::RoadLoad full{.carrierProductivity = 1.f, .isDonkeyRoad = true, .numWaresWaiting = 16};
++    BOOST_TEST(roadTraffic::getWeight(full) == 1.f);
++}
++
++BOOST_AUTO_TEST_CASE(QuietRoadsKeepAFaintLightBusyOnesShineBrighter)
++{
++    // Stage 0 lights every road fully, as without the traffic
++    for(const float weight : {0.f, 0.5f, 1.f})
++        BOOST_TEST(roadTraffic::getLightShare(0, weight) == 1.f);
++    BOOST_TEST(roadTraffic::getLightScale(0) == 1.f);
++    for(unsigned stage = 1; stage <= roadTraffic::MAX_STAGE; stage++)
++    {
++        // Quiet roads get less light, never none, the busiest more, never more than the scale of the map look
++        BOOST_TEST(roadTraffic::getLightShare(stage, 0.f) > 0.f);
++        BOOST_TEST(roadTraffic::getLightShare(stage, 0.f) < 1.f);
++        BOOST_TEST(roadTraffic::getLightShare(stage, 0.f) < roadTraffic::getLightShare(stage, 0.5f));
++        BOOST_TEST(roadTraffic::getLightShare(stage, 1.f) > 1.f);
++        BOOST_TEST(roadTraffic::getLightShare(stage, 1.f) <= roadTraffic::getLightScale(stage));
++        // A higher stage shows a stronger difference
++        BOOST_TEST(roadTraffic::getLightShare(stage, 0.f) < roadTraffic::getLightShare(stage - 1, 0.f));
++        BOOST_TEST(roadTraffic::getLightShare(stage, 1.f) > roadTraffic::getLightShare(stage - 1, 1.f));
++    }
++    BOOST_TEST(roadTraffic::getLightShare(roadTraffic::MAX_STAGE + 1, 0.f)
++               == roadTraffic::getLightShare(roadTraffic::MAX_STAGE, 0.f));
++    // At the default stage a road of middling traffic shines a little less than without the traffic, the busiest
++    // about as much as one or two stages of map_look_roads more (0.6 and 0.85 against 0.4 of the stage 2)
++    const unsigned stage = static_cast<unsigned>(reg::entry(reg::Key::map_look_traffic).defaultValue);
++    const roadTraffic::RoadLoad middling{.carrierProductivity = 0.4f};
++    BOOST_TEST(roadTraffic::getLightShare(stage, roadTraffic::getWeight(middling)) < 1.f);
++    BOOST_TEST(roadTraffic::getLightShare(stage, 1.f) * 0.4f >= 0.6f);
++    BOOST_TEST(roadTraffic::getLightShare(stage, 1.f) * 0.4f <= 0.85f);
++}
++
++BOOST_AUTO_TEST_CASE(WeightsChangeSmoothly)
++{
++    roadTraffic::SmoothedWeights weights;
++    // A road seen the first time starts at its weight, the same frame changes nothing
++    BOOST_TEST(weights.update(ROAD_ID, 0.2f, 100) == 0.2f);
++    BOOST_TEST(weights.update(ROAD_ID, 1.f, 100) == 0.2f);
++    // Its traffic jumps: the weight follows without a jump and comes close within a minute
++    float last = 0.2f;
++    for(unsigned gf = 101; gf <= 100 + MINUTE_GF; gf++)
++    {
++        const float weight = weights.update(ROAD_ID, 1.f, gf);
++        BOOST_TEST(weight >= last);
++        BOOST_TEST(weight - last <= MAX_STEP_PER_GF);
++        last = weight;
++    }
++    BOOST_TEST(last > 0.95f);
++    BOOST_TEST(last <= 1.f);
++    // Back in time (another game loaded): it starts again at the weight
++    BOOST_TEST(weights.update(ROAD_ID, 0.f, 50) == 0.f);
++    // The same steps at another rate of updates reach the same weight
++    roadTraffic::SmoothedWeights everyFrame, everyTenth;
++    everyFrame.update(ROAD_ID, 0.f, 0);
++    everyTenth.update(ROAD_ID, 0.f, 0);
++    float a = 0.f, b = 0.f;
++    for(unsigned gf = 1; gf <= 300; gf++)
++    {
++        a = everyFrame.update(ROAD_ID, 1.f, gf);
++        if(gf % 10 == 0)
++            b = everyTenth.update(ROAD_ID, 1.f, gf);
++    }
++    BOOST_TEST(std::abs(a - b) < 1e-4f);
++}
++
++BOOST_AUTO_TEST_CASE(OldRoadsAreForgotten)
++{
++    roadTraffic::SmoothedWeights weights;
++    weights.update(1, 0.5f, 0);
++    weights.update(2, 0.5f, 10 * MINUTE_GF);
++    weights.forgetOld(10 * MINUTE_GF);
++    BOOST_TEST(weights.size() == 1u);
++    // The road forgotten starts again at its weight
++    BOOST_TEST(weights.update(1, 0.9f, 10 * MINUTE_GF) == 0.9f);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

@@ -1,0 +1,215 @@
+From 9bd918fe573a61cbf1c8c7e67832af8c6eb5394c Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 332/677] Graphics mod: tests of the list of the transport
+ order: the leather without its addon, the gap a dragged entry goes into, the
+ place beside the window of the goods, the command a drop sends and none
+ without a drag that moves an entry
+
+---
+ tests/s25Main/simple/testFarView.cpp | 173 +++++++++++++++++++++++++++
+ 1 file changed, 173 insertions(+)
+
+diff --git a/tests/s25Main/simple/testFarView.cpp b/tests/s25Main/simple/testFarView.cpp
+index 39e0cb177..0a41fb322 100644
+--- a/tests/s25Main/simple/testFarView.cpp
++++ b/tests/s25Main/simple/testFarView.cpp
+@@ -2,13 +2,18 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "GameCommand.h"
++#include "factories/GameCommandFactory.h"
+ #include "graphicsMod/GraphicsModSwitches.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewBlueprint.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewGoodsPanel.h"
+ #include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/farview/FarViewTransportOrder.h"
+ #include "helpers/EnumRange.h"
++#include "gameData/SettingTypeConv.h"
++#include "s25util/Serializer.h"
+ #include <boost/test/unit_test.hpp>
+ #include <algorithm>
+ #include <array>
+@@ -23,6 +28,7 @@ namespace farView = graphicsMod::farView;
+ namespace blueprint = graphicsMod::farView::blueprint;
+ namespace goods = graphicsMod::farView::goods;
+ namespace goodsPanel = graphicsMod::farView::goodsPanel;
++namespace transportOrder = graphicsMod::farView::transportOrder;
+ using graphicsMod::farView::ChainRole;
+ 
+ BOOST_AUTO_TEST_SUITE(FarViewSuite)
+@@ -486,4 +492,171 @@ BOOST_AUTO_TEST_CASE(OnlyTheOwnWaresOfTheChosenGoodsAreLit)
+     goods::choose(0);
+ }
+ 
++namespace {
++/// Keeps the game commands instead of sending them
++struct RecordingFactory : GameCommandFactory
++{
++    std::vector<gc::GameCommandPtr> commands;
++    bool addGC(gc::GameCommandPtr gc) override
++    {
++        commands.push_back(std::move(gc));
++        return true;
++    }
++};
++
++/// The bytes of a command as the network and the replay take it
++std::vector<uint8_t> serialize(const gc::GameCommand& gc)
++{
++    Serializer ser;
++    gc.serialize(ser);
++    return std::vector<uint8_t>(ser.getData(), ser.getData() + ser.getLength());
++}
++
++/// The order of the standard priorities: each group on the place of its own priority
++TransportOrders getStandardOrder()
++{
++    TransportOrders order;
++    for(unsigned i = 0; i < order.size(); i++)
++        order[i] = static_cast<uint8_t>(i);
++    return order;
++}
++
++/// The bytes of the command the transport window sends for this order
++std::vector<uint8_t> getTransportCommand(const TransportOrders& order)
++{
++    RecordingFactory factory;
++    factory.ChangeTransport(order);
++    BOOST_TEST_REQUIRE(factory.commands.size() == 1u);
++    return serialize(*factory.commands.front());
++}
++} // namespace
++
++BOOST_AUTO_TEST_CASE(TheListOfTheTransportOrderLeavesOutTheLeatherOnlyWithoutItsAddon)
++{
++    const uint8_t leather = STD_TRANSPORT_PRIO[GoodType::Leather];
++    const TransportOrders standard = getStandardOrder();
++    const transportOrder::Order withLeather = transportOrder::getShownOrder(standard, true);
++    BOOST_TEST(withLeather == transportOrder::Order(standard.begin(), standard.end()));
++    BOOST_TEST((transportOrder::toTransmitted(withLeather, true) == standard));
++
++    const transportOrder::Order withoutLeather = transportOrder::getShownOrder(standard, false);
++    BOOST_TEST(withoutLeather.size() == standard.size() - 1u);
++    BOOST_TEST((std::find(withoutLeather.begin(), withoutLeather.end(), leather) == withoutLeather.end()));
++    // Sent with the leather last, as the transport window does
++    const TransportOrders sent = transportOrder::toTransmitted(withoutLeather, false);
++    BOOST_TEST(sent.back() == leather);
++    BOOST_TEST((transportOrder::getShownOrder(sent, false) == withoutLeather));
++}
++
++BOOST_AUTO_TEST_CASE(AMovedEntryGoesIntoTheGapAndTheOthersKeepTheirOrder)
++{
++    const transportOrder::Order order = {0, 1, 2, 3, 4};
++    BOOST_TEST((transportOrder::getMoved(order, 3, 0) == transportOrder::Order{3, 0, 1, 2, 4}));
++    BOOST_TEST((transportOrder::getMoved(order, 3, 2) == transportOrder::Order{0, 1, 3, 2, 4}));
++    BOOST_TEST((transportOrder::getMoved(order, 1, 4) == transportOrder::Order{0, 2, 3, 1, 4}));
++    BOOST_TEST((transportOrder::getMoved(order, 1, 5) == transportOrder::Order{0, 2, 3, 4, 1}));
++    // The gaps right before and after the entry leave it where it is
++    BOOST_TEST(!transportOrder::getMoved(order, 2, 2));
++    BOOST_TEST(!transportOrder::getMoved(order, 2, 3));
++    // The list shows the dragged entry on the place it goes to
++    for(unsigned from = 0; from < order.size(); from++)
++    {
++        for(unsigned slot = 0; slot <= order.size(); slot++)
++        {
++            const unsigned place = transportOrder::getDropPlace(from, slot);
++            const transportOrder::Order moved = transportOrder::getMoved(order, from, slot).value_or(order);
++            BOOST_TEST(moved[place] == order[from]);
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(TheListOfTheTransportOrderStandsBesideTheWindowOfTheGoods)
++{
++    for(const Extent screen : {Extent(1280, 800), Extent(1920, 1080), Extent(1024, 600)})
++    {
++        const goodsPanel::Layout panel = goodsPanel::getLayout(screen);
++        const Position lineCentre = panel.orderLine.getOrigin() + Position(panel.orderLine.getSize() / 2u);
++        BOOST_TEST(goodsPanel::getHit(panel, lineCentre).isOrderLine);
++        BOOST_TEST(panel.orderLine.bottom < panel.frame.bottom);
++
++        for(const unsigned numEntries : {14u, 15u})
++        {
++            const transportOrder::Layout layout = transportOrder::getLayout(panel.frame, numEntries);
++            BOOST_TEST_REQUIRE(layout.rows.size() == numEntries);
++            BOOST_TEST(layout.frame.left > panel.frame.right);
++            BOOST_TEST(layout.frame.top == panel.frame.top);
++            BOOST_TEST(layout.frame.bottom < static_cast<int>(screen.y));
++            BOOST_TEST(layout.frame.right < static_cast<int>(screen.x) / 2);
++            for(unsigned i = 0; i < numEntries; i++)
++            {
++                const Rect& row = layout.rows[i];
++                BOOST_TEST(row.top >= layout.heading.bottom);
++                BOOST_TEST(row.bottom < layout.frame.bottom);
++                const Position centre = row.getOrigin() + Position(row.getSize() / 2u);
++                BOOST_TEST((transportOrder::getRowAt(layout, centre) == i));
++                // The upper half of an entry points to the gap above it, the lower to the one below
++                BOOST_TEST(transportOrder::getSlotAt(layout, Position(centre.x, row.top + 1)) == i);
++                BOOST_TEST(transportOrder::getSlotAt(layout, Position(centre.x, row.bottom - 1)) == i + 1);
++            }
++            BOOST_TEST(!transportOrder::getRowAt(layout, layout.heading.getOrigin()));
++            BOOST_TEST(transportOrder::getSlotAt(layout, Position(0, -1000)) == 0u);
++            BOOST_TEST(transportOrder::getSlotAt(layout, Position(0, 10000)) == numEntries);
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(DroppingADraggedEntrySendsTheNewOrderAsTheTransportWindowDoes)
++{
++    for(const bool hasLeather : {true, false})
++    {
++        RecordingFactory factory;
++        TransportOrders current = getStandardOrder();
++        transportOrder::Drag drag;
++        // The fifth group to the top
++        drag.begin(5, 5);
++        drag.moveTo(1);
++        drag.moveTo(0);
++        BOOST_TEST(transportOrder::drop(drag, drag.getSlot(), factory, current, hasLeather));
++        BOOST_TEST(!drag.isActive());
++        transportOrder::Order expectedShown = {5, 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14};
++        if(!hasLeather)
++        {
++            expectedShown.erase(std::find(expectedShown.begin(), expectedShown.end(), 7));
++            expectedShown.push_back(7);
++        }
++        TransportOrders expected;
++        std::copy(expectedShown.begin(), expectedShown.end(), expected.begin());
++        BOOST_TEST_REQUIRE(factory.commands.size() == 1u);
++        BOOST_TEST((serialize(*factory.commands.front()) == getTransportCommand(expected)));
++        // The list shows the new order at once
++        BOOST_TEST((current == expected));
++    }
++}
++
++BOOST_AUTO_TEST_CASE(WithoutADragThatMovesAnEntryNoCommandIsSent)
++{
++    RecordingFactory factory;
++    const TransportOrders standard = getStandardOrder();
++    TransportOrders current = standard;
++    transportOrder::Drag drag;
++    // A release without a press before
++    BOOST_TEST(!transportOrder::drop(drag, 0, factory, current, true));
++    // A press and a release on the same entry, in its upper and its lower half
++    for(const unsigned slot : {3u, 4u})
++    {
++        drag.begin(3, 3);
++        BOOST_TEST(!transportOrder::drop(drag, slot, factory, current, true));
++        BOOST_TEST(!drag.isActive());
++    }
++    // Dragged away and back again
++    drag.begin(3, 3);
++    drag.moveTo(0);
++    drag.moveTo(4);
++    BOOST_TEST(!transportOrder::drop(drag, drag.getSlot(), factory, current, true));
++    // A second release after the drop
++    BOOST_TEST(!transportOrder::drop(drag, 0, factory, current, true));
++    BOOST_TEST(factory.commands.empty());
++    BOOST_TEST((current == standard));
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

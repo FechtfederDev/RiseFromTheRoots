@@ -1,0 +1,434 @@
+From 0f022ccd072bc12ee27a80e85a6402a8bdc194d9 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 328/677] Graphics mod: the goods and roads view as a plan has
+ a floating window of the goods at the left, the stock of the player by
+ categories; a click chooses a good or a category, in place of the chooser
+ under the name of the view (prototype)
+
+---
+ .../graphicsMod/farview/FarViewGoodsPanel.cpp | 201 ++++++++++++++++++
+ .../graphicsMod/farview/FarViewGoodsPanel.h   |  62 ++++++
+ .../graphicsMod/farview/FarViewSwitcher.cpp   |  38 +---
+ .../graphicsMod/farview/FarViewSwitcher.h     |  13 +-
+ 4 files changed, 276 insertions(+), 38 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewGoodsPanel.h
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp b/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+new file mode 100644
+index 000000000..51926d8cf
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+@@ -0,0 +1,201 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewGoodsPanel.h"
++#include "CollisionDetection.h"
++#include "GamePlayer.h"
++#include "Loader.h"
++#include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/ui/UiFont.h"
++#include "graphicsMod/ui/UiPainter.h"
++#include "graphicsMod/ui/UiTheme.h"
++#include "graphicsMod/ui/UiTokens.h"
++#include "ogl/FontStyle.h"
++#include "ogl/ITexture.h"
++#include "ogl/glFont.h"
++#include "gameData/ShieldConsts.h"
++#include <algorithm>
++#include <cmath>
++#include <string>
++
++namespace graphicsMod::farView::goodsPanel {
++
++namespace {
++    namespace tok = uiTokens;
++    /// Fields of goods side by side: six keep the window narrow beside the map of a screen of 1280 pixels and the
++    /// longest category (the tools) in two rows
++    constexpr int COLUMNS = 6;
++    /// A field: the picture of the good (as large as a button of the window of the stock) over its amount
++    constexpr Extent CELL_SIZE(38, 46);
++    constexpr int PICTURE_SIZE = 26;
++    /// Height of the line of the amount under the picture
++    constexpr int AMOUNT_HEIGHT = 16;
++    constexpr int HEADING_HEIGHT = 22;
++    /// Free space inside the frame
++    constexpr int PAD = 10;
++    /// At least between the window and each edge of the screen: the border of the game screen (12 pixels) and 16
++    /// free of it, so the window floats
++    constexpr int SCREEN_MARGIN = 28;
++    constexpr float HEADING_TEXT_SIZE = 14.f;
++    constexpr float AMOUNT_TEXT_SIZE = 13.f;
++    constexpr float FRAME_RADIUS = 4.f;
++
++    uiPainter::RectF toRect(const Rect& rect) { return uiPainter::toRectF(rect); }
++
++    DrawPoint getCentre(const Rect& rect)
++    {
++        return DrawPoint(rect.left + static_cast<int>(rect.getSize().x) / 2,
++                         rect.top + static_cast<int>(rect.getSize().y) / 2);
++    }
++
++    void drawText(const uiFont::Face face, const float size, const DrawPoint& pos, const std::string& text,
++                  const FontStyle style, const tok::Rgba color)
++    {
++        if(!uiTheme::drawLabel(face, size, pos, text, style, tok::toArgb(color)))
++            SmallFont->draw(pos, text, style, tok::toArgb(color));
++    }
++
++    /// The picture of the good centred in the box, enlarged by a whole factor as far as it fits (the texture draws
++    /// itself shifted by its origin)
++    void drawPicture(ITexture& texture, const Rect& box)
++    {
++        const Extent size = texture.getSize();
++        if(size.x == 0 || size.y == 0)
++            return;
++        const unsigned factor = std::max(1u, std::min(box.getSize().x / size.x, box.getSize().y / size.y));
++        const Extent drawn = size * factor;
++        const Position pos = getCentre(box) - Position(drawn / 2u) + texture.getOrigin();
++        texture.draw(Rect(pos, drawn), Rect(Position(0, 0), size));
++    }
++
++    void drawFrame(const Rect& frame)
++    {
++        const uiPainter::RectF r = toRect(frame);
++        uiPainter::dropShadow(r, FRAME_RADIUS, tok::SHADOW_OFFSET, tok::SHADOW_BLUR, tok::SHADOW);
++        if(!uiTheme::drawWindowBackground(frame))
++            uiPainter::fillRoundRect(r, FRAME_RADIUS, tok::withAlpha(tok::SURFACE, 0.94f));
++        uiPainter::strokeRoundRect(r, FRAME_RADIUS, tok::LINE_WIDTH, tok::ORNAMENT_FAINT);
++    }
++
++    void drawHeading(const Heading& heading)
++    {
++        const bool isChosen = goods::getChosenCategory() == heading.category;
++        const std::string caption =
++          uiFont::encode(uiFont::toUpper(uiFont::decode(goods::getCategoryName(heading.category))));
++        const DrawPoint pos(heading.rect.left, getCentre(heading.rect).y);
++        drawText(uiFont::Face::Title, HEADING_TEXT_SIZE, pos, caption, FontStyle::LEFT | FontStyle::VCENTER,
++                 isChosen ? tok::TEXT_SELECTED : tok::TEXT_TITLE);
++        const uiPainter::RectF r = toRect(heading.rect);
++        uiPainter::line(r.left, r.bottom - 1.f, r.right, r.bottom - 1.f, tok::LINE_WIDTH,
++                        isChosen ? tok::ORNAMENT : tok::LINE);
++    }
++
++    void drawCell(const Cell& cell, const GamePlayer& player)
++    {
++        const uiPainter::RectF r = toRect(cell.rect).grown(-1.f);
++        if(goods::isChosen(cell.good))
++        {
++            uiPainter::fillRoundRect(r, tok::RADIUS, tok::ACCENT_SOFT);
++            uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, tok::ORNAMENT);
++        }
++        const Rect pictureBox(Position(getCentre(cell.rect).x - PICTURE_SIZE / 2, cell.rect.top + 2),
++                              Extent(PICTURE_SIZE, PICTURE_SIZE));
++        if(ITexture* texture = LOADER.getWareTex(convertShieldToNation(cell.good, player.nation)))
++            drawPicture(*texture, pictureBox);
++        const unsigned amount = getAmount(player, cell.good);
++        const DrawPoint amountPos(getCentre(cell.rect).x, cell.rect.top + 2 + PICTURE_SIZE + AMOUNT_HEIGHT / 2);
++        drawText(uiFont::Face::Text, AMOUNT_TEXT_SIZE, amountPos, std::to_string(amount),
++                 FontStyle::CENTER | FontStyle::VCENTER, amount == 0 ? tok::BAD : tok::TEXT);
++    }
++} // namespace
++
++Layout getLayout(const Extent& screenSize)
++{
++    Layout layout;
++    const int width = 2 * PAD + COLUMNS * static_cast<int>(CELL_SIZE.x);
++    const int left = SCREEN_MARGIN;
++    int y = PAD;
++    for(unsigned i = 0; i < goods::NUM_CATEGORIES; ++i)
++    {
++        const auto category = static_cast<goods::Category>(i);
++        layout.headings.push_back(
++          Heading{Rect(Position(left + PAD, y), Extent(width - 2 * PAD, HEADING_HEIGHT)), category});
++        y += HEADING_HEIGHT;
++        int column = 0;
++        for(const GoodType good : goods::getGoodsOf(category))
++        {
++            if(column == COLUMNS)
++            {
++                column = 0;
++                y += static_cast<int>(CELL_SIZE.y);
++            }
++            layout.cells.push_back(
++              Cell{Rect(Position(left + PAD + column * static_cast<int>(CELL_SIZE.x), y), CELL_SIZE), good});
++            ++column;
++        }
++        y += static_cast<int>(CELL_SIZE.y);
++    }
++    const int height = y + PAD;
++    const int top = std::max(SCREEN_MARGIN, (static_cast<int>(screenSize.y) - height) / 2);
++    layout.frame = Rect(Position(left, top), Extent(width, height));
++    for(Heading& heading : layout.headings)
++        heading.rect.move(Position(0, top));
++    for(Cell& cell : layout.cells)
++        cell.rect.move(Position(0, top));
++    return layout;
++}
++
++Hit getHit(const Layout& layout, const Position& pos)
++{
++    if(!isPointInRect(pos, layout.frame))
++        return Hit{};
++    for(const Heading& heading : layout.headings)
++    {
++        if(isPointInRect(pos, heading.rect))
++            return Hit{true, std::nullopt, heading.category};
++    }
++    for(const Cell& cell : layout.cells)
++    {
++        if(isPointInRect(pos, cell.rect))
++            return Hit{true, cell.good, std::nullopt};
++    }
++    return Hit{true, std::nullopt, std::nullopt};
++}
++
++bool isShown()
++{
++    return isEnabled() && sitesShown() && showsGoodsPlan();
++}
++
++unsigned getAmount(const GamePlayer& player, const GoodType good)
++{
++    return player.getInventory()[convertShields(good)];
++}
++
++void draw(const GamePlayer& player)
++{
++    if(!isShown())
++        return;
++    const Layout layout = getLayout(VIDEODRIVER.getRenderSize());
++    drawFrame(layout.frame);
++    for(const Heading& heading : layout.headings)
++        drawHeading(heading);
++    for(const Cell& cell : layout.cells)
++        drawCell(cell, player);
++}
++
++bool onClick(const Position& pos)
++{
++    if(!isShown())
++        return false;
++    const Hit hit = getHit(getLayout(VIDEODRIVER.getRenderSize()), pos);
++    if(hit.good)
++        goods::chooseGood(*hit.good);
++    else if(hit.category)
++        goods::chooseCategory(*hit.category);
++    return hit.isInside;
++}
++
++} // namespace graphicsMod::farView::goodsPanel
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.h b/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.h
+new file mode 100644
+index 000000000..91748daa3
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.h
+@@ -0,0 +1,62 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "Rect.h"
++#include "graphicsMod/farview/FarViewGoods.h"
++#include "gameTypes/GoodTypes.h"
++#include <optional>
++#include <vector>
++
++class GamePlayer;
++
++/// The window of the goods at the left of the goods and roads view as a plan: all goods of goods::GOODS by their
++/// categories with the amounts in the stock of the player, as the window of the stock shows them. A click on a good or
++/// on the name of a category chooses it (goods::chooseGood, goods::chooseCategory). Display only: it reads the stock of
++/// the own player and nothing else.
++namespace graphicsMod::farView::goodsPanel {
++
++/// The heading of a category
++struct Heading
++{
++    Rect rect;
++    goods::Category category;
++};
++/// The field of a good with its picture and its amount
++struct Cell
++{
++    Rect rect;
++    GoodType good;
++};
++/// Where the parts of the window stand on the screen, in pixels of the interface
++struct Layout
++{
++    Rect frame;
++    std::vector<Heading> headings;
++    std::vector<Cell> cells;
++};
++/// The window for a screen of this size, floating a little off its left edge and centred in its height
++Layout getLayout(const Extent& screenSize);
++
++/// What a click hits: a good, a category, the window elsewhere or nothing of it
++struct Hit
++{
++    bool isInside = false;
++    std::optional<GoodType> good;
++    std::optional<goods::Category> category;
++};
++Hit getHit(const Layout& layout, const Position& pos);
++
++/// True while the window is shown: with the goods and roads view as a plan
++bool isShown();
++/// The amount of a good of goods::GOODS in the stock of player, a shield for those of all nations
++unsigned getAmount(const GamePlayer& player, GoodType good);
++/// Draws the window with the stock of player, if it is shown
++void draw(const GamePlayer& player);
++/// Chooses what a click hits; true if it is inside the window (the click is used up)
++bool onClick(const Position& pos);
++
++} // namespace graphicsMod::farView::goodsPanel
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+index bdcfe503c..a0de749e7 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+@@ -7,6 +7,7 @@
+ #include "Loader.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
++#include "graphicsMod/farview/FarViewGoodsPanel.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/ui/UiFont.h"
+ #include "graphicsMod/ui/UiPainter.h"
+@@ -28,10 +29,6 @@ namespace {
+     constexpr float TEXT_SIZE = 24.f;
+     /// Free space between the longest name and each arrow
+     constexpr float TEXT_PAD = 10.f;
+-    /// The chooser of the good: its text size, its arrows and how far its middle stands under that of the view
+-    constexpr float GOODS_TEXT_SIZE = 18.f;
+-    constexpr int GOODS_ARROW_SIZE = 26;
+-    constexpr int GOODS_BELOW = 30;
+ 
+     /// Name of a view for the player (translated)
+     std::string getViewName(const View view)
+@@ -63,9 +60,6 @@ namespace {
+ 
+     float getCaptionWidth(const View view) { return getTitleWidth(getCaption(view), TEXT_SIZE); }
+ 
+-    /// The name of the chosen good in capitals
+-    std::string getGoodsCaption() { return uiFont::encode(uiFont::toUpper(uiFont::decode(goods::getGoodName()))); }
+-
+     /// The longest caption of all views, so the arrows do not move when the view changes
+     float getWidestCaption()
+     {
+@@ -119,27 +113,17 @@ Layout getLayout(const unsigned screenWidth)
+     const int left = (static_cast<int>(screenWidth) - (2 * ARROW_SIZE + labelWidth)) / 2;
+     const int top = static_cast<int>(zoomLens::BAND_Y) - ARROW_SIZE / 2;
+     const Extent arrow(ARROW_SIZE, ARROW_SIZE);
+-    const Extent goodsArrow(GOODS_ARROW_SIZE, GOODS_ARROW_SIZE);
+-    const int goodsTop = top + (ARROW_SIZE - GOODS_ARROW_SIZE) / 2 + GOODS_BELOW;
+-    const int goodsLeft = left + ARROW_SIZE - GOODS_ARROW_SIZE;
+     return Layout{Rect(Position(left, top), arrow),
+                   Rect(Position(left + ARROW_SIZE, top), Extent(labelWidth, ARROW_SIZE)),
+-                  Rect(Position(left + ARROW_SIZE + labelWidth, top), arrow),
+-                  Rect(Position(goodsLeft, goodsTop), goodsArrow),
+-                  Rect(Position(left + ARROW_SIZE, goodsTop), Extent(labelWidth, GOODS_ARROW_SIZE)),
+-                  Rect(Position(left + ARROW_SIZE + labelWidth, goodsTop), goodsArrow)};
++                  Rect(Position(left + ARROW_SIZE + labelWidth, top), arrow)};
+ }
+ 
+-Hit getHit(const Layout& layout, const Position& pos, const bool isGoodsShown)
++Hit getHit(const Layout& layout, const Position& pos)
+ {
+     if(isPointInRect(pos, layout.previous))
+         return Hit::Previous;
+     if(isPointInRect(pos, layout.next))
+         return Hit::Next;
+-    if(isGoodsShown && isPointInRect(pos, layout.goodsPrevious))
+-        return Hit::GoodsPrevious;
+-    if(isGoodsShown && isPointInRect(pos, layout.goodsNext))
+-        return Hit::GoodsNext;
+     return Hit::None;
+ }
+ 
+@@ -154,7 +138,7 @@ bool isShown()
+     return isEnabled() && sitesShown();
+ }
+ 
+-void draw(const GamePlayer& /*player*/)
++void draw(const GamePlayer& player)
+ {
+     if(!isShown())
+         return;
+@@ -162,25 +146,19 @@ void draw(const GamePlayer& /*player*/)
+     drawCaption(layout.label, getCaption(current()), TEXT_SIZE, getCaptionWidth(current()));
+     drawArrow(layout.previous, -1);
+     drawArrow(layout.next, 1);
+-    if(showsGoodsPlan())
+-    {
+-        const std::string caption = getGoodsCaption();
+-        drawCaption(layout.goodsLabel, caption, GOODS_TEXT_SIZE, getTitleWidth(caption, GOODS_TEXT_SIZE));
+-        drawArrow(layout.goodsPrevious, -1);
+-        drawArrow(layout.goodsNext, 1);
+-    }
++    goodsPanel::draw(player);
+ }
+ 
+ bool onClick(const Position& pos)
+ {
+     if(!isShown())
+         return false;
+-    switch(getHit(getLayout(VIDEODRIVER.getRenderSize().x), pos, showsGoodsPlan()))
++    if(goodsPanel::onClick(pos))
++        return true;
++    switch(getHit(getLayout(VIDEODRIVER.getRenderSize().x), pos))
+     {
+         case Hit::Previous: previous(); return true;
+         case Hit::Next: next(); return true;
+-        case Hit::GoodsPrevious: goods::choose(-1); return true;
+-        case Hit::GoodsNext: goods::choose(1); return true;
+         case Hit::None: break;
+     }
+     return false;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.h b/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+index 56f13366f..e440e2a2c 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+@@ -19,30 +19,27 @@ namespace graphicsMod::farView::switcher {
+ 
+ /// The key that switches on to the next view (with Shift: back to the one before)
+ constexpr char32_t KEY = 'a';
+-/// The key that chooses the next good of the goods and roads view as a plan (with Shift: the one before)
++/// The key that chooses the next good of the goods and roads view as a plan (with Shift: the one before); the window
++/// of the goods (FarViewGoodsPanel) chooses them with the mouse
+ constexpr char32_t GOODS_KEY = 'w';
+ 
+ /// Where the parts stand on the screen, in pixels of the interface
+ struct Layout
+ {
+     Rect previous, label, next;
+-    /// The chooser of the good under it (goods and roads view as a plan)
+-    Rect goodsPrevious, goodsLabel, goodsNext;
+ };
+ 
+ enum class Hit
+ {
+     None,
+     Previous,
+-    Next,
+-    GoodsPrevious,
+-    GoodsNext
++    Next
+ };
+ 
+ /// The parts for a screen of this width, centred at the top
+ Layout getLayout(unsigned screenWidth);
+-/// What a click at pos hits (the chooser of the good only if isGoodsShown)
+-Hit getHit(const Layout& layout, const Position& pos, bool isGoodsShown);
++/// What a click at pos hits
++Hit getHit(const Layout& layout, const Position& pos);
+ 
+ /// Name of the view shown now in the language of the game
+ std::string getLabel();

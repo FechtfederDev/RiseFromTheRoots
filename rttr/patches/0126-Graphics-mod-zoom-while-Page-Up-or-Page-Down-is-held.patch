@@ -1,0 +1,337 @@
+From 800b3440e12d67f3e6cdd80a99f8f682a93d9576 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 126/677] Graphics mod: zoom while Page Up or Page Down is held
+
+A press of Page Up or Page Down zooms in or out by a single tick of the smooth
+wheel zoom, so a tap is a small step. Held longer than a quarter second, the
+target zoom moves on steadily in the logarithm of the zoom, slowly at first,
+then growing softly to its top speed within a second. The view glides after
+the target and comes to rest softly after the release. Buttons of a controller
+bound to these keys, like the shoulder buttons of a handheld, zoom the same
+way; a held key without frames for a second counts as released.
+
+Switches hold_zoom (default 0: the keys do nothing, as in the original) and
+hold_zoom_speed. Display only: the zoom is not part of the game state,
+savegames, replays or network. The module is hooked in by the next commit.
+---
+ libs/s25main/graphicsMod/main/switches.inc    |   6 +
+ libs/s25main/graphicsMod/zoom/HoldZoom.cpp    | 168 ++++++++++++++++++
+ libs/s25main/graphicsMod/zoom/HoldZoom.h      |  81 +++++++++
+ .../simple/testGraphicsModMenuItems.cpp       |   4 +-
+ .../simple/testGraphicsModSettings.cpp        |   2 +
+ 5 files changed, 260 insertions(+), 1 deletion(-)
+ create mode 100644 libs/s25main/graphicsMod/zoom/HoldZoom.cpp
+ create mode 100644 libs/s25main/graphicsMod/zoom/HoldZoom.h
+
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index a3bcacb8c..c1be510bd 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -42,6 +42,12 @@ GM_SWITCH(smooth_zoom_near, Main, false, true, 0, 3, 0x0F, 2, 2, Stages, Prototy
+ GM_SWITCH(smooth_zoom_ease, Main, false, true, 0, 1, 0x03, 1, 1, Stages, Prototype, "2026-11-08",
+           gettext_noop("Top level"), "", gettext_noop("Wheel zoom soft start"), "smooth_zoom",
+           gettext_noop("Smooth wheel zoom: start of the glide (0 at once, 1 soft)"))
++GM_SWITCH(hold_zoom, Main, false, true, 0, 1, 0x03, 0, 1, Stages, Accepted, "2026-11-09",
++          gettext_noop("Top level"), "", gettext_noop("Zoom keys"), "",
++          gettext_noop("Zoom with Page Up and Page Down (0 off, 1 on: a tap is a small step, holding zooms on)"))
++GM_SWITCH(hold_zoom_speed, Main, false, true, 0, 3, 0x0F, 1, 1, Stages, Accepted, "2026-11-09",
++          gettext_noop("Top level"), "", gettext_noop("Zoom keys speed"), "hold_zoom",
++          gettext_noop("Zoom keys held: whole zoom range in 1.5, 1, 0.7 or 0.5 seconds (0 to 3)"))
+ GM_SWITCH(shaders, Diagnosis, true, true, 0, 1, 0x03, 0, 0, Diagnosis, Diagnosis, "2026-10-24",
+           gettext_noop("Developer/diagnosis"), gettext_noop("Common"), gettext_noop("Shaders without look package"), "",
+           gettext_noop("Shaders without look package"))
+diff --git a/libs/s25main/graphicsMod/zoom/HoldZoom.cpp b/libs/s25main/graphicsMod/zoom/HoldZoom.cpp
+new file mode 100644
+index 000000000..8d6420147
+--- /dev/null
++++ b/libs/s25main/graphicsMod/zoom/HoldZoom.cpp
+@@ -0,0 +1,168 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/zoom/HoldZoom.h"
++#include "RTTR_Assert.h"
++#include "driver/KeyEvent.h"
++#include "graphicsMod/NewLook.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/DevConfig.h"
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++
++namespace graphicsMod::holdZoom {
++
++namespace {
++    /// Fast speed per stage: the range of the game from 0.5 to 3 (ln 6 = 1.79 in the logarithm of the zoom) in about
++    /// 1.5, 1, 0.7 and 0.5 seconds
++    constexpr std::array<double, MAX_SPEED_LEVEL + 1> FAST_SPEEDS = {{1.2, 1.8, 2.6, 3.6}};
++    /// Share of the fast speed the steady zoom starts with: slow enough to stop at a chosen zoom
++    constexpr double SLOW_SHARE = 0.2;
++
++    using Clock = std::chrono::steady_clock;
++
++    /// The zoom key of the one view of the game and the time of its last frame
++    struct State
++    {
++        ZoomKey key;
++        std::optional<Clock::time_point> lastFrame;
++    };
++    State state;
++
++    /// Direction of a zoom key: true for in, nothing for other keys
++    std::optional<bool> getZoomIn(const KeyEvent& ke)
++    {
++        if(ke.ctrl || ke.alt)
++            return std::nullopt;
++        if(ke.kt == KeyType::PageUp)
++            return true;
++        if(ke.kt == KeyType::PageDown)
++            return false;
++        return std::nullopt;
++    }
++
++    float clampZoom(double logZoom, float minZoom, float maxZoom)
++    {
++        return std::clamp(static_cast<float>(std::exp(logZoom)), minZoom, maxZoom);
++    }
++} // namespace
++
++static_assert(static_cast<int>(MAX_SPEED_LEVEL) == reg::entry(reg::Key::hold_zoom_speed).maxValue);
++
++Params getParams(unsigned speedLevel)
++{
++    Params params;
++    params.fastSpeed = FAST_SPEEDS[std::min(speedLevel, MAX_SPEED_LEVEL)];
++    params.slowSpeed = params.fastSpeed * SLOW_SHARE;
++    return params;
++}
++
++Params getParams()
++{
++    return getParams(static_cast<unsigned>(reg::value(reg::Key::hold_zoom_speed)));
++}
++
++double getHeldDistance(double heldS, const Params& params)
++{
++    const double steadyS = heldS - HOLD_DELAY_S;
++    if(steadyS <= 0.)
++        return 0.;
++    // The speed grows from slow to fast as smoothstep over RAMP_S, whose integral is s^3 - s^4 / 2
++    const double rampS = std::min(steadyS, RAMP_S);
++    const double share = rampS / RAMP_S;
++    const double rampWay = RAMP_S * (std::pow(share, 3) - (std::pow(share, 4) / 2.));
++    return (params.slowSpeed * steadyS) + ((params.fastSpeed - params.slowSpeed) * (rampWay + (steadyS - rampS)));
++}
++
++float ZoomKey::press(float target, bool zoomIn, const smoothZoom::Params& tick, float minZoom, float maxZoom)
++{
++    RTTR_Assert(target > 0.f && minZoom > 0.f && minZoom <= maxZoom);
++    if(heldZoomIn_ == zoomIn)
++        return target;
++    heldZoomIn_ = zoomIn;
++    heldS_ = 0.;
++    // A wheel without ticks before: the step of a single tick
++    smoothZoom::WheelMomentum singleTick;
++    return singleTick.tick(target, zoomIn, 0., tick, minZoom, maxZoom);
++}
++
++std::optional<float> ZoomKey::hold(float target, double dtS, const Params& params, float minZoom, float maxZoom)
++{
++    RTTR_Assert(target > 0.f && dtS >= 0.);
++    if(!heldZoomIn_)
++        return std::nullopt;
++    const double way = getHeldDistance(heldS_ + dtS, params) - getHeldDistance(heldS_, params);
++    heldS_ += dtS;
++    return clampZoom(std::log(target) + (*heldZoomIn_ ? way : -way), minZoom, maxZoom);
++}
++
++void ZoomKey::release(bool zoomIn)
++{
++    if(heldZoomIn_ == zoomIn)
++        reset();
++}
++
++void ZoomKey::reset()
++{
++    heldZoomIn_.reset();
++    heldS_ = 0.;
++}
++
++bool isActive()
++{
++    return reg::value(reg::Key::hold_zoom) != 0 && newLook::isOn();
++}
++
++std::optional<float> onKeyDown(const KeyEvent& ke, float target, float minZoom, float maxZoom)
++{
++    const std::optional<bool> zoomIn = getZoomIn(ke);
++    if(!zoomIn)
++        return std::nullopt;
++    if(!isActive())
++    {
++        state.key.reset();
++        return std::nullopt;
++    }
++    if(!state.key.isHeld())
++        state.lastFrame = Clock::now();
++    return state.key.press(target, *zoomIn, smoothZoom::getParams(), minZoom, maxZoom);
++}
++
++bool onKeyUp(const KeyEvent& ke)
++{
++    if(ke.kt != KeyType::PageUp && ke.kt != KeyType::PageDown)
++        return false;
++    state.key.release(ke.kt == KeyType::PageUp);
++    return isActive();
++}
++
++std::optional<float> getHeldTarget(float target, float minZoom, float maxZoom)
++{
++    if(!isActive() || !state.key.isHeld())
++    {
++        state.key.reset();
++        state.lastFrame.reset();
++        return std::nullopt;
++    }
++    const Clock::time_point now = Clock::now();
++    double dtS = smoothZoom::NOMINAL_FRAME_S;
++    if(state.lastFrame && !devConfig::isReproducible())
++    {
++        const double sinceLast = std::chrono::duration<double>(now - *state.lastFrame).count();
++        if(sinceLast > STALE_S)
++        {
++            state.key.reset();
++            state.lastFrame.reset();
++            return std::nullopt;
++        }
++        if(sinceLast <= smoothZoom::MAX_FRAME_S)
++            dtS = sinceLast;
++    }
++    state.lastFrame = now;
++    return state.key.hold(target, dtS, getParams(), minZoom, maxZoom);
++}
++
++} // namespace graphicsMod::holdZoom
+diff --git a/libs/s25main/graphicsMod/zoom/HoldZoom.h b/libs/s25main/graphicsMod/zoom/HoldZoom.h
+new file mode 100644
+index 000000000..30a0038b9
+--- /dev/null
++++ b/libs/s25main/graphicsMod/zoom/HoldZoom.h
+@@ -0,0 +1,81 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "graphicsMod/zoom/SmoothZoom.h"
++#include <optional>
++
++struct KeyEvent;
++
++/// Zoom while a key is held (graphics mod): Page Up zooms in, Page Down out. A press zooms by a single tick of the
++/// smooth wheel zoom (graphicsMod::smoothZoom), so a tap of the key is a small step. Held longer than HOLD_DELAY_S,
++/// the target zoom moves on steadily, slowly at first and then faster, until the key is released. The view glides
++/// after the target and so comes to rest softly after the release. Buttons of a controller bound to these keys (the
++/// shoulder buttons of a handheld) zoom the same way.
++///
++/// Display only: the zoom is not part of the game state. Only while the switch (setting "hold_zoom") is on and the new
++/// look is shown; otherwise the keys do nothing, as in the original. With reproducible frames
++/// (devConfig::isReproducible) every frame counts as one at the nominal rate.
++namespace graphicsMod::holdZoom {
++
++/// Speed of the zoom while a key is held, in the logarithm of the zoom per second
++struct Params
++{
++    /// Speed when the steady zoom starts
++    double slowSpeed = 0.;
++    /// Speed after RAMP_S of steady zoom
++    double fastSpeed = 0.;
++};
++
++/// Highest stage of the setting "hold_zoom_speed"
++constexpr unsigned MAX_SPEED_LEVEL = 3;
++
++/// Speeds for a stage of the setting (levels beyond the highest one are clamped)
++Params getParams(unsigned speedLevel);
++/// The same from the register
++Params getParams();
++
++/// Time a key is held before the steady zoom starts (seconds): shorter is a tap
++constexpr double HOLD_DELAY_S = 0.25;
++/// Time in which the steady zoom grows softly from its slow to its fast speed (seconds)
++constexpr double RAMP_S = 1.;
++/// Without a frame for this long the held key counts as released (seconds): its release went to another desktop
++constexpr double STALE_S = 1.;
++
++/// Distance in the logarithm of the zoom the steady zoom covers after the key is held for heldS seconds (without the
++/// step of the press)
++double getHeldDistance(double heldS, const Params& params);
++
++/// The zoom key held now: the target from the press, the time it is held and its release
++class ZoomKey
++{
++public:
++    /// Target zoom after a press in the direction zoomIn from target: a single tick of the wheel, clamped to [minZoom,
++    /// maxZoom]. A repeated press of the key held already (repeat of the keyboard) changes nothing.
++    float press(float target, bool zoomIn, const smoothZoom::Params& tick, float minZoom, float maxZoom);
++    /// Target zoom after the key is held dtS seconds more, clamped to [minZoom, maxZoom]; nothing if no key is held
++    std::optional<float> hold(float target, double dtS, const Params& params, float minZoom, float maxZoom);
++    /// The key of this direction is released; one of the other direction stays held
++    void release(bool zoomIn);
++    /// No key is held
++    void reset();
++    bool isHeld() const { return heldZoomIn_.has_value(); }
++
++private:
++    std::optional<bool> heldZoomIn_;
++    double heldS_ = 0.;
++};
++
++/// True if the keys zoom now: switched on and the new look shown
++bool isActive();
++/// dskGameInterface::msgKeyDown: the target after a press of a zoom key, nothing for other keys or if not active (the
++/// key goes on to the game then)
++std::optional<float> onKeyDown(const KeyEvent& ke, float target, float minZoom, float maxZoom);
++/// dskGameInterface::msgKeyUp: release of a key, true if it is a zoom key and the keys zoom
++bool onKeyUp(const KeyEvent& ke);
++/// dskGameInterface: the target of this frame while a zoom key is held, nothing otherwise
++std::optional<float> getHeldTarget(float target, float minZoom, float maxZoom);
++
++} // namespace graphicsMod::holdZoom
+diff --git a/tests/s25Main/simple/testGraphicsModMenuItems.cpp b/tests/s25Main/simple/testGraphicsModMenuItems.cpp
+index c0d6e570a..34d71d2a2 100644
+--- a/tests/s25Main/simple/testGraphicsModMenuItems.cpp
++++ b/tests/s25Main/simple/testGraphicsModMenuItems.cpp
+@@ -41,12 +41,14 @@ std::vector<std::string> getKeys(const std::vector<K>& keys)
+ 
+ BOOST_AUTO_TEST_SUITE(GraphicsModMenuItems)
+ 
+-// The menu of the target picture: 32 items for the player in six groups, five for diagnosis
++// The menu of the target picture: 34 items for the player in six groups, five for diagnosis
+ BOOST_AUTO_TEST_CASE(ItemsOfTheTargetPicture)
+ {
+     using Items = std::vector<std::pair<std::string, std::string>>;
+     const Items expected = {{"Top level", "New look"},
+                             {"Top level", "New interface"},
++                            {"Top level", "Zoom keys"},
++                            {"Top level", "Zoom keys speed"},
+                             {"Top level", "Map look far out"},
+                             {"Top level", "Map look starts"},
+                             {"Top level", "Map look by screen size"},
+diff --git a/tests/s25Main/simple/testGraphicsModSettings.cpp b/tests/s25Main/simple/testGraphicsModSettings.cpp
+index b3d199492..ca8f3700f 100644
+--- a/tests/s25Main/simple/testGraphicsModSettings.cpp
++++ b/tests/s25Main/simple/testGraphicsModSettings.cpp
+@@ -342,6 +342,8 @@ BOOST_AUTO_TEST_CASE(OldSettingsOfTheUserLoadTheSameValues)
+                                                                                  {"map_look_exponent", 7, 7},
+                                                                                  {"map_look_roads", 3, 3},
+                                                                                  {"map_look_roads_smooth", 1, 1},
++                                                                                 {"hold_zoom", 0, 0},
++                                                                                 {"hold_zoom_speed", 1, 1},
+                                                                                  {"cloud_shadow", 1, 1},
+                                                                                  {"cloud_shadow_still", 0, 0},
+                                                                                  {"ground_apron", 1, 1},

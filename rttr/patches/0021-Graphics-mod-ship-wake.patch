@@ -1,0 +1,585 @@
+From 045f9486083dd65ad4e6d67d3fc993e4a6ee853d Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 021/677] Graphics mod: ship wake
+
+---
+ libs/s25main/graphicsMod/ShipWake.cpp       | 252 ++++++++++++++++++++
+ libs/s25main/graphicsMod/ShipWake.h         |  86 +++++++
+ libs/s25main/graphicsMod/water/switches.inc |   3 +
+ tests/s25Main/simple/testShipWake.cpp       | 203 ++++++++++++++++
+ 4 files changed, 544 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/ShipWake.cpp
+ create mode 100644 libs/s25main/graphicsMod/ShipWake.h
+ create mode 100644 tests/s25Main/simple/testShipWake.cpp
+
+diff --git a/libs/s25main/graphicsMod/ShipWake.cpp b/libs/s25main/graphicsMod/ShipWake.cpp
+new file mode 100644
+index 000000000..733d4a68c
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ShipWake.cpp
+@@ -0,0 +1,252 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/ShipWake.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include <algorithm>
++#include <cmath>
++#include <deque>
++#include <map>
++#include <vector>
++
++namespace graphicsMod::shipWake {
++
++namespace {
++    struct TrailPoint
++    {
++        PointF pos;
++        double time;
++    };
++
++    struct Trail
++    {
++        /// Stored points, oldest first (at most POINTS_PER_SHIP - 2: the bow and the ship itself come on top)
++        std::deque<TrailPoint> points;
++        /// Where the ship was drawn when it last sailed, its course then (unit vector on the screen) and the time
++        PointF head;
++        PointF course;
++        double headTime = -1.;
++        double lastSeen = -1.;
++    };
++
++    struct View
++    {
++        bool set = false;
++        PointF origin;
++        PointF size;
++    };
++
++    struct State
++    {
++        unsigned shownPoints = 0;
++        std::map<unsigned, Trail> trails;
++        View view;
++    };
++
++    State& state()
++    {
++        static State s;
++        return s;
++    }
++
++    /// Shortest difference b - a across the wrapping map
++    float wrapDiff(const float d, const float period)
++    {
++        if(period <= 0.f)
++            return d;
++        return d - period * std::floor(d / period + 0.5f);
++    }
++
++    /// Whether [lo, hi] (relative to a ship) reaches into the view of half width half around d (the same, across the
++    /// seam): a view (with the trail) as wide as the map always does
++    bool overlaps(const float d, const float half, const float lo, const float hi, const float period)
++    {
++        if(period > 0.f && 2.f * half + hi - lo >= period)
++            return true;
++        return d + half >= lo && d - half <= hi;
++    }
++
++    /// Distance of the middle of the view from the ship of the trail (ground plane), or a negative value if the trail
++    /// with its wake (VIEW_MARGIN_PX) lies outside the view
++    float distanceToView(const Trail& trail, const View& view, const PointF& period, const float groundY)
++    {
++        if(!view.set)
++            return 0.f;
++        // (the trail relative to its ship on the ground plane, across the seam of the map)
++        float minX = 0.f, maxX = 0.f, minY = 0.f, maxY = 0.f;
++        for(const TrailPoint& pt : trail.points)
++        {
++            const float dx = wrapDiff(pt.pos.x - trail.head.x, period.x);
++            const float dy = wrapDiff((pt.pos.y - trail.head.y) * groundY, period.y);
++            minX = std::min(minX, dx);
++            maxX = std::max(maxX, dx);
++            minY = std::min(minY, dy);
++            maxY = std::max(maxY, dy);
++        }
++        const float halfX = view.size.x / 2.f + VIEW_MARGIN_PX;
++        const float halfY = view.size.y * groundY / 2.f + VIEW_MARGIN_PX;
++        const float cx = wrapDiff(view.origin.x + view.size.x / 2.f - trail.head.x, period.x);
++        const float cy = wrapDiff((view.origin.y + view.size.y / 2.f - trail.head.y) * groundY, period.y);
++        if(!overlaps(cx, halfX, minX, maxX, period.x) || !overlaps(cy, halfY, minY, maxY, period.y))
++            return -1.f;
++        return std::sqrt(cx * cx + cy * cy);
++    }
++} // namespace
++
++float bowDistance(const PointF& course)
++{
++    // (the screen steps of the diagonal directions have |dy| / length = 1 / sqrt(2) = 0.7071, as TR_W / 2 = TR_H)
++    const float t = std::min(1.f, std::abs(course.y) / 0.7071f);
++    const float diagonal = course.y < 0.f ? BOW_DIAGONAL_UP_PX : BOW_DIAGONAL_DOWN_PX;
++    return BOW_PX + (diagonal - BOW_PX) * t;
++}
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::water_wake).maxValue);
++void setLevel(const unsigned level)
++{
++    reg::set(reg::Key::water_wake, static_cast<int>(std::min(level, MAX_LEVEL)));
++}
++
++unsigned getLevel()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::water_wake));
++}
++
++void clear()
++{
++    state().trails.clear();
++    state().shownPoints = 0;
++    state().view = View();
++}
++
++void setView(const PointF& origin, const PointF& size)
++{
++    state().view = View{true, origin, size};
++}
++
++void observeShip(const unsigned id, const PointF& pos, const bool sailing, const PointF& course, const double now)
++{
++    if(static_cast<unsigned>(reg::value(reg::Key::water_wake)) == 0)
++        return;
++    Trail& trail = state().trails[id];
++    // (the clock went back: another game or a loaded one)
++    if(now < trail.lastSeen - 1.)
++        trail = Trail();
++    trail.lastSeen = now;
++    if(!sailing)
++        return;
++    // (sailing on after its wake ran out: a new trail, not the old one from where it stopped)
++    if(trail.headTime >= 0. && now - trail.headTime > STOP_GRACE_S + STOP_FADE_S)
++        trail.points.clear();
++    trail.head = pos;
++    trail.course = course;
++    trail.headTime = now;
++    if(trail.points.empty() || now - trail.points.back().time >= TRAIL_STEP_S)
++    {
++        trail.points.push_back(TrailPoint{pos, now});
++        while(trail.points.size() > POINTS_PER_SHIP - 2u)
++            trail.points.pop_front();
++    }
++}
++
++unsigned getPoints(std::array<float, 4 * MAX_POINTS>& out, const PointF& period, const float groundY, const double now)
++{
++    auto& trails = state().trails;
++    // Forget ships out of view for long and trails that ran out
++    for(auto it = trails.begin(); it != trails.end();)
++    {
++        if(now - it->second.lastSeen > FORGET_S || now < it->second.lastSeen - 1.
++           || (it->second.headTime >= 0. && now - it->second.headTime > FORGET_S))
++            it = trails.erase(it);
++        else
++            ++it;
++    }
++    // Extra age of a trail whose ship stopped or left the view: its wake runs out within STOP_FADE_S
++    const auto stopAge = [now](const Trail& trail) {
++        return std::max(0., now - trail.headTime - STOP_GRACE_S) * (LIFE_S / STOP_FADE_S);
++    };
++    struct Shown
++    {
++        const Trail* trail;
++        float distance;
++    };
++    std::vector<Shown> shown;
++    for(const auto& entry : trails)
++    {
++        if(entry.second.headTime < 0. || now - entry.second.headTime + stopAge(entry.second) >= LIFE_S)
++            continue;
++        const float distance = distanceToView(entry.second, state().view, period, groundY);
++        if(distance >= 0.f)
++            shown.push_back(Shown{&entry.second, distance});
++    }
++    // (the ships seen last first, then the ones nearest to the middle of the view; the id breaks ties, so the order is
++    // the same in every session)
++    std::stable_sort(shown.begin(), shown.end(), [](const Shown& a, const Shown& b) {
++        if(a.trail->lastSeen != b.trail->lastSeen) //-V550
++            return a.trail->lastSeen > b.trail->lastSeen;
++        return a.distance < b.distance;
++    });
++    if(shown.size() > MAX_SHIPS)
++        shown.resize(MAX_SHIPS);
++
++    unsigned count = 0;
++    for(const Shown& entry : shown)
++    {
++        const Trail* trail = entry.trail;
++        // Bow, the ship, then the stored points from the newest on (not the ship again)
++        std::vector<TrailPoint> pts;
++        pts.push_back(TrailPoint{trail->head, trail->headTime});
++        pts.push_back(TrailPoint{trail->head, trail->headTime});
++        for(auto it = trail->points.rbegin(); it != trail->points.rend(); ++it)
++        {
++            if(it->time < trail->headTime)
++                pts.push_back(*it);
++        }
++        const double extraAge = stopAge(*trail);
++        float along = 0.f;
++        PointF last, bow;
++        for(unsigned i = 0; i < pts.size() && count < MAX_POINTS; i++)
++        {
++            PointF g(pts[i].pos.x, pts[i].pos.y * groundY);
++            if(i == 0)
++            {
++                // (the bow: bowDistance ahead of the ship along its course on the screen, then onto the ground plane)
++                const float d = bowDistance(trail->course);
++                bow = PointF(trail->course.x * d, trail->course.y * d * groundY);
++                g += bow;
++            } else if(i == 1)
++                along = std::sqrt(bow.x * bow.x + bow.y * bow.y);
++            else
++            {
++                const float dx = wrapDiff(g.x - last.x, period.x);
++                const float dy = wrapDiff(g.y - last.y, period.y);
++                // (a point where the trail already is: the ship stood on the same pixel when it was stored, e.g. a
++                // frame later at a high frame rate; a segment of length 0 has no direction, see MIN_SEGMENT_PX)
++                if(dx * dx + dy * dy < MIN_SEGMENT_PX * MIN_SEGMENT_PX)
++                    continue;
++                along += std::sqrt(dx * dx + dy * dy);
++            }
++            last = g;
++            const float age = static_cast<float>(now - pts[i].time + extraAge);
++            out[4 * count] = period.x > 0.f ? math::wrapPeriod(g.x, period.x) : g.x;
++            out[4 * count + 1] = period.y > 0.f ? math::wrapPeriod(g.y, period.y) : g.y;
++            // (a trail continues from the previous point where this is above 0; the bow starts a trail)
++            out[4 * count + 2] = i == 0 ? 0.f : std::max(along, 1e-3f);
++            out[4 * count + 3] = age;
++            count++;
++            if(age > LIFE_S)
++                break;
++        }
++    }
++    state().shownPoints = count;
++    return count;
++}
++
++unsigned getShownPoints()
++{
++    return state().shownPoints;
++}
++
++} // namespace graphicsMod::shipWake
+diff --git a/libs/s25main/graphicsMod/ShipWake.h b/libs/s25main/graphicsMod/ShipWake.h
+new file mode 100644
+index 000000000..13e37578f
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ShipWake.h
+@@ -0,0 +1,86 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "DrawPoint.h"
++#include <array>
++
++/// Wake of the ships (graphics mod, prototype): a bow wave and a V of foam behind every sailing ship that runs out
++/// slowly behind it; none at anchor.
++///
++/// Every ship the local player sees (objectHook, once per drawn frame, also the ships out of the view) leaves its
++/// last positions as a short trail: one point every TRAIL_STEP_S seconds of the game time (graphicsMod::gameTime) while
++/// it sails, the newest at its bow. So scrolling to a ship shows its whole wake at once. The water shader
++/// (waterSurface) gets the trails of the ships in the view as points and draws the wake along them: the Kelvin V from
++/// the bow (half angle KELVIN_DEG, wider the farther behind), the churned water along the keel line, the lace of the
++/// foam of the surf (foamCells, foamLace) at the density of the wake, which fades with the age of the trail. A ship
++/// that stops (at a harbor) or goes under the fog of war leaves no new points, and its whole wake ages faster from then
++/// on, so it runs out within STOP_FADE_S seconds instead of standing behind it. Nothing is recorded of a ship the
++/// player does not see: the wake never tells where a ship under the fog sails.
++///
++/// Display only: it reads the ships, never changes the game state, and keeps no state of the game. Off by
++/// default (setting "water_wake" 0): then nothing is recorded and the water stays as before.
++namespace graphicsMod::shipWake {
++
++/// Setting "water_wake": 0 off (default), 1 wake behind sailing ships (prototype). Switching off keeps the
++/// trails (they run out on their own), so switching on again shows the wake at once
++constexpr unsigned MAX_LEVEL = 1;
++void setLevel(unsigned level);
++unsigned getLevel();
++
++/// Ships and points per ship handed to the water shader (the ships seen last first, then the ones nearest to the middle
++/// of the view)
++constexpr unsigned MAX_SHIPS = 16;
++constexpr unsigned POINTS_PER_SHIP = 8;
++constexpr unsigned MAX_POINTS = MAX_SHIPS * POINTS_PER_SHIP;
++/// Game seconds between two points of a trail, and the age at which the wake has run out
++constexpr double TRAIL_STEP_S = 2.;
++constexpr double LIFE_S = 14.;
++/// A ship not seen sailing for longer than STOP_GRACE_S game seconds (stopped or out of view) lets its wake run out
++/// within further STOP_FADE_S seconds: the ages of its trail grow LIFE_S / STOP_FADE_S times faster. Sailing on after
++/// that starts a new trail
++constexpr double STOP_GRACE_S = 0.25;
++constexpr double STOP_FADE_S = 2.5;
++/// Distance of the bow in front of the drawing position of the ship (screen pixels, along its course) for a course
++/// along the screen (W/E) and for the diagonal ones: measured per direction at the waterline of the bow of the sprites
++/// (bootZ 12 to 22), the sprites of the ships sailing up (NW, NE) and down (SW, SE) the screen differ
++constexpr float BOW_PX = 16.f;
++constexpr float BOW_DIAGONAL_UP_PX = 26.f;
++constexpr float BOW_DIAGONAL_DOWN_PX = 22.f;
++/// Distance of the bow for a course (unit vector on the screen), BOW_PX at dy 0 up to the value of the diagonal
++float bowDistance(const PointF& course);
++/// Shortest segment of a trail on the ground plane (world pixels): a stored point closer to the previous one is
++/// skipped. The positions are whole pixels, at a high frame rate a ship stays on one for a few frames: the point stored
++/// then and the ship a frame later would make a segment without direction, which the shader would spread over the
++/// whole screen for 1-3 frames
++constexpr float MIN_SEGMENT_PX = 0.5f;
++/// Density of the foam of the wake at the bow (1: closed there, as the crest of the surf)
++constexpr float STRENGTH = 1.f;
++/// Ships not seen for this many game seconds (under the fog of war) are forgotten
++constexpr double FORGET_S = 2. * LIFE_S;
++/// Reach of the wake beyond the points of its trail (ground plane, world pixels): the Kelvin arms run out 140 px behind
++/// the bow at a half angle of 19.5 degrees (50 px aside), plus their foam, the ripples and the bow ahead of the ship.
++/// Trails farther than this outside the view are not handed to the shader
++constexpr float VIEW_MARGIN_PX = 96.f;
++
++/// Records a ship: its id, the position it is drawn at (world pixels), whether it sails and its course (unit vector on
++/// the screen). The object hook of the adapter records every ship the local player sees, once per drawn frame before
++/// the water (objectHook::observeShips), and sets the view (setView); nothing while the wake is off.
++void observeShip(unsigned id, const PointF& pos, bool sailing, const PointF& course, double now);
++/// The part of the world drawn (world pixels, may reach beyond the map): getPoints leaves out the trails farther than
++/// VIEW_MARGIN_PX outside it. Until it is set (and after clear) all trails are handed on
++void setView(const PointF& origin, const PointF& size);
++
++/// Points of the trails for the water shader: per point (x, y) on the ground plane (world pixels, y times groundY,
++/// wrapped into period), the distance behind the bow along the trail (0 at the bow of every trail) and the age in game
++/// seconds (faster for a ship that stopped, see STOP_FADE_S). Returns the number of points written. Trails whose bow is
++/// older than LIFE_S and trails outside the view (setView) are left out.
++unsigned getPoints(std::array<float, 4 * MAX_POINTS>& out, const PointF& period, float groundY, double now);
++/// Number of points the last call of getPoints returned (control channel)
++unsigned getShownPoints();
++/// Forgets all ships and the view (new game)
++void clear();
++
++} // namespace graphicsMod::shipWake
+diff --git a/libs/s25main/graphicsMod/water/switches.inc b/libs/s25main/graphicsMod/water/switches.inc
+index bb9a8cfd1..775f4c391 100644
+--- a/libs/s25main/graphicsMod/water/switches.inc
++++ b/libs/s25main/graphicsMod/water/switches.inc
+@@ -16,3 +16,6 @@ GM_SWITCH(water_river_lake, Water, false, true, 0, 2, 0, 2, 2, Switch, Accepted,
+ GM_SWITCH(water_river_view, Water, true, false, 0, 1, 0x03, 1, 1, Diagnosis, Diagnosis, "2026-10-24",
+           gettext_noop("Developer/diagnosis"), gettext_noop("Water"), gettext_noop("River view"), "water_river",
+           gettext_noop("Rivers: data view"))
++GM_SWITCH(water_wake, Water, false, true, 0, 1, 0, 1, 1, Switch, Accepted, "2026-10-24",
++          gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Water decoration"), "water",
++          gettext_noop("Wake behind ships"))
+diff --git a/tests/s25Main/simple/testShipWake.cpp b/tests/s25Main/simple/testShipWake.cpp
+new file mode 100644
+index 000000000..8afd2d0d5
+--- /dev/null
++++ b/tests/s25Main/simple/testShipWake.cpp
+@@ -0,0 +1,203 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/ShipWake.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include <boost/test/unit_test.hpp>
++#include <array>
++
++using namespace graphicsMod;
++
++BOOST_AUTO_TEST_SUITE(ShipWakeSuite)
++
++namespace {
++struct Reset
++{
++    Reset() { shipWake::clear(); }
++    ~Reset()
++    {
++        shipWake::setLevel(0);
++        shipWake::clear();
++    }
++};
++} // namespace
++
++// Off: nothing is recorded, no points for the shader
++BOOST_FIXTURE_TEST_CASE(OffRecordsNothing, Reset)
++{
++    shipWake::setLevel(0);
++    BOOST_TEST(shipWake::getLevel() == 0u);
++    shipWake::observeShip(1, PointF(100.f, 100.f), true, PointF(1.f, 0.f), 1.);
++    std::array<float, 4 * shipWake::MAX_POINTS> pts{};
++    BOOST_TEST(shipWake::getPoints(pts, PointF(1000.f, 1000.f), 1.f, 1.) == 0u);
++}
++
++// A sailing ship leaves a trail from its bow backwards: the bow starts it (distance 0), the distance grows along it,
++// the age grows with it; at anchor the wake runs out
++BOOST_FIXTURE_TEST_CASE(SailingShipLeavesTrailThatRunsOut, Reset)
++{
++    shipWake::setLevel(1);
++    for(unsigned i = 0; i <= 10; i++)
++    {
++        const double t = i * 1.;
++        shipWake::observeShip(7, PointF(100.f + 10.f * i, 200.f), true, PointF(1.f, 0.f), t);
++    }
++    std::array<float, 4 * shipWake::MAX_POINTS> pts{};
++    const unsigned n = shipWake::getPoints(pts, PointF(1000.f, 1000.f), 1.f, 10.);
++    BOOST_TEST_REQUIRE(n >= 3u);
++    BOOST_TEST(n <= shipWake::POINTS_PER_SHIP);
++    // Bow ahead of the ship along its course
++    BOOST_TEST(pts[0] == 200.f + shipWake::BOW_PX);
++    BOOST_TEST(pts[1] == 200.f);
++    BOOST_TEST(pts[2] == 0.f);
++    BOOST_TEST(pts[3] == 0.f);
++    for(unsigned i = 1; i + 1 < n; i++)
++    {
++        BOOST_TEST(pts[4 * (i + 1) + 2] > pts[4 * i + 2]);
++        BOOST_TEST(pts[4 * (i + 1) + 3] >= pts[4 * i + 3]);
++    }
++    // At anchor: no new points, the wake ages faster and has run out within STOP_FADE_S, not after LIFE_S
++    const float bowAge = pts[3];
++    shipWake::observeShip(7, PointF(200.f, 200.f), false, PointF(1.f, 0.f), 11.);
++    BOOST_TEST_REQUIRE(shipWake::getPoints(pts, PointF(1000.f, 1000.f), 1.f, 11.) > 0u);
++    BOOST_TEST(pts[3] > bowAge + 1.f);
++    const double gone = 10. + shipWake::STOP_GRACE_S + shipWake::STOP_FADE_S;
++    shipWake::observeShip(7, PointF(200.f, 200.f), false, PointF(1.f, 0.f), gone);
++    BOOST_TEST(shipWake::getPoints(pts, PointF(1000.f, 1000.f), 1.f, gone) == 0u);
++}
++
++// A ship no longer drawn (out of view) leaves no V standing on the water: its wake runs out as fast as at anchor
++BOOST_FIXTURE_TEST_CASE(WakeOfShipOutOfViewRunsOut, Reset)
++{
++    shipWake::setLevel(1);
++    for(unsigned i = 0; i <= 4; i++)
++        shipWake::observeShip(2, PointF(100.f + 10.f * i, 200.f), true, PointF(1.f, 0.f), i * 1.);
++    std::array<float, 4 * shipWake::MAX_POINTS> pts{};
++    const double lastSailed = 4.;
++    BOOST_TEST(shipWake::getPoints(pts, PointF(1000.f, 1000.f), 1.f, lastSailed + shipWake::STOP_GRACE_S) > 0u);
++    const double gone = lastSailed + shipWake::STOP_GRACE_S + shipWake::STOP_FADE_S;
++    BOOST_TEST(shipWake::getPoints(pts, PointF(1000.f, 1000.f), 1.f, gone) == 0u);
++}
++
++// Sailing on after the wake ran out starts a new trail instead of joining the old one where it stopped
++BOOST_FIXTURE_TEST_CASE(SailingOnStartsNewTrail, Reset)
++{
++    shipWake::setLevel(1);
++    for(unsigned i = 0; i <= 4; i++)
++        shipWake::observeShip(5, PointF(100.f + 10.f * i, 200.f), true, PointF(1.f, 0.f), i * 2.);
++    const double later = 8. + shipWake::STOP_GRACE_S + shipWake::STOP_FADE_S + 1.;
++    shipWake::observeShip(5, PointF(150.f, 200.f), true, PointF(1.f, 0.f), later);
++    std::array<float, 4 * shipWake::MAX_POINTS> pts{};
++    // Only the bow and the ship at the new position, nothing of the old trail
++    BOOST_TEST_REQUIRE(shipWake::getPoints(pts, PointF(1000.f, 1000.f), 1.f, later) == 2u);
++    BOOST_TEST(pts[0] == 150.f + shipWake::BOW_PX);
++    BOOST_TEST(pts[4] == 150.f);
++    BOOST_TEST(pts[7] == 0.f);
++}
++
++// Positions wrap into the map, the distance along the trail is measured across the seam
++BOOST_FIXTURE_TEST_CASE(TrailWrapsWithTheMap, Reset)
++{
++    shipWake::setLevel(1);
++    shipWake::observeShip(3, PointF(990.f, 50.f), true, PointF(1.f, 0.f), 0.);
++    shipWake::observeShip(3, PointF(1010.f, 50.f), true, PointF(1.f, 0.f), shipWake::TRAIL_STEP_S);
++    std::array<float, 4 * shipWake::MAX_POINTS> pts{};
++    const unsigned n = shipWake::getPoints(pts, PointF(1000.f, 1000.f), 1.f, shipWake::TRAIL_STEP_S);
++    BOOST_TEST_REQUIRE(n == 3u);
++    BOOST_TEST(pts[4] == 10.f);
++    BOOST_TEST(pts[8] == 990.f);
++    BOOST_TEST(pts[10] == shipWake::BOW_PX + 20.f, boost::test_tools::tolerance(1e-3f));
++}
++
++// At a high frame rate a ship stays on one (whole) pixel for a few frames: the point stored then and the ship a frame
++// later lie on the same spot. No segment of length 0 goes to the shader (it has no direction, the wake would cover the
++// whole screen)
++BOOST_FIXTURE_TEST_CASE(NoSegmentWithoutLength, Reset)
++{
++    shipWake::setLevel(1);
++    // (a diagonal course; stored at 0, the head moves on, stored again at 2, a frame later still on that pixel)
++    const PointF course(0.7071f, 0.7071f);
++    shipWake::observeShip(3, PointF(100.f, 100.f), true, course, 0.);
++    shipWake::observeShip(3, PointF(110.f, 110.f), true, course, 1.);
++    shipWake::observeShip(3, PointF(120.f, 120.f), true, course, 2.);
++    shipWake::observeShip(3, PointF(120.f, 120.f), true, course, 2.004);
++    std::array<float, 4 * shipWake::MAX_POINTS> pts{};
++    const unsigned n = shipWake::getPoints(pts, PointF(1000.f, 1000.f), graphicsMod::frame::GROUND_Y_SCALE, 2.004);
++    // Bow, the ship, the point stored at 0 (not the one at 2 on the ship's pixel)
++    BOOST_TEST_REQUIRE(n == 3u);
++    for(unsigned i = 0; i + 1 < n; i++)
++    {
++        const float dx = pts[4 * (i + 1)] - pts[4 * i];
++        const float dy = pts[4 * (i + 1) + 1] - pts[4 * i + 1];
++        BOOST_TEST(dx * dx + dy * dy >= shipWake::MIN_SEGMENT_PX * shipWake::MIN_SEGMENT_PX);
++    }
++    BOOST_TEST(pts[4 * 2 + 3] == 2.004f);
++}
++
++// A ship sailing out of the view keeps its trail: it is not handed to the shader while far outside,
++// and scrolling to the ship shows the whole wake at once, with the points from the time it was out of the view
++BOOST_FIXTURE_TEST_CASE(ShipOutOfViewKeepsItsTrail, Reset)
++{
++    shipWake::setLevel(1);
++    const PointF period(10000.f, 10000.f);
++    std::array<float, 4 * shipWake::MAX_POINTS> pts{};
++    // (the view far away from the ship)
++    shipWake::setView(PointF(5000.f, 5000.f), PointF(1000.f, 600.f));
++    for(unsigned i = 0; i <= 20; i++)
++    {
++        const double t = i * 0.5;
++        shipWake::observeShip(4, PointF(100.f + 5.f * i, 200.f), true, PointF(1.f, 0.f), t);
++        BOOST_TEST(shipWake::getPoints(pts, period, 1.f, t) == 0u);
++    }
++    // Scrolled to the ship: the bow, the ship and the points of the 10 seconds out of the view
++    shipWake::setView(PointF(0.f, 0.f), PointF(1000.f, 600.f));
++    const unsigned n = shipWake::getPoints(pts, period, 1.f, 10.);
++    // (stored at 0, 2, ..., 8 s; the one at 10 s is the ship itself)
++    BOOST_TEST_REQUIRE(n == 7u);
++    BOOST_TEST(pts[0] == 200.f + shipWake::BOW_PX);
++    BOOST_TEST(pts[3] == 0.f);
++    BOOST_TEST(pts[4 * (n - 1)] == 100.f);
++    BOOST_TEST(pts[4 * (n - 1) + 3] == 10.f);
++    // A trail just outside the view still reaches into it with its wake, one farther away does not
++    shipWake::setView(PointF(200.f + shipWake::VIEW_MARGIN_PX - 1.f, 0.f), PointF(1000.f, 600.f));
++    BOOST_TEST(shipWake::getPoints(pts, period, 1.f, 10.) == n);
++    shipWake::setView(PointF(200.f + shipWake::VIEW_MARGIN_PX + 1.f, 0.f), PointF(1000.f, 600.f));
++    BOOST_TEST(shipWake::getPoints(pts, period, 1.f, 10.) == 0u);
++}
++
++// The view and the trail meet across the seam of the map
++BOOST_FIXTURE_TEST_CASE(ViewAcrossTheSeam, Reset)
++{
++    shipWake::setLevel(1);
++    shipWake::observeShip(6, PointF(-20.f, 50.f), true, PointF(1.f, 0.f), 0.);
++    shipWake::observeShip(6, PointF(10.f, 50.f), true, PointF(1.f, 0.f), shipWake::TRAIL_STEP_S);
++    std::array<float, 4 * shipWake::MAX_POINTS> pts{};
++    // (the view left of the seam, the ship right of it)
++    shipWake::setView(PointF(820.f, 0.f), PointF(150.f, 200.f));
++    BOOST_TEST(shipWake::getPoints(pts, PointF(1000.f, 1000.f), 1.f, shipWake::TRAIL_STEP_S) == 3u);
++    shipWake::setView(PointF(400.f, 0.f), PointF(200.f, 200.f));
++    BOOST_TEST(shipWake::getPoints(pts, PointF(1000.f, 1000.f), 1.f, shipWake::TRAIL_STEP_S) == 0u);
++}
++
++// The ships in the view go first: more ships with a wake than the shader takes, the ones out of the view are left out
++BOOST_FIXTURE_TEST_CASE(ShipsInViewFirst, Reset)
++{
++    shipWake::setLevel(1);
++    for(unsigned id = 0; id < 2 * shipWake::MAX_SHIPS; id++)
++    {
++        // (the first half far away, the second in the view)
++        const float x = id < shipWake::MAX_SHIPS ? 5000.f : 100.f;
++        const PointF pos(x, 20.f + 30.f * id);
++        shipWake::observeShip(id, pos, true, PointF(1.f, 0.f), 0.);
++        shipWake::observeShip(id, pos + PointF(10.f, 0.f), true, PointF(1.f, 0.f), shipWake::TRAIL_STEP_S);
++    }
++    shipWake::setView(PointF(0.f, 0.f), PointF(1000.f, 2000.f));
++    std::array<float, 4 * shipWake::MAX_POINTS> pts{};
++    const unsigned n = shipWake::getPoints(pts, PointF(10000.f, 10000.f), 1.f, shipWake::TRAIL_STEP_S);
++    BOOST_TEST_REQUIRE(n == 3u * shipWake::MAX_SHIPS);
++    for(unsigned i = 0; i < n; i++)
++        BOOST_TEST(pts[4 * i] < 200.f);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

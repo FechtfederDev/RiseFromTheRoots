@@ -1,0 +1,340 @@
+From 1d61c1fcbf6bf539a0647d1e01b4a70f619b0bd6 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 118/677] Capture mode: chronicle command with the settlement
+ of a player
+
+The command chronicle returns the buildings, flags, roads with their points,
+carriers and border nodes of one player at the current game frame, and on
+request the water of the map as runs per row. An external tool replays a game
+and writes the course of the settlement from these samples. Reading only.
+---
+ libs/s25main/CaptureChronicle.cpp             | 94 +++++++++++++++++++
+ libs/s25main/CaptureChronicle.h               | 38 ++++++++
+ libs/s25main/CaptureControl.cpp               | 47 +++++++++-
+ .../integration/testCaptureChronicle.cpp      | 84 +++++++++++++++++
+ 4 files changed, 260 insertions(+), 3 deletions(-)
+ create mode 100644 libs/s25main/CaptureChronicle.cpp
+ create mode 100644 libs/s25main/CaptureChronicle.h
+ create mode 100644 tests/s25Main/integration/testCaptureChronicle.cpp
+
+diff --git a/libs/s25main/CaptureChronicle.cpp b/libs/s25main/CaptureChronicle.cpp
+new file mode 100644
+index 000000000..0da2def03
+--- /dev/null
++++ b/libs/s25main/CaptureChronicle.cpp
+@@ -0,0 +1,94 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "CaptureChronicle.h"
++#include "RoadSegment.h"
++#include "RttrForeachPt.h"
++#include "buildings/noBaseBuilding.h"
++#include "figures/nofCarrier.h"
++#include "helpers/EnumRange.h"
++#include "world/World.h"
++#include "nodeObjs/noFlag.h"
++#include "gameTypes/GO_Type.h"
++
++namespace capture {
++
++namespace {
++    bool isBuilding(GO_Type type)
++    {
++        switch(type)
++        {
++            case GO_Type::NobHq:
++            case GO_Type::NobMilitary:
++            case GO_Type::NobStorehouse:
++            case GO_Type::NobUsual:
++            case GO_Type::NobShipyard:
++            case GO_Type::NobHarborbuilding:
++            case GO_Type::Buildingsite: return true;
++            default: return false;
++        }
++    }
++
++    void addRoads(const World& world, const noFlag& flag, ChronicleSnapshot& snapshot)
++    {
++        for(const auto dir : helpers::EnumRange<Direction>{})
++        {
++            const RoadSegment* road = flag.getRoute(dir);
++            // Each road once, from its first flag
++            if(!road || road->getF1() != &flag)
++                continue;
++            std::vector<MapPoint> points{flag.getPos()};
++            for(unsigned i = 0; i < road->getLength(); i++)
++                points.push_back(world.getNeighbour(points.back(), road->getRoute(i)));
++            snapshot.roads.push_back(std::move(points));
++            for(unsigned char i = 0; i < 2; i++)
++            {
++                if(const nofCarrier* carrier = road->getCarrier(i))
++                    snapshot.carriers.push_back(carrier->getPos());
++            }
++        }
++    }
++
++    bool isAtBorder(const World& world, MapPoint pt, unsigned char owner)
++    {
++        for(const auto dir : helpers::EnumRange<Direction>{})
++        {
++            if(world.getNeighbourNode(pt, dir).owner != owner)
++                return true;
++        }
++        return false;
++    }
++} // namespace
++
++ChronicleSnapshot takeChronicleSnapshot(const World& world, const unsigned char player)
++{
++    ChronicleSnapshot snapshot;
++    // The owner of a node is the index of the player + 1
++    const unsigned char owner = player + 1;
++    RTTR_FOREACH_PT(MapPoint, world.getSize())
++    {
++        if(world.getNode(pt).owner == owner && isAtBorder(world, pt, owner))
++            snapshot.border.push_back(pt);
++        const noBase* object = world.getNO(pt);
++        if(!object)
++            continue;
++        const GO_Type type = object->getGOT();
++        if(isBuilding(type))
++        {
++            const auto& building = static_cast<const noBaseBuilding&>(*object);
++            if(building.getPlayer() == player)
++                snapshot.buildings.push_back({pt, building.getBuildingType(), type == GO_Type::Buildingsite});
++        } else if(type == GO_Type::Flag)
++        {
++            const auto& flag = static_cast<const noFlag&>(*object);
++            if(flag.getPlayer() != player)
++                continue;
++            snapshot.flags.push_back(pt);
++            addRoads(world, flag, snapshot);
++        }
++    }
++    return snapshot;
++}
++
++} // namespace capture
+diff --git a/libs/s25main/CaptureChronicle.h b/libs/s25main/CaptureChronicle.h
+new file mode 100644
+index 000000000..2e66f051e
+--- /dev/null
++++ b/libs/s25main/CaptureChronicle.h
+@@ -0,0 +1,38 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "gameTypes/BuildingType.h"
++#include "gameTypes/MapCoordinates.h"
++#include <vector>
++
++class World;
++
++/// The settlement of one player at one game frame as plain data: what an external tool needs to write the course of a
++/// game (a chronicle of buildings, roads, flags, carriers and borders) while it replays it. Reading only.
++namespace capture {
++
++struct ChronicleSnapshot
++{
++    struct Building
++    {
++        MapPoint pos;
++        BuildingType type;
++        /// Still a building site
++        bool isSite;
++    };
++    std::vector<Building> buildings;
++    std::vector<MapPoint> flags;
++    /// Each road as its points from the first flag to the other end (a flag or the door of a building)
++    std::vector<std::vector<MapPoint>> roads;
++    /// Positions of the carriers and donkeys of the roads
++    std::vector<MapPoint> carriers;
++    /// Nodes of the territory with at least one neighbour outside of it
++    std::vector<MapPoint> border;
++};
++
++ChronicleSnapshot takeChronicleSnapshot(const World& world, unsigned char player);
++
++} // namespace capture
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index 51b377c6a..42e067a49 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "CaptureControl.h"
++#include "CaptureChronicle.h"
+ #include "CaptureMask.h"
+ #include "GamePlayer.h"
+ #include "GlobalVars.h"
+@@ -12,6 +13,7 @@
+ #include "WindowManager.h"
+ #include "desktops/dskGameInterface.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "enum_cast.hpp"
+ #include "graphicsMod/CastShadow.h"
+ #include "graphicsMod/EffectBatch.h"
+ #include "graphicsMod/Fire.h"
+@@ -760,9 +762,9 @@ namespace {
+     void send(json::object&) {}
+ #endif
+ 
+-    constexpr std::array COMMANDS = {"hello", "status",     "pause",       "resume", "step",        "camera", "zoom",
+-                                     "fow",   "set",        "get",         "water",  "terrain",     "frame",  "world",
+-                                     "quit",  "wall_light", "glsl_reload", "hd",     "texture_pack"};
++    constexpr std::array COMMANDS = {
++      "hello", "status",  "pause", "resume", "step", "camera",     "zoom",        "fow", "set",          "get",
++      "water", "terrain", "frame", "world",  "quit", "wall_light", "glsl_reload", "hd",  "texture_pack", "chronicle"};
+ 
+     /// The graphics set chosen for each landscape and what applies to the landscape of the game
+     json::object texturePackChoiceInfo()
+@@ -991,6 +993,41 @@ namespace {
+         }
+     }
+ 
++    json::array toArray(const std::vector<MapPoint>& points)
++    {
++        json::array result;
++        for(const MapPoint pt : points)
++            result.push_back(toArray(pt.x, pt.y));
++        return result;
++    }
++
++    /// The settlement of a player at this game frame
++    void addChronicle(json::object& res, const GameWorldBase& world, const json::object& req)
++    {
++        const int player = getInt(req, "player");
++        if(player < 0 || static_cast<unsigned>(player) >= world.getNumPlayers()
++           || !world.getPlayer(static_cast<unsigned>(player)).isUsed())
++            throw CommandError("'player' is no player of the game");
++        const capture::ChronicleSnapshot snapshot =
++          capture::takeChronicleSnapshot(world, static_cast<unsigned char>(player));
++        json::array buildings;
++        for(const auto& building : snapshot.buildings)
++        {
++            buildings.push_back(
++              json::array{building.pos.x, building.pos.y, rttr::enumCast(building.type), building.isSite ? 1 : 0});
++        }
++        json::array roads;
++        for(const auto& road : snapshot.roads)
++            roads.push_back(toArray(road));
++        res["gf"] = GAMECLIENT.getGFNumber();
++        res["player"] = player;
++        res["buildings"] = std::move(buildings);
++        res["flags"] = toArray(snapshot.flags);
++        res["paths"] = std::move(roads);
++        res["carriers"] = toArray(snapshot.carriers);
++        res["border_nodes"] = toArray(snapshot.border);
++    }
++
+     /// Executes a request. Returns true if the response is complete, false if it is pending (step, frame).
+     bool execute(const json::object& req, json::object& res)
+     {
+@@ -1087,6 +1124,10 @@ namespace {
+                 }
+                 res["fights"] = std::move(fights);
+             }
++        } else if(cmd == "chronicle")
++        {
++            requireOnly(req, {"player"});
++            addChronicle(res, requireView().getWorld(), req);
+         } else if(cmd == "pause")
+         {
+             addGameInfo(res, requireView());
+diff --git a/tests/s25Main/integration/testCaptureChronicle.cpp b/tests/s25Main/integration/testCaptureChronicle.cpp
+new file mode 100644
+index 000000000..e7d3cfdf1
+--- /dev/null
++++ b/tests/s25Main/integration/testCaptureChronicle.cpp
+@@ -0,0 +1,84 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "CaptureChronicle.h"
++#include "GamePlayer.h"
++#include "helpers/EnumRange.h"
++#include "worldFixtures/CreateEmptyWorld.h"
++#include "worldFixtures/WorldFixture.h"
++#include "gameTypes/MapNode.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++
++namespace {
++using EmptyWorldFixture2P = WorldFixture<CreateEmptyWorld, 2>;
++
++const capture::ChronicleSnapshot::Building* findBuilding(const capture::ChronicleSnapshot& snapshot, MapPoint pt)
++{
++    const auto it = std::find_if(snapshot.buildings.begin(), snapshot.buildings.end(),
++                                 [pt](const auto& building) { return building.pos == pt; });
++    return it == snapshot.buildings.end() ? nullptr : &*it;
++}
++
++bool contains(const std::vector<MapPoint>& points, MapPoint pt)
++{
++    return std::find(points.begin(), points.end(), pt) != points.end();
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(CaptureChronicleSuite)
++
++BOOST_FIXTURE_TEST_CASE(SnapshotHasTheSettlementOfThePlayer, EmptyWorldFixture2P)
++{
++    const MapPoint hqPos = world.getPlayer(0).getHQPos();
++    const MapPoint hqFlag = world.getNeighbour(hqPos, Direction::SouthEast);
++    constexpr unsigned ROAD_LENGTH = 4;
++    world.BuildRoad(0, false, hqFlag, std::vector<Direction>(ROAD_LENGTH, Direction::East));
++    MapPoint roadEnd = hqFlag;
++    for(unsigned i = 0; i < ROAD_LENGTH; i++)
++        roadEnd = world.getNeighbour(roadEnd, Direction::East);
++    const MapPoint sitePos = world.getNeighbour(roadEnd, Direction::NorthWest);
++    world.SetBuildingSite(BuildingType::Woodcutter, sitePos, 0);
++
++    const capture::ChronicleSnapshot snapshot = capture::takeChronicleSnapshot(world, 0);
++
++    // The HQ of the other player is not in it
++    BOOST_TEST(snapshot.buildings.size() == 2u);
++    const auto* hq = findBuilding(snapshot, hqPos);
++    BOOST_TEST_REQUIRE(hq);
++    BOOST_TEST((hq->type == BuildingType::Headquarters));
++    BOOST_TEST(!hq->isSite);
++    const auto* site = findBuilding(snapshot, sitePos);
++    BOOST_TEST_REQUIRE(site);
++    BOOST_TEST((site->type == BuildingType::Woodcutter));
++    BOOST_TEST(site->isSite);
++
++    BOOST_TEST(snapshot.flags.size() == 2u);
++    BOOST_TEST(contains(snapshot.flags, hqFlag));
++    BOOST_TEST(contains(snapshot.flags, roadEnd));
++
++    // The road between the flags with all its points, and the roads to the doors of both buildings
++    BOOST_TEST_REQUIRE(snapshot.roads.size() == 3u);
++    const auto road = std::find_if(snapshot.roads.begin(), snapshot.roads.end(),
++                                   [](const auto& points) { return points.size() == ROAD_LENGTH + 1u; });
++    BOOST_TEST_REQUIRE((road != snapshot.roads.end()));
++    BOOST_TEST((road->front() == hqFlag || road->back() == hqFlag));
++    BOOST_TEST((road->front() == roadEnd || road->back() == roadEnd));
++    for(unsigned i = 1; i < road->size(); i++)
++        BOOST_TEST(world.calcDistance((*road)[i - 1], (*road)[i]) == 1u);
++
++    // Border nodes are owned by the player and have a neighbour that is not
++    BOOST_TEST_REQUIRE(!snapshot.border.empty());
++    for(const MapPoint pt : snapshot.border)
++    {
++        BOOST_TEST(world.getNode(pt).owner == 1u);
++        bool hasOtherNeighbour = false;
++        for(const auto dir : helpers::EnumRange<Direction>{})
++            hasOtherNeighbour |= world.getNeighbourNode(pt, dir).owner != 1u;
++        BOOST_TEST(hasOtherNeighbour);
++    }
++    BOOST_TEST(!contains(snapshot.border, hqPos));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

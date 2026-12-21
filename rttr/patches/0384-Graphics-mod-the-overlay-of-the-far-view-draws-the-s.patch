@@ -1,0 +1,426 @@
+From fd82219076dd7fe79b1e2f23e047f9ae53110d5c Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 384/677] Graphics mod: the overlay of the far view draws the
+ screen in tiles, each with the spots reaching into it, so a frame with more
+ spots than the shader holds drops none of them: the spots of the workshops at
+ a far zoom no longer pop in and out as the view scrolls (prototype)
+
+---
+ .../graphicsMod/farview/FarViewOverlay.cpp    | 130 ++++++++++++++++--
+ .../graphicsMod/farview/FarViewOverlay.glsl   |   7 +-
+ .../graphicsMod/farview/FarViewOverlay.h      |  37 ++++-
+ libs/s25main/graphicsMod/maplook/MapLook.cpp  |  24 +++-
+ tests/s25Main/simple/testFarViewOverlay.cpp   |  71 +++++++++-
+ tests/s25Main/simple/testMapLook.cpp          |  11 ++
+ 6 files changed, 257 insertions(+), 23 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp b/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+index ef324bcdf..cbbf04192 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/farview/FarViewOverlay.h"
++#include "RTTR_Assert.h"
+ #include "graphicsMod/GameTime.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/core/DevConfig.h"
+@@ -26,6 +27,19 @@ namespace {
+     constexpr std::array<std::array<float, 3>, 4> GLOW = {
+       {{0.38f, 0.07f, 0.05f}, {0.90f, 0.36f, 0.07f}, {1.00f, 0.74f, 0.22f}, {1.00f, 0.96f, 0.82f}}};
+ 
++    /// Pixels of the map per node of the radius of a reach beyond which the shader skips a spot, across and down (its
++    /// FV_EXTENT_X and FV_EXTENT_Y)
++    constexpr std::array<float, 2> REACH_EXTENT_PER_NODE = {80.f, 40.f};
++
++    /// Shares of the radius of the circle of the map table beyond which the shader skips it, across and down, and the
++    /// pixels of the map its sparks rise above that (FV_RUNE_RISE and 4 more)
++    constexpr std::array<float, 2> RUNE_EXTENT_PER_RADIUS = {1.1f, 0.6f};
++    constexpr float RUNE_RISE_PX = 50.f;
++
++    /// Pixels of the map the edge of the mark of an enemy reaches beyond its radius at most (4 pixels of the screen at
++    /// the farthest zoom, 2 pixels of the map each, as in fvEnemyMark)
++    constexpr float ENEMY_MARK_BEYOND_PX = 8.f;
++
+     float getShare(const reg::Key key) { return static_cast<float>(reg::value(key)) / 100.f; }
+ } // namespace
+ 
+@@ -58,7 +72,7 @@ void begin()
+ 
+ void add(const Spot& spot)
+ {
+-    if(spots().size() < MAX_SPOTS)
++    if(spots().size() < MAX_FRAME_SPOTS)
+         spots().push_back(spot);
+ }
+ 
+@@ -99,20 +113,118 @@ float getNodeDistance(const float dx, const float dy)
+     return std::max(rows, (std::abs(dx) / NODE_WIDTH) + (rows / 2.f));
+ }
+ 
+-void upload(const unsigned program, const DrawPoint& mapOffset)
++std::array<float, 2> getExtent(const Spot& spot)
++{
++    switch(spot.kind)
++    {
++        case SpotKind::Round:
++        case SpotKind::Mark: return {spot.radius, spot.radius};
++        case SpotKind::RuneCircle:
++            return {RUNE_EXTENT_PER_RADIUS[0] * spot.radius, (RUNE_EXTENT_PER_RADIUS[1] * spot.radius) + RUNE_RISE_PX};
++        case SpotKind::EnemyMark:
++            return {spot.radius + ENEMY_MARK_BEYOND_PX, (spot.radius / 2.f) + ENEMY_MARK_BEYOND_PX};
++        case SpotKind::Lines:
++        case SpotKind::Aura:
++        case SpotKind::Band:
++        case SpotKind::WaterBand:
++        case SpotKind::BandRim: return {REACH_EXTENT_PER_NODE[0] * spot.radius, REACH_EXTENT_PER_NODE[1] * spot.radius};
++    }
++    RTTR_Assert(false);
++    return {spot.radius, spot.radius};
++}
++
++namespace {
++    /// The rectangle of a spot in pixels of the viewport: left, right, bottom, top
++    std::array<float, 4> getScreenRect(const Spot& spot, const Screen& screen)
++    {
++        const std::array<float, 2> extent = getExtent(spot);
++        const std::array<float, 2> centre = {spot.x + static_cast<float>(screen.mapOffset.x),
++                                             spot.y + static_cast<float>(screen.mapOffset.y)};
++        std::array<float, 4> rect{};
++        for(size_t i = 0; i < 2u; i++)
++        {
++            const float a = (centre[i] - extent[i] - screen.origin[i]) / screen.scale[i];
++            const float b = (centre[i] + extent[i] - screen.origin[i]) / screen.scale[i];
++            rect[i * 2u] = std::min(a, b);
++            rect[(i * 2u) + 1u] = std::max(a, b);
++        }
++        return rect;
++    }
++
++    /// The pixel where tile i of n along a side of size pixels starts: even, so a block of 2 x 2 pixels (the
++    /// derivatives of the shader) lies in one tile
++    unsigned getTileStart(unsigned i, unsigned n, unsigned size)
++    {
++        return i >= n ? size : std::min(size, (size * i / n) & ~1u);
++    }
++
++    /// Pixels a tile takes its spots from beyond its edge (the neighbours of its pixels in the derivatives)
++    constexpr float TILE_MARGIN_PX = 2.f;
++} // namespace
++
++std::vector<Tile> getTiles(const std::vector<Spot>& spots, const Screen& screen)
++{
++    std::vector<std::array<float, 4>> rects;
++    rects.reserve(spots.size());
++    const bool hasPlace = screen.scale[0] != 0.f && screen.scale[1] != 0.f;
++    for(const Spot& spot : spots)
++        rects.push_back(hasPlace ? getScreenRect(spot, screen) : std::array<float, 4>{-1e9f, 1e9f, -1e9f, 1e9f});
++    std::vector<Tile> tiles;
++    for(unsigned n = 1;; n *= 2)
++    {
++        tiles.clear();
++        bool fits = true;
++        for(unsigned row = 0; row < n; row++)
++        {
++            for(unsigned column = 0; column < n; column++)
++            {
++                Tile tile{getTileStart(column, n, screen.width),
++                          getTileStart(row, n, screen.height),
++                          getTileStart(column + 1u, n, screen.width),
++                          getTileStart(row + 1u, n, screen.height),
++                          {}};
++                if(tile.x0 >= tile.x1 || tile.y0 >= tile.y1)
++                    continue;
++                for(size_t i = 0; i < spots.size(); i++)
++                {
++                    const std::array<float, 4>& r = rects[i];
++                    if(r[1] >= static_cast<float>(tile.x0) - TILE_MARGIN_PX
++                       && r[0] <= static_cast<float>(tile.x1) + TILE_MARGIN_PX
++                       && r[3] >= static_cast<float>(tile.y0) - TILE_MARGIN_PX
++                       && r[2] <= static_cast<float>(tile.y1) + TILE_MARGIN_PX)
++                        tile.spots.push_back(&spots[i]);
++                }
++                fits = fits && tile.spots.size() <= MAX_SPOTS;
++                tiles.push_back(std::move(tile));
++            }
++        }
++        if(fits || n >= MAX_TILES_PER_SIDE)
++            break;
++    }
++    for(Tile& tile : tiles)
++    {
++        if(tile.spots.size() > MAX_SPOTS)
++            tile.spots.resize(MAX_SPOTS);
++    }
++    return tiles;
++}
++
++void upload(const unsigned program, const Screen& screen, const Tile& tile)
+ {
+-    const auto count = static_cast<GLint>(spots().size());
++    const auto count = static_cast<GLint>(tile.spots.size());
+     glUniform1i(glGetUniformLocation(program, "fvCount"), count);
+     if(count == 0)
+         return;
+     std::vector<GLfloat> a, b;
+-    for(const Spot& spot : spots())
++    a.reserve(tile.spots.size() * 4u);
++    b.reserve(tile.spots.size() * 4u);
++    for(const Spot* spot : tile.spots)
+     {
+-        a.insert(a.end(), {spot.x + static_cast<float>(mapOffset.x), spot.y + static_cast<float>(mapOffset.y),
+-                           spot.radius, spot.strength});
+-        b.insert(b.end(), {static_cast<float>((spot.color >> 16) & 0xFF) / 255.f,
+-                           static_cast<float>((spot.color >> 8) & 0xFF) / 255.f,
+-                           static_cast<float>(spot.color & 0xFF) / 255.f, static_cast<float>(spot.kind)});
++        a.insert(a.end(), {spot->x + static_cast<float>(screen.mapOffset.x),
++                           spot->y + static_cast<float>(screen.mapOffset.y), spot->radius, spot->strength});
++        b.insert(b.end(), {static_cast<float>((spot->color >> 16) & 0xFF) / 255.f,
++                           static_cast<float>((spot->color >> 8) & 0xFF) / 255.f,
++                           static_cast<float>(spot->color & 0xFF) / 255.f, static_cast<float>(spot->kind)});
+     }
+     glUniform4fv(glGetUniformLocation(program, "fvA"), count, a.data());
+     glUniform4fv(glGetUniformLocation(program, "fvB"), count, b.data());
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+index 2c73f0b4a..0cf11b7f4 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.glsl
+@@ -22,6 +22,11 @@ uniform vec4 fvB[FV_MAX];
+ uniform vec4 fvP;
+ uniform float fvTime;
+ 
++// Pixels of the map per node of the radius of a reach (lines, aura, band) beyond which a spot is skipped, across and
++// down (the field of an aura is below 3 % there; FarViewOverlay::getExtent gives the code the same)
++const float FV_EXTENT_X = 80.0;
++const float FV_EXTENT_Y = 40.0;
++
+ // Value of the aura field at its rim, and the ln of it (the field falls as T ^ (r ^ 4) with r the distance in reaches)
+ const float FV_RIM = 0.4;
+ const float FV_LN_RIM = 0.9163;
+@@ -374,7 +379,7 @@ void fvOverlay(vec2 w, float water, out vec4 ink, out vec3 add, out vec3 mark)
+             }
+             continue;
+         }
+-        if(abs(d.x) > 80.0 * a.z || abs(d.y) > 40.0 * a.z)
++        if(abs(d.x) > FV_EXTENT_X * a.z || abs(d.y) > FV_EXTENT_Y * a.z)
+             continue;
+         if(kind == 4 || kind == 5 || kind == 7)
+         {
+diff --git a/libs/s25main/graphicsMod/farview/FarViewOverlay.h b/libs/s25main/graphicsMod/farview/FarViewOverlay.h
+index 0a5b4ce38..bfc603aad 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewOverlay.h
++++ b/libs/s25main/graphicsMod/farview/FarViewOverlay.h
+@@ -14,8 +14,12 @@
+ /// touched, the marks (coins) shine over them. Display only: reads nothing of the game but what FarViewGame gave.
+ namespace graphicsMod::farView::overlay {
+ 
+-/// Most spots the shader holds (the rest of a frame is dropped)
++/// Most spots the shader holds at once: the screen is drawn in tiles, each with the spots reaching into it
+ constexpr unsigned MAX_SPOTS = 96;
++/// Most spots of a frame (the rest of a frame is dropped)
++constexpr unsigned MAX_FRAME_SPOTS = 4096;
++/// Most tiles along a side of the screen; a tile still holding more than MAX_SPOTS then drops the rest
++constexpr unsigned MAX_TILES_PER_SIDE = 32;
+ 
+ /// The values of the settings in their units
+ struct Params
+@@ -53,8 +57,33 @@ float getReachDistance(float dx, float dy);
+ /// the top and the bottom. The band of a reach (SpotKind::Band) has the same measure in the shader.
+ float getNodeDistance(float dx, float dy);
+ 
+-/// Sets the uniforms of the overlay of this frame in the colour program (bound): the spots moved by mapOffset (the
+-/// objects are drawn this far before the map), the values of the settings and the time. No spots: only the count 0.
+-void upload(unsigned program, const DrawPoint& mapOffset);
++/// Half the width and the height in pixels of the map round the centre of a spot beyond which it adds nothing (the
++/// shader skips it there)
++std::array<float, 2> getExtent(const Spot& spot);
++
++/// Where the pixels of the viewport lie on the map: the pixel of the map at the pixel (0, 0) and per pixel, the size
++/// of the viewport and the offset the spots are moved by (the objects are drawn this far before the map)
++struct Screen
++{
++    std::array<float, 2> origin, scale;
++    unsigned width, height;
++    DrawPoint mapOffset;
++};
++
++/// A part of the viewport (pixels from x0, y0 up to x1, y1, the ends excluded) and the spots reaching into it
++struct Tile
++{
++    unsigned x0, y0, x1, y1;
++    std::vector<const Spot*> spots;
++};
++
++/// The viewport in tiles of even pixels holding at most MAX_SPOTS of the spots each (as few tiles as will do), every
++/// spot in the tiles it reaches into, in the order of the spots. So a frame with more spots than the shader holds
++/// drops none of them, and a pixel sees all spots there are at it (no light pops in or out as the view scrolls).
++std::vector<Tile> getTiles(const std::vector<Spot>& spots, const Screen& screen);
++
++/// Sets the uniforms of the overlay of a tile in the colour program (bound): its spots moved by the offset of the
++/// screen, the values of the settings and the time. No spots: only the count 0.
++void upload(unsigned program, const Screen& screen, const Tile& tile);
+ 
+ } // namespace graphicsMod::farView::overlay
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.cpp b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+index 810face39..f192f4f1e 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.cpp
++++ b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+@@ -787,16 +787,26 @@ namespace {
+         glUniform1f(g.planStrong, plan.isStrong ? 1.f : 0.f);
+         glUniform2fv(g.planOrigin, 1, plan.origin.data());
+         glUniform2fv(g.planScale, 1, plan.scale.data());
+-        farView::overlay::upload(g.program.get(), s.mapOffset);
+         farView::mapTable::upload(g.program.get());
+         if(plan.style == Style::Blueprint)
+             farView::blueprint::upload(g.program.get());
+-        glBegin(GL_QUADS);
+-        glVertex2f(-1.f, -1.f);
+-        glVertex2f(1.f, -1.f);
+-        glVertex2f(1.f, 1.f);
+-        glVertex2f(-1.f, 1.f);
+-        glEnd();
++        // The screen in tiles, each with the spots of the overlay reaching into it (the shader holds only so many)
++        const farView::overlay::Screen screen{plan.origin, plan.scale, width, height, s.mapOffset};
++        for(const farView::overlay::Tile& tile : farView::overlay::getTiles(farView::overlay::getSpots(), screen))
++        {
++            farView::overlay::upload(g.program.get(), screen, tile);
++            const auto toNdc = [](unsigned pixel, unsigned size) {
++                return (2.f * static_cast<float>(pixel) / static_cast<float>(size)) - 1.f;
++            };
++            const float left = toNdc(tile.x0, width), right = toNdc(tile.x1, width);
++            const float bottom = toNdc(tile.y0, height), top = toNdc(tile.y1, height);
++            glBegin(GL_QUADS);
++            glVertex2f(left, bottom);
++            glVertex2f(right, bottom);
++            glVertex2f(right, top);
++            glVertex2f(left, top);
++            glEnd();
++        }
+         glUseProgram(0);
+         farView::mapTable::unbind();
+         glActiveTexture(GL_TEXTURE2);
+diff --git a/tests/s25Main/simple/testFarViewOverlay.cpp b/tests/s25Main/simple/testFarViewOverlay.cpp
+index ba1beae39..f180533c2 100644
+--- a/tests/s25Main/simple/testFarViewOverlay.cpp
++++ b/tests/s25Main/simple/testFarViewOverlay.cpp
+@@ -11,6 +11,7 @@
+ #include "gameTypes/MapTypes.h"
+ #include "gameData/MapConsts.h"
+ #include <boost/test/unit_test.hpp>
++#include <algorithm>
+ #include <cmath>
+ #include <utility>
+ 
+@@ -96,13 +97,79 @@ BOOST_AUTO_TEST_CASE(SizeIsTheReachOfTheTypeNeverTheSoldiers)
+ BOOST_AUTO_TEST_CASE(OverlayHoldsAtMostItsSpots)
+ {
+     overlay::begin();
+-    for(unsigned i = 0; i < overlay::MAX_SPOTS + 5; i++)
++    for(unsigned i = 0; i < overlay::MAX_FRAME_SPOTS + 5; i++)
+         overlay::add(farView::Spot{0.f, 0.f, 1.f, 1.f, 0u});
+-    BOOST_TEST(overlay::getSpots().size() == overlay::MAX_SPOTS);
++    BOOST_TEST(overlay::getSpots().size() == overlay::MAX_FRAME_SPOTS);
+     overlay::begin();
+     BOOST_TEST(overlay::getSpots().empty());
+ }
+ 
++BOOST_AUTO_TEST_CASE(AFewSpotsLieInOneTileOfTheWholeScreen)
++{
++    const std::vector<farView::Spot> spots = {farView::Spot{100.f, 100.f, 50.f, 1.f, 0u},
++                                              farView::Spot{900.f, 500.f, 50.f, 1.f, 0u}};
++    const overlay::Screen screen{{0.f, 0.f}, {1.f, 1.f}, 1280, 800, DrawPoint(0, 0)};
++    const std::vector<overlay::Tile> tiles = overlay::getTiles(spots, screen);
++    BOOST_TEST_REQUIRE(tiles.size() == 1u);
++    BOOST_TEST(tiles[0].x0 == 0u);
++    BOOST_TEST(tiles[0].y0 == 0u);
++    BOOST_TEST(tiles[0].x1 == 1280u);
++    BOOST_TEST(tiles[0].y1 == 800u);
++    BOOST_TEST_REQUIRE(tiles[0].spots.size() == 2u);
++    BOOST_TEST(tiles[0].spots[0] == &spots[0]);
++    BOOST_TEST(tiles[0].spots[1] == &spots[1]);
++}
++
++BOOST_AUTO_TEST_CASE(MoreSpotsThanTheShaderHoldsAreAllDrawnInTiles)
++{
++    // Spots of buildings all over a screen at a far zoom (two pixels of the map per pixel, the map upside down as the
++    // matrices of the world view give it), moved by an offset: far more than the shader holds at once
++    std::vector<farView::Spot> spots;
++    for(unsigned i = 0; i < 3u * overlay::MAX_SPOTS; i++)
++        spots.push_back(farView::Spot{static_cast<float>((i * 211u) % 3840u), static_cast<float>((i * 137u) % 2160u),
++                                      112.f, 1.f, 0u});
++    spots.push_back(farView::Spot{1900.f, 1000.f, 4.f, 0.5f, 0u, farView::SpotKind::Band});
++    const overlay::Screen screen{{-40.f, 2160.f - 20.f}, {2.f, -2.f}, 1920, 1080, DrawPoint(-40, -20)};
++    const std::vector<overlay::Tile> tiles = overlay::getTiles(spots, screen);
++    BOOST_TEST(tiles.size() > 1u);
++    std::vector<bool> drawn(spots.size(), false);
++    unsigned area = 0;
++    for(const overlay::Tile& tile : tiles)
++    {
++        BOOST_TEST(tile.spots.size() <= overlay::MAX_SPOTS);
++        // Even edges: a block of 2 x 2 pixels never lies in two tiles
++        BOOST_TEST(tile.x0 % 2u == 0u);
++        BOOST_TEST(tile.y0 % 2u == 0u);
++        area += (tile.x1 - tile.x0) * (tile.y1 - tile.y0);
++        for(const farView::Spot* spot : tile.spots)
++            drawn[static_cast<size_t>(spot - spots.data())] = true;
++        // Every spot reaching into the middle of the tile is there, in the order of the spots
++        const float x = -40.f + 2.f * static_cast<float>(tile.x0 + tile.x1) / 2.f;
++        const float y = 2140.f - 2.f * static_cast<float>(tile.y0 + tile.y1) / 2.f;
++        const farView::Spot* last = nullptr;
++        for(const farView::Spot& spot : spots)
++        {
++            const auto extent = overlay::getExtent(spot);
++            if(std::abs(spot.x - 40.f - x) < extent[0] && std::abs(spot.y - 20.f - y) < extent[1])
++            {
++                const auto it = std::find(tile.spots.begin(), tile.spots.end(), &spot);
++                BOOST_TEST_REQUIRE((it != tile.spots.end()));
++                BOOST_TEST((last == nullptr || *it > last));
++                last = *it;
++            }
++        }
++    }
++    // The tiles cover the screen once
++    BOOST_TEST(area == 1920u * 1080u);
++    // None of the spots on the screen is dropped
++    for(size_t i = 0; i < spots.size(); i++)
++    {
++        const float sx = (spots[i].x - 40.f + 40.f) / 2.f, sy = (2140.f - (spots[i].y - 20.f)) / 2.f;
++        if(sx >= 0.f && sx < 1920.f && sy >= 0.f && sy < 1080.f)
++            BOOST_TEST(drawn[i]);
++    }
++}
++
+ BOOST_AUTO_TEST_CASE(NodeDistanceCountsTheStepsOfTheGame)
+ {
+     // A step along a row is 56 pixels, one to a neighbour in the next row 28 across and 28 down: each counts one
+diff --git a/tests/s25Main/simple/testMapLook.cpp b/tests/s25Main/simple/testMapLook.cpp
+index 489df12e3..d2998aaa7 100644
+--- a/tests/s25Main/simple/testMapLook.cpp
++++ b/tests/s25Main/simple/testMapLook.cpp
+@@ -8,6 +8,7 @@
+ #include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/farview/FarViewGame.h"
+ #include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/farview/FarViewOverlay.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/frame/SpriteDraw.h"
+ #include "graphicsMod/maplook/MapLook.h"
+@@ -551,6 +552,16 @@ BOOST_AUTO_TEST_CASE(ColourShaderInterface)
+     for(const char* place : {"planOrigin", "planScale"})
+         BOOST_TEST(fs.uniforms.at(place).type == "vec2", place);
+     BOOST_TEST(fs.functions.count("sepiaPlan") == 1u);
++    // A tile of the screen uploads at most the spots the overlay holds, the shader skips a reach as far as the code
++    // knows it (the tiles take the spots by that)
++    for(const char* spots : {"fvA", "fvB"})
++        BOOST_TEST(fs.uniforms.at(spots).count == farView::overlay::MAX_SPOTS, spots);
++    const auto extent = farView::overlay::getExtent(farView::Spot{0.f, 0.f, 1.f, 1.f, 0u, farView::SpotKind::Aura});
++    BOOST_TEST(fs.constants.at("FV_EXTENT_X") == extent[0]);
++    BOOST_TEST(fs.constants.at("FV_EXTENT_Y") == extent[1]);
++    // The sparks of the circle of the map table rise within its extent
++    const farView::Spot rune{0.f, 0.f, 100.f, 1.f, 0u, farView::SpotKind::RuneCircle};
++    BOOST_TEST(farView::overlay::getExtent(rune)[1] - (rune.radius * 0.6f) >= fs.constants.at("FV_RUNE_RISE"));
+ }
+ 
+ BOOST_AUTO_TEST_CASE(SepiaPlanOnlyWithItsStyle)

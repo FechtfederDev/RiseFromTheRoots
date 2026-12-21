@@ -1,0 +1,116 @@
+From 1f10da0c76af443cc5ab95282f6d3b730e93b050 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 038/677] Capture mode: sub-GF frame time and free zoom factor
+ for smooth videos
+
+---
+ libs/s25main/CaptureControl.cpp     | 35 ++++++++++++++++++++++++-----
+ libs/s25main/network/GameClient.cpp |  5 +++--
+ libs/s25main/network/GameClient.h   |  5 +++++
+ 3 files changed, 37 insertions(+), 8 deletions(-)
+
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index 486bb4557..39cbf4d57 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -1036,7 +1036,14 @@ namespace {
+             const json::value* draw = req.if_contains("draw");
+             if(draw && !draw->is_bool())
+                 throw CommandError("'draw' must be a bool");
++            // Time within the target GF that the held frames show (sub-GF frames for smooth videos), default 0
++            const int subMs = getInt(req, "sub_ms", 0);
++            const int gfLengthMs = static_cast<int>(GAMECLIENT.getGFLength().count());
++            if(subMs < 0 || subMs >= gfLengthMs)
++                throw CommandError("'sub_ms' must be in [0, " + std::to_string(gfLengthMs - 1) + "]");
+             const unsigned target = GAMECLIENT.getGFNumber() + static_cast<unsigned>(n);
++            GAMECLIENT.setCaptureSubFrame(std::chrono::milliseconds(subMs));
++            res["sub_ms"] = subMs;
+             GAMECLIENT.setCaptureHold(target);
+             server->pending =
+               Pending{Pending::Kind::Step, res, target, !draw || draw->as_bool(), {}, {}, {}, false, {}, {}};
+@@ -1058,12 +1065,28 @@ namespace {
+         } else if(cmd == "zoom")
+         {
+             GameWorldView& view = requireView();
+-            const int level = getInt(req, "level");
+-            if(level < 0 || level >= static_cast<int>(ZOOM_FACTORS.size()))
+-                throw CommandError("'level' must be in [0, " + std::to_string(ZOOM_FACTORS.size() - 1) + "]");
+-            view.setZoomFactor(ZOOM_FACTORS[level], false);
+-            res["zoom"] = ZOOM_FACTORS[level];
+-            res["zoom_level"] = level;
++            if(const json::value* factor = req.if_contains("factor"))
++            {
++                // Free zoom factor (smooth zoom in videos), from the smallest zoom level up to twice the largest:
++                // close-ups beyond the game's zoom range are only possible in capture mode
++                if(!factor->is_number())
++                    throw CommandError("'factor' must be a number");
++                const auto value = factor->to_number<double>();
++                const double maxFactor = 2.0 * ZOOM_FACTORS.back();
++                if(!(value >= ZOOM_FACTORS.front() && value <= maxFactor))
++                    throw CommandError("'factor' must be in [" + std::to_string(ZOOM_FACTORS.front()) + ", "
++                                       + std::to_string(maxFactor) + "]");
++                view.setZoomFactor(static_cast<float>(value), false);
++                res["zoom"] = view.getZoomFactor();
++            } else
++            {
++                const int level = getInt(req, "level");
++                if(level < 0 || level >= static_cast<int>(ZOOM_FACTORS.size()))
++                    throw CommandError("'level' must be in [0, " + std::to_string(ZOOM_FACTORS.size() - 1) + "]");
++                view.setZoomFactor(ZOOM_FACTORS[level], false);
++                res["zoom"] = ZOOM_FACTORS[level];
++                res["zoom_level"] = level;
++            }
+             addGameInfo(res, view);
+         } else if(cmd == "fow")
+         {
+diff --git a/libs/s25main/network/GameClient.cpp b/libs/s25main/network/GameClient.cpp
+index 9e32dd570..e0e689f3e 100644
+--- a/libs/s25main/network/GameClient.cpp
++++ b/libs/s25main/network/GameClient.cpp
+@@ -253,6 +253,7 @@ void GameClient::stop()
+     aiBattlePlayers_.clear();
+     autoStart_ = false;
+     captureHoldGF_.reset();
++    captureSubFrame_ = std::chrono::milliseconds::zero();
+ }
+ 
+ std::shared_ptr<GameLobby> GameClient::getGameLobby()
+@@ -1284,12 +1285,12 @@ void GameClient::executeGameFrame()
+ 
+     FramesInfo::UsedClock::time_point currentTime = FramesInfo::UsedClock::now();
+ 
+-    // Capture mode: stop exactly at the hold GF and show it without interpolation
++    // Capture mode: stop exactly at the hold GF and show it at the requested time within the GF (default 0)
+     const bool isCaptureHold = capture::isActive() && captureHoldGF_;
+     if(isCaptureHold && getGFNumber() >= *captureHoldGF_)
+     {
+         framesinfo.lastTime = currentTime;
+-        framesinfo.frameTime = std::chrono::milliseconds::zero();
++        framesinfo.frameTime = std::min(captureSubFrame_, framesinfo.gf_length - std::chrono::milliseconds(1));
+         return;
+     }
+ 
+diff --git a/libs/s25main/network/GameClient.h b/libs/s25main/network/GameClient.h
+index 4288f7ed6..3a2984e95 100644
+--- a/libs/s25main/network/GameClient.h
++++ b/libs/s25main/network/GameClient.h
+@@ -152,6 +152,10 @@ public:
+     /// No value: the game runs in real time.
+     void setCaptureHold(std::optional<unsigned> gf) { captureHoldGF_ = gf; }
+     std::optional<unsigned> getCaptureHold() const { return captureHoldGF_; }
++    /// Capture mode: time within the held GF that is drawn (animations and walking figures are interpolated to it).
++    /// 0 shows exactly the GF. Values from the GF length on are clamped.
++    void setCaptureSubFrame(std::chrono::milliseconds subFrame) { captureSubFrame_ = subFrame; }
++    std::chrono::milliseconds GetCaptureSubFrame() const { return captureSubFrame_; }
+ 
+     void setPause(bool pause);
+     void togglePause() { setPause(!framesinfo.isPaused); }
+@@ -338,6 +342,7 @@ private:
+     std::vector<AI::Info> aiBattlePlayers_;
+     bool autoStart_ = false;
+     std::optional<unsigned> captureHoldGF_;
++    std::chrono::milliseconds captureSubFrame_{0};
+ };
+ 
+ ///////////////////////////////////////////////////////////////////////////////

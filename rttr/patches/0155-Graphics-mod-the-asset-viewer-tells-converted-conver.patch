@@ -1,0 +1,848 @@
+From d7c0308b419ea09ac9814e0d793d8874576596cd Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 155/677] Graphics mod: the asset viewer tells converted,
+ converted - RttF, missing - RttF and missing apart (prototype)
+
+---
+ libs/s25main/desktops/dskAssetViewer.cpp      | 107 ++++++++----
+ libs/s25main/desktops/dskAssetViewer.h        |  26 +--
+ .../graphicsMod/assetViewer/AssetIndex.cpp    |  34 +++-
+ .../graphicsMod/assetViewer/AssetIndex.h      |  24 ++-
+ .../graphicsMod/languages/graphicsMod.pot     |  10 +-
+ libs/s25main/graphicsMod/languages/rttr-de.po |  12 +-
+ libs/s25main/hd/HdAssets.cpp                  |  14 +-
+ libs/s25main/hd/HdAssets.h                    |   3 +
+ tests/s25Main/UI/testReturnToFuture.cpp       | 154 ++++++++++++++++--
+ tests/s25Main/simple/testAssetIndex.cpp       |  49 ++++--
+ 10 files changed, 343 insertions(+), 90 deletions(-)
+
+diff --git a/libs/s25main/desktops/dskAssetViewer.cpp b/libs/s25main/desktops/dskAssetViewer.cpp
+index 531de259e..1db77f189 100644
+--- a/libs/s25main/desktops/dskAssetViewer.cpp
++++ b/libs/s25main/desktops/dskAssetViewer.cpp
+@@ -117,15 +117,25 @@ const char* getStatusName(av::Status status)
+     switch(status)
+     {
+         case av::Status::Converted: return gettext_noop("converted");
+-        case av::Status::Crafted: return gettext_noop("crafted");
++        case av::Status::ConvertedCrafted: return gettext_noop("converted - RttF");
++        case av::Status::Crafted: return gettext_noop("missing - RttF");
+         case av::Status::Partly: return gettext_noop("partly");
+         case av::Status::Missing: return gettext_noop("missing");
+     }
+     return "";
+ }
+ 
++/// The game shows a crafted graphic for the image
++bool isCraftedShown(av::Status status)
++{
++    return status == av::Status::ConvertedCrafted || status == av::Status::Crafted;
++}
++
+ /// Color of the mark of a version the chosen set does not have
+ constexpr unsigned MISSING_COLOR = 0xFFE05040;
++/// Title and color of a crafted version, the graphics of Return to the Future
++constexpr const char* CRAFTED_TITLE = "RttF";
++constexpr unsigned CRAFTED_COLOR = 0xFF60D0A0;
+ 
+ /// What is known of the set in one line, empty if nothing
+ std::string describe(const av::SetInfo& set)
+@@ -249,8 +259,8 @@ dskAssetViewer::dskAssetViewer() : Desktop(LOADER.getImageN("setup013", 0))
+     addTable(ID_tblGroups, DrawPoint(LIST_LEFT, TABLE_TOP), Extent(LIST_WIDTH, CONTENT_BOTTOM - TABLE_TOP),
+              TextureColor::Grey, NormalFont,
+              ctrlTable::Columns{{"", 14, SRT::String},
+-                                {_("Graphic"), 176, SRT::String},
+-                                {_("Status"), 80, SRT::String},
++                                {_("Graphic"), 164, SRT::String},
++                                {_("Status"), 92, SRT::String},
+                                 {"", 0, SRT::Default},
+                                 {"", 0, SRT::Default}});
+ 
+@@ -292,8 +302,8 @@ dskAssetViewer::dskAssetViewer() : Desktop(LOADER.getImageN("setup013", 0))
+         if(!catalog_->categories.empty())
+             cbCategory->setSelection(0);
+     }
+-    fillPeople();
+     showSet();
++    fillPeople();
+ }
+ 
+ dskAssetViewer::~dskAssetViewer() = default;
+@@ -385,15 +395,37 @@ void dskAssetViewer::msgButtonClick(const unsigned ctrl_id)
+         case ID_btPrevious:
+         case ID_btNext:
+             if(group_ && !group_->images.empty())
+-            {
+-                const auto numImages = static_cast<unsigned>(group_->images.size());
+-                imageIdx_ = (imageIdx_ + (ctrl_id == ID_btNext ? 1u : numImages - 1u)) % numImages;
+-                showImage();
+-            }
++                browse(ctrl_id == ID_btNext);
+             break;
+     }
+ }
+ 
++void dskAssetViewer::browse(const bool isForward)
++{
++    // Each image, after the crafted version the game shows the version of the set if it has its own
++    const auto numImages = static_cast<unsigned>(group_->images.size());
++    const auto hasPackageImage = [this](const unsigned idx) {
++        return view_ && view_->getImage(group_->images[idx]).packageImage;
++    };
++    if(isForward)
++    {
++        if(!isPackageImageShown_ && hasPackageImage(imageIdx_))
++            isPackageImageShown_ = true;
++        else
++        {
++            imageIdx_ = (imageIdx_ + 1u) % numImages;
++            isPackageImageShown_ = false;
++        }
++    } else if(isPackageImageShown_)
++        isPackageImageShown_ = false;
++    else
++    {
++        imageIdx_ = (imageIdx_ + numImages - 1u) % numImages;
++        isPackageImageShown_ = hasPackageImage(imageIdx_);
++    }
++    showImage();
++}
++
+ void dskAssetViewer::msgComboSelectItem(const unsigned ctrl_id, const unsigned selection)
+ {
+     switch(ctrl_id)
+@@ -431,6 +463,7 @@ bool dskAssetViewer::msgKeyDown(const KeyEvent& ke)
+     {
+         group_ = entry.group;
+         imageIdx_ = 0;
++        isPackageImageShown_ = false;
+     }
+     if(openEntryIdx_ == key.entryIdx)
+         openEntry(std::nullopt);
+@@ -465,6 +498,7 @@ void dskAssetViewer::msgTableSelectItem(const unsigned ctrl_id, const std::optio
+     isSelectedAgain_ = group && group == group_;
+     group_ = group;
+     imageIdx_ = 0;
++    isPackageImageShown_ = false;
+     showImage();
+ }
+ 
+@@ -525,9 +559,8 @@ std::vector<std::string> dskAssetViewer::makeRow(const RowKey& key) const
+     std::string mark;
+     if(!key.partIdx && !entry.parts.empty())
+         mark = openEntryIdx_ == key.entryIdx ? OPEN_MARK : CLOSED_MARK;
+-    const std::optional<av::PackageView> view = getView();
+     return {mark, key.partIdx ? getPartName(entry.parts[*key.partIdx]) : getEntryName(entry),
+-            view ? _(getStatusName(view->getStatus(group))) : "", std::to_string(key.entryIdx),
++            view_ ? _(getStatusName(view_->getStatus(group))) : "", std::to_string(key.entryIdx),
+             key.partIdx ? std::to_string(*key.partIdx) : ""};
+ }
+ 
+@@ -639,21 +672,21 @@ void dskAssetViewer::fillGroups()
+     }
+ }
+ 
+-std::optional<av::PackageView> dskAssetViewer::getView() const
+-{
+-    if(!setIdx_ || !sets_[*setIdx_].images)
+-        return std::nullopt;
+-    const Set& set = sets_[*setIdx_];
+-    if(!set.package)
+-        return av::PackageView(*set.images, false, nullptr);
+-    const av::PackageImages* crafted =
+-      craftedIdx_ && sets_[*craftedIdx_].images ? &*sets_[*craftedIdx_].images : nullptr;
+-    return av::PackageView(*set.images, set.package->isCrafted, crafted);
+-}
+-
+ void dskAssetViewer::showSet()
+ {
+     const Set* set = setIdx_ ? &sets_[*setIdx_] : nullptr;
++    view_.reset();
++    if(set && set->images)
++    {
++        if(!set->package)
++            view_.emplace(*set->images, false, nullptr);
++        else
++        {
++            const av::PackageImages* crafted =
++              craftedIdx_ && sets_[*craftedIdx_].images ? &*sets_[*craftedIdx_].images : nullptr;
++            view_.emplace(*set->images, set->package->isCrafted, crafted);
++        }
++    }
+     std::string text = set ? describe(set->info) : "";
+     if(set && !set->package)
+         text =
+@@ -679,7 +712,9 @@ void dskAssetViewer::fillPeople()
+ void dskAssetViewer::showImage()
+ {
+     const Set* set = setIdx_ ? &sets_[*setIdx_] : nullptr;
+-    getCtrl<ctrlText>(ID_txtVersion)->setText(set ? set->info.title : "");
++    auto* versionTitle = getCtrl<ctrlText>(ID_txtVersion);
++    versionTitle->setText(set ? set->info.title : "");
++    versionTitle->setTextColor(COLOR_YELLOW);
+     auto* versionField = getCtrl<ctrlTextDeepening>(ID_dpVersion);
+     versionField->setText("");
+     auto* info = getCtrl<ctrlMultiline>(ID_mlInfo);
+@@ -710,19 +745,31 @@ void dskAssetViewer::showImage()
+     info->addString(helpers::format(_("Graphic: %1%, %2% %3%"), group_->id,
+                                     boost::filesystem::path(id.first).filename().string(), id.second),
+                     COLOR_YELLOW);
+-    const std::optional<av::PackageView> view = getView();
+-    if(!view)
++    if(!view_)
+         return;
+-    const av::PackageView::Shown shown = view->getImage(id);
+-    info->addString(helpers::format(_("Status: %1%"), _(getStatusName(shown.status))), COLOR_YELLOW);
++    const av::PackageView::Shown shown = view_->getImage(id);
++    isPackageImageShown_ = isPackageImageShown_ && shown.packageImage;
++    const bool isCrafted = isCraftedShown(shown.status) && !isPackageImageShown_;
++    info->addString(helpers::format(_("Status: %1%"), _(getStatusName(shown.status))),
++                    isCrafted ? CRAFTED_COLOR : COLOR_YELLOW);
+     if(!shown.image)
+     {
+         isVersionMissing_ = true;
+         versionField->setText(_("not converted"));
+         return;
+     }
+-    hdPicture_ = av::loadHdPicture(*shown.image);
+-    const av::PackageImage& image = *shown.image;
++    if(isCrafted)
++    {
++        versionTitle->setText(CRAFTED_TITLE);
++        versionTitle->setTextColor(CRAFTED_COLOR);
++    }
++    if(shown.packageImage)
++    {
++        info->addString(_("The set has its own version, the game shows that of RttF: < and > show both."),
++                        COLOR_YELLOW);
++    }
++    const av::PackageImage& image = isPackageImageShown_ ? *shown.packageImage : *shown.image;
++    hdPicture_ = av::loadHdPicture(image);
+     const std::pair<const char*, const std::string*> texts[] = {{gettext_noop("Model: %1%"), &image.model},
+                                                                 {gettext_noop("Method: %1%"), &image.method},
+                                                                 {gettext_noop("Source: %1%"), &image.source}};
+diff --git a/libs/s25main/desktops/dskAssetViewer.h b/libs/s25main/desktops/dskAssetViewer.h
+index 57035333e..34acebe5e 100644
+--- a/libs/s25main/desktops/dskAssetViewer.h
++++ b/libs/s25main/desktops/dskAssetViewer.h
+@@ -17,14 +17,15 @@ struct PackageInfo;
+ 
+ /// Page "Asset viewer" of the workshop of the graphics mod. It offers the sets of HD graphics, each made by one model:
+ /// the HD packages and the sets only for viewing that the list of sets names. For the chosen set it lists the graphics
+-/// of the catalog by category and people, marks which of them the set has (converted, crafted, missing) and shows the
+-/// original beside the version of the set with what is known of how it was made (model, prompt, seed, method); a
+-/// missing version is marked as not converted. A building of a people is one entry of the list for both seasons, named
+-/// as in the game; a click on it opens its winter and its other states (construction, door) below it, the winter of a
+-/// state only where it looks different, and closes those of another building; a click on it again closes them. Only
+-/// shows files, nothing is made or changed. A search keeps the entries whose name or that of a part has its text.
+-/// The keys left and right close and open the chosen building, left on a part goes to its building. Offered while the
+-/// theme of the interface is.
++/// of the catalog by category and people, marks which of them the set has and which the game shows crafted (converted,
++/// converted - RttF, missing - RttF, missing) and shows the original beside the version the game shows with what is
++/// known of how it was made (model, prompt, seed, method); where the game shows a crafted version instead of that of
++/// the set, the buttons of the images show both, a missing version is marked as not converted. A building of a people
++/// is one entry of the list for both seasons, named as in the game; a click on it opens its winter and its other states
++/// (construction, door) below it, the winter of a state only where it looks different, and closes those of another
++/// building; a click on it again closes them. Only shows files, nothing is made or changed. A search keeps the entries
++/// whose name or that of a part has its text. The keys left and right close and open the chosen building, left on a
++/// part goes to its building. Offered while the theme of the interface is.
+ class dskAssetViewer : public Desktop
+ {
+ public:
+@@ -59,9 +60,10 @@ private:
+     Rect getPictureRect(unsigned frameId) const;
+     /// The sets in the order of the list of sets, then the packages it does not name
+     void addSets();
+-    /// The view of the chosen set, nullopt without one or without its list
+-    std::optional<graphicsMod::assetViewer::PackageView> getView() const;
++    /// Show what is known of the chosen set
+     void showSet();
++    /// The next or previous image of the group, or version of it
++    void browse(bool isForward);
+     void fillPeople();
+     void fillGroups();
+ 
+@@ -86,6 +88,8 @@ private:
+     /// Index in sets_ of the crafted package, shown with every other package
+     std::optional<unsigned> craftedIdx_;
+     std::optional<unsigned> setIdx_;
++    /// The view of the chosen set, nullopt without one or without its list
++    std::optional<graphicsMod::assetViewer::PackageView> view_;
+     /// People of the entries of the combo box after "All"
+     std::vector<std::string> people_;
+     std::vector<graphicsMod::assetViewer::ListEntry> entries_;
+@@ -97,6 +101,8 @@ private:
+     bool isSelectedAgain_ = false;
+     const graphicsMod::assetViewer::Group* group_ = nullptr;
+     unsigned imageIdx_ = 0;
++    /// The version of the set is shown instead of the crafted one the game shows
++    bool isPackageImageShown_ = false;
+     graphicsMod::assetViewer::Pictures pictures_;
+     glArchivItem_BitmapBase* original_ = nullptr;
+     graphicsMod::assetViewer::HdPicture hdPicture_;
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp b/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
+index e7c01443a..0dfc29359 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
++++ b/libs/s25main/graphicsMod/assetViewer/AssetIndex.cpp
+@@ -4,8 +4,10 @@
+ 
+ #include "graphicsMod/assetViewer/AssetIndex.h"
+ #include "RTTR_Assert.h"
++#include "hd/HdAssets.h"
+ #include "helpers/containerUtils.h"
+ #include "s25util/Log.h"
++#include "s25util/strAlgos.h"
+ #include <boost/algorithm/string/classification.hpp>
+ #include <boost/algorithm/string/split.hpp>
+ #include <boost/filesystem/operations.hpp>
+@@ -190,20 +192,36 @@ std::optional<PackageImages> readPackageImages(const bfs::path& packageDir)
+ 
+ PackageView::PackageView(const PackageImages& package, bool isCrafted, const PackageImages* crafted)
+     : package_(package), isCrafted_(isCrafted), crafted_(isCrafted ? nullptr : crafted)
+-{}
++{
++    if(crafted_)
++    {
++        for(const auto& idAndImage : *crafted_)
++            craftedUnits_.insert(getUnit(idAndImage.first));
++    }
++}
++
++ImageId PackageView::getUnit(const ImageId& id)
++{
++    const std::string archive = s25util::toLower(bfs::path(id.first).stem().string());
++    return ImageId(id.first, hdAssets::getFirstOfUnit(archive, id.second));
++}
+ 
+ PackageView::Shown PackageView::getImage(const ImageId& id) const
+ {
++    const auto itPackage = package_.find(id);
++    const PackageImage* image = itPackage == package_.end() ? nullptr : &itPackage->second;
++    if(isCrafted_)
++        return image ? Shown{Status::ConvertedCrafted, image, nullptr} : Shown{Status::Missing, nullptr, nullptr};
+     if(crafted_)
+     {
+-        const auto it = crafted_->find(id);
+-        if(it != crafted_->end())
+-            return Shown{Status::Crafted, &it->second};
++        const auto itCrafted = crafted_->find(id);
++        if(itCrafted != crafted_->end())
++            return Shown{image ? Status::ConvertedCrafted : Status::Crafted, &itCrafted->second, image};
++        // The crafted package gives the other graphics of the building: the game shows the original
++        if(craftedUnits_.contains(getUnit(id)))
++            return Shown{Status::Missing, nullptr, nullptr};
+     }
+-    const auto it = package_.find(id);
+-    if(it == package_.end())
+-        return Shown{Status::Missing, nullptr};
+-    return Shown{isCrafted_ ? Status::Crafted : Status::Converted, &it->second};
++    return image ? Shown{Status::Converted, image, nullptr} : Shown{Status::Missing, nullptr, nullptr};
+ }
+ 
+ Status PackageView::getStatus(const Group& group) const
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetIndex.h b/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
+index 677f5371d..03d557684 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
++++ b/libs/s25main/graphicsMod/assetViewer/AssetIndex.h
+@@ -8,6 +8,7 @@
+ #include <functional>
+ #include <map>
+ #include <optional>
++#include <set>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -101,16 +102,20 @@ std::optional<PackageImages> readPackageImages(const boost::filesystem::path& pa
+ 
+ enum class Status
+ {
+-    /// Scaled up from the original by the package
++    /// The set has it, the game shows it
+     Converted,
+-    /// Made for the game, shown with every package
++    /// The set has it, but the game shows the crafted graphic
++    ConvertedCrafted,
++    /// The set does not have it, the game shows the crafted graphic
+     Crafted,
+-    /// Some images of the group are there, others not
++    /// The images of the group do not share their status
+     Partly,
++    /// The game shows the original
+     Missing
+ };
+ 
+-/// The graphics the game shows with a package: a crafted graphic before the one of the package
++/// The graphics the game shows with a package: those of the crafted package come first. A building (with its shadow,
++/// construction site and door) with a crafted graphic takes none of its graphics from the package, as in the game.
+ class PackageView
+ {
+ public:
+@@ -120,19 +125,26 @@ public:
+ 
+     struct Shown
+     {
+-        /// Converted, Crafted or Missing
++        /// Not Partly
+         Status status;
+-        /// nullptr if missing
++        /// The graphic the game shows, nullptr if missing
+         const PackageImage* image;
++        /// The graphic of the package if the game shows a crafted one instead, else nullptr
++        const PackageImage* packageImage;
+     };
+     Shown getImage(const ImageId& id) const;
+     /// Status of all images of the group: the one they share, else Partly (Missing if it has none)
+     Status getStatus(const Group& group) const;
+ 
+ private:
++    /// Unit of the image (hdAssets::getFirstOfUnit) as the archive of the game and the first index
++    static ImageId getUnit(const ImageId& id);
++
+     const PackageImages& package_;
+     bool isCrafted_;
+     const PackageImages* crafted_;
++    /// Units with a crafted graphic
++    std::set<ImageId> craftedUnits_;
+ };
+ 
+ /// The groups of the category in the order of the catalog, only those of the people if one is given
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index a21f270be..d9bb0716f 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -1130,7 +1130,15 @@ msgid "converted"
+ msgstr ""
+ 
+ #: libs/s25main/desktops/dskAssetViewer.cpp
+-msgid "crafted"
++msgid "converted - RttF"
++msgstr ""
++
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "missing - RttF"
++msgstr ""
++
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "The set has its own version, the game shows that of RttF: < and > show both."
+ msgstr ""
+ 
+ #: libs/s25main/desktops/dskAssetViewer.cpp
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 61bedaa60..4a0a3e0e6 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -1130,8 +1130,16 @@ msgid "converted"
+ msgstr "umgewandelt"
+ 
+ #: libs/s25main/desktops/dskAssetViewer.cpp
+-msgid "crafted"
+-msgstr "Eigenbau"
++msgid "converted - RttF"
++msgstr "umgewandelt – RttF"
++
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "missing - RttF"
++msgstr "fehlt – RttF"
++
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "The set has its own version, the game shows that of RttF: < and > show both."
++msgstr "Das Set hat eine eigene Fassung, das Spiel zeigt die von RttF: < und > zeigen beide."
+ 
+ #: libs/s25main/desktops/dskAssetViewer.cpp
+ msgid "partly"
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index f9a8da978..88bf0924a 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -1152,12 +1152,7 @@ namespace {
+     /// Graphics that come from the same package when several are loaded: a building with its shadow, construction site
+     /// and door, else a single graphic with all its variants and landscapes
+     using Unit = std::pair<std::string, unsigned>;
+-    Unit getUnit(const std::string& archive, const unsigned index)
+-    {
+-        if(index >= BUILDING_GRAPHICS_START && index < BUILDING_GRAPHICS_END && isNationArchive(archive))
+-            return {archive, index - ((index - BUILDING_GRAPHICS_START) % GRAPHICS_PER_BUILDING)};
+-        return {archive, index};
+-    }
++    Unit getUnit(const std::string& archive, const unsigned index) { return {archive, getFirstOfUnit(archive, index)}; }
+ 
+     struct PackageHead
+     {
+@@ -1359,6 +1354,13 @@ bool load(const std::vector<std::string>& dirs)
+     return true;
+ }
+ 
++unsigned getFirstOfUnit(const std::string& archive, const unsigned index)
++{
++    if(index >= BUILDING_GRAPHICS_START && index < BUILDING_GRAPHICS_END && isNationArchive(archive))
++        return index - ((index - BUILDING_GRAPHICS_START) % GRAPHICS_PER_BUILDING);
++    return index;
++}
++
+ void unload()
+ {
+     State& s = state();
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 2a8b778b6..2781116ff 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -202,6 +202,9 @@ bool load(const std::string& dir);
+ /// of the archive of a nation with its shadow, construction site and door, else a single graphic with all its variants
+ /// and landscapes. The light maps take the range of the first package with light maps. Returns false on errors.
+ bool load(const std::vector<std::string>& dirs);
++/// First index of the unit of the graphic (see load) in the archive, named like its resource (lower case, without
++/// the extension)
++unsigned getFirstOfUnit(const std::string& archive, unsigned index);
+ /// Drop the packages and all HD textures
+ void unload();
+ /// True if a package is loaded
+diff --git a/tests/s25Main/UI/testReturnToFuture.cpp b/tests/s25Main/UI/testReturnToFuture.cpp
+index 0b21dd49b..23717f916 100644
+--- a/tests/s25Main/UI/testReturnToFuture.cpp
++++ b/tests/s25Main/UI/testReturnToFuture.cpp
+@@ -44,11 +44,12 @@ constexpr const char* CATALOG = R"({"version": 1,
+     "kategorien": [{"id": "gebaeude", "titel": "Buildings"}, {"id": "ware", "titel": "Wares"}],
+     "archive": ["<RTTR_GAME>/DATA/MBOB/AFR_Z.LST"],
+     "gruppen": [
+-      {"id": "gebaeude/Romans/sommer/Mill", "kategorie": "gebaeude", "volk": "Romans", "bilder": [[0, 250], [0, 251]]},
++      {"id": "gebaeude/Romans/sommer/Mill", "kategorie": "gebaeude", "volk": "Romans", "bilder": [[0, 250], [0, 255]]},
+       {"id": "gebaeude/Africans/sommer/Well", "kategorie": "gebaeude", "volk": "Africans", "bilder": [[0, 300]]},
+       {"id": "ware/gruen/Beer", "kategorie": "ware", "volk": "", "bilder": [[0, 7]]}]})";
+ 
+ /// A texture pack with the first image of the mill and the well, the crafted package with the second image of the mill
++/// (of another building in the archive: a building with a crafted image takes none of the package)
+ struct ViewerFixture : uiHelper::Fixture
+ {
+     rttr::test::TmpFolder dir;
+@@ -59,7 +60,7 @@ struct ViewerFixture : uiHelper::Fixture
+     {
+         boost::nowide::ofstream((dir / av::CATALOG_FILE).string()) << CATALOG;
+         addPackage("pack", R"("id": "oshd", "titel": "Open Source HD")", {250, 300});
+-        addPackage("crafted", R"("id": "eigenbau", "titel": "Crafted", "ebene": "eigenbau")", {251});
++        addPackage("crafted", R"("id": "eigenbau", "titel": "Crafted", "ebene": "eigenbau")", {255});
+         isLoaded = hdAssets::loadPackages(dir.get().string(), "oshd");
+         logAcc.clearLog();
+     }
+@@ -74,6 +75,9 @@ struct ViewerFixture : uiHelper::Fixture
+         writeImages(packageDir, indices);
+     }
+ 
++    /// Give the crafted package these images, their model named "Crafted <index>"
++    void setCraftedImages(const std::vector<unsigned>& indices) { writeImages(dir / "crafted", indices, "Crafted"); }
++
+     /// A set only for viewing: its list of graphics without a description of a package
+     void addViewingSet(const std::string& folder, const std::vector<unsigned>& indices)
+     {
+@@ -81,14 +85,15 @@ struct ViewerFixture : uiHelper::Fixture
+         writeImages(dir / folder, indices);
+     }
+ 
+-    void writeImages(const bfs::path& packageDir, const std::vector<unsigned>& indices)
++    void writeImages(const bfs::path& packageDir, const std::vector<unsigned>& indices,
++                     const std::string& model = "Model")
+     {
+         std::string entries;
+         for(const unsigned index : indices)
+         {
+             entries += (entries.empty() ? "" : ", ") + std::string(R"({"datei": "<RTTR_GAME>/DATA/MBOB/AFR_Z.LST", )")
+-                       + R"("index": )" + std::to_string(index) + R"(, "bild": "missing.png", "modell": "Model )"
+-                       + std::to_string(index) + R"(", "seed": 7})";
++                       + R"("index": )" + std::to_string(index) + R"(, "bild": "missing.png", "modell": ")" + model
++                       + " " + std::to_string(index) + R"(", "seed": 7})";
+         }
+         boost::nowide::ofstream((packageDir / av::PACKAGE_FILE).string())
+           << R"({"version": 1, "id": "x", "eintraege": [)" << entries << "]}";
+@@ -129,6 +134,33 @@ bool hasText(const std::vector<std::string>& texts, const std::string& text)
+     return std::find(texts.begin(), texts.end(), text) != texts.end();
+ }
+ 
++/// The text control with this text, nullptr if there is none
++const ctrlText* findText(Window& desktop, const std::string& text)
++{
++    for(const ctrlText* ctrl : desktop.getCtrls<ctrlText>())
++    {
++        if(ctrl->getText() == text)
++            return ctrl;
++    }
++    return nullptr;
++}
++
++/// The information of the asset viewer below the pictures
++const ctrlMultiline& getInfo(Window& desktop)
++{
++    const auto multilines = desktop.getCtrls<ctrlMultiline>();
++    BOOST_TEST_REQUIRE(multilines.size() == 1u);
++    return *multilines.back();
++}
++
++/// Click the button with this text on the desktop
++void click(Window& desktop, const std::string& text)
++{
++    const ctrlTextButton* button = findButton(desktop, text);
++    BOOST_TEST_REQUIRE(button);
++    desktop.msgButtonClick(button->getID());
++}
++
+ /// Show the desktop as the current one and return it
+ template<class T>
+ T& showDesktop(std::unique_ptr<T> desktop)
+@@ -167,6 +199,14 @@ std::pair<ctrlComboBox*, unsigned> findPackage(Window& desktop, const std::strin
+     BOOST_FAIL("no choice of the package " + title);
+     throw;
+ }
++
++/// Choose the item with this text in its combo box as the user does
++void chooseItem(Window& desktop, const std::string& text)
++{
++    const auto [comboBox, item] = findPackage(desktop, text);
++    comboBox->setSelection(item);
++    desktop.msgComboSelectItem(comboBox->getID(), item);
++}
+ } // namespace
+ 
+ BOOST_FIXTURE_TEST_SUITE(ReturnToFutureSuite, ViewerFixture)
+@@ -271,9 +311,7 @@ BOOST_AUTO_TEST_CASE(ListMarksWhatTheChosenPackageHas)
+     BOOST_TEST((getColumn(table, 2) == std::vector<std::string>{"partly", "converted"}));
+ 
+     // The first image of the selected mill with what is known of it
+-    const auto infos = desktop.getCtrls<ctrlMultiline>();
+-    BOOST_TEST_REQUIRE(infos.size() == 1u);
+-    const ctrlMultiline& info = *infos.front();
++    const ctrlMultiline& info = getInfo(desktop);
+     BOOST_TEST_REQUIRE(info.getNumLines() >= 4u);
+     BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/sommer/Mill, AFR_Z.LST 250");
+     BOOST_TEST(info.getLine(1) == "Status: converted");
+@@ -313,7 +351,7 @@ BOOST_AUTO_TEST_CASE(EachSetShowsOnlyItsOwnGraphics)
+     BOOST_TEST(hasText(getTexts<ctrlText>(desktop), details + " | only for viewing"));
+     ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
+     BOOST_TEST((getColumn(table, 2) == std::vector<std::string>{"missing", "converted"}));
+-    const ctrlMultiline& info = *desktop.getCtrls<ctrlMultiline>().front();
++    const ctrlMultiline& info = getInfo(desktop);
+     BOOST_TEST_REQUIRE(info.getNumLines() >= 2u);
+     BOOST_TEST(info.getLine(1) == "Status: missing");
+     BOOST_TEST(hasText(getTexts<ctrlTextDeepening>(desktop), "not converted"));
+@@ -332,7 +370,7 @@ BOOST_AUTO_TEST_CASE(BuildingOpensItsPartsBelowIt)
+         "archive": ["<RTTR_GAME>/DATA/MBOB/AFR_Z.LST"],
+         "gruppen": [
+           {"id": "gebaeude/Romans/sommer/Mill/fertig", "kategorie": "gebaeude", "volk": "Romans", "bilder": [[0, 250]]},
+-          {"id": "gebaeude/Romans/sommer/Mill/rohbau", "kategorie": "gebaeude", "volk": "Romans", "bilder": [[0, 251]]},
++          {"id": "gebaeude/Romans/sommer/Mill/rohbau", "kategorie": "gebaeude", "volk": "Romans", "bilder": [[0, 255]]},
+           {"id": "gebaeude/Romans/sommer/Mill/tuer", "kategorie": "gebaeude", "volk": "Romans", "bilder": [[0, 252]]},
+           {"id": "gebaeude/Africans/sommer/Well/fertig", "kategorie": "gebaeude", "volk": "Africans",
+            "bilder": [[0, 300]]},
+@@ -342,7 +380,7 @@ BOOST_AUTO_TEST_CASE(BuildingOpensItsPartsBelowIt)
+     BOOST_TEST_REQUIRE(isLoaded);
+     dskAssetViewer desktop;
+     ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
+-    const ctrlMultiline& info = *desktop.getCtrls<ctrlMultiline>().front();
++    const ctrlMultiline& info = getInfo(desktop);
+     const auto clickRow = [&desktop, &table](const unsigned row) {
+         table.setSelection(row);
+         static_cast<Window&>(desktop).msgTableLeftButton(table.getID(), table.getSelection());
+@@ -361,11 +399,11 @@ BOOST_AUTO_TEST_CASE(BuildingOpensItsPartsBelowIt)
+     clickRow(0);
+     BOOST_TEST((getColumn(table, 0) == Texts{"-", "", "", "+", ""}));
+     BOOST_TEST((getColumn(table, 1) == Texts{mill, "   Under construction", "   Door", well, flag}));
+-    BOOST_TEST((getColumn(table, 2) == Texts{"converted", "crafted", "missing", "converted", "missing"}));
++    BOOST_TEST((getColumn(table, 2) == Texts{"converted", "missing - RttF", "missing", "converted", "missing"}));
+     clickRow(1);
+     BOOST_TEST_REQUIRE(info.getNumLines() >= 2u);
+-    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/sommer/Mill/rohbau, AFR_Z.LST 251");
+-    BOOST_TEST(info.getLine(1) == "Status: crafted");
++    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/sommer/Mill/rohbau, AFR_Z.LST 255");
++    BOOST_TEST(info.getLine(1) == "Status: missing - RttF");
+     BOOST_TEST(table.getNumRows() == 5u);
+ 
+     // Choosing the building leaves it open, a click on it again closes it
+@@ -437,7 +475,7 @@ BOOST_AUTO_TEST_CASE(BuildingShowsItsWinterAndTheStatesWhoseWinterLooksDifferent
+         == (Texts{"Romans - Tannery", "   Winter", "   Under construction", "   Door", "   Door (winter)", donkeys}),
+       boost::test_tools::per_element());
+     // The summer is the entry itself, the winter its first part
+-    const ctrlMultiline& info = *desktop.getCtrls<ctrlMultiline>().front();
++    const ctrlMultiline& info = getInfo(desktop);
+     BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/sommer/Tannery/fertig, AFR_Z.LST 250");
+     table.setSelection(1u);
+     BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/winter/Tannery/fertig, AFR_Z.LST 260");
+@@ -507,7 +545,7 @@ BOOST_AUTO_TEST_CASE(LeftAndRightCloseAndOpenABuildingLikeAFolder)
+     dskAssetViewer desktop;
+     Window& window = desktop;
+     ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
+-    const ctrlMultiline& info = *desktop.getCtrls<ctrlMultiline>().front();
++    const ctrlMultiline& info = getInfo(desktop);
+     using Texts = std::vector<std::string>;
+     const std::string mill = "Romans - Mill";
+     const std::string flag = "gruen/Truppenfahne";
+@@ -546,13 +584,95 @@ BOOST_AUTO_TEST_CASE(LeftAndRightCloseAndOpenABuildingLikeAFolder)
+     logAcc.clearLog();
+ }
+ 
++BOOST_AUTO_TEST_CASE(ConvertedShowsTheVersionOfTheSet)
++{
++    BOOST_TEST_REQUIRE(isLoaded);
++    dskAssetViewer desktop;
++    ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
++    const ctrlMultiline& info = getInfo(desktop);
++    table.setSelection(1u);
++    BOOST_TEST(table.getItemText(1u, 2) == "converted");
++    BOOST_TEST_REQUIRE(info.getNumLines() >= 3u);
++    BOOST_TEST(info.getLine(1) == "Status: converted");
++    BOOST_TEST(info.getLine(2) == "Model: Model 300");
++    const ctrlText* title = findText(desktop, "Open Source HD");
++    BOOST_TEST_REQUIRE(title);
++    BOOST_TEST(title->getTextColor() == COLOR_YELLOW);
++    BOOST_TEST(!findText(desktop, "RttF"));
++    BOOST_TEST(!hasText(getTexts<ctrlTextDeepening>(desktop), "not converted"));
++    logAcc.clearLog();
++}
++
++BOOST_AUTO_TEST_CASE(ConvertedButCraftedShowsTheCraftedVersionAndTheOtherWithTheButtons)
++{
++    setCraftedImages({255, 300});
++    BOOST_TEST_REQUIRE(isLoaded);
++    dskAssetViewer desktop;
++    ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
++    const ctrlMultiline& info = getInfo(desktop);
++    table.setSelection(1u);
++    BOOST_TEST(table.getItemText(1u, 2) == "converted - RttF");
++    // The version the game shows, in the color of the crafted graphics
++    BOOST_TEST_REQUIRE(info.getNumLines() >= 4u);
++    BOOST_TEST(info.getLine(1) == "Status: converted - RttF");
++    BOOST_TEST(info.getLine(3) == "Model: Crafted 300");
++    const ctrlText* title = findText(desktop, "RttF");
++    BOOST_TEST_REQUIRE(title);
++    BOOST_TEST(title->getTextColor() != COLOR_YELLOW);
++    // The next one is that of the set, then the crafted one again (the only image), back the same
++    click(desktop, ">");
++    BOOST_TEST(info.getLine(3) == "Model: Model 300");
++    BOOST_TEST(!findText(desktop, "RttF"));
++    BOOST_TEST(findText(desktop, "Open Source HD"));
++    click(desktop, ">");
++    BOOST_TEST(info.getLine(3) == "Model: Crafted 300");
++    click(desktop, "<");
++    BOOST_TEST(info.getLine(3) == "Model: Model 300");
++    BOOST_TEST(info.getLine(1) == "Status: converted - RttF");
++    logAcc.clearLog();
++}
++
++BOOST_AUTO_TEST_CASE(MissingButCraftedShowsTheCraftedVersionNotCrossedOut)
++{
++    BOOST_TEST_REQUIRE(isLoaded);
++    dskAssetViewer desktop;
++    const ctrlMultiline& info = getInfo(desktop);
++    // The second image of the mill
++    click(desktop, ">");
++    BOOST_TEST_REQUIRE(info.getNumLines() >= 3u);
++    BOOST_TEST(info.getLine(0) == "Graphic: gebaeude/Romans/sommer/Mill, AFR_Z.LST 255");
++    BOOST_TEST(info.getLine(1) == "Status: missing - RttF");
++    BOOST_TEST(info.getLine(2) == "Model: Model 255");
++    const ctrlText* title = findText(desktop, "RttF");
++    BOOST_TEST_REQUIRE(title);
++    BOOST_TEST(title->getTextColor() != COLOR_YELLOW);
++    BOOST_TEST(!hasText(getTexts<ctrlTextDeepening>(desktop), "not converted"));
++    logAcc.clearLog();
++}
++
++BOOST_AUTO_TEST_CASE(MissingCrossesOutTheVersion)
++{
++    BOOST_TEST_REQUIRE(isLoaded);
++    dskAssetViewer desktop;
++    chooseItem(desktop, "Wares");
++    const ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
++    BOOST_TEST((getColumn(table, 2) == std::vector<std::string>{"missing"}));
++    const ctrlMultiline& info = getInfo(desktop);
++    BOOST_TEST_REQUIRE(info.getNumLines() >= 2u);
++    BOOST_TEST(info.getLine(1) == "Status: missing");
++    BOOST_TEST(hasText(getTexts<ctrlTextDeepening>(desktop), "not converted"));
++    BOOST_TEST(findText(desktop, "Open Source HD"));
++    BOOST_TEST(!findText(desktop, "RttF"));
++    logAcc.clearLog();
++}
++
+ BOOST_AUTO_TEST_CASE(WithoutCatalogTheListIsEmpty)
+ {
+     bfs::remove(dir / av::CATALOG_FILE);
+     BOOST_TEST_REQUIRE(hdAssets::loadPackages(dir.get().string(), "oshd"));
+     dskAssetViewer desktop;
+     BOOST_TEST(desktop.getCtrls<ctrlTable>().front()->getNumRows() == 0u);
+-    const ctrlMultiline& info = *desktop.getCtrls<ctrlMultiline>().front();
++    const ctrlMultiline& info = getInfo(desktop);
+     BOOST_TEST_REQUIRE(info.getNumLines() >= 1u);
+     BOOST_TEST(info.getLine(0) == "No list of the graphics: install the HD packages again.");
+     logAcc.clearLog();
+diff --git a/tests/s25Main/simple/testAssetIndex.cpp b/tests/s25Main/simple/testAssetIndex.cpp
+index e9ecf6f6a..3c426c1dd 100644
+--- a/tests/s25Main/simple/testAssetIndex.cpp
++++ b/tests/s25Main/simple/testAssetIndex.cpp
+@@ -179,32 +179,61 @@ BOOST_AUTO_TEST_CASE(CraftedGraphicsComeBeforeThoseOfThePackage)
+     const av::PackageImages crafted = makeImages({both, onlyCrafted});
+ 
+     const av::PackageView view(package, false, &crafted);
+-    BOOST_TEST((view.getImage(onlyPackage).status == av::Status::Converted));
+-    BOOST_TEST(view.getImage(onlyPackage).image == &package.at(onlyPackage));
+-    BOOST_TEST((view.getImage(both).status == av::Status::Crafted));
+-    BOOST_TEST(view.getImage(both).image == &crafted.at(both));
+-    BOOST_TEST((view.getImage(onlyCrafted).status == av::Status::Crafted));
++    const av::PackageView::Shown converted = view.getImage(onlyPackage);
++    BOOST_TEST((converted.status == av::Status::Converted));
++    BOOST_TEST(converted.image == &package.at(onlyPackage));
++    BOOST_TEST(!converted.packageImage);
++    // The game shows the crafted graphic, the one of the package is there too
++    const av::PackageView::Shown convertedCrafted = view.getImage(both);
++    BOOST_TEST((convertedCrafted.status == av::Status::ConvertedCrafted));
++    BOOST_TEST(convertedCrafted.image == &crafted.at(both));
++    BOOST_TEST(convertedCrafted.packageImage == &package.at(both));
++    const av::PackageView::Shown missingCrafted = view.getImage(onlyCrafted);
++    BOOST_TEST((missingCrafted.status == av::Status::Crafted));
++    BOOST_TEST(missingCrafted.image == &crafted.at(onlyCrafted));
++    BOOST_TEST(!missingCrafted.packageImage);
+     BOOST_TEST((view.getImage(none).status == av::Status::Missing));
+     BOOST_TEST(!view.getImage(none).image);
+ 
+-    // The crafted package on its own
++    // The crafted package on its own has what it has crafted
+     const av::PackageView craftedView(crafted, true, &crafted);
+-    BOOST_TEST((craftedView.getImage(both).status == av::Status::Crafted));
++    BOOST_TEST((craftedView.getImage(both).status == av::Status::ConvertedCrafted));
++    BOOST_TEST(craftedView.getImage(both).image == &crafted.at(both));
+     BOOST_TEST((craftedView.getImage(onlyPackage).status == av::Status::Missing));
+ }
+ 
++BOOST_AUTO_TEST_CASE(BuildingWithACraftedGraphicTakesNoneFromThePackage)
++{
++    // Building, shadow, construction site, its shadow and door of the first building of a people, then the next one
++    constexpr unsigned firstBuilding = 250u, door = 254u, nextBuilding = 255u;
++    const av::ImageId building(ARCHIVE_A, firstBuilding), craftedDoor(ARCHIVE_A, door), next(ARCHIVE_A, nextBuilding),
++      otherArchive(ARCHIVE_B, firstBuilding);
++    const av::PackageImages package = makeImages({building, next, otherArchive});
++    const av::PackageImages crafted = makeImages({craftedDoor, av::ImageId(ARCHIVE_B, door)});
++
++    const av::PackageView view(package, false, &crafted);
++    BOOST_TEST((view.getImage(craftedDoor).status == av::Status::Crafted));
++    BOOST_TEST((view.getImage(building).status == av::Status::Missing));
++    BOOST_TEST(!view.getImage(building).image);
++    BOOST_TEST((view.getImage(next).status == av::Status::Converted));
++    // Only the archives of the peoples have buildings
++    BOOST_TEST((view.getImage(otherArchive).status == av::Status::Converted));
++}
++
+ BOOST_AUTO_TEST_CASE(GroupHasTheStatusItsImagesShare)
+ {
+-    const av::ImageId a(ARCHIVE_A, 1u), b(ARCHIVE_A, 2u), c(ARCHIVE_A, 3u);
+-    const av::PackageImages package = makeImages({a, b});
+-    const av::PackageImages crafted = makeImages({c});
++    const av::ImageId a(ARCHIVE_A, 1u), b(ARCHIVE_A, 2u), c(ARCHIVE_A, 3u), d(ARCHIVE_A, 4u);
++    const av::PackageImages package = makeImages({a, b, d});
++    const av::PackageImages crafted = makeImages({c, d});
+     const av::PackageView view(package, false, &crafted);
+     const auto statusOf = [&view](std::vector<av::ImageId> images) {
+         return view.getStatus(av::Group{"g", "gebaeude", "", std::move(images)});
+     };
+     BOOST_TEST((statusOf({a, b}) == av::Status::Converted));
+     BOOST_TEST((statusOf({c}) == av::Status::Crafted));
++    BOOST_TEST((statusOf({d}) == av::Status::ConvertedCrafted));
+     BOOST_TEST((statusOf({a, c}) == av::Status::Partly));
++    BOOST_TEST((statusOf({c, d}) == av::Status::Partly));
+     BOOST_TEST((statusOf({a, av::ImageId(ARCHIVE_B, 9u)}) == av::Status::Partly));
+     BOOST_TEST((statusOf({av::ImageId(ARCHIVE_B, 9u)}) == av::Status::Missing));
+     BOOST_TEST((statusOf({}) == av::Status::Missing));

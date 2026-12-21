@@ -1,0 +1,647 @@
+From 366c90513af022132412886f57e053ebadb3388c Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 020/677] Graphics mod: rivers (RiverFlow)
+
+---
+ libs/s25main/graphicsMod/RegisterFamilies.inc |   1 +
+ libs/s25main/graphicsMod/RiverFlow.cpp        | 450 ++++++++++++++++++
+ libs/s25main/graphicsMod/RiverFlow.h          | 137 ++++++
+ libs/s25main/graphicsMod/water/switches.inc   |  18 +
+ 4 files changed, 606 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/RiverFlow.cpp
+ create mode 100644 libs/s25main/graphicsMod/RiverFlow.h
+ create mode 100644 libs/s25main/graphicsMod/water/switches.inc
+
+diff --git a/libs/s25main/graphicsMod/RegisterFamilies.inc b/libs/s25main/graphicsMod/RegisterFamilies.inc
+index abe8f0d54..5c6dda2a6 100644
+--- a/libs/s25main/graphicsMod/RegisterFamilies.inc
++++ b/libs/s25main/graphicsMod/RegisterFamilies.inc
+@@ -7,3 +7,4 @@
+ #include "graphicsMod/main/switches.inc"
+ #include "graphicsMod/sprites/switches.inc"
+ #include "graphicsMod/terrain/switches.inc"
++#include "graphicsMod/water/switches.inc"
+diff --git a/libs/s25main/graphicsMod/RiverFlow.cpp b/libs/s25main/graphicsMod/RiverFlow.cpp
+new file mode 100644
+index 000000000..06e3becee
+--- /dev/null
++++ b/libs/s25main/graphicsMod/RiverFlow.cpp
+@@ -0,0 +1,450 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "RiverFlow.h"
++#include "Register.h"
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++
++namespace graphicsMod::riverFlow {
++
++namespace {
++    struct State
++    {
++        bool view = false;
++    };
++    State& state()
++    {
++        static State s;
++        return s;
++    }
++
++    /// Wrap-around index of a neighbour node as in RttR (0 W, 1 NW, 2 NE, 3 E, 4 SE, 5 SW; odd rows are shifted half a
++    /// node to the right)
++    unsigned neighbour(unsigned node, unsigned dir, unsigned w, unsigned h)
++    {
++        const int x = static_cast<int>(node % w), y = static_cast<int>(node / w);
++        const int odd = y & 1;
++        static constexpr std::array<int, 6> DY = {{0, -1, -1, 0, 1, 1}};
++        const std::array<int, 6> dx = {{-1, odd - 1, odd, 1, odd, odd - 1}};
++        const int iw = static_cast<int>(w), ih = static_cast<int>(h);
++        const int nx = ((x + dx[dir]) % iw + iw) % iw, ny = ((y + DY[dir]) % ih + ih) % ih;
++        return static_cast<unsigned>(ny * iw + nx);
++    }
++
++    /// The neighbours on the ground plane in node spacings (a regular hexagon of radius 1)
++    constexpr std::array<std::array<float, 2>, 6> OFFSETS = {{{{-1.f, 0.f}},
++                                                              {{-0.5f, -0.8660254f}},
++                                                              {{0.5f, -0.8660254f}},
++                                                              {{1.f, 0.f}},
++                                                              {{0.5f, 0.8660254f}},
++                                                              {{-0.5f, 0.8660254f}}}};
++
++    float ramp(float v, float from, float to) { return std::clamp((v - from) / (to - from), 0.f, 1.f); }
++} // namespace
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::water_river).maxValue);
++void setLevel(unsigned level)
++{
++    reg::set(reg::Key::water_river, static_cast<int>(std::min(level, MAX_LEVEL)));
++}
++
++unsigned getLevel()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::water_river));
++}
++
++void setView(bool on)
++{
++    state().view = on;
++}
++
++bool isViewOn()
++{
++    return state().view;
++}
++
++static_assert(static_cast<int>(MAX_LAKE) == reg::entry(reg::Key::water_river_lake).maxValue);
++void setLake(unsigned mode)
++{
++    reg::set(reg::Key::water_river_lake, static_cast<int>(std::min(mode, MAX_LAKE)));
++}
++
++unsigned getLake()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::water_river_lake));
++}
++
++bool isWanted()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::water_river)) > 0 || state().view;
++}
++
++void Field::build(unsigned width, unsigned height, const std::vector<bool>& isWater, const std::vector<float>& altitude,
++                  const std::vector<unsigned char>& steps, const std::vector<float>& shoreFlow)
++{
++    const unsigned n = width * height;
++    if(isWater.size() != 2u * n || altitude.size() != n || steps.size() != n || shoreFlow.size() != 2u * n)
++        throw std::invalid_argument("RiverFlow: need 2 triangles, a height, a distance and a flow per node");
++    width_ = width;
++    height_ = height;
++    const auto nb = [&](unsigned node, unsigned dir) { return neighbour(node, dir, width, height); };
++    // Water triangles around each node (node, west, north west, north east as in ShoreDistance)
++    std::vector<unsigned char> wet(n, 0);
++    for(unsigned i = 0; i < n; i++)
++    {
++        const unsigned w = nb(i, 0), nw = nb(i, 1), ne = nb(i, 2);
++        unsigned count = 0;
++        for(const unsigned tri : {i * 2, i * 2 + 1, w * 2 + 1, nw * 2, nw * 2 + 1, ne * 2})
++            count += isWater[tri] ? 1u : 0u;
++        wet[i] = static_cast<unsigned char>(count);
++    }
++    // Half width: the shore distance at the end of the steepest ascent from the node (the first neighbour with the
++    // largest distance while it grows), the middle of the water the node belongs to. From the shore of the sea it leads
++    // out to sea, from a river only to its middle.
++    std::vector<unsigned> parent(n);
++    for(unsigned i = 0; i < n; i++)
++    {
++        unsigned best = nb(i, 0);
++        for(unsigned dir = 1; dir < 6; dir++)
++        {
++            const unsigned j = nb(i, dir);
++            if(steps[j] > steps[best])
++                best = j;
++        }
++        parent[i] = steps[best] > steps[i] ? best : i;
++    }
++    for(unsigned round = 0; round < 5; round++)
++    {
++        std::vector<unsigned> next(n);
++        for(unsigned i = 0; i < n; i++)
++            next[i] = parent[parent[i]];
++        parent.swap(next);
++    }
++    // Open sea nearby: largest distance within SEA_ROUNDS nodes
++    std::vector<unsigned char> reach(steps), nextReach(n);
++    for(unsigned round = 0; round < SEA_ROUNDS; round++)
++    {
++        for(unsigned i = 0; i < n; i++)
++        {
++            unsigned char m = reach[i];
++            for(unsigned dir = 0; dir < 6; dir++)
++                m = std::max(m, reach[nb(i, dir)]);
++            nextReach[i] = m;
++        }
++        reach.swap(nextReach);
++    }
++    narrow_.assign(n, 0.f);
++    for(unsigned i = 0; i < n; i++)
++    {
++        if(!wet[i])
++            continue;
++        const float half = static_cast<float>(steps[parent[i]]);
++        const float sea = ramp(static_cast<float>(reach[i]), SEA_FROM, SEA_TO);
++        narrow_[i] = std::clamp((HALF_TO - half) / (HALF_TO - HALF_FROM), 0.f, 1.f) * (1.f - sea);
++    }
++    // Height of the water: the nodes in the water only (all six triangles water; the nodes at the bank carry the
++    // height of the land there), smoothed over each other; nodes at the water without a height take the mean of their
++    // neighbours with one
++    std::vector<float> h(altitude), nextH(n);
++    std::vector<bool> valid(n), nextValid(n);
++    for(unsigned i = 0; i < n; i++)
++        valid[i] = wet[i] == 6;
++    for(unsigned round = 0; round < ALTITUDE_ROUNDS; round++)
++    {
++        for(unsigned i = 0; i < n; i++)
++        {
++            float sum = 0.f;
++            unsigned count = 0;
++            for(unsigned dir = 0; dir < 6; dir++)
++            {
++                const unsigned j = nb(i, dir);
++                if(valid[j])
++                {
++                    sum += h[j];
++                    count++;
++                }
++            }
++            const float mean = count ? sum / static_cast<float>(count) : h[i];
++            nextValid[i] = valid[i];
++            if(valid[i])
++                nextH[i] = 0.5f * h[i] + 0.5f * mean;
++            else if(wet[i] && count)
++            {
++                nextH[i] = mean;
++                nextValid[i] = true;
++            } else
++                nextH[i] = h[i];
++        }
++        h.swap(nextH);
++        valid.swap(nextValid);
++    }
++    waterHeight_ = h;
++    // Downhill: minus the gradient of the height, least squares over the neighbours with a height
++    std::vector<float> axis(2 * n, 0.f);
++    std::vector<float> nhat(2 * n, 0.f), along(n, 0.f);
++    for(unsigned i = 0; i < n; i++)
++    {
++        // (direction to the nearest shore: its part is removed as far as it is clear, a = its length up to 1)
++        const float fx = shoreFlow[i * 2], fy = shoreFlow[i * 2 + 1];
++        const float fl = std::hypot(fx, fy);
++        nhat[i * 2] = fx / std::max(fl, 1e-6f);
++        nhat[i * 2 + 1] = fy / std::max(fl, 1e-6f);
++        along[i] = std::min(fl, 1.f);
++        if(!valid[i])
++            continue;
++        float m00 = 0.f, m01 = 0.f, m11 = 0.f, b0 = 0.f, b1 = 0.f;
++        for(unsigned dir = 0; dir < 6; dir++)
++        {
++            const unsigned j = nb(i, dir);
++            if(!valid[j])
++                continue;
++            const float ox = OFFSETS[dir][0], oy = OFFSETS[dir][1], d = h[j] - h[i];
++            m00 += ox * ox;
++            m01 += ox * oy;
++            m11 += oy * oy;
++            b0 += d * ox;
++            b1 += d * oy;
++        }
++        const float det = m00 * m11 - m01 * m01;
++        if(det <= 0.5f)
++            continue;
++        const float gx = (m11 * b0 - m01 * b1) / det, gy = (m00 * b1 - m01 * b0) / det;
++        const float dx = -gx, dy = -gy;
++        const float dn = dx * nhat[i * 2] + dy * nhat[i * 2 + 1];
++        axis[i * 2] = dx - along[i] * dn * nhat[i * 2];
++        axis[i * 2 + 1] = dy - along[i] * dn * nhat[i * 2 + 1];
++    }
++    // Smoothed along the water (and projected again)
++    std::vector<float> nextAxis(2 * n);
++    for(unsigned round = 0; round < DIRECTION_ROUNDS; round++)
++    {
++        for(unsigned i = 0; i < n; i++)
++        {
++            nextAxis[i * 2] = nextAxis[i * 2 + 1] = 0.f;
++            if(!wet[i])
++                continue;
++            float sx = 0.f, sy = 0.f;
++            unsigned count = 0;
++            for(unsigned dir = 0; dir < 6; dir++)
++            {
++                const unsigned j = nb(i, dir);
++                if(!wet[j])
++                    continue;
++                sx += axis[j * 2];
++                sy += axis[j * 2 + 1];
++                count++;
++            }
++            const float c = static_cast<float>(std::max(count, 1u));
++            const float ax = 0.5f * axis[i * 2] + 0.5f * sx / c, ay = 0.5f * axis[i * 2 + 1] + 0.5f * sy / c;
++            const float dn = ax * nhat[i * 2] + ay * nhat[i * 2 + 1];
++            nextAxis[i * 2] = ax - along[i] * dn * nhat[i * 2];
++            nextAxis[i * 2 + 1] = ay - along[i] * dn * nhat[i * 2 + 1];
++        }
++        axis.swap(nextAxis);
++    }
++    strength_.assign(n, 0.f);
++    std::vector<float> slope(n, 0.f);
++    for(unsigned i = 0; i < n; i++)
++    {
++        slope[i] = std::hypot(axis[i * 2], axis[i * 2 + 1]);
++        strength_[i] = narrow_[i] * ramp(slope[i], SLOPE_FROM, SLOPE_TO);
++    }
++    // Connected pieces with too little drop stay calm, as those next to open water; pieces no longer along their flow
++    // than LAKE_SHAPE times their width across are tilted lakes
++    std::vector<bool> seen(n, false);
++    std::vector<unsigned> stack, piece;
++    std::vector<unsigned> mark(n, 0), ring, nextRing;
++    unsigned stamp = 0;
++    lake_.assign(n, 0);
++    const auto isOpen = [&](unsigned i) { return wet[i] && static_cast<float>(steps[parent[i]]) >= HALF_TO; };
++    for(unsigned start = 0; start < n; start++)
++    {
++        if(seen[start] || strength_[start] <= 0.f)
++            continue;
++        stack.assign(1, start);
++        piece.clear();
++        seen[start] = true;
++        float lo = h[start], hi = h[start];
++        while(!stack.empty())
++        {
++            const unsigned i = stack.back();
++            stack.pop_back();
++            piece.push_back(i);
++            lo = std::min(lo, h[i]);
++            hi = std::max(hi, h[i]);
++            for(unsigned dir = 0; dir < 6; dir++)
++            {
++                const unsigned j = nb(i, dir);
++                if(!seen[j] && strength_[j] > 0.f)
++                {
++                    seen[j] = true;
++                    stack.push_back(j);
++                }
++            }
++        }
++        bool calm = hi - lo < MIN_DROP;
++        // (open water within OPEN_GAP nodes through the water: rings around the piece)
++        if(!calm)
++        {
++            stamp++;
++            for(const unsigned i : piece)
++                mark[i] = stamp;
++            ring = piece;
++            for(unsigned round = 0; round < OPEN_GAP && !calm && !ring.empty(); round++)
++            {
++                nextRing.clear();
++                for(const unsigned i : ring)
++                {
++                    for(unsigned dir = 0; dir < 6; dir++)
++                    {
++                        const unsigned j = nb(i, dir);
++                        if(mark[j] == stamp || !wet[j])
++                            continue;
++                        mark[j] = stamp;
++                        if(isOpen(j))
++                            calm = true;
++                        nextRing.push_back(j);
++                    }
++                }
++                ring.swap(nextRing);
++            }
++        }
++        if(calm)
++        {
++            for(const unsigned i : piece)
++                strength_[i] = 0.f;
++            continue;
++        }
++        // Shape: extent along the mean direction of the flow and across it (on the ground plane, relative to the first
++        // node so the piece may wrap around the map)
++        float dx = 0.f, dy = 0.f;
++        for(const unsigned i : piece)
++        {
++            dx += axis[i * 2] / std::max(slope[i], 1e-6f);
++            dy += axis[i * 2 + 1] / std::max(slope[i], 1e-6f);
++        }
++        const float dl = std::max(std::hypot(dx, dy), 1e-6f);
++        dx /= dl;
++        dy /= dl;
++        const auto ground = [&](unsigned i) {
++            const unsigned x = i % width, y = i / width;
++            return std::array<float, 2>{
++              {static_cast<float>(x) + 0.5f * static_cast<float>(y & 1u), static_cast<float>(y) * ROW}};
++        };
++        const std::array<float, 2> origin = ground(piece.front());
++        const float fw = static_cast<float>(width), fh = static_cast<float>(height) * ROW;
++        float alongLo = 0.f, alongHi = 0.f, acrossLo = 0.f, acrossHi = 0.f;
++        for(const unsigned i : piece)
++        {
++            std::array<float, 2> g = ground(i);
++            float gx = g[0] - origin[0], gy = g[1] - origin[1];
++            gx -= fw * std::round(gx / fw);
++            gy -= fh * std::round(gy / fh);
++            const float along = gx * dx + gy * dy, across = gy * dx - gx * dy;
++            alongLo = std::min(alongLo, along);
++            alongHi = std::max(alongHi, along);
++            acrossLo = std::min(acrossLo, across);
++            acrossHi = std::max(acrossHi, across);
++        }
++        if(alongHi - alongLo + 1.f < LAKE_SHAPE * (acrossHi - acrossLo + 1.f))
++        {
++            for(const unsigned i : piece)
++                lake_[i] = 1;
++        }
++    }
++    direction_.assign(2 * n, 0.f);
++    for(unsigned i = 0; i < n; i++)
++    {
++        if(strength_[i] <= 0.f)
++            continue;
++        direction_[i * 2] = axis[i * 2] / std::max(slope[i], 1e-6f);
++        direction_[i * 2 + 1] = axis[i * 2 + 1] / std::max(slope[i], 1e-6f);
++    }
++    // Wildness: the slope beyond the full flow, where whitewater shows (only where the water flows)
++    riverWild_.assign(n, 0.f);
++    for(unsigned i = 0; i < n; i++)
++    {
++        if(strength_[i] > 0.f)
++            riverWild_[i] = narrow_[i] * ramp(slope[i], WILD_FROM, WILD_TO);
++    }
++    riverStrength_ = strength_;
++    applyLakes();
++}
++
++void Field::setLakes(unsigned mode)
++{
++    mode = std::min(mode, MAX_LAKE);
++    if(mode == lakeMode_)
++        return;
++    lakeMode_ = mode;
++    if(!riverStrength_.empty())
++        applyLakes();
++}
++
++void Field::applyLakes()
++{
++    const float factor = lakeMode_ == 0 ? 1.f : (lakeMode_ == 1 ? LAKE_CALM : 0.f);
++    numFlowing_ = 0;
++    wild_.assign(riverWild_.size(), 0.f);
++    for(size_t i = 0; i < riverStrength_.size(); i++)
++    {
++        strength_[i] = lake_[i] ? riverStrength_[i] * factor : riverStrength_[i];
++        // (calm cascades and calm lakes: no whitewater)
++        wild_[i] = lake_[i] && lakeMode_ != 0 ? 0.f : riverWild_[i];
++        if(strength_[i] > 0.f)
++            numFlowing_++;
++    }
++    buildTexture();
++}
++
++void Field::buildTexture()
++{
++    const unsigned width = width_, height = height_;
++    textureSize_ = {{width * TEXELS, height * TEXELS}};
++    texture_.assign(static_cast<size_t>(textureSize_[0]) * textureSize_[1] * 4, 0);
++    const auto byte = [](float v) { return static_cast<uint8_t>(std::lround(std::clamp(v, 0.f, 1.f) * 255.f)); };
++    for(unsigned j = 0; j < textureSize_[1]; j++)
++    {
++        for(unsigned i = 0; i < textureSize_[0]; i++)
++        {
++            const float px = (static_cast<float>(i) + 0.5f) / static_cast<float>(TEXELS);
++            const float py = (static_cast<float>(j) + 0.5f) / static_cast<float>(TEXELS) * ROW;
++            // Linear between the nodes of the two rows around the texel (odd rows are shifted by half a node)
++            const float fy = py / ROW;
++            const int y0 = static_cast<int>(std::floor(fy));
++            const float ty = fy - static_cast<float>(y0);
++            std::array<float, 4> v = {{0.f, 0.f, 0.f, 0.f}};
++            for(int k = 0; k < 2; k++)
++            {
++                const int ih = static_cast<int>(height), iw = static_cast<int>(width);
++                const unsigned ry = static_cast<unsigned>(((y0 + k) % ih + ih) % ih);
++                const float fx = px - 0.5f * static_cast<float>(ry & 1u);
++                const int x0 = static_cast<int>(std::floor(fx));
++                const float tx = fx - static_cast<float>(x0);
++                for(int m = 0; m < 2; m++)
++                {
++                    const unsigned node = ry * width + static_cast<unsigned>(((x0 + m) % iw + iw) % iw);
++                    const float wgt = (k ? ty : 1.f - ty) * (m ? tx : 1.f - tx);
++                    v[0] += wgt * direction_[node * 2] * strength_[node];
++                    v[1] += wgt * direction_[node * 2 + 1] * strength_[node];
++                    v[2] += wgt * strength_[node];
++                    // (calm water: half its narrowness; flowing water: a half and half its wildness; both 0.5
++                    // where a calm narrow stretch meets a flowing one without wildness)
++                    v[3] += wgt * (strength_[node] > 0.f ? 0.5f + 0.5f * wild_[node] : 0.5f * narrow_[node]);
++                }
++            }
++            uint8_t* t = &texture_[(static_cast<size_t>(j) * textureSize_[0] + i) * 4];
++            t[0] = byte(0.5f + 0.5f * v[0]);
++            t[1] = byte(0.5f + 0.5f * v[1]);
++            t[2] = byte(v[2]);
++            t[3] = byte(v[3]);
++        }
++    }
++    static unsigned serial = 0;
++    serial_ = ++serial;
++}
++
++} // namespace graphicsMod::riverFlow
+diff --git a/libs/s25main/graphicsMod/RiverFlow.h b/libs/s25main/graphicsMod/RiverFlow.h
+new file mode 100644
+index 000000000..257770b72
+--- /dev/null
++++ b/libs/s25main/graphicsMod/RiverFlow.h
+@@ -0,0 +1,137 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "RTTR_Assert.h"
++#include <array>
++#include <cstdint>
++#include <vector>
++
++/// Rivers of the graphics mod: a river comes down from the mountains into the valley; without a flow it would be a flat
++/// sheet of water, and the surf of the new look would run in lines across it towards its banks.
++/// Once per map every node of the water gets a flow: how strong the water runs there (0..1) and where to (a unit
++/// direction on the ground plane). A river is narrow water with a slope: the half width of the water a node belongs to
++/// (the shore distance at the end of its steepest ascent, the middle of the river) up to HALF_FROM nodes is narrow,
++/// from HALF_TO on it is wide; nodes with open sea within SEA_ROUNDS nodes (largest shore distance there from SEA_FROM
++/// on) are never narrow. The slope comes from the heights of the nodes in the water (smoothed over the water, the nodes
++/// at the bank take that of the water next to them), its direction downhill projected onto the axis of the river (the
++/// part towards the nearest shore removed where that direction is clear), smoothed along the water. Strength = narrow
++/// times the slope along the axis between SLOPE_FROM and SLOPE_TO heights per node spacing. Connected pieces with less
++/// than MIN_DROP heights between their highest and lowest node stay calm (ponds and flat channels). The open sea and
++/// wide lakes never get a flow, however uneven their ground. A piece with open water (half width from HALF_TO on)
++/// within OPEN_GAP nodes through the water stays calm too: a river rises on land or in a lake and does not fall
++/// straight into the sea (short steep pieces at mountain coasts among reefs, narrow straits over mountains between two
++/// parts of the sea). A piece no longer along its flow than LAKE_SHAPE times its width across is a tilted lake, not a
++/// river (crater lakes and the lakes of mountain maps): setting "water_river_lake" decides how it shows.
++///
++/// Display only: nothing in game state, savegames, replays or network changes. Game independent: the caller provides
++/// the water per triangle (2 per node as in TerrainRenderer), the height per node and the shore distance
++/// (waterSurface::ShoreDistance). External tools reproduce the field and read the constants here.
++namespace graphicsMod::riverFlow {
++
++/// Setting "water_river": 0 as before (default, bit identical), 1 no surf where the water flows (the breaking waves of
++/// water_surf ran across rivers towards their banks), the more the stronger the flow; 2 the water flows as well (waves
++/// carried down the river, whitewater where it runs steep, streaks of foam along its banks;
++/// waterSurface::RIVER_STAGES), 3 the same with more whitewater and foam
++constexpr unsigned MAX_LEVEL = 3;
++void setLevel(unsigned level);
++unsigned getLevel();
++/// Setting "water_river_lake": how tilted lakes show (pieces of flow no longer than LAKE_SHAPE times their width):
++/// 0 as rivers, a cascade (default, as before), 1 a calm cascade (strength times LAKE_CALM: slow, no whitewater),
++/// 2 calm (no flow)
++constexpr unsigned MAX_LAKE = 2;
++void setLake(unsigned mode);
++unsigned getLake();
++/// Data view (runtime switch "water_river_view", not saved): the water shows the field instead of its look, the hue
++/// the direction of the flow, the brightness its strength, narrow calm water dark blue, wide water grey
++void setView(bool on);
++bool isViewOn();
++/// True if the field is needed: level > 0 or the data view
++bool isWanted();
++
++// BEGIN RIVER CONSTANTS (parsed by external tools)
++constexpr float HALF_FROM = 2.0f;
++constexpr float HALF_TO = 4.0f;
++constexpr unsigned SEA_ROUNDS = 8;
++constexpr float SEA_FROM = 6.0f;
++constexpr float SEA_TO = 10.0f;
++constexpr unsigned ALTITUDE_ROUNDS = 6;
++constexpr unsigned DIRECTION_ROUNDS = 3;
++constexpr float SLOPE_FROM = 0.3f;
++constexpr float SLOPE_TO = 1.0f;
++constexpr float MIN_DROP = 5.0f;
++constexpr unsigned OPEN_GAP = 3;
++constexpr float LAKE_SHAPE = 1.3f;
++constexpr float LAKE_CALM = 0.35f;
++constexpr float WILD_FROM = 1.6f;
++constexpr float WILD_TO = 2.6f;
++// END RIVER CONSTANTS
++/// Texels of the field per node spacing and per row of nodes (as the surf distance, ShoreDistance::SURF_TEXELS)
++constexpr unsigned TEXELS = 2;
++/// Row spacing of the nodes on the ground plane in node spacings
++constexpr float ROW = 0.8660254f;
++
++/// Flow of a map (wrapping around like it). Nodes in rows of width, odd rows shifted half a node to the right.
++class Field
++{
++public:
++    /// isWater: 2 per node (2 * i: node, south west, south east; 2 * i + 1: node, south east, east). altitude: height
++    /// per node. steps: shore distance per node in steps (ShoreDistance::getNodeDistance, 0 at nodes touching land).
++    /// shoreFlow: 2 per node, direction to the nearest shore (ShoreDistance::getNodeFlow).
++    void build(unsigned width, unsigned height, const std::vector<bool>& isWater, const std::vector<float>& altitude,
++               const std::vector<unsigned char>& steps, const std::vector<float>& shoreFlow);
++    unsigned getWidth() const { return width_; }
++    unsigned getHeight() const { return height_; }
++    /// Strength of the flow at a node, 0..1 (tilted lakes as setLakes says)
++    float getStrength(unsigned x, unsigned y) const { return strength_[index(x, y)]; }
++    /// The node belongs to a tilted lake (a piece of flow no longer than LAKE_SHAPE times its width)
++    bool isLake(unsigned x, unsigned y) const { return lake_[index(x, y)] != 0; }
++    /// How tilted lakes show (see setLake): the strengths and the texture change (and the serial) if the mode does
++    void setLakes(unsigned mode);
++    /// Unit direction of the flow on the ground plane (x right, y down; 0 without flow)
++    std::array<float, 2> getDirection(unsigned x, unsigned y) const
++    {
++        return {{direction_[index(x, y) * 2], direction_[index(x, y) * 2 + 1]}};
++    }
++    /// Wildness of the flow at a node, 0..1: narrowness times the slope between WILD_FROM and WILD_TO (whitewater;
++    /// 0 without flow and in calm tilted lakes)
++    float getWild(unsigned x, unsigned y) const { return wild_[index(x, y)]; }
++    /// How narrow the water at a node is, 0 wide (sea, wide lakes) .. 1 narrow; 0 on land
++    float getNarrow(unsigned x, unsigned y) const { return narrow_[index(x, y)]; }
++    /// Smoothed height of the water at a node (as the slope sees it)
++    float getWaterHeight(unsigned x, unsigned y) const { return waterHeight_[index(x, y)]; }
++    /// Nodes with a flow
++    unsigned getNumFlowing() const { return numFlowing_; }
++    /// Texture of the field: RGBA8, TEXELS per node spacing (rows: per row of nodes), linear between the nodes; red
++    /// and green 0.5 + 0.5 * direction * strength, blue the strength, alpha half the narrowness of calm water and
++    /// 0.5 + 0.5 * wildness of flowing water
++    const std::vector<uint8_t>& getTexture() const { return texture_; }
++    std::array<unsigned, 2> getTextureSize() const { return textureSize_; }
++    /// Changes with every build (the shader uploads the texture again)
++    unsigned getSerial() const { return serial_; }
++
++private:
++    /// Index of node (x, y) in the arrays per node
++    unsigned index(unsigned x, unsigned y) const
++    {
++        RTTR_Assert(x < width_ && y < height_);
++        return y * width_ + x;
++    }
++
++    unsigned width_ = 0, height_ = 0;
++    std::vector<float> strength_, direction_, narrow_, waterHeight_, wild_;
++    /// Strength and wildness before the mode of the tilted lakes, the nodes of tilted lakes and the mode
++    std::vector<float> riverStrength_, riverWild_;
++    std::vector<uint8_t> lake_;
++    unsigned lakeMode_ = 0;
++    unsigned numFlowing_ = 0;
++    void applyLakes();
++    std::vector<uint8_t> texture_;
++    std::array<unsigned, 2> textureSize_ = {{0, 0}};
++    unsigned serial_ = 0;
++    void buildTexture();
++};
++
++} // namespace graphicsMod::riverFlow
+diff --git a/libs/s25main/graphicsMod/water/switches.inc b/libs/s25main/graphicsMod/water/switches.inc
+new file mode 100644
+index 000000000..bb9a8cfd1
+--- /dev/null
++++ b/libs/s25main/graphicsMod/water/switches.inc
+@@ -0,0 +1,18 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Rows of the register of the graphics mod (graphicsMod/Register.h) for this family, one per switch, the texts
++// in English (the translations are in graphicsMod/languages):
++// GM_SWITCH(key, tab, onOff, saved, min, max, menuStages, default, onValue, art, status, date, group, subgroup,
++//           menuItem, dependsOn, text)
++
++GM_SWITCH(water_river, Water, false, true, 0, 3, 0, 3, 3, Switch, Accepted, "2026-10-24",
++          gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Water decoration"), "water",
++          gettext_noop("Rivers: flow"))
++GM_SWITCH(water_river_lake, Water, false, true, 0, 2, 0, 2, 2, Switch, Accepted, "2026-10-24",
++          gettext_noop("Water & coast"), gettext_noop("Common"), gettext_noop("Water decoration"), "water_river",
++          gettext_noop("Rivers: tilted lakes calm"))
++GM_SWITCH(water_river_view, Water, true, false, 0, 1, 0x03, 1, 1, Diagnosis, Diagnosis, "2026-10-24",
++          gettext_noop("Developer/diagnosis"), gettext_noop("Water"), gettext_noop("River view"), "water_river",
++          gettext_noop("Rivers: data view"))

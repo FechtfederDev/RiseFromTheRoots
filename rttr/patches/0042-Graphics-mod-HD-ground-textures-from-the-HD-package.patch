@@ -1,0 +1,1213 @@
+From ff000591322d5af4d4e345fa5ce5acf3ecdf37eb Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 042/677] Graphics mod: HD ground textures from the HD package
+
+A terrain can get a large tileable texture from the block 'boden' of the
+active HD package, sampled in world coordinates with a lattice of cells
+and random offsets per corner (contrast keeping blend), mipmapped. The
+setting terrain_hd is looked up by its key: without it, or at level 0,
+the ground is as before.
+---
+ libs/s25main/graphicsMod/TerrainHook.cpp      |   1 +
+ libs/s25main/graphicsMod/TerrainHook.layers.h |  10 +
+ .../s25main/graphicsMod/TerrainHookGround.cpp |  58 +++-
+ libs/s25main/graphicsMod/TerrainSurface.cpp   |  16 +-
+ libs/s25main/graphicsMod/TerrainSurface.h     |   9 +-
+ .../graphicsMod/languages/graphicsMod.pot     |   8 +
+ libs/s25main/graphicsMod/languages/rttr-de.po |   8 +
+ libs/s25main/graphicsMod/terrain/HdGround.cpp | 310 ++++++++++++++++++
+ .../s25main/graphicsMod/terrain/HdGround.glsl |  58 ++++
+ libs/s25main/graphicsMod/terrain/HdGround.h   | 130 ++++++++
+ libs/s25main/graphicsMod/terrain/MapView.h    |   3 +
+ .../terrain/TerrainSurface.frag.glsl          |   3 +
+ libs/s25main/hd/HdAssets.cpp                  |   5 +-
+ libs/s25main/hd/HdPackages.cpp                |   3 +-
+ tests/s25Main/simple/testHdGround.cpp         | 293 +++++++++++++++++
+ tests/s25Main/simple/testTerrainSurface.cpp   |   2 +
+ 16 files changed, 908 insertions(+), 9 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/terrain/HdGround.cpp
+ create mode 100644 libs/s25main/graphicsMod/terrain/HdGround.glsl
+ create mode 100644 libs/s25main/graphicsMod/terrain/HdGround.h
+ create mode 100644 tests/s25Main/simple/testHdGround.cpp
+
+diff --git a/libs/s25main/graphicsMod/TerrainHook.cpp b/libs/s25main/graphicsMod/TerrainHook.cpp
+index d2ed101b8..dc713e993 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.cpp
++++ b/libs/s25main/graphicsMod/TerrainHook.cpp
+@@ -50,6 +50,7 @@ void TerrainHook::fillView(MapView& view, const TerrainRenderer& renderer, const
+         const TerrainDesc& td = desc.get(t);
+         MapTerrain mt;
+         mt.kind = static_cast<MapTerrainKind>(td.kind);
++        mt.name = td.name;
+         mt.s2Id = td.s2Id;
+         mt.landscape = MapIdx<MapLandscape>(td.landscape.value);
+         mt.edgeType = MapIdx<MapEdgeType>(td.edgeType.value);
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index a9074ad6b..2821adc85 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -20,6 +20,7 @@
+ #include "graphicsMod/terrain/DecorationLayer.h"
+ #include "graphicsMod/terrain/GroundOccupancy.h"
+ #include "graphicsMod/terrain/GroundState.h"
++#include "graphicsMod/terrain/HdGround.h"
+ #include "graphicsMod/terrain/LavaLayer.h"
+ #include "graphicsMod/terrain/MapGame.h"
+ #include "graphicsMod/terrain/RoadsLayer.h"
+@@ -207,6 +208,10 @@ private:
+     terrainMountain::Look getMountainLook(MapIdx<MapTerrain> t) const;
+     void drawTransitions();
+     void drawCoastWater(bool swashOnly);
++    /// HD ground textures of this frame (hdPaints_), read from the active HD package when it changed
++    void updateHdPaints();
++    /// HD ground texture of a terrain in this frame, nullptr: its original texture
++    const hdGround::Paint* getHdPaint(MapIdx<MapTerrain> t) const;
+ 
+     const Water* const water_;
+     const SnowLayer* snow_ = nullptr;
+@@ -226,6 +231,11 @@ private:
+     /// This frame: the vertices of the transitions and the coast are kept over the frames (nodeCache), made ready
+     bool cached_ = false;
+     bool prepared_ = false;
++    /// This frame: the HD ground texture per terrain (hdGround; without a tile its original texture)
++    std::vector<hdGround::Paint> hdPaints_;
++    /// Mean color of the original texture per terrain, read once for the color match of an HD ground texture
++    std::vector<std::optional<std::array<float, 3>>> originalMeans_;
++    std::vector<bool> isOriginalMeanRead_;
+ };
+ 
+ /// Plants at the water (TerrainHookDecoration.cpp): swamp plants (groundDecoration::addSwampClumps) in and at the swamp
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index e13393d68..f8eb32029 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -11,9 +11,12 @@
+ #include "graphicsMod/core/TriangleBorder.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/terrain/NodeCache.h"
++#include "hd/HdAssets.h"
++#include "hd/HdPng.h"
+ #include "helpers/EnumRange.h"
+ #include "world/GameWorldViewer.h"
+ #include "world/MapGeometry.h"
++#include "s25util/Log.h"
+ #include <algorithm>
+ 
+ // The ground layer of the terrain hook: the terrain surface shader for land, mountains and snow
+@@ -117,6 +120,7 @@ void TerrainHook::Ground::beginFrame(const frame::FrameContext& context)
+ {
+     // Soft transitions of the terrain surface shader instead of the edges between soft terrains
+     surface_ = terrainSurface::isShown(context) ? surfaceData_.get() : nullptr;
++    updateHdPaints();
+     softTransitions_ = surface_ && terrainSurface::isBlendShown(context);
+     // (and the coast: soft beaches, edge of the water on the land)
+     coast_ = softTransitions_ && terrainSurface::isCoastShown(context) && surface_->coastWater && water_
+@@ -340,7 +344,7 @@ void TerrainHook::Ground::openScope(std::optional<terrainSurface::DrawScope>& te
+         const terrainMountain::Look look = getMountainLook(t);
+         terrain.emplace(frame(), *surface->materials[t.value], period_, textureColorDivisor_, false,
+                         surface->details[t.value], surface->textureExtents[t.value], look, surface->lavaGround[t.value],
+-                        surface->meadow[t.value] ? &*surface->meadow[t.value] : nullptr);
++                        surface->meadow[t.value] ? &*surface->meadow[t.value] : nullptr, getHdPaint(t));
+         if(calmZone_)
+             calm.emplace(surface->calm.data());
+         if(snow_ && snow_->isShown() && *surface->materials[t.value] == terrainSurface::Material::Snow)
+@@ -370,6 +374,56 @@ void TerrainHook::Ground::openEdgeScope(std::optional<terrainSurface::DrawScope>
+     }
+ }
+ 
++namespace {
++    hdGround::Image decodePng(const std::string& path)
++    {
++        const libsiedler2::PixelBufferBGRA buffer = hdAssets::loadPng(path);
++        hdGround::Image image;
++        image.width = buffer.getWidth();
++        image.height = buffer.getHeight();
++        const uint8_t* pixels = buffer.getPixelPtr();
++        if(pixels)
++            image.bgra.assign(pixels, pixels + (static_cast<size_t>(image.width) * image.height * 4u));
++        return image;
++    }
++} // namespace
++
++void TerrainHook::Ground::updateHdPaints()
++{
++    const unsigned numTerrains = view_.getNumTerrains();
++    hdPaints_.assign(numTerrains, hdGround::Paint{});
++    if(!surface_ || !hdGround::isOn() || !hdAssets::isShown() || !hdAssets::isAreaEnabled(hdAssets::Area::World))
++        return;
++    for(const std::string& message : hdGround::sync(hdAssets::getDir(), decodePng))
++        LOG.write("HD ground: %1%\n") % message;
++    if(originalMeans_.size() != numTerrains)
++    {
++        originalMeans_.assign(numTerrains, std::nullopt);
++        isOriginalMeanRead_.assign(numTerrains, false);
++    }
++    for(const auto t : view_.terrainIndices())
++    {
++        const hdGround::Tile* tile = hdGround::find(view_.get(t).name);
++        if(!tile || !surface_->materials[t.value])
++            continue;
++        hdGround::Paint& paint = hdPaints_[t.value];
++        paint.tile = tile;
++        if(tile->colorMatch <= 0.f)
++            continue;
++        if(!isOriginalMeanRead_[t.value])
++        {
++            originalMeans_[t.value] = lavaSurface::getTextureMeanColor(getTexture(renderer_, t));
++            isOriginalMeanRead_[t.value] = true;
++        }
++        paint.tint = hdGround::getTint(*tile, originalMeans_[t.value]);
++    }
++}
++
++const hdGround::Paint* TerrainHook::Ground::getHdPaint(MapIdx<MapTerrain> t) const
++{
++    return t.value < hdPaints_.size() && hdPaints_[t.value].tile ? &hdPaints_[t.value] : nullptr;
++}
++
+ void TerrainHook::Ground::drawTransitions()
+ {
+     const MapView& desc = view_;
+@@ -389,7 +443,7 @@ void TerrainHook::Ground::drawTransitions()
+             const terrainSurface::DrawScope terrainScope(
+               frame(), *surface->materials[t.value], period_, textureColorDivisor_, false, surface->details[t.value],
+               surface->textureExtents[t.value], getMountainLook(t), surface->lavaGround[t.value],
+-              surface->meadow[t.value] ? &*surface->meadow[t.value] : nullptr);
++              surface->meadow[t.value] ? &*surface->meadow[t.value] : nullptr, getHdPaint(t));
+             // (the ground only walked on with its narrower border; ice then blends with the land, otherwise its border
+             // stays sharp)
+             const auto drawOverlays = [&](bool sharp, float narrowing) {
+diff --git a/libs/s25main/graphicsMod/TerrainSurface.cpp b/libs/s25main/graphicsMod/TerrainSurface.cpp
+index e2e808e57..c0294f653 100644
+--- a/libs/s25main/graphicsMod/TerrainSurface.cpp
++++ b/libs/s25main/graphicsMod/TerrainSurface.cpp
+@@ -18,6 +18,7 @@
+ #include "graphicsMod/core/MathHelpers.h"
+ #include "graphicsMod/core/StreamArrays.h"
+ #include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/terrain/HdGround.h"
+ #include "s25util/Log.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+@@ -616,7 +617,7 @@ const char* getFragmentShader()
+     static graphicsMod::glsl::Joined source([] {
+         return std::string("#version 120\n") + NOISE_GLSL.text() + terrainDetail::getGlsl() + terrainMountain::getGlsl()
+                + terrainSnow::getGlsl() + terrainLavaGround::getGlsl() + terrainMountainMeadow::getGlsl()
+-               + FRAGMENT_SHADER.text();
++               + hdGround::getGlsl() + FRAGMENT_SHADER.text();
+     });
+     return source.text();
+ }
+@@ -637,7 +638,7 @@ Info getInfo()
+ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, Material material,
+                      const std::array<float, 2>& periodPx, float shadeScale, bool edges, terrainDetail::Kind detail,
+                      const std::array<float, 2>& textureExtent, const terrainMountain::Look& mountain, bool lavaGround,
+-                     const terrainMountainMeadow::Palette* meadow)
++                     const terrainMountainMeadow::Palette* meadow, const hdGround::Paint* hd)
+     : active_(false)
+ {
+     if(!isShown(context))
+@@ -660,6 +661,14 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, Material m
+         for(unsigned i = 0; i < 4; i++)
+             lattice[4 * k + i] = static_cast<float>(NOISE_LAYERS[k].lattice[i]);
+     }
++    // (the HD ground texture replaces what the looks below paint on the original texture)
++    const bool isHd = hd && hd->tile && !edges;
++    if(isHd)
++    {
++        detail = terrainDetail::Kind::None;
++        lavaGround = false;
++        meadow = nullptr;
++    }
+     const MaterialParams params = getMaterialParams(material, getVariation());
+     glUseProgram(prog->program.get());
+     glUniform2f(prog->period, period[0], period[1]);
+@@ -688,9 +697,10 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, Material m
+     terrainDetail::apply(prog->program.get(), detail, period, edges ? std::array<float, 2>{{0.f, 0.f}} : textureExtent);
+     // (the caller marks snow it does not show with a mean color below 0)
+     terrainSnow::apply(prog->program.get(), mountain.meanColor,
+-                       material != Material::Snow || edges || mountain.meanColor[0] < 0.f, period);
++                       material != Material::Snow || edges || isHd || mountain.meanColor[0] < 0.f, period);
+     terrainLavaGround::apply(prog->program.get(), lavaGround, edges ? std::array<float, 2>{{0.f, 0.f}} : textureExtent);
+     terrainMountainMeadow::apply(prog->program.get(), edges ? nullptr : meadow, period);
++    hdGround::apply(prog->program.get(), isHd ? hd : nullptr, period);
+     active_ = true;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/TerrainSurface.h b/libs/s25main/graphicsMod/TerrainSurface.h
+index 5c3de1ff1..15f290b3a 100644
+--- a/libs/s25main/graphicsMod/TerrainSurface.h
++++ b/libs/s25main/graphicsMod/TerrainSurface.h
+@@ -16,6 +16,9 @@
+ namespace graphicsMod::frame {
+ struct FrameContext;
+ }
++namespace graphicsMod::hdGround {
++struct Paint;
++}
+ 
+ /// Terrain surface of the graphics mod: land terrain is drawn with a GLSL shader that adds large scale variation
+ /// (lighter, darker and yellowish patches a few nodes apart, from noise in world coordinates) and blends neighbouring
+@@ -285,12 +288,14 @@ public:
+     /// of the terrain in its texture (terrainDetail::apply: smooth magnification; not for edges). mountain: the mean
+     /// color of the snow (terrainSnow; the caller binds the field per vertex, terrainMountain::AttributeScope).
+     /// lavaGround: the terrain is the cobble ground at the lava (terrainLavaGround). meadow: the palette of the
+-    /// mountain meadow if the terrain is it (terrainMountainMeadow; nullptr: not this terrain)
++    /// mountain meadow if the terrain is it (terrainMountainMeadow; nullptr: not this terrain). hd: the HD ground
++    /// texture of the terrain (hdGround; nullptr: its original texture): it replaces the texture and the looks above
++    /// that change it (fine detail, snow, cobble ground, mountain meadow), not on edges
+     DrawScope(const graphicsMod::frame::FrameContext& context, Material material, const std::array<float, 2>& periodPx,
+               float shadeScale, bool edges = false, terrainDetail::Kind detail = terrainDetail::Kind::None,
+               const std::array<float, 2>& textureExtent = std::array<float, 2>{{0.f, 0.f}},
+               const terrainMountain::Look& mountain = terrainMountain::Look(), bool lavaGround = false,
+-              const terrainMountainMeadow::Palette* meadow = nullptr);
++              const terrainMountainMeadow::Palette* meadow = nullptr, const hdGround::Paint* hd = nullptr);
+     ~DrawScope();
+     DrawScope(const DrawScope&) = delete;
+     DrawScope& operator=(const DrawScope&) = delete;
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 91e8e6ca0..e039b96ba 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -219,6 +219,14 @@ msgstr ""
+ msgid "HD graphics (F6)"
+ msgstr ""
+ 
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "HD ground textures"
++msgstr ""
++
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "HD ground textures of the package"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/sprites/switches.inc
+ msgid "HD in the world"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 640bcb5e3..42efec5ff 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -219,6 +219,14 @@ msgstr "HD-Grafik"
+ msgid "HD graphics (F6)"
+ msgstr "HD-Grafik (F6)"
+ 
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "HD ground textures"
++msgstr "HD-Bodentexturen"
++
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "HD ground textures of the package"
++msgstr "HD-Bodentexturen des Pakets"
++
+ #: libs/s25main/graphicsMod/sprites/switches.inc
+ msgid "HD in the world"
+ msgstr "HD in der Welt"
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.cpp b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+new file mode 100644
+index 000000000..44266f8e2
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+@@ -0,0 +1,310 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "HdGround.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "helpers/containerUtils.h"
++#include <glad/glad.h>
++#include <boost/filesystem/path.hpp>
++#include <boost/property_tree/json_parser.hpp>
++#include <boost/property_tree/ptree.hpp>
++#include <algorithm>
++#include <cmath>
++#include <memory>
++#include <stdexcept>
++#include <unordered_map>
++
++namespace graphicsMod::hdGround {
++namespace reg = graphicsMod::reg;
++
++namespace {
++    const graphicsMod::glsl::Source GLSL("terrain/HdGround.glsl");
++
++    struct LoadedTile
++    {
++        gl::Texture texture;
++        Tile tile;
++    };
++
++    struct Uniforms
++    {
++        unsigned program = 0;
++        GLint on = -1, texture = -1, uv = -1, cell = -1, cells = -1, mean = -1, tint = -1;
++    };
++
++    struct State
++    {
++        /// Folder of the package the tiles are from; nullopt: nothing read yet
++        std::optional<std::string> dir;
++        std::unordered_map<std::string, std::unique_ptr<LoadedTile>> tiles;
++        Uniforms uniforms;
++    };
++    /// The textures belong to a GL context: a new one reads the package again
++    void releaseGl(bool /*contextCurrent*/);
++    State& state()
++    {
++        static State s;
++        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return s;
++    }
++    void releaseGl(bool /*contextCurrent*/)
++    {
++        State& s = state();
++        s.tiles.clear();
++        s.dir.reset();
++        s.uniforms = Uniforms{};
++    }
++
++    bool isPowerOfTwo(unsigned value) { return value != 0u && (value & (value - 1u)) == 0u; }
++
++    /// Upload with mipmaps, repeating and filtered linearly
++    gl::Texture upload(const Image& image)
++    {
++        gl::Texture texture;
++        texture.create();
++        GLint prev = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
++        glBindTexture(GL_TEXTURE_2D, texture.get());
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++        glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, GL_TRUE);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(image.width), static_cast<GLsizei>(image.height),
++                     0, GL_BGRA, GL_UNSIGNED_BYTE, image.bgra.data());
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev));
++        return texture;
++    }
++
++    std::unique_ptr<LoadedTile> loadTile(const Spec& spec, const boost::filesystem::path& dir, const Decoder& decode)
++    {
++        const Image image = decode((dir / spec.file).string());
++        if(!isValidSize(image.width, image.height))
++        {
++            throw std::runtime_error("the image must be square with an edge of a power of two in ["
++                                     + std::to_string(MIN_TEXTURE_SIZE) + ", " + std::to_string(MAX_TEXTURE_SIZE)
++                                     + "], it is " + std::to_string(image.width) + " x "
++                                     + std::to_string(image.height));
++        }
++        if(image.bgra.size() != static_cast<size_t>(image.width) * image.height * 4u)
++            throw std::runtime_error("the image has not 4 bytes per pixel");
++        auto loaded = std::make_unique<LoadedTile>();
++        loaded->texture = upload(image);
++        loaded->tile.texture = loaded->texture.get();
++        loaded->tile.size = image.width;
++        loaded->tile.pxPerNode = spec.pxPerNode;
++        loaded->tile.colorMatch = spec.colorMatch;
++        loaded->tile.meanColor = getMeanColor(image);
++        return loaded;
++    }
++
++    /// Whole repeats of a length over a period (at least 1), as a factor per ground pixel
++    float repeatsPerPx(float lengthPx, float periodPx, unsigned multiple = 1)
++    {
++        if(periodPx <= 0.f || lengthPx <= 0.f)
++            return 0.f;
++        const float repeats = std::max(1.f, std::round(periodPx / (lengthPx * static_cast<float>(multiple))))
++                              * static_cast<float>(multiple);
++        return repeats / periodPx;
++    }
++} // namespace
++
++bool isOn()
++{
++    // (the switch is looked up by its key: without it the ground keeps its original textures)
++    static const reg::Entry* const entry = reg::find(SWITCH_KEY);
++    return entry && reg::value(reg::keyOf(*entry)) > 0;
++}
++
++std::vector<Spec> parseSpecs(const boost::property_tree::ptree& description)
++{
++    std::vector<Spec> specs;
++    const auto ground = description.get_child_optional("boden");
++    if(!ground)
++        return specs;
++    for(const auto& child : *ground)
++    {
++        const boost::property_tree::ptree& element = child.second;
++        Spec spec;
++        spec.terrain = element.get<std::string>("terrain", "");
++        spec.file = element.get<std::string>("datei", "");
++        if(spec.terrain.empty() || spec.file.empty())
++            throw std::runtime_error("every element of 'boden' needs 'terrain' and 'datei'");
++        spec.pxPerNode = element.get<float>("px_pro_knoten", DEFAULT_PX_PER_NODE);
++        if(spec.pxPerNode < 1.f || spec.pxPerNode > static_cast<float>(MAX_TEXTURE_SIZE) || std::isnan(spec.pxPerNode))
++            throw std::runtime_error("'px_pro_knoten' of " + spec.terrain + " must be in [1, "
++                                     + std::to_string(MAX_TEXTURE_SIZE) + "]");
++        spec.colorMatch = element.get<float>("farbangleich", 0.f);
++        if(spec.colorMatch < 0.f || spec.colorMatch > 1.f || std::isnan(spec.colorMatch))
++            throw std::runtime_error("'farbangleich' of " + spec.terrain + " must be in [0, 1]");
++        const bool twice =
++          helpers::containsIf(specs, [&](const Spec& other) { return other.terrain == spec.terrain; });
++        if(twice)
++            throw std::runtime_error("terrain " + spec.terrain + " is twice in 'boden'");
++        specs.push_back(spec);
++    }
++    return specs;
++}
++
++bool isValidSize(unsigned width, unsigned height)
++{
++    return width == height && isPowerOfTwo(width) && width >= MIN_TEXTURE_SIZE && width <= MAX_TEXTURE_SIZE;
++}
++
++std::array<float, 3> getMeanColor(const Image& image)
++{
++    std::array<double, 3> sum = {};
++    const size_t numPixels = image.bgra.size() / 4u;
++    for(size_t i = 0; i < numPixels; i++)
++    {
++        for(unsigned c = 0; c < 3; c++)
++            sum[c] += image.bgra[(i * 4u) + 2u - c];
++    }
++    std::array<float, 3> mean = {};
++    for(unsigned c = 0; c < 3; c++)
++        mean[c] = numPixels ? static_cast<float>(sum[c] / (255.0 * static_cast<double>(numPixels))) : 0.f;
++    return mean;
++}
++
++std::vector<std::string> sync(const std::string& dir, const Decoder& decode)
++{
++    State& s = state();
++    std::vector<std::string> messages;
++    if(s.dir == dir)
++        return messages;
++    s.tiles.clear();
++    s.dir = dir;
++    if(dir.empty())
++        return messages;
++    const boost::filesystem::path dirPath(dir);
++    const std::string descPath = (dirPath / "hd.json").string();
++    std::vector<Spec> specs;
++    try
++    {
++        boost::property_tree::ptree tree;
++        boost::property_tree::read_json(descPath, tree);
++        specs = parseSpecs(tree);
++    } catch(const std::exception& e)
++    {
++        messages.push_back("cannot read " + descPath + ": " + e.what());
++        return messages;
++    }
++    for(const Spec& spec : specs)
++    {
++        try
++        {
++            s.tiles[spec.terrain] = loadTile(spec, dirPath, decode);
++        } catch(const std::exception& e)
++        {
++            messages.push_back(spec.terrain + " keeps its original texture, " + spec.file + ": " + e.what());
++        }
++    }
++    if(!specs.empty())
++    {
++        messages.push_back(std::to_string(s.tiles.size()) + " of " + std::to_string(specs.size()) + " terrains from "
++                           + descPath);
++    }
++    return messages;
++}
++
++const Tile* find(const std::string& terrain)
++{
++    const State& s = state();
++    const auto it = s.tiles.find(terrain);
++    return it == s.tiles.end() ? nullptr : &it->second->tile;
++}
++
++std::array<float, 3> getTint(const Tile& tile, const std::optional<std::array<float, 3>>& originalMean)
++{
++    std::array<float, 3> tint = {{1.f, 1.f, 1.f}};
++    if(!originalMean)
++        return tint;
++    // (a channel that is almost black in the texture keeps its value instead of being blown up)
++    constexpr float MIN_MEAN = 1.f / 255.f;
++    for(unsigned c = 0; c < 3; c++)
++    {
++        if(tile.meanColor[c] >= MIN_MEAN)
++            tint[c] = 1.f + (tile.colorMatch * (((*originalMean)[c] / tile.meanColor[c]) - 1.f));
++    }
++    return tint;
++}
++
++Lattice getLattice(float pxPerNode, unsigned textureSize, const std::array<float, 2>& periodPx)
++{
++    Lattice lattice;
++    const float tilePx = static_cast<float>(textureSize) / pxPerNode * frame::NODE_DX;
++    lattice.uv = {{repeatsPerPx(tilePx, periodPx[0]), 0.f, 0.f, repeatsPerPx(tilePx, periodPx[1])}};
++    // Cells of a lattice of nearly equilateral triangles: edge cellPx in x, rows sqrt(3) / 2 of it apart, an even
++    // number of rows over the period (a period in y then moves a whole number of cells in x)
++    const float cellPx = CELL_PER_TILE * tilePx;
++    const float perPxX = repeatsPerPx(cellPx, periodPx[0]);
++    const float perPxY = repeatsPerPx(cellPx * frame::GROUND_Y_SCALE / 2.f, periodPx[1], 2);
++    lattice.cellsX = std::max(1u, static_cast<unsigned>(std::lround(perPxX * periodPx[0])));
++    lattice.cellsY = std::max(2u, static_cast<unsigned>(std::lround(perPxY * periodPx[1])));
++    // (cell = (x / sx - y / (2 sy), y / sy) for the corners at i * (sx, 0) + j * (sx / 2, sy))
++    lattice.cell = {{perPxX, -0.5f * perPxY, 0.f, perPxY}};
++    return lattice;
++}
++
++std::array<int, 2> wrapCorner(int x, int y, const Lattice& lattice)
++{
++    const int cellsX = static_cast<int>(lattice.cellsX);
++    const int cellsY = static_cast<int>(lattice.cellsY);
++    const int wrappedY = ((y % cellsY) + cellsY) % cellsY;
++    const int shiftedX = x + ((y - wrappedY) / 2);
++    return {{((shiftedX % cellsX) + cellsX) % cellsX, wrappedY}};
++}
++
++const char* getGlsl()
++{
++    return GLSL;
++}
++
++bool apply(unsigned program, const Paint* paint, const std::array<float, 2>& periodPx)
++{
++    State& s = state();
++    Uniforms& u = s.uniforms;
++    if(u.program != program)
++    {
++        u = Uniforms{};
++        u.program = program;
++        const auto loc = [&](const char* name) { return glGetUniformLocation(program, name); };
++        u.on = loc("uHdOn");
++        u.texture = loc("uHdTex");
++        u.uv = loc("uHdUv");
++        u.cell = loc("uHdCell");
++        u.cells = loc("uHdCells");
++        u.mean = loc("uHdMean");
++        u.tint = loc("uHdTint");
++    }
++    if(u.on < 0)
++        return false;
++    if(!paint || !paint->tile)
++    {
++        glUniform1f(u.on, 0.f);
++        return false;
++    }
++    const Tile& tile = *paint->tile;
++    const Lattice lattice = getLattice(tile.pxPerNode, tile.size, periodPx);
++    glUniform1f(u.on, 1.f);
++    GLint active = GL_TEXTURE0;
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
++    glActiveTexture(GL_TEXTURE0 + TEXTURE_UNIT);
++    glBindTexture(GL_TEXTURE_2D, tile.texture);
++    glActiveTexture(static_cast<GLenum>(active));
++    glUniform1i(u.texture, static_cast<GLint>(TEXTURE_UNIT));
++    glUniform4fv(u.uv, 1, lattice.uv.data());
++    glUniform4fv(u.cell, 1, lattice.cell.data());
++    glUniform4f(u.cells, static_cast<float>(lattice.cellsX), static_cast<float>(lattice.cellsY), 0.f, 0.f);
++    glUniform3fv(u.mean, 1, tile.meanColor.data());
++    glUniform3fv(u.tint, 1, paint->tint.data());
++    return true;
++}
++
++} // namespace graphicsMod::hdGround
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.glsl b/libs/s25main/graphicsMod/terrain/HdGround.glsl
+new file mode 100644
+index 000000000..cfa57a513
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/HdGround.glsl
+@@ -0,0 +1,58 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++
++// HD ground texture of a terrain (hdGround): the texture in world coordinates, three lookups per pixel with a random
++// offset per corner of the triangle of cells around it, blended so that the contrast stays (no repetition, no blur).
++#include "core/glsl/noise.glsl"
++uniform float uHdOn;
++uniform sampler2D uHdTex;
++// ground position -> uv of the texture and -> cell coordinates (row major 2 x 2)
++uniform vec4 uHdUv;
++uniform vec4 uHdCell;
++// cells over one period of the map (x, y; the period in y also moves y / 2 cells in x), unused, unused
++uniform vec4 uHdCells;
++// mean color of the texture, factor per channel (color match)
++uniform vec3 uHdMean;
++uniform vec3 uHdTint;
++// Exponent of the weights of the corners: higher keeps one lookup alone over more of the cell
++const float HD_SHARPNESS = 3.0;
++
++// Random offset (uv) of a corner of the cells, the corner wrapped into one period of the map
++vec2 hdCornerOffset(vec2 corner)
++{
++    float y = mod(corner.y, uHdCells.y);
++    float x = mod(corner.x + 0.5 * (corner.y - y), uHdCells.x);
++    return vec2(hashUnit(vec2(x, y) + vec2(5.0, 17.0)), hashUnit(vec2(x, y) + vec2(41.0, 3.0)));
++}
++
++vec3 terrainHdGround(vec2 ground)
++{
++    vec2 uv = vec2(dot(uHdUv.xy, ground), dot(uHdUv.zw, ground));
++    vec2 c = vec2(dot(uHdCell.xy, ground), dot(uHdCell.zw, ground));
++    vec2 base = floor(c);
++    vec2 f = c - base;
++    // Corners of the triangle: the first (0, 0) or (1, 1), then (1, 0) and (0, 1) with their weights
++    bool upper = f.x + f.y > 1.0;
++    vec2 first = upper ? base + 1.0 : base;
++    vec3 w = upper ? vec3(f.x + f.y - 1.0, 1.0 - f.y, 1.0 - f.x) : vec3(1.0 - f.x - f.y, f.x, f.y);
++    // Each corner always takes the same of the three lookups (colour (x - y) mod 3, all three differ in a triangle):
++    // the offset of a lookup only jumps where its weight is 0, so the derivatives that pick the mipmap stay smooth
++    float r = mod(base.x - base.y, 3.0);
++    vec2 b = base + vec2(1.0, 0.0);
++    vec2 d = base + vec2(0.0, 1.0);
++    vec2 c0 = r < 0.5 ? first : (r < 1.5 ? d : b);
++    vec2 c1 = r < 0.5 ? b : (r < 1.5 ? first : d);
++    vec2 c2 = r < 0.5 ? d : (r < 1.5 ? b : first);
++    vec3 wk = r < 0.5 ? w : (r < 1.5 ? w.zxy : w.yzx);
++    wk = pow(max(wk, 0.0), vec3(HD_SHARPNESS));
++    wk /= max(wk.x + wk.y + wk.z, 1e-6);
++    vec3 s0 = texture2D(uHdTex, uv + hdCornerOffset(c0)).rgb;
++    vec3 s1 = texture2D(uHdTex, uv + hdCornerOffset(c1)).rgb;
++    vec3 s2 = texture2D(uHdTex, uv + hdCornerOffset(c2)).rgb;
++    // Blend around the mean with the weights normalised to keep the variance (a plain mix would blur the contrast)
++    vec3 detail = wk.x * (s0 - uHdMean) + wk.y * (s1 - uHdMean) + wk.z * (s2 - uHdMean);
++    vec3 color = uHdMean + detail / sqrt(dot(wk, wk));
++    return clamp(color * uHdTint, 0.0, 1.0);
++}
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.h b/libs/s25main/graphicsMod/terrain/HdGround.h
+new file mode 100644
+index 000000000..43f4d8e1a
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/HdGround.h
+@@ -0,0 +1,130 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <boost/property_tree/ptree_fwd.hpp>
++#include <array>
++#include <cstdint>
++#include <functional>
++#include <optional>
++#include <string>
++#include <vector>
++
++/// HD ground textures of the graphics mod: a terrain can get a large tileable texture from the active HD package
++/// instead of its small original texture. The terrain surface shader samples it in world coordinates (not per
++/// triangle, so no triangle pattern shows) on a lattice of cells with a random offset per cell corner, blended with
++/// weights that keep the contrast of the texture (no repetition and no blur where the cells meet). Mipmaps keep it calm
++/// zoomed out. Shading, variation and the soft transitions stay as with the original texture; the fine detail of the
++/// ground is not drawn on such a terrain.
++///
++/// The package lists the textures in the optional block "boden" of its description hd.json, one element per terrain:
++/// "terrain" (name of the terrain in the game data, e.g. gl_meadow1), "datei" (PNG relative to the package, square,
++/// edge a power of two), "px_pro_knoten" (texture pixels per node distance, DEFAULT_PX_PER_NODE without it) and
++/// "farbangleich" (0..1: how far the mean color is moved to that of the original texture, 0 without it). A terrain
++/// without an element keeps its original texture.
++///
++/// Display only: nothing in game state, savegames, replays or network changes. Game independent: the caller gives the
++/// folder of the active package and a decoder for its images, the shader gets the texture of a terrain by its name.
++/// Own switch "terrain_hd", level 0 is the ground as before (bit identical).
++namespace graphicsMod::hdGround {
++
++/// Key of the setting: 0 original textures, 1 the HD ground textures of the active package
++constexpr const char* SWITCH_KEY = "terrain_hd";
++/// True if the setting is there and on
++bool isOn();
++
++/// Texture pixels per node distance without a value in the package
++constexpr float DEFAULT_PX_PER_NODE = 64.f;
++/// Allowed edge lengths of a texture (powers of two)
++constexpr unsigned MIN_TEXTURE_SIZE = 64;
++constexpr unsigned MAX_TEXTURE_SIZE = 4096;
++
++/// One element of the block "boden"
++struct Spec
++{
++    std::string terrain;
++    /// Path of the PNG (relative to the package as in the description)
++    std::string file;
++    float pxPerNode = DEFAULT_PX_PER_NODE;
++    /// 0..1, see getTint
++    float colorMatch = 0.f;
++};
++/// Elements of the block "boden" of a package description (empty without it). Throws std::runtime_error for an element
++/// without terrain or file, a second element of the same terrain or a value out of range.
++std::vector<Spec> parseSpecs(const boost::property_tree::ptree& description);
++
++/// Decoded image: BGRA, 8 bit per channel, rows from the top
++struct Image
++{
++    unsigned width = 0, height = 0;
++    std::vector<uint8_t> bgra;
++};
++/// Decodes the image file at a path, throws std::runtime_error on errors
++using Decoder = std::function<Image(const std::string& path)>;
++/// True for a size the shader can tile: square, edge a power of two in [MIN_TEXTURE_SIZE, MAX_TEXTURE_SIZE]
++bool isValidSize(unsigned width, unsigned height);
++/// Mean color (RGB 0..1) of an image
++std::array<float, 3> getMeanColor(const Image& image);
++
++/// Texture of a terrain, uploaded with mipmaps
++struct Tile
++{
++    unsigned texture = 0;
++    unsigned size = 0;
++    float pxPerNode = DEFAULT_PX_PER_NODE;
++    float colorMatch = 0.f;
++    std::array<float, 3> meanColor = {};
++};
++
++/// Makes the textures of the package in folder dir the current ones (dir empty: none). Reads the description and the
++/// images only when dir differs from the folder of the current ones; an image that cannot be used leaves its terrain
++/// original. Needs the GL context. Returns lines for the log (empty when nothing was read).
++std::vector<std::string> sync(const std::string& dir, const Decoder& decode);
++/// Texture of the terrain with this name in the current package, nullptr if it has none
++const Tile* find(const std::string& terrain);
++
++/// Factor per channel on the texture: its mean color moved by tile.colorMatch towards the mean color of the original
++/// texture (1 without one)
++std::array<float, 3> getTint(const Tile& tile, const std::optional<std::array<float, 3>>& originalMean);
++
++/// What the terrain surface draws with: the texture and its tint
++struct Paint
++{
++    const Tile* tile = nullptr;
++    std::array<float, 3> tint = {{1.f, 1.f, 1.f}};
++};
++
++/// Mapping of the ground position (world pixels, y on the ground plane as the noise of the terrain surface) to the
++/// texture and to the lattice of the cells, both repeating a whole number of times over one period of the map, so the
++/// ground stays continuous where the map wraps
++struct Lattice
++{
++    /// Ground position -> uv of the texture (row major 2 x 2)
++    std::array<float, 4> uv;
++    /// Ground position -> cell coordinates (row major 2 x 2): corners of the cells at whole numbers, each cell split
++    /// into two triangles along its diagonal from (1, 0) to (0, 1)
++    std::array<float, 4> cell;
++    /// Cells over one period of the map: the period is (cellsX, 0) and (-cellsY / 2, cellsY) in cell coordinates
++    unsigned cellsX = 1, cellsY = 2;
++};
++/// Edge of a cell as a share of the edge of a tile of the texture
++constexpr float CELL_PER_TILE = 0.5f;
++Lattice getLattice(float pxPerNode, unsigned textureSize, const std::array<float, 2>& periodPx);
++/// The corner of the cells at (x, y) wrapped into one period of the map (Lattice::cellsX, cellsY), as the shader takes
++/// it for its random offset
++std::array<int, 2> wrapCorner(int x, int y, const Lattice& lattice);
++
++/// GLSL 1.20: uniforms and vec3 terrainHdGround(vec2 ground), the color of the ground before the shading; placed in
++/// the fragment shader of the terrain surface before main
++const char* getGlsl();
++
++/// Texture unit of the HD ground texture
++constexpr unsigned TEXTURE_UNIT = 8;
++
++/// For terrainSurface::DrawScope: sets the uniforms in the current program and binds the texture. Returns false
++/// (uniform uHdOn = 0) if paint is nullptr or has no tile. periodPx: period of the map in ground pixels
++bool apply(unsigned program, const Paint* paint, const std::array<float, 2>& periodPx);
++
++} // namespace graphicsMod::hdGround
+diff --git a/libs/s25main/graphicsMod/terrain/MapView.h b/libs/s25main/graphicsMod/terrain/MapView.h
+index d64509bd9..ed21484cd 100644
+--- a/libs/s25main/graphicsMod/terrain/MapView.h
++++ b/libs/s25main/graphicsMod/terrain/MapView.h
+@@ -6,6 +6,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <string>
+ #include <vector>
+ 
+ namespace graphicsMod {
+@@ -92,6 +93,8 @@ struct MapEdgeType;
+ struct MapTerrain
+ {
+     MapTerrainKind kind = MapTerrainKind::Land;
++    /// Name in the game data (e.g. gl_meadow1)
++    std::string name;
+     /// Id of the terrain in the original game
+     uint8_t s2Id = 0;
+     MapIdx<MapLandscape> landscape;
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+index 81c87ad81..3751e2c12 100644
+--- a/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/terrain/TerrainSurface.frag.glsl
+@@ -50,6 +50,9 @@ void main()
+     vec2 vTex = vPos.zw;
+     vec3 vColor = vColorKeep.rgb;
+     vec4 tex = texture2D(uTexture, vTex);
++    // HD ground texture of the terrain (hdGround): the looks below that paint on the original texture are off then
++    if(uHdOn > 0.5)
++        tex.rgb = terrainHdGround(vGround);
+     float shade = 1.0;
+     // Snow (terrainSnow): the color without the dithering of the texture, grain and drifts, the slope light in a share
+     if(uSnowOn > 0.5)
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 4b6679316..c300e7b19 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -29,6 +29,7 @@
+ #include <stdexcept>
+ #include <unordered_map>
+ #include <unordered_set>
++#include <utility>
+ #include <vector>
+ 
+ namespace hdAssets {
+@@ -910,7 +911,9 @@ bool load(const std::string& dir)
+         // Wall light: range of the light maps, a broken value keeps the default (the maps stay usable)
+         if(const auto range = tree.get_optional<std::string>("licht_bereich"))
+             lightRange = parseLightRange(*range);
+-        for(const auto& child : tree.get_child("eintraege"))
++        // (a package may bring only other data, e.g. ground textures)
++        const boost::property_tree::ptree noEntries;
++        for(const auto& child : std::as_const(tree).get_child("eintraege", noEntries))
+         {
+             const boost::property_tree::ptree& entry = child.second;
+             numEntries++;
+diff --git a/libs/s25main/hd/HdPackages.cpp b/libs/s25main/hd/HdPackages.cpp
+index 02f04565f..bbee52de8 100644
+--- a/libs/s25main/hd/HdPackages.cpp
++++ b/libs/s25main/hd/HdPackages.cpp
+@@ -40,7 +40,8 @@ namespace {
+             info.title = tree.get<std::string>("titel", info.id);
+             info.isExperimental = tree.get<bool>("experimentell", false);
+             info.dir = dir.string();
+-            info.numEntries = static_cast<unsigned>(tree.get_child("eintraege").size());
++            const auto entries = tree.get_child_optional("eintraege");
++            info.numEntries = entries ? static_cast<unsigned>(entries->size()) : 0u;
+             return info;
+         } catch(const std::exception& e)
+         {
+diff --git a/tests/s25Main/simple/testHdGround.cpp b/tests/s25Main/simple/testHdGround.cpp
+new file mode 100644
+index 000000000..995cc33e8
+--- /dev/null
++++ b/tests/s25Main/simple/testHdGround.cpp
+@@ -0,0 +1,293 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GlslInterface.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/terrain/HdGround.h"
++#include "rttr/test/TmpFolder.hpp"
++#include <glad/glad.h>
++#include <boost/filesystem/operations.hpp>
++#include <boost/nowide/fstream.hpp>
++#include <boost/property_tree/json_parser.hpp>
++#include <boost/property_tree/ptree.hpp>
++#include <boost/test/unit_test.hpp>
++#include <array>
++#include <cmath>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace bfs = boost::filesystem;
++namespace bnw = boost::nowide;
++namespace hdg = graphicsMod::hdGround;
++namespace reg = graphicsMod::reg;
++
++namespace {
++boost::property_tree::ptree parseJson(const std::string& text)
++{
++    std::istringstream in(text);
++    boost::property_tree::ptree tree;
++    boost::property_tree::read_json(in, tree);
++    return tree;
++}
++
++/// A map of 64 x 64 nodes in ground pixels (node distance 56 in both directions on the ground plane)
++constexpr std::array<float, 2> PERIOD_PX = {{64.f * 56.f, 64.f * 28.f * 1.7320508f}};
++
++bool isWhole(float value)
++{
++    return std::abs(value - std::round(value)) < 1e-3f;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(HdGroundSuite)
++
++BOOST_AUTO_TEST_CASE(SwitchIsOffByDefault)
++{
++    const reg::Entry* entry = reg::find(hdg::SWITCH_KEY);
++    BOOST_TEST_REQUIRE(entry);
++    const reg::Key key = reg::keyOf(*entry);
++    BOOST_TEST(entry->defaultValue == 0);
++    reg::set(key, entry->defaultValue);
++    BOOST_TEST(!hdg::isOn());
++    reg::set(key, 1);
++    BOOST_TEST(hdg::isOn());
++    reg::set(key, entry->defaultValue);
++}
++
++BOOST_AUTO_TEST_CASE(SpecsOfTheGroundBlock)
++{
++    BOOST_TEST(hdg::parseSpecs(parseJson(R"({"version": 1, "eintraege": []})")).empty());
++    const auto specs = hdg::parseSpecs(parseJson(R"({"version": 1, "boden": [
++        {"terrain": "gl_meadow1", "datei": "boden/meadow1.png", "px_pro_knoten": 128, "farbangleich": 0.5},
++        {"terrain": "gl_steppe", "datei": "boden/steppe.png"}]})"));
++    BOOST_TEST_REQUIRE(specs.size() == 2u);
++    BOOST_TEST(specs[0].terrain == "gl_meadow1");
++    BOOST_TEST(specs[0].file == "boden/meadow1.png");
++    BOOST_TEST(specs[0].pxPerNode == 128.f);
++    BOOST_TEST(specs[0].colorMatch == 0.5f);
++    BOOST_TEST(specs[1].pxPerNode == hdg::DEFAULT_PX_PER_NODE);
++    BOOST_TEST(specs[1].colorMatch == 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(BrokenGroundBlocksAreRejected)
++{
++    for(const char* text : {R"({"boden": [{"datei": "a.png"}]})", R"({"boden": [{"terrain": "gl_meadow1"}]})",
++                            R"({"boden": [{"terrain": "a", "datei": "a.png", "farbangleich": 2}]})",
++                            R"({"boden": [{"terrain": "a", "datei": "a.png", "px_pro_knoten": 0}]})",
++                            R"({"boden": [{"terrain": "a", "datei": "a.png"}, {"terrain": "a", "datei": "b.png"}]})"})
++    {
++        BOOST_CHECK_THROW(hdg::parseSpecs(parseJson(text)), std::runtime_error);
++    }
++}
++
++BOOST_AUTO_TEST_CASE(OnlySquarePowerOfTwoTextures)
++{
++    BOOST_TEST(hdg::isValidSize(512, 512));
++    BOOST_TEST(hdg::isValidSize(hdg::MIN_TEXTURE_SIZE, hdg::MIN_TEXTURE_SIZE));
++    BOOST_TEST(hdg::isValidSize(hdg::MAX_TEXTURE_SIZE, hdg::MAX_TEXTURE_SIZE));
++    BOOST_TEST(!hdg::isValidSize(512, 256));
++    BOOST_TEST(!hdg::isValidSize(500, 500));
++    BOOST_TEST(!hdg::isValidSize(hdg::MIN_TEXTURE_SIZE / 2, hdg::MIN_TEXTURE_SIZE / 2));
++    BOOST_TEST(!hdg::isValidSize(hdg::MAX_TEXTURE_SIZE * 2, hdg::MAX_TEXTURE_SIZE * 2));
++}
++
++BOOST_AUTO_TEST_CASE(ColorMatchMovesTheMeanToTheOriginal)
++{
++    hdg::Image image;
++    image.width = image.height = 2;
++    // BGRA: two pixels (r, g, b) = (100, 200, 50), two (60, 120, 30)
++    image.bgra = {50, 200, 100, 255, 50, 200, 100, 255, 30, 120, 60, 255, 30, 120, 60, 255};
++    hdg::Tile tile;
++    tile.meanColor = hdg::getMeanColor(image);
++    BOOST_TEST(tile.meanColor[0] == 80.f / 255.f, boost::test_tools::tolerance(1e-5f));
++    BOOST_TEST(tile.meanColor[1] == 160.f / 255.f, boost::test_tools::tolerance(1e-5f));
++    BOOST_TEST(tile.meanColor[2] == 40.f / 255.f, boost::test_tools::tolerance(1e-5f));
++    const std::array<float, 3> original = {{0.4f, 0.4f, 0.2f}};
++    tile.colorMatch = 0.f;
++    BOOST_TEST(hdg::getTint(tile, original) == (std::array<float, 3>{{1.f, 1.f, 1.f}}));
++    tile.colorMatch = 1.f;
++    const auto full = hdg::getTint(tile, original);
++    for(unsigned c = 0; c < 3; c++)
++        BOOST_TEST(tile.meanColor[c] * full[c] == original[c], boost::test_tools::tolerance(1e-5f));
++    tile.colorMatch = 0.5f;
++    const auto half = hdg::getTint(tile, original);
++    for(unsigned c = 0; c < 3; c++)
++        BOOST_TEST(half[c] == 0.5f * (1.f + full[c]), boost::test_tools::tolerance(1e-5f));
++    BOOST_TEST(hdg::getTint(tile, std::nullopt) == (std::array<float, 3>{{1.f, 1.f, 1.f}}));
++}
++
++BOOST_AUTO_TEST_CASE(TextureAndCellsWrapWithTheMap)
++{
++    for(const float pxPerNode : {32.f, 64.f, 100.f, 128.f})
++    {
++        for(const unsigned size : {512u, 1024u, 2048u})
++        {
++            const hdg::Lattice lattice = hdg::getLattice(pxPerNode, size, PERIOD_PX);
++            // Whole repeats of the texture over one period in each direction
++            BOOST_TEST(isWhole(lattice.uv[0] * PERIOD_PX[0]));
++            BOOST_TEST(isWhole(lattice.uv[3] * PERIOD_PX[1]));
++            BOOST_TEST(lattice.uv[1] == 0.f);
++            BOOST_TEST(lattice.uv[2] == 0.f);
++            BOOST_TEST(lattice.uv[0] * PERIOD_PX[0] >= 1.f);
++            // The period vectors of the map are whole vectors of the cells: (cellsX, 0) and (-cellsY / 2, cellsY)
++            BOOST_TEST(lattice.cellsY % 2 == 0u);
++            const auto& m = lattice.cell;
++            BOOST_TEST(m[0] * PERIOD_PX[0] == float(lattice.cellsX), boost::test_tools::tolerance(1e-3f));
++            BOOST_TEST(m[2] * PERIOD_PX[0] == 0.f);
++            BOOST_TEST(m[1] * PERIOD_PX[1] == -0.5f * float(lattice.cellsY), boost::test_tools::tolerance(1e-3f));
++            BOOST_TEST(m[3] * PERIOD_PX[1] == float(lattice.cellsY), boost::test_tools::tolerance(1e-3f));
++            // A corner and its copies one period away get the same offset
++            const int cellsX = static_cast<int>(lattice.cellsX), cellsY = static_cast<int>(lattice.cellsY);
++            for(const auto& corner : {std::array<int, 2>{{0, 0}}, {{3, -5}}, {{-7, 11}}, {{cellsX - 1, cellsY - 1}}})
++            {
++                const auto wrapped = hdg::wrapCorner(corner[0], corner[1], lattice);
++                BOOST_TEST(wrapped[0] >= 0);
++                BOOST_TEST(wrapped[0] < cellsX);
++                BOOST_TEST(wrapped[1] >= 0);
++                BOOST_TEST(wrapped[1] < cellsY);
++                BOOST_TEST(hdg::wrapCorner(corner[0] + cellsX, corner[1], lattice) == wrapped);
++                BOOST_TEST(hdg::wrapCorner(corner[0] - cellsY / 2, corner[1] + cellsY, lattice) == wrapped);
++            }
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(CellsAreAboutHalfATile)
++{
++    // 1024 texels at 64 per node: a tile of 16 nodes, cells of about 8 nodes (rows sqrt(3) / 2 of that apart)
++    constexpr std::array<float, 2> largePeriod = {{1024.f * 56.f, 1024.f * 28.f * 1.7320508f}};
++    const hdg::Lattice lattice = hdg::getLattice(64.f, 1024, largePeriod);
++    const float tileNodes = 1.f / (lattice.uv[0] * 56.f);
++    BOOST_TEST(tileNodes == 16.f, boost::test_tools::tolerance(0.01f));
++    const float cellNodes = 1.f / (lattice.cell[0] * 56.f);
++    BOOST_TEST(cellNodes == hdg::CELL_PER_TILE * 16.f, boost::test_tools::tolerance(0.02f));
++    const float rowNodes = 1.f / (lattice.cell[3] * 56.f);
++    BOOST_TEST(rowNodes == cellNodes * std::sqrt(3.f) / 2.f, boost::test_tools::tolerance(0.02f));
++}
++
++namespace {
++/// A GL driver without a context for the upload of the textures: hands out names and records the names deleted
++struct FakeTextureGl
++{
++    static GLuint nextName;
++    static std::vector<GLuint> deleted;
++
++    static void APIENTRY gen(GLsizei n, GLuint* names)
++    {
++        for(GLsizei i = 0; i < n; i++)
++            names[i] = ++nextName;
++    }
++    static void APIENTRY remove(GLsizei n, const GLuint* names) { deleted.insert(deleted.end(), names, names + n); }
++    static void APIENTRY bind(GLenum, GLuint) {}
++    static void APIENTRY parameter(GLenum, GLenum, GLint) {}
++    static void APIENTRY image(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*) {}
++    static void APIENTRY getInteger(GLenum, GLint* value) { *value = 0; }
++};
++GLuint FakeTextureGl::nextName = 0;
++std::vector<GLuint> FakeTextureGl::deleted;
++
++/// The fake driver in the glad pointers (in a context of its own), the real ones back and no package after the test
++struct FakeTextureGlFixture
++{
++    PFNGLGENTEXTURESPROC genTextures = glad_glGenTextures;
++    PFNGLDELETETEXTURESPROC deleteTextures = glad_glDeleteTextures;
++    PFNGLBINDTEXTUREPROC bindTexture = glad_glBindTexture;
++    PFNGLTEXPARAMETERIPROC texParameteri = glad_glTexParameteri;
++    PFNGLTEXIMAGE2DPROC texImage2D = glad_glTexImage2D;
++    PFNGLGETINTEGERVPROC getIntegerv = glad_glGetIntegerv;
++
++    FakeTextureGlFixture()
++    {
++        glad_glGenTextures = &FakeTextureGl::gen;
++        glad_glDeleteTextures = &FakeTextureGl::remove;
++        glad_glBindTexture = &FakeTextureGl::bind;
++        glad_glTexParameteri = &FakeTextureGl::parameter;
++        glad_glTexImage2D = &FakeTextureGl::image;
++        glad_glGetIntegerv = &FakeTextureGl::getInteger;
++        FakeTextureGl::deleted.clear();
++        graphicsMod::glContext::created();
++    }
++    ~FakeTextureGlFixture()
++    {
++        hdg::sync("", decode);
++        graphicsMod::glContext::destroying();
++        glad_glGenTextures = genTextures;
++        glad_glDeleteTextures = deleteTextures;
++        glad_glBindTexture = bindTexture;
++        glad_glTexParameteri = texParameteri;
++        glad_glTexImage2D = texImage2D;
++        glad_glGetIntegerv = getIntegerv;
++    }
++
++    /// Images by file name: "<edge>.png" gives a gray square of that edge, other names fail
++    static hdg::Image decode(const std::string& path)
++    {
++        const unsigned edge = std::stoul(bfs::path(path).stem().string());
++        hdg::Image image;
++        image.width = image.height = edge;
++        image.bgra.assign(static_cast<size_t>(edge) * edge * 4u, 128u);
++        return image;
++    }
++
++    /// A package in its own folder with the given block "boden"
++    static void writePackage(const bfs::path& dir, const std::string& ground)
++    {
++        bfs::create_directories(dir);
++        bnw::ofstream(dir / "hd.json") << R"({"version": 1, "eintraege": [], "boden": )" << ground << "}";
++    }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_CASE(SwitchingThePackageReadsItsGround, FakeTextureGlFixture)
++{
++    const rttr::test::TmpFolder tmp;
++    const bfs::path dirA = tmp.get() / "a", dirB = tmp.get() / "b";
++    writePackage(dirA, R"([{"terrain": "gl_meadow1", "datei": "512.png", "px_pro_knoten": 128},
++                          {"terrain": "gl_steppe", "datei": "broken.png"}])");
++    writePackage(dirB, R"([{"terrain": "gl_steppe", "datei": "1024.png"}])");
++
++    BOOST_TEST(!hdg::sync(dirA.string(), decode).empty());
++    const hdg::Tile* meadow = hdg::find("gl_meadow1");
++    BOOST_TEST_REQUIRE(meadow);
++    BOOST_TEST(meadow->size == 512u);
++    BOOST_TEST(meadow->pxPerNode == 128.f);
++    // A broken image keeps the original texture of its terrain only
++    BOOST_TEST(!hdg::find("gl_steppe"));
++    const unsigned textureA = meadow->texture;
++
++    // The same package again: nothing is read
++    BOOST_TEST(hdg::sync(dirA.string(), decode).empty());
++    BOOST_TEST(hdg::find("gl_meadow1") == meadow);
++
++    // Another package: its ground only, the textures of the first one are deleted
++    BOOST_TEST(!hdg::sync(dirB.string(), decode).empty());
++    BOOST_TEST(!hdg::find("gl_meadow1"));
++    const hdg::Tile* steppe = hdg::find("gl_steppe");
++    BOOST_TEST_REQUIRE(steppe);
++    BOOST_TEST(steppe->size == 1024u);
++    BOOST_TEST(steppe->pxPerNode == hdg::DEFAULT_PX_PER_NODE);
++    BOOST_TEST((FakeTextureGl::deleted == std::vector<GLuint>{textureA}));
++
++    // No package: every terrain original
++    BOOST_TEST(hdg::sync("", decode).empty());
++    BOOST_TEST(!hdg::find("gl_steppe"));
++}
++
++BOOST_AUTO_TEST_CASE(GlslIsPartOfTheTerrainShader)
++{
++    const glslTest::Interface glsl = glslTest::parse(hdg::getGlsl());
++    BOOST_TEST(glsl.functions.count("terrainHdGround") == 1u);
++    BOOST_TEST((glsl.uniforms.at("uHdOn") == glslTest::Variable{"float"}));
++    BOOST_TEST((glsl.uniforms.at("uHdTex") == glslTest::Variable{"sampler2D"}));
++    BOOST_TEST((glsl.uniforms.at("uHdUv") == glslTest::Variable{"vec4"}));
++    BOOST_TEST((glsl.uniforms.at("uHdCell") == glslTest::Variable{"vec4"}));
++    BOOST_TEST((glsl.uniforms.at("uHdCells") == glslTest::Variable{"vec4"}));
++    BOOST_TEST((glsl.uniforms.at("uHdMean") == glslTest::Variable{"vec3"}));
++    BOOST_TEST((glsl.uniforms.at("uHdTint") == glslTest::Variable{"vec3"}));
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testTerrainSurface.cpp b/tests/s25Main/simple/testTerrainSurface.cpp
+index 8591abb20..de01b67d7 100644
+--- a/tests/s25Main/simple/testTerrainSurface.cpp
++++ b/tests/s25Main/simple/testTerrainSurface.cpp
+@@ -10,6 +10,7 @@
+ #include "graphicsMod/TerrainSnow.h"
+ #include "graphicsMod/TerrainSurface.h"
+ #include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/terrain/HdGround.h"
+ #include <boost/test/unit_test.hpp>
+ #include <algorithm>
+ #include <array>
+@@ -591,6 +592,7 @@ BOOST_AUTO_TEST_CASE(FeaturesArePartOfTheTerrainProgram)
+       {"mountain", graphicsMod::terrainMountain::getGlsl()},
+       {"mountain meadow", graphicsMod::terrainMountainMeadow::getGlsl()},
+       {"lava ground", graphicsMod::terrainLavaGround::getGlsl()},
++      {"hd ground", graphicsMod::hdGround::getGlsl()},
+     };
+     for(const auto& feature : features)
+     {

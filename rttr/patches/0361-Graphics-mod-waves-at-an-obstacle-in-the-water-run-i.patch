@@ -1,0 +1,900 @@
+From 818a9d3676e8209f217ccbf17a42783ea5c8dba5 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 361/677] Graphics mod: waves at an obstacle in the water run
+ in as a crest that steepens and breaks at its foot into torn, grainy foam,
+ close again behind it with a seam in its lee, come against the run of the
+ swell where no shore gives the side of the sea, and also break at the border
+ stones in the water, a weaker obstacle with a narrower band and shorter spray
+ (prototype)
+
+---
+ libs/s25main/graphicsMod/SurfaceObstacle.h    |  11 +-
+ libs/s25main/graphicsMod/TerrainHook.layers.h |  14 ++
+ libs/s25main/graphicsMod/TerrainHookWater.cpp | 152 +++++++++++++++---
+ libs/s25main/graphicsMod/WaterSurface.cpp     |  14 +-
+ libs/s25main/graphicsMod/WaterSurface.h       |   7 +-
+ .../graphicsMod/languages/graphicsMod.pot     |   4 +
+ libs/s25main/graphicsMod/languages/rttr-de.po |   4 +
+ .../graphicsMod/stonespray/StoneSpray.cpp     |  19 ++-
+ .../graphicsMod/stonespray/StoneSpray.h       |  10 +-
+ .../graphicsMod/water/ShoreDistance.cpp       |  11 +-
+ .../graphicsMod/water/WaterSurface.frag.glsl  |   9 ++
+ libs/s25main/graphicsMod/water/WaterWaves.cpp |   6 +
+ libs/s25main/graphicsMod/water/surf.glsl      | 111 +++++++++++--
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |   4 +-
+ tests/s25Main/simple/testStoneSpray.cpp       |   7 +
+ tests/s25Main/simple/testWaterSurface.cpp     |  36 ++++-
+ 16 files changed, 353 insertions(+), 66 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/SurfaceObstacle.h b/libs/s25main/graphicsMod/SurfaceObstacle.h
+index 32585618e..202e4c0b0 100644
+--- a/libs/s25main/graphicsMod/SurfaceObstacle.h
++++ b/libs/s25main/graphicsMod/SurfaceObstacle.h
+@@ -9,10 +9,10 @@
+ /// Obstacles on a surface that waves break at (graphics mod, prototype, setting "water_surf_stone"). An obstacle knows
+ /// no medium: the surface takes the list and decides itself how it breaks there. The water (waterSurface::ShoreDistance
+ /// ::setObstacles, stoneSpray::Source) ends its waves at the footprint, breaks them with white water and spray thrown
+-/// back to where they came from and is calmer in the lee; a lava surface would take the same list and splash glow.
+-/// Nothing assumes a shore: an obstacle in the open water gets the breaking all around, strongest on the side the
+-/// waves come from. The stones at the shore are the first source (TerrainHookWater); ships, piers or harbour buildings
+-/// would be a source of their own that fills the same list.
++/// back to where they came from, calmer in its lee where the waves bent around it meet again; a lava surface would
++/// take the same list and splash glow. Nothing assumes a shore: an obstacle in the open water gets the waves against
++/// the run of the swell. The stones in and at the water are the first source, the border stones in the water the
++/// second (TerrainHookWater); ships, piers or harbour buildings would be a source of their own filling the same list.
+ namespace graphicsMod {
+ 
+ /// The ground an obstacle stands on: an ellipse around its centre in world pixels as drawn, with a semi-axis per side
+@@ -34,7 +34,8 @@ struct SurfaceObstacle
+     /// (waterSurface::ShoreDistance::SURF_ROW)
+     float x = 0.f, y = 0.f;
+     Footprint foot;
+-    /// how hard the waves break at it, 0 to 1
++    /// how hard the waves break at it, 0 to 1 (0: not at all): the surface feels a weaker one over a distance
++    /// shorter by that share, a narrower band of white water, crest and lee
+     float strength = 1.f;
+ };
+ 
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index 83d875b21..76413296e 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -27,6 +27,7 @@
+ #include "graphicsMod/terrain/SnowLayer.h"
+ #include "graphicsMod/terrain/TerrainKinds.h"
+ #include "graphicsMod/terrain/TerrainLayer.h"
++#include "gameTypes/MapTypes.h"
+ #include "gameData/LandscapeDesc.h"
+ #include "gameData/TerrainDesc.h"
+ #include "gameData/WorldDescription.h"
+@@ -162,7 +163,20 @@ private:
+     /// Per node: the foot of a stone that stands there, all 0 if none (as the visible nodes showed it, the fog of war
+     /// keeps the last state), and whether the shores have to take the set anew
+     std::vector<waterSurface::Footprint> stoneNodes_;
++    /// Per node: the border stones in the water drawn there (a bit per BorderStonePos, as drawn, also in the fog of
++    /// war) and the foot of one, the second source of obstacles; the strength the shores took them with
++    struct BorderStones
++    {
++        waterSurface::Footprint foot;
++        uint8_t positions = 0;
++        bool operator==(const BorderStones& o) const { return positions == o.positions && foot == o.foot; }
++        bool operator!=(const BorderStones& o) const { return !(*this == o); }
++    };
++    std::vector<BorderStones> borderNodes_;
++    float borderShare_ = 0.f;
+     bool stonesDirty_ = false;
++    /// Notes the border stones in the water at a node (as drawn, vis: its visibility) and adds them to the spray
++    void addBorderStones(const MapPt& pt, const MapPos& posOffset, Visibility vis);
+ };
+ 
+ /// Ground (TerrainHookGround.cpp): the terrain surface shader for land, mountains and snow (variation, materials, fine
+diff --git a/libs/s25main/graphicsMod/TerrainHookWater.cpp b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+index a7d22a420..5a5e0acf0 100644
+--- a/libs/s25main/graphicsMod/TerrainHookWater.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookWater.cpp
+@@ -3,17 +3,22 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "CaptureMask.h"
++#include "GamePlayer.h"
+ #include "Loader.h"
+ #include "RttrForeachPt.h"
+ #include "graphicsMod/TerrainHook.layers.h"
+ #include "graphicsMod/WaterFish.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/stonespray/StoneSpray.h"
++#include "helpers/EnumArray.h"
++#include "helpers/EnumRange.h"
++#include "ogl/glSmartBitmap.h"
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldViewer.h"
+ #include "nodeObjs/noBase.h"
+ #include "nodeObjs/noGranite.h"
+ #include "nodeObjs/noStaticObject.h"
++#include "gameTypes/FoWNode.h"
+ #include "gameData/MapConsts.h"
+ #include <algorithm>
+ #include <array>
+@@ -33,6 +38,12 @@ using terrainKinds::isSwampTerrain;
+ 
+ /// Steps from the shore up to which a stone counts for the waves (the swash runs less than a node onto the land)
+ constexpr unsigned STONE_SHORE_STEPS = 3;
++/// Least radius of the foot of a border stone in world pixels: it is small and thin, the foot follows its sprite
++constexpr float BORDER_STONE_REACH_PX = 5.f;
++/// Where a border stone between two nodes stands: half the step to the neighbour, in node spacings along x and in rows
++/// along y (East, South-East, South-West of BorderStonePos)
++constexpr helpers::EnumArray<std::array<float, 2>, BorderStonePos> BORDER_HALF_STEP = {
++  {{{0.f, 0.f}}, {{0.5f, 0.f}}, {{0.25f, 0.5f}}, {{-0.25f, 0.5f}}}};
+ 
+ TerrainHook::Water::~Water()
+ {
+@@ -60,6 +71,12 @@ void TerrainHook::Water::beginFrame(const frame::FrameContext& context)
+     if(stones_ && stoneNodes_.size() != view_.numNodes())
+     {
+         stoneNodes_.assign(view_.numNodes(), waterSurface::Footprint{});
++        borderNodes_.assign(view_.numNodes(), BorderStones{});
++        stonesDirty_ = true;
++    }
++    if(stones_ && waterSurface::getStoneShore().border != borderShare_)
++    {
++        borderShare_ = waterSurface::getStoneShore().border;
+         stonesDirty_ = true;
+     }
+     if(stones_ && stonesDirty_)
+@@ -77,6 +94,22 @@ void TerrainHook::Water::beginFrame(const frame::FrameContext& context)
+                                  static_cast<float>(ny) * waterSurface::ShoreDistance::SURF_ROW, stoneNodes_[node],
+                                  1.f});
+         }
++        // (the border stones in the water are the second source: weaker, they reach the waves over a shorter
++        // distance, one per position drawn, halfway to the neighbour for the positions between the nodes)
++        for(unsigned node = 0; node < borderNodes_.size() && borderShare_ > 0.f; ++node)
++        {
++            const BorderStones& border = borderNodes_[node];
++            for(const auto bPos : helpers::EnumRange<BorderStonePos>{})
++            {
++                if(!(border.positions & (1u << static_cast<unsigned>(bPos))))
++                    continue;
++                const unsigned nx = node % width, ny = node / width;
++                const std::array<float, 2> half = BORDER_HALF_STEP[bPos];
++                obstacles.push_back({static_cast<float>(nx) + 0.5f * static_cast<float>(ny & 1u) + half[0],
++                                     (static_cast<float>(ny) + half[1]) * waterSurface::ShoreDistance::SURF_ROW,
++                                     border.foot, borderShare_});
++            }
++        }
+         for(waterSurface::ShoreDistance* shore : {waterShore_.get(), swampShore_.get(), floeShore_.get()})
+         {
+             if(shore)
+@@ -112,14 +145,102 @@ namespace {
+         add(noStaticObject::getTextures(decoration.getItemFile(), decoration.getItemID()).bmp);
+         return sprite;
+     }
++
++    /// The side of the water at a node: whether it or a neighbour is water and the mean direction to the water nodes
++    /// around it in world pixels, x to the right and y down (0, 0 in the open water), the waves hit it from there
++    struct WaterSide
++    {
++        bool atWater;
++        float x, y;
++    };
++    WaterSide getWaterSide(const GameWorldBase& world, const MapPoint mp)
++    {
++        // (in the order of the Direction enumeration)
++        static constexpr std::array<std::array<float, 2>, 6> NEIGHBOUR_DIR = {
++          {{-1.f, 0.f}, {-0.5f, -0.5f}, {0.5f, -0.5f}, {1.f, 0.f}, {0.5f, 0.5f}, {-0.5f, 0.5f}}};
++        WaterSide side{world.isWaterPoint(mp), 0.f, 0.f};
++        unsigned i = 0;
++        for(const MapPoint nb : world.getNeighbours(mp))
++        {
++            if(world.isWaterPoint(nb))
++            {
++                side.atWater = true;
++                side.x += NEIGHBOUR_DIR[i][0];
++                side.y += NEIGHBOUR_DIR[i][1];
++            }
++            ++i;
++        }
++        return side;
++    }
+ } // namespace
+ 
++void TerrainHook::Water::addBorderStones(const MapPt& pt, const MapPos& posOffset, const Visibility vis)
++{
++    // (where they are drawn: the visible nodes with the stones of the world, in the fog of war the last ones seen;
++    // see GameWorldView::drawBoundaryStone)
++    const MapPoint mp(pt.x, pt.y);
++    const unsigned node = static_cast<unsigned>(pt.y) * view_.size.x + pt.x;
++    RTTR_Assert(node < borderNodes_.size());
++    BorderStones border;
++    const waterSurface::ShoreDistance* const shoreNear = shore();
++    if(vis != Visibility::Invisible && shoreNear && borderShare_ > 0.f)
++    {
++        const GameWorldBase& world = viewer_->getWorld();
++        const BoundaryStones& stones = vis == Visibility::FogOfWar ? viewer_->getYoungestFOWNode(mp).boundary_stones :
++                                                                     world.getNode(mp).boundary_stones;
++        const unsigned char owner = stones[BorderStonePos::OnPoint];
++        const bool nodeInWater = world.isWaterPoint(mp);
++        for(const auto bPos : helpers::EnumRange<BorderStonePos>{})
++        {
++            if(!owner || !stones[bPos])
++                continue;
++            // (in the water: the node, or between two nodes one of them)
++            const bool inWater =
++              nodeInWater
++              || (bPos != BorderStonePos::OnPoint && world.isWaterPoint(world.getNeighbour(mp, toDirection(bPos))));
++            if(inWater)
++                border.positions |= static_cast<uint8_t>(1u << static_cast<unsigned>(bPos));
++        }
++        if(border.positions)
++        {
++            const glSmartBitmap& bmp = LOADER.boundary_stone_cache[world.getPlayer(owner - 1).nation];
++            const Position origin = bmp.getOrigin();
++            const Extent size = bmp.getSize();
++            const stoneSpray::Sprite sprite{static_cast<float>(std::max(origin.x, 0)),
++                                            static_cast<float>(std::max(static_cast<int>(size.x) - origin.x, 0)),
++                                            static_cast<float>(std::max(static_cast<int>(size.y) - origin.y, 0))};
++            border.foot = stoneSpray::getFoot(sprite, BORDER_STONE_REACH_PX);
++            // (the spray: as at a stone, weaker, its waves against the swell in the open water)
++            const MapPosF at = view_.vertexPos(pt) + MapPosF(posOffset);
++            const std::array<float, 2> surf = shoreNear->getNodeSurf(pt.x, pt.y);
++            const WaterSide side = getWaterSide(world, mp);
++            for(const auto bPos : helpers::EnumRange<BorderStonePos>{})
++            {
++                if(!(border.positions & (1u << static_cast<unsigned>(bPos))))
++                    continue;
++                const std::array<float, 2> half = BORDER_HALF_STEP[bPos];
++                stoneSpray::addObstacle({at.x + half[0] * static_cast<float>(TR_W),
++                                         at.y + half[1] * static_cast<float>(TR_H),
++                                         node * 4u + static_cast<unsigned>(bPos), side.x, side.y,
++                                         stoneSpray::getExposure(surf[0], surf[1]), border.foot, borderShare_});
++            }
++        }
++    }
++    if(borderNodes_[node] != border)
++    {
++        borderNodes_[node] = border;
++        stonesDirty_ = true;
++    }
++}
++
+ void TerrainHook::Water::addNode(unsigned firstTriangle, const MapPos& posOffset)
+ {
+     const MapView& r = view_;
+     const unsigned node = firstTriangle / 2;
+     const MapPt pt(static_cast<uint16_t>(node % r.size.x), static_cast<uint16_t>(node / r.size.x));
+-    if(stones_ && viewer_->getVisibility(MapPoint(pt.x, pt.y)) == Visibility::Visible)
++    // (asked once per node, for the stones and the border stones)
++    const Visibility vis = stones_ ? viewer_->getVisibility(MapPoint(pt.x, pt.y)) : Visibility::Invisible;
++    if(vis == Visibility::Visible)
+     {
+         // (only at the water: a stone in or at the water gets the breaking wave and the spray, a stone further inland,
+         // like a block of granite behind the beach, gets neither)
+@@ -137,26 +258,13 @@ void TerrainHook::Water::addNode(unsigned firstTriangle, const MapPos& posOffset
+             const auto& decoration = static_cast<const noStaticObject&>(object);
+             isStone = stoneSpray::isStone(false, decoration.getItemFile(), decoration.getItemID());
+         }
+-        if(shoreNear && shoreNear->getNodeDistance(pt.x, pt.y) <= STONE_SHORE_STEPS && isStone)
++        // (a stone standing in the water counts however far it is from the shore)
++        if(shoreNear && isStone
++           && (world.isWaterPoint(mp) || shoreNear->getNodeDistance(pt.x, pt.y) <= STONE_SHORE_STEPS))
+         {
+-            // (the side of the water: the mean direction to the water nodes around the stone in world pixels, x to the
+-            // right and y down, the waves hit the stone from there, in the order of the Direction enumeration)
+-            static constexpr std::array<std::array<float, 2>, 6> NEIGHBOUR_DIR = {
+-              {{-1.f, 0.f}, {-0.5f, -0.5f}, {0.5f, -0.5f}, {1.f, 0.f}, {0.5f, 0.5f}, {-0.5f, 0.5f}}};
+-            bool atWater = world.isWaterPoint(mp);
+-            float waterX = 0.f, waterY = 0.f;
+-            unsigned i = 0;
+-            for(const MapPoint nb : world.getNeighbours(mp))
+-            {
+-                if(world.isWaterPoint(nb))
+-                {
+-                    atWater = true;
+-                    waterX += NEIGHBOUR_DIR[i][0];
+-                    waterY += NEIGHBOUR_DIR[i][1];
+-                }
+-                ++i;
+-            }
+-            if(atWater)
++            const WaterSide side = getWaterSide(world, mp);
++            const float waterX = side.x, waterY = side.y;
++            if(side.atWater)
+             {
+                 // (the ground it stands on after its sprite: the swash and the breakers end there, the spray starts
+                 // there)
+@@ -166,7 +274,7 @@ void TerrainHook::Water::addNode(unsigned firstTriangle, const MapPos& posOffset
+                 const std::array<float, 2> surf = shoreNear->getNodeSurf(pt.x, pt.y);
+                 // (nearer to the shore: stronger)
+                 const unsigned steps = shoreNear->getNodeDistance(pt.x, pt.y);
+-                const float strength = steps <= 1 ? 1.f : (steps == 2 ? 0.65f : 0.35f);
++                const float strength = steps <= 1 || world.isWaterPoint(mp) ? 1.f : (steps == 2 ? 0.65f : 0.35f);
+                 stoneSpray::addObstacle(
+                   {foot.x, foot.y, node, waterX, waterY, stoneSpray::getExposure(surf[0], surf[1]), stone, strength});
+             }
+@@ -177,6 +285,8 @@ void TerrainHook::Water::addNode(unsigned firstTriangle, const MapPos& posOffset
+             stonesDirty_ = true;
+         }
+     }
++    if(stones_)
++        addBorderStones(pt, posOffset, vis);
+     if(!fish_)
+         return;
+     const MapPosF pos = r.vertexPos(pt) + MapPosF(posOffset);
+diff --git a/libs/s25main/graphicsMod/WaterSurface.cpp b/libs/s25main/graphicsMod/WaterSurface.cpp
+index c0530ea04..243eafd7a 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.cpp
++++ b/libs/s25main/graphicsMod/WaterSurface.cpp
+@@ -76,7 +76,8 @@ namespace {
+         GLint swamp = -1, swampShallow = -1, swampDeep = -1, swampShift = -1, coastSwamp = -1;
+         GLint toxic = -1, mudSize = -1, mudShore = -1, floeLook = -1, floePack = -1, floeTexture = -1, floeUv = -1,
+               floeTint = -1, floeMean = -1, snowShore = -1, coastSnow = -1;
+-        GLint mudLife = -1, mudNoise = -1, mudNoiseOn = -1, mudBank = -1, mudBankLook = -1, stone = -1;
++        GLint mudLife = -1, mudNoise = -1, mudNoiseOn = -1, mudBank = -1, mudBankLook = -1, stone = -1,
++              obstacleSea = -1;
+         GLint surf = -1, seaColor = -1, surfTexture = -1, surfTextureSize = -1, swashLook = -1, surfRock = -1,
+               swashEdge = -1, swashFollow = -1, surfLace = -1, pondCalm = -1;
+         GLint surfCycle = -1;
+@@ -190,6 +191,7 @@ namespace {
+             p.mudBank = glGetUniformLocation(program, "uMudBank");
+             p.mudBankLook = glGetUniformLocation(program, "uMudBankLook");
+             p.stone = glGetUniformLocation(program, "uStone");
++            p.obstacleSea = glGetUniformLocation(program, "uObstacleSea");
+             p.mudSize = glGetUniformLocation(program, "uMudSize");
+             p.mudShore = glGetUniformLocation(program, "uMudShore");
+             p.mudLife = glGetUniformLocation(program, "uMudLife");
+@@ -353,13 +355,14 @@ MudBank getMudBank()
+ StoneShore getStoneShore()
+ {
+     if(reg::value(reg::Key::water_surf_stone) == 0 || reg::value(reg::Key::water_surf) == 0)
+-        return {false, 0.f, 0.f, 0.f, 0.f, 0.f};
++        return {false, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+     return {true,
+             static_cast<float>(reg::value(reg::Key::water_surf_stone_percent)) / 100.f,
+             static_cast<float>(reg::value(reg::Key::water_surf_stone_reach_px)),
+             static_cast<float>(reg::value(reg::Key::water_surf_stone_spray_px)),
+             static_cast<float>(reg::value(reg::Key::water_surf_stone_grain_percent)) / 100.f,
+-            static_cast<float>(reg::value(reg::Key::water_surf_stone_spray_percent)) / 100.f};
++            static_cast<float>(reg::value(reg::Key::water_surf_stone_spray_percent)) / 100.f,
++            static_cast<float>(reg::value(reg::Key::water_surf_stone_border_percent)) / 100.f};
+ }
+ 
+ FloePack getFloePack()
+@@ -997,8 +1000,11 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Shor
+     // (water_surf_stone: strength, the reach of the spray in node spacings, its density; the foot of each stone is in
+     // the alpha channel of the surf texture)
+     {
+-        const StoneShore stone = surf.surf > 0.f ? getStoneShore() : StoneShore{false, 0.f, 0.f, 0.f, 0.f, 0.f};
++        const StoneShore stone = surf.surf > 0.f ? getStoneShore() : StoneShore{false, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+         glUniform3f(prog->stone, stone.on ? stone.strength : 0.f, stone.sprayPx / SURF_NODE_PX, stone.density);
++        // (an obstacle in the open water gets the waves against the run of the swell)
++        const std::array<float, 2> wave = getWaveDirection();
++        glUniform2f(prog->obstacleSea, stone.on ? -wave[0] : 0.f, stone.on ? -wave[1] : 0.f);
+     }
+     glUniform3fv(prog->seaColor, NUM_SEA_COLORS, getSeaColors(landscape)[0].data());
+     glUniform1f(prog->surfLace, surfStage >= SURF_LACE_STAGE ? 1.f : 0.f);
+diff --git a/libs/s25main/graphicsMod/WaterSurface.h b/libs/s25main/graphicsMod/WaterSurface.h
+index 7427108d0..a2bcebc24 100644
+--- a/libs/s25main/graphicsMod/WaterSurface.h
++++ b/libs/s25main/graphicsMod/WaterSurface.h
+@@ -155,7 +155,8 @@ MudBank getMudBank();
+ /// of the foot of a stone in world pixels ("water_surf_stone_reach_px"), where the swash ends; sprayPx: how far the
+ /// spray is thrown beyond that in world pixels ("water_surf_stone_spray_px"); density: share of the spray that
+ /// shows ("water_surf_stone_grain_percent"); spray: opacity of the spray ("water_surf_stone_spray_percent" as a
+-/// share). Off: on = false, the rest 0. Only with the surf (water_surf)
++/// share); border: strength at the border stones in the water ("water_surf_stone_border_percent" as a share, 0: they
++/// are no obstacle). Off: on = false, the rest 0. Only with the surf (water_surf)
+ struct StoneShore
+ {
+     bool on;
+@@ -164,6 +165,7 @@ struct StoneShore
+     float sprayPx;
+     float density;
+     float spray;
++    float border;
+ };
+ StoneShore getStoneShore();
+ /// World pixels per node spacing as the shader reckons them (NODE_PX in WaterSurface.frag.glsl)
+@@ -710,6 +712,9 @@ const std::array<WaveLayer, NUM_SEA_LAYERS>& getSeaLayers();
+ /// Wave vector of the crests of the wave trains in radians per ground pixel: a whole number of waves across the map
+ /// in both directions (seamless where the map wraps around), close to the wave length and direction of the trains
+ std::array<float, 2> getTrainK(const std::array<float, 2>& periodPx);
++/// Direction the wave trains and the swell run in on the ground plane (unit vector, x right, y down): they come from
++/// the opposite side, also to an obstacle in the open water where no shore tells
++std::array<float, 2> getWaveDirection();
+ /// Phase of the crests at the given time in radians, kept within [0, 2 pi) with double precision
+ float getTrainPhase(const std::array<float, 2>& trainK, double seconds);
+ /// Swell of the open sea (water_waves SWELL_WAVES, prototype): a few long waves around the direction of the trains,
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 100dc2b02..84ede2b16 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2670,3 +2670,7 @@ msgstr ""
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Opacity of the spots (tenths)"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/water/switches.inc
++msgid "Stones at the shore: strength at border stones in the water in percent"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 7f883de50..dfe001ea0 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2670,3 +2670,7 @@ msgstr "Radius der Flecken (Knoten)"
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Opacity of the spots (tenths)"
+ msgstr "Deckkraft der Flecken (Zehntel)"
++
++#: libs/s25main/graphicsMod/water/switches.inc
++msgid "Stones at the shore: strength at border stones in the water in percent"
++msgstr "Steine am Ufer: Stärke an den Grenzsteinen im Wasser in Prozent"
+diff --git a/libs/s25main/graphicsMod/stonespray/StoneSpray.cpp b/libs/s25main/graphicsMod/stonespray/StoneSpray.cpp
+index 2972c4da4..bb412bcc9 100644
+--- a/libs/s25main/graphicsMod/stonespray/StoneSpray.cpp
++++ b/libs/s25main/graphicsMod/stonespray/StoneSpray.cpp
+@@ -291,6 +291,11 @@ waterSurface::Footprint getFoot(const Sprite& sprite, const float reachPx)
+     return {px(left), px(right), px(front), px(deep)};
+ }
+ 
++float getSprayFootPx(const waterSurface::Footprint& foot, const float reachPx)
++{
++    return std::min(reachPx, 0.5f * static_cast<float>(foot.left + foot.right));
++}
++
+ float getFootReach(const waterSurface::Footprint& foot, const float dirX, const float dirY)
+ {
+     const float len = std::hypot(dirX, dirY);
+@@ -308,9 +313,11 @@ void beginFrame()
+ 
+ void addObstacle(const Source& source)
+ {
++    // (in the open water no side is nearer to the sea: the waves come against the run of the swell)
+     const float len = std::hypot(source.seaX, source.seaY);
++    const std::array<float, 2> wave = waterSurface::getWaveDirection();
+     stones().push_back({source.x, source.y, std::clamp(source.strength, 0.f, 1.f), source.seed,
+-                        len > 1e-3f ? source.seaX / len : 0.f, len > 1e-3f ? source.seaY / len : 0.f,
++                        len > 1e-3f ? source.seaX / len : -wave[0], len > 1e-3f ? source.seaY / len : -wave[1],
+                         std::clamp(source.exposure, 0.f, 1.f), source.foot});
+ }
+ 
+@@ -358,18 +365,20 @@ void apply(const cloudShadow::View& view, unsigned width, unsigned height)
+         const float tt = getBurstTime(phase, offset);
+         if(tt < 0.f)
+             continue;
+-        const float footPx = p.reachPx;
+         const SpraySize size = getSpraySize(s.exposure);
++        // (a weaker obstacle throws its spray less far: a border stone splashes at its foot, not across the water)
++        const float throwPx = p.sprayPx * size.throwShare * s.weight;
+         // (the origin: at the edge of the stone as drawn on the side of the water, where the wave hits it; the spray
+         // runs out from there over the water, never over the land behind the stone)
+-        const waterSurface::Footprint foot = s.foot == waterSurface::Footprint{} ? getFoot({}, footPx) : s.foot;
++        const waterSurface::Footprint foot = s.foot == waterSurface::Footprint{} ? getFoot({}, p.reachPx) : s.foot;
++        const float footPx = getSprayFootPx(foot, p.reachPx);
+         const Sprite drawn = getSprite(foot);
+         const waterSurface::Footprint edge = {px(drawn.left), px(drawn.right), px(drawn.below), foot.back};
+         const float reach = getFootReach(edge, s.waterX, s.waterY);
+         const float originX = s.waterX * reach;
+         const float originY = s.waterY * reach;
+-        for(const Drop& d : getDrops(s.seed, wave, tt, p.sprayPx * size.throwShare, footPx,
+-                                     p.density * size.densityShare, s.waterX, s.waterY / GROUND_DEPTH))
++        for(const Drop& d : getDrops(s.seed, wave, tt, throwPx, footPx, p.density * size.densityShare, s.waterX,
++                                     s.waterY / GROUND_DEPTH))
+         {
+             // (the stone covers what lies behind it: nothing of the spray shows over it)
+             const float a = std::min(1.f, d.alpha * p.strength * p.spray * s.weight * size.alphaShare)
+diff --git a/libs/s25main/graphicsMod/stonespray/StoneSpray.h b/libs/s25main/graphicsMod/stonespray/StoneSpray.h
+index 5d9ec34ac..db998c6b4 100644
+--- a/libs/s25main/graphicsMod/stonespray/StoneSpray.h
++++ b/libs/s25main/graphicsMod/stonespray/StoneSpray.h
+@@ -101,15 +101,19 @@ waterSurface::Footprint getFoot(const Sprite& sprite, float reachPx);
+ /// Distance from the node to the edge of the foot in the direction dirX, dirY on the screen (world pixels as drawn,
+ /// y down, any length): where the spray starts on the side of the water
+ float getFootReach(const waterSurface::Footprint& foot, float dirX, float dirY);
++/// Radius of the foam at the impact and of the mist along the face of an obstacle, world pixels: half the width of its
++/// foot, at most reachPx (water_surf_stone_reach_px). A stone at the shore is never narrower than that, a small border
++/// stone in the water gets short patches at its foot instead of the long ones of a rock
++float getSprayFootPx(const waterSurface::Footprint& foot, float reachPx);
+ /// Where the waves break at an obstacle in the water and throw spray (graphicsMod::SurfaceObstacle, here as drawn):
+ /// the spray only knows this, not what the obstacle is. The stones at the shore are the first source
+ struct Source
+ {
+     float x, y;    ///< world position of its centre
+     unsigned seed; ///< fixed to the world (the node of a stone)
+-    /// direction to the sea in world pixels (x right, y down, any length; 0, 0 if unknown: towards the viewer), where
+-    /// the waves come from: the spray starts at the edge of the foot on that side and is thrown back to the sea, never
+-    /// towards the land behind it
++    /// direction to the sea in world pixels (x right, y down, any length; 0, 0 if unknown: against the run of the
++    /// swell, waterSurface::getWaveDirection), where the waves come from: the spray starts at the edge of the foot on
++    /// that side and is thrown back to the sea, never towards the land behind it
+     float seaX = 0.f, seaY = 0.f;
+     /// how exposed it is to the waves (getExposure): the spray is smaller at calm water (getSpraySize)
+     float exposure = 1.f;
+diff --git a/libs/s25main/graphicsMod/water/ShoreDistance.cpp b/libs/s25main/graphicsMod/water/ShoreDistance.cpp
+index c16b04c9b..edb827db7 100644
+--- a/libs/s25main/graphicsMod/water/ShoreDistance.cpp
++++ b/libs/s25main/graphicsMod/water/ShoreDistance.cpp
+@@ -365,8 +365,10 @@ void ShoreDistance::setObstacles(const std::vector<Obstacle>& obstacles)
+     for(const Obstacle& obstacle : obstacles)
+     {
+         const Footprint& foot = obstacle.foot;
+-        if(foot == Footprint{})
++        if(foot == Footprint{} || obstacle.strength <= 0.f)
+             continue;
++        // (a weaker obstacle reaches the waves over a shorter distance: its band, crest and lee are narrower)
++        const float outsideScale = 1.f / std::min(obstacle.strength, 1.f);
+         if(obstacleTexture_.empty())
+             obstacleTexture_.assign(surfTexture_.size(), 0);
+         const float gx = obstacle.x, gy = obstacle.y;
+@@ -374,7 +376,8 @@ void ShoreDistance::setObstacles(const std::vector<Obstacle>& obstacles)
+         const int j0 = static_cast<int>(std::floor(gy / SURF_ROW * SURF_TEXELS));
+         // (the texels within the range of the distance around the foot: its largest semi-axis plus the range)
+         const float extent = static_cast<float>(std::max({foot.left, foot.right, foot.front, foot.back})) / TR_H + 1.f;
+-        const int reach = static_cast<int>(std::ceil((extent + OBSTACLE_RANGE_PX / SURF_NODE_PX) * SURF_TEXELS));
++        const int reach =
++          static_cast<int>(std::ceil((extent + OBSTACLE_RANGE_PX / outsideScale / SURF_NODE_PX) * SURF_TEXELS));
+         for(int dj = -reach; dj <= reach; dj++)
+         {
+             for(int di = -reach; di <= reach; di++)
+@@ -382,7 +385,9 @@ void ShoreDistance::setObstacles(const std::vector<Obstacle>& obstacles)
+                 const int i = i0 + di, j = j0 + dj;
+                 const float px = (static_cast<float>(i) + 0.5f) / SURF_TEXELS;
+                 const float py = (static_cast<float>(j) + 0.5f) / SURF_TEXELS * SURF_ROW;
+-                const float d = getFootprintDistance(foot, px - gx, py - gy);
++                float d = getFootprintDistance(foot, px - gx, py - gy);
++                if(d > 0.f)
++                    d *= outsideScale;
+                 const auto v =
+                   static_cast<uint8_t>(std::lround(std::clamp(0.5f - 0.5f * d / OBSTACLE_RANGE_PX, 0.f, 1.f) * 255.f));
+                 if(!v)
+diff --git a/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl b/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl
+index 625e7ff9a..b704494a4 100644
+--- a/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/water/WaterSurface.frag.glsl
+@@ -85,6 +85,9 @@ uniform sampler2D uSurfTexture;
+ // Stones at the shore (water_surf_stone, waterSurface::getStoneShore): strength, reach of the spray in node spacings,
+ // share of the spray shown (the foot of each stone: the alpha channel of uSurfTexture, surf.glsl)
+ uniform vec3 uStone;
++// (and where the waves come from on the ground plane where no shore tells it, an obstacle in the open water: against
++// the run of the swell, waterSurface::getWaveDirection; 0, 0 if unknown)
++uniform vec2 uObstacleSea;
+ uniform vec2 uSurfTextureSize;
+ // Flow of the rivers (graphicsMod::riverFlow): (no surf where the water flows, data view), 0 = as before. The field is
+ // the texture uRiverTexture (riverFlow::Field::getTexture: direction times strength on red and green, the strength on
+@@ -227,6 +230,12 @@ void main()
+     float obstacleLee = 0.0;
+     float obstacleFace = 0.0;
+     float obstacleCalm = 0.0;
++    // (the crest that steepens on its side of the sea before it breaks: its slope away from the obstacle, the seam
++    // where the waves bent around it meet again in its lee, the direction to the sea there and the phase of the hit)
++    float obstacleCrest = 0.0;
++    float obstacleSeam = 0.0;
++    vec2 obstacleSeaDir = vec2(0.0);
++    float obstacleHit = 0.0;
+     // (rocks break the waves even in a sheltered bay: the strength of the surf there at least ROCK_OPEN)
+     // (water_river: no surf where the water flows, the more the stronger)
+     float surfOpen = vSurf.y;
+diff --git a/libs/s25main/graphicsMod/water/WaterWaves.cpp b/libs/s25main/graphicsMod/water/WaterWaves.cpp
+index caf97172f..129ed0800 100644
+--- a/libs/s25main/graphicsMod/water/WaterWaves.cpp
++++ b/libs/s25main/graphicsMod/water/WaterWaves.cpp
+@@ -69,6 +69,12 @@ std::array<float, 2> getTrainK(const std::array<float, 2>& periodPx)
+     return k;
+ }
+ 
++std::array<float, 2> getWaveDirection()
++{
++    const float len = std::sqrt(TRAIN_DIR[0] * TRAIN_DIR[0] + TRAIN_DIR[1] * TRAIN_DIR[1]);
++    return {{TRAIN_DIR[0] / len, TRAIN_DIR[1] / len}};
++}
++
+ std::array<float, 2 * NUM_SWELL_WAVES> getSwellK(const std::array<float, 2>& periodPx)
+ {
+     std::array<float, 2 * NUM_SWELL_WAVES> k;
+diff --git a/libs/s25main/graphicsMod/water/surf.glsl b/libs/s25main/graphicsMod/water/surf.glsl
+index dd0b69bf3..9d5053732 100644
+--- a/libs/s25main/graphicsMod/water/surf.glsl
++++ b/libs/s25main/graphicsMod/water/surf.glsl
+@@ -95,6 +95,29 @@ const float OBSTACLE_NEAR_CALM = 0.8;
+ // pixels)
+ const float STONE_CHURN = 0.45;
+ const float STONE_CHURN_PX = 4.0;
++// Crest before an obstacle: share of the cycle before the hit over which it runs in from OBSTACLE_CREST_PX in front of
++// the foot and steepens (its face towards the obstacle narrows from OBSTACLE_CREST_FACE_PX to 0.6 of it, its back is
++// OBSTACLE_CREST_BACK_PX wide), its steepest slope, the share of its height from which its top breaks into foam
++const float OBSTACLE_CREST_LEAD = 0.3;
++const float OBSTACLE_CREST_PX = 40.0;
++const float OBSTACLE_CREST_FACE_PX = 4.0;
++const float OBSTACLE_CREST_BACK_PX = 10.0;
++const float OBSTACLE_CREST_SLOPE = 0.8;
++const float OBSTACLE_CREST_BREAK = 0.5;
++// Seam in the lee: the waves bent around both sides of an obstacle meet again on the line behind it, from
++// OBSTACLE_SEAM_FROM to OBSTACLE_SEAM_TO of the length of the lee, a share OBSTACLE_SEAM_DELAY of the cycle after the
++// hit at its far end; how much of the calm of the lee they lift there, the strength of its foam
++const float OBSTACLE_SEAM_FROM = 0.3;
++const float OBSTACLE_SEAM_TO = 1.1;
++const float OBSTACLE_SEAM_DELAY = 0.35;
++const float OBSTACLE_SEAM_OPEN = 0.6;
++const float OBSTACLE_SEAM_FOAM = 0.6;
++// Foam at an obstacle (surfObstacleFoam): sizes of the cells of its lace in ground pixels, how far it drifts back to
++// the sea over a cycle, share of the density that makes the lace (torn threads and holes, closed only where densest)
++const float OBSTACLE_LACE_PX = 6.0;
++const float OBSTACLE_LACE_FINE_PX = 2.6;
++const float OBSTACLE_FOAM_DRIFT_PX = 8.0;
++const float OBSTACLE_FOAM_DENS = 0.8;
+ // Breakers at a rocky shore (waterSurface::ROCK_LEAD, ROCK_RISE, ROCK_FALL, ROCK_OPEN): share of the cycle the burst
+ // starts before the crest reaches the water line, rises and has fallen back; least strength of the surf at rock
+ const float ROCK_LEAD = 0.04;
+@@ -126,6 +149,23 @@ float surfObstacle(vec2 pos)
+     float d = texture2D(uSurfTexture, (i + 1.5) / uSurfTextureSize).a;
+     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+ }
++// Foam at an obstacle (water_surf_stone) at the density dens: a lace that tears into threads, holes and grains where
++// it is thin and closes where it is densest (hit: the phase of the hit, seaDir: the direction to the sea). Two layers
++// drift back to the sea over a cycle and cross-fade, so the foam moves away from the foot without jumping
++float surfObstacleFoam(float dens, float hit, vec2 seaDir, float footprint)
++{
++    float foam = 0.0;
++    for(int k = 0; k < 2; k++)
++    {
++        float ph = fract(hit + 0.5 * float(k));
++        vec2 g = vGround - seaDir * (OBSTACLE_FOAM_DRIFT_PX * ph) + vec2(37.0, 11.0) * float(k);
++        float big = foamCells(g, OBSTACLE_LACE_PX, 5.0 + 6.0 * float(k));
++        float fine = foamCells(g + vec2(1.3, 2.1), OBSTACLE_LACE_FINE_PX, 19.0 + 4.0 * float(k));
++        float weight = 1.0 - abs(2.0 * ph - 1.0);
++        foam += weight * foamLace(OBSTACLE_FOAM_DENS * dens + 0.15 * foamGrain(g, SURF_GRAIN_PX), big, fine, footprint);
++    }
++    return foam;
++}
+ // Rock of the nearest shore (water_surf_rock): the blue channel of the surf texture, linear between the texels
+ float surfRock(vec2 pos)
+ {
+@@ -182,11 +222,11 @@ const float SURF_LACE_WAVES = 16.0;
+             rockBurst = rock * rise * fall * max(column, line) * (1.0 - 0.65 * smoothstep(ROCK_RISE, ROCK_FALL, rockHit));
+         }
+     }
+-    // Obstacles in the water (water_surf_stone, graphicsMod/SurfaceObstacle.h; the stones at the shore): the swash, the
+-    // breakers and the waves end at the footprint of an obstacle instead of running under it, the waves break on its
+-    // side of the sea (white water along the foot, once per cycle with the surge dense, spray thrown back to the sea),
+-    // the water in its lee is calmer, grains fixed to the world (nothing flickers). No shore needed: where the
+-    // direction of the waves is not known (open water far from any shore) it breaks all around
++    // Obstacles in the water (water_surf_stone, graphicsMod/SurfaceObstacle.h; the stones in and at the water): the
++    // swash, the breakers and the waves end at the footprint of an obstacle instead of running under it. On its side
++    // of the sea a crest runs in, steepens and breaks at the foot (torn white water, spray thrown back to the sea),
++    // in its lee the water is calmer and the waves bent around both sides meet again behind it. Grains and lace fixed
++    // to the world (nothing flickers). No shore needed: where it gives no direction, the waves come against the swell
+     if(uStone.x > 0.0 && uSurf.x > 0.0)
+     {
+         float disc = surfObstacle(vSurf.zw);
+@@ -194,13 +234,20 @@ const float SURF_LACE_WAVES = 16.0;
+         {
+             float outPx = (0.5 - disc) * 2.0 * OBSTACLE_RANGE_PX;
+             obstacleCut = uStone.x * (1.0 - smoothstep(-3.0, 1.0, outPx));
+-            // (where the waves come from: the sea, up the slope of the surf distance on the ground plane)
++            // (where the waves come from: the sea, up the slope of the surf distance on the ground plane; in the open
++            // water against the swell)
+             float seaLen = length(surfGrad);
+-            vec2 seaDir = surfGrad / max(seaLen, 1e-4);
+             float known = smoothstep(0.05, 0.25, seaLen);
++            vec2 towards = mix(uObstacleSea, surfGrad / max(seaLen, 1e-4), known);
++            vec2 seaDir = towards / max(length(towards), 1e-4);
++            known = max(known, step(1e-3, dot(uObstacleSea, uObstacleSea)));
++            obstacleSeaDir = seaDir;
+             // Lee: the obstacle lies between the fragment and the sea. Looked for in steps towards the sea, softly: the
+-            // waves bend around it, so the edge of the lee widens and it fades out with the distance behind it
++            // waves bend around it, so the edge of the lee widens and it fades out with the distance behind it. The
++            // step that finds it tells how far behind it the fragment lies and how near the line behind its middle
+             float lee = 0.0;
++            float behindPx = 0.0;
++            float middle = 0.0;
+             if(known > 0.0 && outPx > -2.0)
+             {
+                 for(int k = 1; k <= OBSTACLE_LEE_STEPS; k++)
+@@ -209,10 +256,20 @@ const float SURF_LACE_WAVES = 16.0;
+                     float o = (0.5 - surfObstacle(vSurf.zw + seaDir * (t / NODE_PX))) * 2.0 * OBSTACLE_RANGE_PX;
+                     float hit = 1.0 - smoothstep(-2.0, 2.0 + 0.35 * t, o);
+                     float behind = t + max(outPx, 0.0);
+-                    lee = max(lee, hit * (1.0 - smoothstep(0.3 * OBSTACLE_LEE_PX, OBSTACLE_LEE_PX, behind)));
++                    float l = hit * (1.0 - smoothstep(0.3 * OBSTACLE_LEE_PX, OBSTACLE_LEE_PX, behind));
++                    if(l > lee)
++                    {
++                        lee = l;
++                        behindPx = behind;
++                        middle = clamp(-o / (4.0 + 0.1 * t), 0.0, 1.0);
++                    }
+                 }
+             }
+-            obstacleLee = uStone.x * known * lee * (1.0 - obstacleCut);
++            // (the waves close again behind it: a seam where both sides meet, running out with the hit)
++            float seamZone = smoothstep(OBSTACLE_SEAM_FROM, OBSTACLE_SEAM_FROM + 0.25, behindPx / OBSTACLE_LEE_PX)
++                             * (1.0 - smoothstep(0.75, OBSTACLE_SEAM_TO, behindPx / OBSTACLE_LEE_PX))
++                             * step(0.02, lee);
++            obstacleLee = uStone.x * known * lee * (1.0 - obstacleCut) * (1.0 - OBSTACLE_SEAM_OPEN * seamZone);
+             // Side of the sea: the obstacle lies just behind the fragment seen from the sea (all around if unknown)
+             float oLand = (0.5 - surfObstacle(vSurf.zw - seaDir * ((max(outPx, 0.0) + 8.0) / NODE_PX))) * 2.0
+                           * OBSTACLE_RANGE_PX;
+@@ -223,9 +280,24 @@ const float SURF_LACE_WAVES = 16.0;
+             // stonespray/StoneSpray.h)
+             float tauS = uFlowPhase;
+             float hitS = fract(tauS + STONE_LEAD);
++            obstacleHit = hitS;
+             float pulse = smoothstep(0.0, STONE_RISE, hitS) * (1.0 - smoothstep(STONE_RISE, STONE_FALL, hitS));
+             // (waves reach it: on the water side always, on the land only as far as the swash runs)
+             float present = surfOpen * (1.0 - smoothstep(STONE_LAND_FROM, STONE_LAND_TO, -surfD));
++            // Crest on the side of the sea: it runs in towards the foot before the hit, its face gets steeper and its
++            // top breaks into foam just before it hits
++            float before = fract(1.0 - hitS) / OBSTACLE_CREST_LEAD;
++            float crestFoam = 0.0;
++            if(before < 1.0 && outPx > -1.0)
++            {
++                float d = outPx - OBSTACLE_CREST_PX * before;
++                float w = d < 0.0 ? OBSTACLE_CREST_FACE_PX * (0.6 + 0.4 * before) : OBSTACLE_CREST_BACK_PX;
++                float h = exp(-d * d / (w * w));
++                float grow = (1.0 - before) * smoothstep(1.0, 0.75, before) * present * obstacleFace * known;
++                // (its slope away from the obstacle, about -1..1 at its steepest)
++                obstacleCrest = uStone.x * grow * OBSTACLE_CREST_SLOPE * (-1.2 * d / w) * h;
++                crestFoam = h * smoothstep(OBSTACLE_CREST_BREAK, 1.0, grow) * smoothstep(-0.5 * w, 0.3 * w, d);
++            }
+             // (the ground pass only draws the wet foam at the foot, a narrow rim; the veil and the spray are drawn
+             // after the sprites, a wide glow here was cut hard at the edge of the water and of the stone)
+             float throwPx = 0.3 * uStone.y * NODE_PX * (0.3 + 0.7 * smoothstep(0.0, 0.4 * STONE_FALL, hitS));
+@@ -238,8 +310,7 @@ const float SURF_LACE_WAVES = 16.0;
+                           - 0.3 * (vec2(hashUnit(cell + 17.0), hashUnit(cell + 43.0)) - 0.5);
+             float dotMask = 1.0 - smoothstep(0.35, 1.0, length(within) / (0.3 + 0.2 * hashUnit(cell + 91.0)));
+             // (a band of white water just outside the foot, where the waves end: its width wanders along the foot with
+-            // the still noise and grows when a wave hits, the outer side fades softly, so that it reads as churned
+-            // water lapping at the stone, not as a drawn line)
++            // the still noise and grows when a wave hits; the lace of the foam pass tears it into threads and holes)
+             float width = STONE_CHURN_PX * (0.55 + 0.9 * clamp(0.5 + stillB + 0.5 * stillA, 0.0, 1.0))
+                           * (1.0 + 1.2 * pulse);
+             width *= mix(1.0, 2.6, obstacleFace);
+@@ -248,9 +319,15 @@ const float SURF_LACE_WAVES = 16.0;
+             float contact = 0.85 * band * mix(OBSTACLE_BACK_RIM, 1.0, obstacleFace);
+             float spray = step(0.0, outPx) * (1.0 - step(1.0, reachShare))
+                           * step(drop, uStone.z * (1.0 - reachShare) * (1.0 - reachShare)) * dotMask * obstacleFace;
++            // (the seam behind it foams a little when the bent waves meet, later the farther behind)
++            float seamHit = fract(hitS - OBSTACLE_SEAM_DELAY * behindPx / OBSTACLE_LEE_PX);
++            obstacleSeam = uStone.x * present * known * seamZone * smoothstep(0.3, 0.9, middle)
++                           * (0.3 + 0.7 * smoothstep(0.0, 0.08, seamHit) * (1.0 - smoothstep(0.08, 0.45, seamHit)));
+             // (the water churns white along the foot also between the waves, most when one hits; on the land only
+             // while the wave runs up)
+-            obstacleBurst = uStone.x * present * max(contact * mix(STONE_CHURN, 1.0, pulse), spray * pulse);
++            obstacleBurst = uStone.x * present
++                            * max(max(contact * mix(STONE_CHURN, 1.0, pulse), spray * pulse), crestFoam);
++            obstacleBurst = max(obstacleBurst, OBSTACLE_SEAM_FOAM * obstacleSeam);
+             obstacleBurstLand = uStone.x * present * pulse * max(contact, spray);
+         }
+     }
+@@ -562,6 +639,9 @@ const float SURF_LACE_WAVES = 16.0;
+         swell *= 1.0 - obstacleCalm;
+         detail *= 1.0 - obstacleCalm;
+     }
++    // (and the crest that steepens before it on its side of the sea: the slope away from it)
++    if(obstacleCrest != 0.0)
++        grad += obstacleCrest * obstacleSeaDir;
+ #endif
+ #if WATER_AT == WATER_AT_COLOR
+     if(uSurf.w > 0.0)
+@@ -604,10 +684,11 @@ const float SURF_LACE_WAVES = 16.0;
+                         min(uSurfRock.y * rockBurst * rockOpen * (1.0 - swamp) * (1.0 - ice)
+                             * smoothstep(0.3, 0.48, 0.55 + 0.5 * lace + 0.3 * detail + 0.25 * grain), 1.0) * 0.9);
+     }
+-    // (water_surf_stone: white water and spray at the foot of a stone, over the water)
++    // (water_surf_stone: white water and spray at the foot of a stone, over the water, as a torn lace)
+     if(obstacleBurst > 0.0)
+         color = mix(color, vec3(0.9, 0.94, 0.93) * (0.92 + 0.08 * grain),
+-                    min(obstacleBurst * (1.0 - swamp) * (1.0 - ice), 1.0) * 0.9);
++                    min(surfObstacleFoam(obstacleBurst, obstacleHit, obstacleSeaDir, footprint) * (1.0 - swamp)
++                            * (1.0 - ice), 1.0) * 0.92);
+ #endif
+ #if WATER_AT == WATER_AT_EDGE_FOAM
+         // Surf: a lace of foam where the water runs up the beach (water_surf)
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index 63b5f7972..ef3952935 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -166,9 +166,9 @@ const std::array<SliderPage, 10> sliderPages = {{
+    graphicsMod::reg::Key::water_surf_stone,
+    {{graphicsMod::reg::Key::water_surf_stone_percent, graphicsMod::reg::Key::water_surf_stone_reach_px,
+      graphicsMod::reg::Key::water_surf_stone_spray_px, graphicsMod::reg::Key::water_surf_stone_grain_percent,
+-     graphicsMod::reg::Key::water_surf_stone_spray_percent}},
++     graphicsMod::reg::Key::water_surf_stone_spray_percent, graphicsMod::reg::Key::water_surf_stone_border_percent}},
+    {{gettext_noop("Strength"), gettext_noop("Foot radius"), gettext_noop("Spray reach"), gettext_noop("Spray share"),
+-     gettext_noop("Spray opacity")}}},
++     gettext_noop("Spray opacity"), gettext_noop("Border stones")}}},
+   {gettext_noop("Far view workshops"),
+    graphicsMod::reg::Key::far_view_economy_plan,
+    {{graphicsMod::reg::Key::far_view_spot_radius, graphicsMod::reg::Key::far_view_opacity}},
+diff --git a/tests/s25Main/simple/testStoneSpray.cpp b/tests/s25Main/simple/testStoneSpray.cpp
+index db6c979fa..7f7522ab7 100644
+--- a/tests/s25Main/simple/testStoneSpray.cpp
++++ b/tests/s25Main/simple/testStoneSpray.cpp
+@@ -158,6 +158,13 @@ BOOST_AUTO_TEST_CASE(FootFollowsTheSprite)
+     BOOST_TEST(ss::getFootReach(foot, -1.f, 0.f) == 51.f, boost::test_tools::tolerance(1e-3f));
+     BOOST_TEST(ss::getFootReach(foot, 0.f, 1.f) == 10.f, boost::test_tools::tolerance(1e-3f));
+     BOOST_TEST(ss::getFootReach(foot, 0.f, 0.f) == 0.f);
++    // The foam at the impact lies along the face: a rock and a small stone at the shore keep the setting, a narrow
++    // border stone in the water gets patches no wider than its foot
++    BOOST_TEST(ss::getSprayFootPx(foot, 20.f) == 20.f);
++    BOOST_TEST(ss::getSprayFootPx(small, 20.f) == 20.f);
++    const auto border = ss::getFoot({6.f, 6.f, 4.f}, 5.f);
++    BOOST_TEST(ss::getSprayFootPx(border, 20.f) == 0.5f * static_cast<float>(border.left + border.right));
++    BOOST_TEST(ss::getSprayFootPx(border, 20.f) < 10.f);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(StonesAreCollectedPerFrame)
+diff --git a/tests/s25Main/simple/testWaterSurface.cpp b/tests/s25Main/simple/testWaterSurface.cpp
+index 7e68dd486..1b66daf6d 100644
+--- a/tests/s25Main/simple/testWaterSurface.cpp
++++ b/tests/s25Main/simple/testWaterSurface.cpp
+@@ -1524,10 +1524,12 @@ namespace ws = graphicsMod::waterSurface;
+ 
+ /// Uniforms of the water shader whatever the parts
+ const std::set<std::string> BASE_UNIFORMS = {
+-  "uBase",      "uCoast",        "uColor",      "uDark",    "uDepth",     "uEdge",        "uFloes",
+-  "uFlowPhase", "uFoam",         "uIceBreaks",  "uIceEdge", "uPeriod",    "uRiver",       "uRiverFlow",
+-  "uRot",       "uSeaColor",     "uShadeScale", "uShift",   "uSurf",      "uSurfTexture", "uSurfTextureSize",
+-  "uStone",     "uSwampShallow", "uSwampShift", "uTexture", "uWaveHeight"};
++  "uBase",        "uCoast",           "uColor",      "uDark",         "uDepth",
++  "uEdge",        "uFloes",           "uFlowPhase",  "uFoam",         "uIceBreaks",
++  "uIceEdge",     "uObstacleSea",     "uPeriod",     "uRiver",        "uRiverFlow",
++  "uRot",         "uSeaColor",        "uShadeScale", "uShift",        "uSurf",
++  "uSurfTexture", "uSurfTextureSize", "uStone",      "uSwampShallow", "uSwampShift",
++  "uTexture",     "uWaveHeight"};
+ /// Uniforms each part brings (bit i of the parts): only the variants with the part declare them
+ const std::array<std::set<std::string>, ws::NUM_PARTS> PART_UNIFORMS = {{
+   {"uSwell", "uSwellCapShift", "uSwellDrift", "uSwellK", "uSwellPhase", "uTrainBase", "uTrainK", "uTrainPhase",
+@@ -1830,9 +1832,12 @@ BOOST_AUTO_TEST_CASE(StonesAtTheShore)
+     namespace reg = graphicsMod::reg;
+     using K = reg::Key;
+     BOOST_TEST(reg::entry(K::water_surf_stone).defaultValue == 0);
+-    const std::array<K, 5> keys = {{K::water_surf_stone, K::water_surf_stone_percent, K::water_surf_stone_reach_px,
+-                                    K::water_surf_stone_spray_px, K::water_surf_stone_grain_percent}};
+-    std::array<int, 5> prev{};
++    // (the border stones in the water: a modest share by default)
++    BOOST_TEST(reg::entry(K::water_surf_stone_border_percent).defaultValue == 35);
++    const std::array<K, 6> keys = {{K::water_surf_stone, K::water_surf_stone_percent, K::water_surf_stone_reach_px,
++                                    K::water_surf_stone_spray_px, K::water_surf_stone_grain_percent,
++                                    K::water_surf_stone_border_percent}};
++    std::array<int, 6> prev{};
+     for(unsigned i = 0; i < keys.size(); i++)
+         prev[i] = reg::value(keys[i]);
+     const int surf = reg::value(K::water_surf);
+@@ -1845,7 +1850,9 @@ BOOST_AUTO_TEST_CASE(StonesAtTheShore)
+     reg::set(K::water_surf_stone_reach_px, 26);
+     reg::set(K::water_surf_stone_spray_px, 13);
+     reg::set(K::water_surf_stone_grain_percent, 80);
++    reg::set(K::water_surf_stone_border_percent, 40);
+     BOOST_TEST(ws::getStoneShore().on);
++    BOOST_TEST(ws::getStoneShore().border == 0.4f);
+     BOOST_TEST(ws::getStoneShore().strength == 0.5f);
+     BOOST_TEST(ws::getStoneShore().reachPx == 26.f);
+     BOOST_TEST(ws::getStoneShore().sprayPx == 13.f);
+@@ -1858,6 +1865,10 @@ BOOST_AUTO_TEST_CASE(StonesAtTheShore)
+     const glslTest::Interface fs = glslTest::parse(ws::getFragmentShader(ws::PART_SURF));
+     BOOST_TEST_REQUIRE(fs.uniforms.count("uStone") == 1u);
+     BOOST_TEST((fs.uniforms.at("uStone") == glslTest::Variable{"vec3", 0}));
++    // (an obstacle in the open water: the waves come against the run of the swell, a unit vector)
++    BOOST_TEST((fs.uniforms.at("uObstacleSea") == glslTest::Variable{"vec2", 0}));
++    const std::array<float, 2> wave = ws::getWaveDirection();
++    BOOST_TEST(std::hypot(wave[0], wave[1]) == 1.f, boost::test_tools::tolerance(1e-5f));
+ 
+     // The footprint of an obstacle in the texture of the surf distance: the signed distance to its edge, more than half
+     // inside, less outside, 0 beyond the range, nothing without obstacles; a wide foot covers more than a small one
+@@ -1907,6 +1918,17 @@ BOOST_AUTO_TEST_CASE(StonesAtTheShore)
+     BOOST_TEST(shore.getObstacleSerial() != serial);
+     BOOST_TEST(texel(9.3f, 7.4f * ws::ShoreDistance::SURF_ROW) > 128u);
+     BOOST_TEST(texel(3.3f, 7.4f * ws::ShoreDistance::SURF_ROW) > 128u);
++    // A weaker obstacle (like a border stone) reaches the waves over a shorter distance: the same inside, less outside;
++    // one without strength is none
++    const float row5 = 5.f * ws::ShoreDistance::SURF_ROW;
++    shore.setObstacles({ws::Obstacle{6.5f, row5, ws::Footprint{20, 20, 12, 12}, 1.f}});
++    const uint8_t fullCentre = texel(6.5f, row5), fullOut = texel(7.3f, row5);
++    BOOST_TEST(fullOut > 0u);
++    shore.setObstacles({ws::Obstacle{6.5f, row5, ws::Footprint{20, 20, 12, 12}, 0.35f}});
++    BOOST_TEST(texel(6.5f, row5) == fullCentre);
++    BOOST_TEST(texel(7.3f, row5) < fullOut);
++    shore.setObstacles({ws::Obstacle{6.5f, row5, ws::Footprint{20, 20, 12, 12}, 0.f}});
++    BOOST_TEST(shore.getObstacleTexture().empty());
+     // The distance of the ellipse: negative inside, 0 on its edge, positive outside, per side its own semi-axis
+     const ws::Footprint foot{56, 28, 14, 28};
+     BOOST_TEST(ws::getFootprintDistance(foot, 0.f, 0.f) < 0.f);

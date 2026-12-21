@@ -1,0 +1,252 @@
+From bce9e45f6c5f6b5eb16736b6e2d52db200e8c1dd Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 459/677] Graphics mod: the object hook tells the far view of
+ the wares a flag draws and of the sprites of a fight, so the far view no
+ longer includes the sprite hook
+
+---
+ libs/s25main/graphicsMod/ObjectHook.cpp       | 20 +++++++++++++
+ libs/s25main/graphicsMod/ObjectHook.h         | 26 ++++++++++++++++
+ .../graphicsMod/farview/FarViewGame.cpp       | 13 +++-----
+ .../s25main/graphicsMod/farview/FarViewGame.h | 30 +++++++++++--------
+ 4 files changed, 68 insertions(+), 21 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 1ad5c9f73..2b7c98378 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -550,6 +550,8 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+       isObjectDrawn_(!farView::hidesObject(frameContext(), captureMask::layerOf(obj), obj.getGOT())
+                      || highlight_.isHighlighted())
+ {
++    if(flagWares_.isActive())
++        flagWaresLight_.emplace();
+     // A tree shows the HD variant of its node in every state (swaying, growing, falling)
+     if(numTreeVariants > 1 && obj.getGOT() == GO_Type::Tree)
+         variant_.emplace(hdAssets::chooseVariant(pt, numTreeVariants));
+@@ -639,11 +641,29 @@ NodeScope::~NodeScope()
+         objectList::addOtherDraw();
+ }
+ 
++NodeScope::FlagWaresLight::FlagWaresLight() : scope_(*this) {}
++
++bool NodeScope::FlagWaresLight::replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned /*color*/)
++{
++    farView::FlagWaresScope::lightWare(bmp, origin);
++    return false;
++}
++
++FigureScope::FightSprites::FightSprites(farView::FightLight& fight) : fight_(fight), scope_(*this) {}
++
++void FigureScope::FightSprites::onSprite(const unsigned playerColor, const spriteHook::Arrays* arrays,
++                                         const GLsizei numVertices)
++{
++    fight_.onSprite(playerColor, arrays, numVertices);
++}
++
+ FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawPoint& pos, const MapPoint pt)
+     : list_(objectList::Kind::Figure, &world, &figure, nullptr, pt, pos), maskLayer_(figureLayer(figure)),
+       gbuffer_(frameContext(), world, figure, pos, pt), carrier_(frameContext(), figure, pos),
+       soldier_(frameContext(), figure, pos, pt), highlight_(frameContext(), figure, pt)
+ {
++    if(farView::FightLight* fight = soldier_.getFight())
++        fightSprites_.emplace(*fight);
+     if(castShadow::isActive())
+         ownShadow_.emplace(figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
+     if(figure.getGOT() == GO_Type::NofCatapultman)
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index c388003f0..a5b185694 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -84,12 +84,25 @@ public:
+     bool isObjectDrawn() const { return isObjectDrawn_; }
+ 
+ private:
++    /// While it lives, the far view lights the wares of a flag as the flag draws them (farView::FlagWaresScope), it
++    /// replaces none of them
++    class FlagWaresLight final : public spriteHook::Replacement
++    {
++    public:
++        FlagWaresLight();
++        bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned color) override;
++
++    private:
++        spriteHook::ReplaceScope scope_;
++    };
++
+     objectList::Scope list_;
+     captureMask::ScopedLayer maskLayer_;
+     wallLight::NodeScope wallLight_;
+     gbuffer::NodeScope gbuffer_;
+     farView::HighlightScope highlight_;
+     farView::FlagWaresScope flagWares_;
++    std::optional<FlagWaresLight> flagWaresLight_;
+     std::optional<castShadow::Caster> caster_;
+     std::optional<castShadow::Receiver> receiver_;
+     std::optional<castShadow::BodyScope> body_;
+@@ -124,11 +137,24 @@ public:
+     FigureScope& operator=(const FigureScope&) = delete;
+ 
+ private:
++    /// While it lives, the fight the military view lights is told of each sprite it draws (farView::FightLight)
++    class FightSprites final : public spriteHook::Observer
++    {
++    public:
++        explicit FightSprites(farView::FightLight& fight);
++        void onSprite(unsigned playerColor, const spriteHook::Arrays* arrays, GLsizei numVertices) override;
++
++    private:
++        farView::FightLight& fight_;
++        spriteHook::ObserveScope scope_;
++    };
++
+     objectList::Scope list_;
+     captureMask::ScopedLayer maskLayer_;
+     gbuffer::FigureScope gbuffer_;
+     farView::CarrierScope carrier_;
+     farView::SoldierScope soldier_;
++    std::optional<FightSprites> fightSprites_;
+     /// An animal lit in a work area of the workshops view
+     farView::HighlightScope highlight_;
+     std::optional<castShadow::OwnShadowScope> ownShadow_;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 23e77ac51..ee1482a43 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -436,25 +436,22 @@ FlagWaresScope::FlagWaresScope(const frame::FrameContext& context, const noBase&
+     const auto& flag = static_cast<const noFlag&>(object);
+     if(flag.getNumWares() == 0 || !isOwnLand(context.world.viewer->getPlayerId(), flag.getPlayer() + 1u))
+         return;
+-    light_.emplace();
+-    scope_.emplace(*light_);
++    isActive_ = true;
+ }
+ 
+ FlagWaresScope::~FlagWaresScope()
+ {
+-    if(!light_)
++    if(!isActive_)
+         return;
+-    scope_.reset();
+     mapLook::setHighlight(false);
+ }
+ 
+-bool FlagWaresScope::Light::replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned /*color*/)
++void FlagWaresScope::lightWare(const glArchivItem_Bitmap& bmp, const Position& origin)
+ {
+     const bool isLit = std::ranges::find(getChosenStacks(), &bmp) != getChosenStacks().end();
+     mapLook::setHighlight(isLit);
+     if(isLit)
+         overlay::add(goods::getWareSpot(static_cast<float>(origin.x), static_cast<float>(origin.y), false));
+-    return false;
+ }
+ 
+ namespace {
+@@ -537,7 +534,7 @@ namespace {
+ FightLight::FightLight(const DrawPoint& pos, std::vector<Fighter> fighters) : pos_(pos), fighters_(std::move(fighters))
+ {}
+ 
+-void FightLight::onSprite(const unsigned playerColor, const spriteHook::Arrays* arrays, const GLsizei numVertices)
++void FightLight::onSprite(const unsigned playerColor, const frame::SpriteArrays* arrays, const GLsizei numVertices)
+ {
+     // (a sprite without a player colour, the armour of a fighter, belongs to the fighter drawn before it)
+     if(playerColor == 0)
+@@ -621,7 +618,6 @@ SoldierScope::SoldierScope(const frame::FrameContext& context, const noBase& fig
+             if(std::ranges::none_of(fighters, [](const FightLight::Fighter& f) { return f.light.has_value(); }))
+                 return;
+             fight_.emplace(pos, std::move(fighters));
+-            observe_.emplace(*fight_);
+             return;
+         }
+         default: return;
+@@ -643,7 +639,6 @@ SoldierScope::~SoldierScope()
+ {
+     if(fight_)
+     {
+-        observe_.reset();
+         for(const Spot& spot : fight_->getSpots())
+             overlay::add(spot);
+         mapLook::setHighlight(false);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.h b/libs/s25main/graphicsMod/farview/FarViewGame.h
+index fa2b4898f..af2a596ca 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.h
+@@ -6,15 +6,17 @@
+ 
+ #include "DrawPoint.h"
+ #include "Point.h"
+-#include "graphicsMod/SpriteHook.h"
+ #include "graphicsMod/farview/FarViewMapTable.h"
+ #include "graphicsMod/farview/FarViewMilitaryPlan.h"
++#include "graphicsMod/frame/SpriteDraw.h"
+ #include "gameTypes/MapCoordinates.h"
++#include <glad/glad.h>
+ #include <cstdint>
+ #include <optional>
+ #include <vector>
+ 
+ class GameWorldBase;
++class glArchivItem_Bitmap;
+ enum class GO_Type : uint16_t;
+ namespace captureMask {
+ enum class Layer : uint8_t;
+@@ -60,15 +62,15 @@ public:
+     FlagWaresScope(const FlagWaresScope&) = delete;
+     FlagWaresScope& operator=(const FlagWaresScope&) = delete;
+ 
++    /// The flag has wares the view lights: while the scope lives, the object hook of the adapter tells lightWare of
++    /// each bitmap the flag draws
++    bool isActive() const { return isActive_; }
++    /// Highlights the bitmap of a ware drawn with its origin at origin if it is one of the chosen goods, as the flag
++    /// draws them one by one
++    static void lightWare(const glArchivItem_Bitmap& bmp, const Position& origin);
++
+ private:
+-    /// Highlights the bitmaps of the wares of the chosen goods as the flag draws them, one by one
+-    class Light final : public spriteHook::Replacement
+-    {
+-    public:
+-        bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned color) override;
+-    };
+-    std::optional<Light> light_;
+-    std::optional<spriteHook::ReplaceScope> scope_;
++    bool isActive_ = false;
+ };
+ 
+ /// GameWorldView draws a figure at pos: in the goods and roads view as a plan a carrier (a donkey, a boat) carrying a
+@@ -111,7 +113,7 @@ std::optional<SoldierLight> getSoldierLight(const GameWorldBase& world, const So
+ /// The two soldiers of a fight are drawn by the fight at its node (GO_Type::Fighting), not as figures. Told of the
+ /// sprites of the fight one by one, it highlights those of each fighter (by the colour of his player, a sprite without
+ /// one as the sprite before it: his armour) as he is lit and keeps where he is drawn for his spot.
+-class FightLight final : public spriteHook::Observer
++class FightLight final
+ {
+ public:
+     /// A fighter drawn in the colour of his player, lit as light (with his foot at the node; std::nullopt: not lit)
+@@ -122,7 +124,9 @@ public:
+     };
+     /// The fight drawn at pos (its node)
+     FightLight(const DrawPoint& pos, std::vector<Fighter> fighters);
+-    void onSprite(unsigned playerColor, const spriteHook::Arrays* arrays, GLsizei numVertices) override;
++    /// A sprite in playerColor (0: none) is drawn from numVertices vertices of arrays (nullptr: not known), told by the
++    /// object hook of the adapter
++    void onSprite(unsigned playerColor, const frame::SpriteArrays* arrays, GLsizei numVertices);
+     /// How much the sprite told last is highlighted, 0 not
+     float getHighlight() const;
+     /// The spots of the lit fighters drawn so far, each at his side of the node: of two the one drawn first stands left
+@@ -152,11 +156,13 @@ public:
+     ~SoldierScope();
+     SoldierScope(const SoldierScope&) = delete;
+     SoldierScope& operator=(const SoldierScope&) = delete;
++    /// The fight drawn, its fighters lit: the object hook of the adapter tells it of each sprite while the scope lives.
++    /// nullptr for none.
++    FightLight* getFight() { return fight_ ? &*fight_ : nullptr; }
+ 
+ private:
+     bool isLit_ = false;
+     std::optional<FightLight> fight_;
+-    std::optional<spriteHook::ObserveScope> observe_;
+ };
+ 
+ /// The object is one of the buildings the plan look of the far view highlights for the viewer (a player number): an

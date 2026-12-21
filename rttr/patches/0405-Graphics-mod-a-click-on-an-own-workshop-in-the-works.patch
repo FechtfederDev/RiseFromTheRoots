@@ -1,0 +1,1054 @@
+From 0eeed21f00bfa3585eced077437fc7facbd983d4 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 405/677] Graphics mod: a click on an own workshop in the
+ workshops view as a plan chooses it, and the roads to its nearest suppliers
+ and consumers light up with a pulse running the way the goods go, bronze to
+ it and patina from it; only own land the viewer sees (prototype)
+
+---
+ libs/s25main/desktops/dskGameInterface.cpp    |   2 +
+ libs/s25main/graphicsMod/WorldViewHook.cpp    |   5 +-
+ libs/s25main/graphicsMod/core/MathHelpers.h   |  10 +
+ .../graphicsMod/farview/FarViewBlueprint.cpp  |  76 ++--
+ .../graphicsMod/farview/FarViewBlueprint.h    |  13 +
+ .../graphicsMod/farview/FarViewGame.cpp       |   4 +
+ .../graphicsMod/farview/FarViewGoods.cpp      |  15 +-
+ .../farview/FarViewWorkshopChain.cpp          | 424 ++++++++++++++++++
+ .../farview/FarViewWorkshopChain.h            |  75 ++++
+ .../graphicsMod/languages/graphicsMod.pot     |  32 ++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  32 ++
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |   8 +-
+ .../integration/testFarViewWorkshopChain.cpp  |  97 ++++
+ .../simple/testFarViewWorkshopChain.cpp       |  40 ++
+ 14 files changed, 776 insertions(+), 57 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewWorkshopChain.cpp
+ create mode 100644 libs/s25main/graphicsMod/farview/FarViewWorkshopChain.h
+ create mode 100644 tests/s25Main/integration/testFarViewWorkshopChain.cpp
+ create mode 100644 tests/s25Main/simple/testFarViewWorkshopChain.cpp
+
+diff --git a/libs/s25main/desktops/dskGameInterface.cpp b/libs/s25main/desktops/dskGameInterface.cpp
+index fd8b67364..48c128ac0 100644
+--- a/libs/s25main/desktops/dskGameInterface.cpp
++++ b/libs/s25main/desktops/dskGameInterface.cpp
+@@ -30,6 +30,7 @@
+ #include "graphicsMod/SwitchNotice.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewSwitcher.h"
++#include "graphicsMod/farview/FarViewWorkshopChain.h"
+ #include "graphicsMod/ui/UiTheme.h"
+ #include "graphicsMod/zoom/HoldZoom.h"
+ #include "graphicsMod/zoom/SmoothZoom.h"
+@@ -773,6 +774,7 @@ bool dskGameInterface::msgLeftDown(const MouseCoords& mc)
+         } else if(isScrolling)
+             stopScrolling();
+ 
++        graphicsMod::farView::workshopChain::choose(worldViewer, gwv.getSelectedPt());
+         return contextClick(mc);
+ 
+     } else if(mc.num_tfingers < 2)
+diff --git a/libs/s25main/graphicsMod/WorldViewHook.cpp b/libs/s25main/graphicsMod/WorldViewHook.cpp
+index d2bd189a5..ec841c96b 100644
+--- a/libs/s25main/graphicsMod/WorldViewHook.cpp
++++ b/libs/s25main/graphicsMod/WorldViewHook.cpp
+@@ -14,6 +14,7 @@
+ #include "graphicsMod/farview/FarViewMilitaryPlan.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewWorkshopCauses.h"
++#include "graphicsMod/farview/FarViewWorkshopChain.h"
+ #include "graphicsMod/farview/FarViewWorkshops.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/maplook/MapLook.h"
+@@ -68,6 +69,7 @@ bool DrawScope::beginObjects()
+     farView::militaryPlan::beginFrame();
+     farView::workshops::beginFrame(frame::current(), view_);
+     farView::workshopCauses::beginFrame();
++    farView::workshopChain::beginFrame();
+     farView::observeGround(view_.getWorld(), view_.getViewer().getTerrainRenderer(), view_.getFirstPt(),
+                            view_.getLastPt());
+     // The views of the far view add the spots of the buildings round the drawn nodes (their glow reaches in)
+@@ -91,7 +93,8 @@ void DrawScope::endObjects()
+     mapLook::endObjects();
+     // The symbols of the troops of the military view over the map (after the sprites of the map look are collected)
+     farView::militaryPlan::drawTroops(frame::current());
+-    // The causes of a low productivity over the workshops of the workshops view
++    // The chain of the chosen workshop and the causes of a low productivity over the workshops of the workshops view
++    farView::workshopChain::draw(frame::current());
+     farView::workshopCauses::draw(frame::current());
+     profile_.emplace(frameProfile::Gui);
+ }
+diff --git a/libs/s25main/graphicsMod/core/MathHelpers.h b/libs/s25main/graphicsMod/core/MathHelpers.h
+index 50b566a5f..cc2deee59 100644
+--- a/libs/s25main/graphicsMod/core/MathHelpers.h
++++ b/libs/s25main/graphicsMod/core/MathHelpers.h
+@@ -50,6 +50,16 @@ inline unsigned wrapIndex(int v, unsigned size)
+     return static_cast<unsigned>(((v % s) + s) % s);
+ }
+ 
++/// A distance on the repeating map the short way across its edge (size is that of the map in the same unit)
++inline int wrapShortest(const int distance, const int size)
++{
++    if(2 * distance > size)
++        return distance - size;
++    if(-2 * distance > size)
++        return distance + size;
++    return distance;
++}
++
+ /// Value v wrapped into [0, period) for a positive period (phases, positions on the repeating map)
+ template<typename T>
+ T wrapPeriod(T v, T period)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+index 6c6f9b35a..ea6745da7 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+@@ -88,48 +88,6 @@ namespace {
+         }
+     }
+ 
+-    struct Way
+-    {
+-        const noFlag* previous = nullptr;
+-        const RoadSegment* segment = nullptr;
+-        unsigned length = 0;
+-    };
+-
+-    /// The shortest ways from a flag over the roads to all flags it reaches
+-    std::map<const noFlag*, Way> getWays(const noFlag& source)
+-    {
+-        std::map<const noFlag*, Way> ways;
+-        using Entry = std::pair<unsigned, const noFlag*>;
+-        std::priority_queue<Entry, std::vector<Entry>, std::greater<>> open;
+-        ways[&source] = Way{};
+-        open.emplace(0u, &source);
+-        while(!open.empty())
+-        {
+-            const auto [length, flag] = open.top();
+-            open.pop();
+-            if(length > ways[flag].length)
+-                continue;
+-            for(const Direction dir : helpers::EnumRange<Direction>{})
+-            {
+-                const RoadSegment* segment = flag->getRoute(dir);
+-                if(!segment)
+-                    continue;
+-                // (the road from a flag to its building ends in a building, not in a flag)
+-                const noRoadNode* end = segment->getF1() == flag ? segment->getF2() : segment->getF1();
+-                if(end->getGOT() != GO_Type::Flag)
+-                    continue;
+-                const auto* other = static_cast<const noFlag*>(end);
+-                const unsigned total = length + segment->getLength();
+-                const auto found = ways.find(other);
+-                if(found != ways.end() && found->second.length <= total)
+-                    continue;
+-                ways[other] = Way{flag, segment, total};
+-                open.emplace(total, other);
+-            }
+-        }
+-        return ways;
+-    }
+-
+     void search(Cache& c, const GameWorldViewer& viewer)
+     {
+         c.edges.clear();
+@@ -189,6 +147,40 @@ namespace {
+     }
+ } // namespace
+ 
++std::map<const noFlag*, Way> getWays(const noFlag& source)
++{
++    std::map<const noFlag*, Way> ways;
++    using Entry = std::pair<unsigned, const noFlag*>;
++    std::priority_queue<Entry, std::vector<Entry>, std::greater<>> open;
++    ways[&source] = Way{};
++    open.emplace(0u, &source);
++    while(!open.empty())
++    {
++        const auto [length, flag] = open.top();
++        open.pop();
++        if(length > ways[flag].length)
++            continue;
++        for(const Direction dir : helpers::EnumRange<Direction>{})
++        {
++            const RoadSegment* segment = flag->getRoute(dir);
++            if(!segment)
++                continue;
++            // (the road from a flag to its building ends in a building, not in a flag)
++            const noRoadNode* end = segment->getF1() == flag ? segment->getF2() : segment->getF1();
++            if(end->getGOT() != GO_Type::Flag)
++                continue;
++            const auto* other = static_cast<const noFlag*>(end);
++            const unsigned total = length + segment->getLength();
++            const auto found = ways.find(other);
++            if(found != ways.end() && found->second.length <= total)
++                continue;
++            ways[other] = Way{flag, segment, total};
++            open.emplace(total, other);
++        }
++    }
++    return ways;
++}
++
+ Params getParams()
+ {
+     const auto share = [](const reg::Key key) { return static_cast<float>(reg::value(key)) / 100.f; };
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+index d6c798350..ce9ae6926 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.h
+@@ -7,10 +7,13 @@
+ #include "gameTypes/BuildingType.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include "gameTypes/MapTypes.h"
++#include <map>
+ #include <utility>
+ #include <vector>
+ 
+ class GameWorldViewer;
++class noFlag;
++class RoadSegment;
+ namespace graphicsMod::farView::goods {
+ struct ChainPlace;
+ }
+@@ -67,6 +70,16 @@ struct GoldSegment
+ std::vector<std::pair<MapPoint, MapPoint>> getThreadPieces(const GoldSegment& segment);
+ /// The segments of the gold roads of the last search (GoldRoads)
+ const std::vector<GoldSegment>& getGoldSegments();
++/// The shortest way over the roads to a flag: the flag before it on the way, the segment of road from that one to it
++/// and the length of the way
++struct Way
++{
++    const noFlag* previous = nullptr;
++    const RoadSegment* segment = nullptr;
++    unsigned length = 0;
++};
++/// The shortest ways from a flag over the roads to all flags it reaches (not into a building at the end of a road)
++std::map<const noFlag*, Way> getWays(const noFlag& source);
+ /// The place of a type of building in the chain of the goods and roads view of the last search (GoldRoads)
+ const goods::ChainPlace& getChainPlace(BuildingType type);
+ 
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 233fb28c5..e2ae8b408 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -27,6 +27,7 @@
+ #include "graphicsMod/farview/FarViewOverlay.h"
+ #include "graphicsMod/farview/FarViewRenderer.h"
+ #include "graphicsMod/farview/FarViewWorkshopCauses.h"
++#include "graphicsMod/farview/FarViewWorkshopChain.h"
+ #include "graphicsMod/farview/FarViewWorkshops.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/maplook/MapLook.h"
+@@ -560,6 +561,9 @@ void observeObject(const frame::FrameContext& context, const GameWorldBase& worl
+     // Only what the viewer owns: the strength and the productivity of others are no business of the viewer
+     if(!isOwnLand(context.world.viewer->getPlayerId(), owner + 1u))
+         return;
++    if(showsEconomyPlan())
++        workshopChain::addDrawn(static_cast<const noBaseBuilding&>(object).getPos(),
++                                PointF(static_cast<float>(pos.x), static_cast<float>(pos.y)));
+     if(object.getGOT() == GO_Type::NobUsual && showsEconomyPlan())
+     {
+         const auto& building = static_cast<const nobUsual&>(object);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+index 1cfa10e7d..4be8cd76d 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+@@ -12,6 +12,7 @@
+ #include "graphicsMod/GraphicsModSwitches.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/chronicle/ChronicleEffects.h"
++#include "graphicsMod/core/MathHelpers.h"
+ #include "graphicsMod/farview/FarViewBlueprint.h"
+ #include "graphicsMod/farview/FarViewMilitary.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+@@ -150,16 +151,6 @@ namespace {
+         return std::nullopt;
+     }
+ 
+-    /// A distance on the map the short way across its edge (size is that of the map in the same unit)
+-    int wrapShortest(const int distance, const int size)
+-    {
+-        if(2 * distance > size)
+-            return distance - size;
+-        if(-2 * distance > size)
+-            return distance + size;
+-        return distance;
+-    }
+-
+     /// After how many links (1 for a consumer of the good itself) a type of building consumes what the chain of good
+     /// makes, up to maxLinks
+     std::optional<unsigned> getConsumeLinks(const GoodType good, const BuildingType type, const unsigned maxLinks)
+@@ -713,8 +704,8 @@ void drawThreads(const frame::FrameContext& context, const GameWorldBase& world)
+     const Position mapSize(world.getWidth() * TR_W, world.getHeight() * TR_H);
+     const auto getWay = [&](const MapPoint a, const MapPoint b) {
+         Position way = world.getNodePos(b) - world.getNodePos(a);
+-        way.x = wrapShortest(way.x, mapSize.x);
+-        way.y = wrapShortest(way.y, mapSize.y);
++        way.x = math::wrapShortest(way.x, mapSize.x);
++        way.y = math::wrapShortest(way.y, mapSize.y);
+         return PointF(static_cast<float>(way.x), static_cast<float>(way.y));
+     };
+     const double seconds = overlay::getSeconds();
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWorkshopChain.cpp b/libs/s25main/graphicsMod/farview/FarViewWorkshopChain.cpp
+new file mode 100644
+index 000000000..a22acc8af
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewWorkshopChain.cpp
+@@ -0,0 +1,424 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewWorkshopChain.h"
++#include "BuildingRegister.h"
++#include "EventManager.h"
++#include "GamePlayer.h"
++#include "RTTR_Assert.h"
++#include "RoadSegment.h"
++#include "buildings/nobBaseWarehouse.h"
++#include "buildings/nobUsual.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/farview/FarViewBlueprint.h"
++#include "graphicsMod/farview/FarViewGoods.h"
++#include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/farview/FarViewOverlay.h"
++#include "graphicsMod/farview/FarViewWorkshops.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "graphicsMod/maplook/MapLook.h"
++#include "graphicsMod/ui/UiMenuTreeMotion.h"
++#include "graphicsMod/ui/UiPainter.h"
++#include "graphicsMod/ui/UiTokens.h"
++#include "helpers/EnumRange.h"
++#include "world/GameWorldBase.h"
++#include "world/GameWorldViewer.h"
++#include "nodeObjs/noFlag.h"
++#include "gameTypes/GO_Type.h"
++#include "gameData/MapConsts.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <cmath>
++#include <limits>
++
++namespace graphicsMod::farView::workshopChain {
++
++namespace {
++    namespace tok = uiTokens;
++    namespace motion = uiMenuTree::motion;
++
++    /// Game frames between two searches of the links (a second at the normal speed)
++    constexpr unsigned SEARCH_PERIOD_GF = 20;
++    /// At most this many links to consumers: a farm feeds four types of them
++    constexpr size_t MAX_CONSUMERS = 6;
++    /// Width of the lit road, of the pulse and of its glow in pixels of the interface
++    constexpr float ROAD_PX = 3.f;
++    constexpr float PULSE_PX = 4.f;
++    constexpr float GLOW_PX = 14.f;
++    /// Share of the opacity of the lit road and of the glow of the pulse
++    constexpr float ROAD_SHARE = 0.45f;
++    constexpr float GLOW_SHARE = 0.35f;
++    /// Length of the pulse and the speed it runs at, in pixels of the interface and per second
++    constexpr float PULSE_LENGTH_PX = 60.f;
++    constexpr float PULSE_SPEED_PX = 240.f;
++    /// Radius of the light round the chosen workshop and round its partners in pixels of the interface
++    constexpr float CHOSEN_PX = 46.f;
++    constexpr float PARTNER_PX = 26.f;
++    /// The goods go to the chosen workshop in bronze and from it in patina (as the consumers of the goods and roads
++    /// view)
++    constexpr tok::Rgba SUPPLY(0xf2, 0xb8, 0x5a, 0xff);
++    constexpr tok::Rgba DELIVERY(0x58, 0xd0, 0xb0, 0xff);
++    constexpr tok::Rgba CHOSEN(0xff, 0xe2, 0xa8, 0xff);
++    /// Depth of the chain of the goods and roads view in which a building needs a good straight on
++    constexpr goods::Depth DIRECT{0, 1};
++
++    struct State
++    {
++        std::optional<MapPoint> chosen;
++        /// The links found last, for the world, the game frame period and the chosen workshop
++        const GameWorldBase* world = nullptr;
++        unsigned period = 0;
++        bool isValid = false;
++        std::vector<Link> links;
++        /// A building drawn in this frame, to place the chain from
++        std::optional<std::pair<MapPoint, PointF>> anchor;
++    };
++
++    State& state()
++    {
++        static State s;
++        return s;
++    }
++
++    /// The nodes of the way over the roads from the flag to the source of the ways, both flags included
++    std::vector<MapPoint> getWayNodes(const GameWorldBase& world, const std::map<const noFlag*, blueprint::Way>& ways,
++                                      const noFlag* to)
++    {
++        std::vector<MapPoint> nodes{to->getPos()};
++        for(auto it = ways.find(to); it != ways.end() && it->second.segment; it = ways.find(it->second.previous))
++        {
++            const RoadSegment& segment = *it->second.segment;
++            std::vector<MapPoint> along{segment.getF1()->getPos()};
++            for(unsigned i = 0; i < segment.getLength(); i++)
++                along.push_back(world.getNeighbour(along.back(), segment.getRoute(i)));
++            // (the way runs from the flag back to the one before it)
++            if(segment.getF1() == it->first)
++                along.erase(along.begin());
++            else
++            {
++                along.pop_back();
++                std::reverse(along.begin(), along.end());
++            }
++            nodes.insert(nodes.end(), along.begin(), along.end());
++        }
++        return nodes;
++    }
++
++    /// A partner found: its building and the length of the way to it
++    struct Found
++    {
++        const noBaseBuilding* building = nullptr;
++        unsigned length = std::numeric_limits<unsigned>::max();
++    };
++
++    void keepNearer(Found& found, const noBaseBuilding& building, const std::map<const noFlag*, blueprint::Way>& ways)
++    {
++        const auto it = ways.find(building.getFlag());
++        if(it != ways.end() && it->second.length < found.length)
++            found = Found{&building, it->second.length};
++    }
++
++    Link makeLink(const GameWorldBase& world, const std::map<const noFlag*, blueprint::Way>& ways,
++                  const noBaseBuilding& building, const noBaseBuilding& partner, const bool isSupply,
++                  const GoodType good)
++    {
++        // From the partner to the chosen workshop, turned round for a delivery
++        Link link{isSupply, good, {partner.getPos()}};
++        const std::vector<MapPoint> way = getWayNodes(world, ways, partner.getFlag());
++        link.nodes.insert(link.nodes.end(), way.begin(), way.end());
++        link.nodes.push_back(building.getPos());
++        if(!isSupply)
++            std::reverse(link.nodes.begin(), link.nodes.end());
++        return link;
++    }
++
++    /// The points of the nodes of a link in pixels of the world, placed from the anchor drawn
++    std::vector<PointF> getPoints(const GameWorldBase& world, const std::pair<MapPoint, PointF>& anchor,
++                                  const std::vector<MapPoint>& nodes)
++    {
++        const Position mapSize(world.getWidth() * TR_W, world.getHeight() * TR_H);
++        const auto getWay = [&](const MapPoint a, const MapPoint b) {
++            Position way = world.getNodePos(b) - world.getNodePos(a);
++            way.x = math::wrapShortest(way.x, mapSize.x);
++            way.y = math::wrapShortest(way.y, mapSize.y);
++            return PointF(static_cast<float>(way.x), static_cast<float>(way.y));
++        };
++        std::vector<PointF> points;
++        points.reserve(nodes.size());
++        PointF pos = anchor.second + getWay(anchor.first, nodes.front());
++        for(size_t i = 0; i < nodes.size(); i++)
++        {
++            if(i > 0)
++                pos = pos + getWay(nodes[i - 1], nodes[i]);
++            points.push_back(pos);
++        }
++        return points;
++    }
++
++    /// The parts of a link the viewer may see: runs of nodes on his own land that he sees
++    std::vector<std::vector<size_t>> getSeenRuns(const GameWorldViewer& viewer, const std::vector<MapPoint>& nodes)
++    {
++        std::vector<std::vector<size_t>> runs(1);
++        for(size_t i = 0; i < nodes.size(); i++)
++        {
++            const bool isSeen = viewer.getVisibility(nodes[i]) == Visibility::Visible
++                                && isOwnLand(viewer.getPlayerId(), viewer.getWorld().getNode(nodes[i]).owner);
++            if(isSeen)
++                runs.back().push_back(i);
++            else if(!runs.back().empty())
++                runs.emplace_back();
++        }
++        if(runs.back().empty())
++            runs.pop_back();
++        return runs;
++    }
++} // namespace
++
++Params getParams()
++{
++    return Params{static_cast<float>(reg::value(reg::Key::far_view_workshop_chain_percent)) / 100.f,
++                  static_cast<float>(reg::value(reg::Key::far_view_workshop_chain_pulse_percent)) / 100.f,
++                  static_cast<float>(std::max(1, reg::value(reg::Key::far_view_workshop_chain_period_s)))};
++}
++
++std::vector<GoodType> getInputs(const BuildingType type)
++{
++    std::vector<GoodType> inputs;
++    for(const GoodType good : goods::GOODS)
++    {
++        const goods::ChainPlace place = goods::getPlace(good, type, DIRECT);
++        if(place.role == ChainRole::Consumer && place.stage == 1)
++            inputs.push_back(good);
++    }
++    return inputs;
++}
++
++std::vector<GoodType> getOutputs(const BuildingType type)
++{
++    std::vector<GoodType> outputs;
++    for(const GoodType good : goods::GOODS)
++    {
++        if(goods::getPlace(good, type, DIRECT).role == ChainRole::Producer)
++            outputs.push_back(good);
++    }
++    return outputs;
++}
++
++std::vector<BuildingType> getProducers(const GoodType good)
++{
++    std::vector<BuildingType> types;
++    for(const BuildingType type : helpers::EnumRange<BuildingType>{})
++    {
++        if(goods::getPlace(good, type, DIRECT).role == ChainRole::Producer)
++            types.push_back(type);
++    }
++    return types;
++}
++
++std::vector<BuildingType> getConsumers(const GoodType good)
++{
++    std::vector<BuildingType> types;
++    for(const BuildingType type : helpers::EnumRange<BuildingType>{})
++    {
++        const goods::ChainPlace place = goods::getPlace(good, type, DIRECT);
++        if(place.role == ChainRole::Consumer && place.stage == 1)
++            types.push_back(type);
++    }
++    return types;
++}
++
++std::vector<Link> getLinks(const GameWorldBase& world, const GamePlayer& player, const nobUsual& building,
++                           const size_t maxConsumers)
++{
++    std::vector<Link> links;
++    const std::map<const noFlag*, blueprint::Way> ways = blueprint::getWays(*building.getFlag());
++    const BuildingRegister& buildings = player.getBuildingRegister();
++    const auto nearestStore = [&](const std::optional<GoodType> holding) {
++        Found found;
++        for(const nobBaseWarehouse* store : buildings.getStorehouses())
++        {
++            if(!holding || store->getNumVisualWares(*holding) > 0)
++                keepNearer(found, *store, ways);
++        }
++        return found;
++    };
++    for(const GoodType good : getInputs(building.getBuildingType()))
++    {
++        Found found;
++        for(const BuildingType type : getProducers(good))
++        {
++            for(const nobUsual* producer : buildings.getBuildings(type))
++            {
++                if(producer != &building)
++                    keepNearer(found, *producer, ways);
++            }
++        }
++        if(!found.building)
++            found = nearestStore(good);
++        if(found.building)
++            links.push_back(makeLink(world, ways, building, *found.building, true, good));
++    }
++    std::vector<std::pair<Found, GoodType>> deliveries;
++    for(const GoodType good : getOutputs(building.getBuildingType()))
++    {
++        bool hasConsumer = false;
++        for(const BuildingType type : getConsumers(good))
++        {
++            Found found;
++            for(const nobUsual* consumer : buildings.getBuildings(type))
++            {
++                if(consumer != &building)
++                    keepNearer(found, *consumer, ways);
++            }
++            if(found.building)
++            {
++                deliveries.emplace_back(found, good);
++                hasConsumer = true;
++            }
++        }
++        // (what no workshop needs goes to a store, as stones and boards to the building sites)
++        if(!hasConsumer)
++        {
++            const Found store = nearestStore(std::nullopt);
++            if(store.building)
++                deliveries.emplace_back(store, good);
++        }
++    }
++    std::stable_sort(deliveries.begin(), deliveries.end(),
++                     [](const auto& a, const auto& b) { return a.first.length < b.first.length; });
++    if(deliveries.size() > maxConsumers)
++        deliveries.resize(maxConsumers);
++    for(const auto& [found, good] : deliveries)
++        links.push_back(makeLink(world, ways, building, *found.building, false, good));
++    return links;
++}
++
++void choose(const GameWorldViewer& viewer, const MapPoint pt)
++{
++    State& s = state();
++    if(!showsEconomyPlan() || getParams().opacity <= 0.f)
++        return;
++    const auto* building = viewer.getWorld().getSpecObj<nobUsual>(pt);
++    if(building && building->getGOT() == GO_Type::NobUsual && building->getPlayer() == viewer.getPlayerId())
++    {
++        if(s.chosen != building->getPos())
++            s.isValid = false;
++        s.chosen = building->getPos();
++    } else
++        forget();
++}
++
++std::optional<MapPoint> getChosen()
++{
++    return state().chosen;
++}
++
++void forget()
++{
++    state().chosen.reset();
++    state().isValid = false;
++    state().links.clear();
++}
++
++void beginFrame()
++{
++    state().anchor.reset();
++}
++
++void addDrawn(const MapPoint pt, const PointF& pos)
++{
++    State& s = state();
++    // (the chosen workshop places it best: no wrap of the map lies between it and its roads)
++    if(s.chosen && (!s.anchor || pt == *s.chosen))
++        s.anchor.emplace(pt, pos);
++}
++
++void draw(const frame::FrameContext& context)
++{
++    State& s = state();
++    const Params p = getParams();
++    if(!s.chosen || !s.anchor || !showsEconomyPlan() || p.opacity <= 0.f || !context.world.viewer
++       || !mapLook::isGlowing(context))
++        return;
++    const GameWorldViewer& viewer = *context.world.viewer;
++    const GameWorldBase& world = viewer.getWorld();
++    const auto* building = world.getSpecObj<nobUsual>(*s.chosen);
++    // (the workshop burnt down or was taken)
++    if(!building || building->getGOT() != GO_Type::NobUsual || building->getPlayer() != viewer.getPlayerId())
++    {
++        forget();
++        return;
++    }
++    const unsigned period = world.getEvMgr().getCurrentGF() / SEARCH_PERIOD_GF;
++    if(!s.isValid || s.world != &world || s.period != period)
++    {
++        s.links = getLinks(world, world.getPlayer(viewer.getPlayerId()), *building, MAX_CONSUMERS);
++        s.world = &world;
++        s.period = period;
++        s.isValid = true;
++    }
++    const float perPixel = workshops::getWorldPxPerInterfacePx(context);
++    const float scale = context.world.zoom * context.world.screenPerView;
++    const auto seconds = static_cast<float>(std::fmod(overlay::getSeconds(), 1000.0));
++    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_CURRENT_BIT);
++    glEnable(GL_BLEND);
++    // The chain shines: its light is added to the map
++    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
++    const std::vector<PointF> chosen = getPoints(world, *s.anchor, {*s.chosen});
++    uiPainter::glow(chosen.front(), CHOSEN_PX * perPixel, tok::withAlpha(CHOSEN, p.opacity));
++    for(const Link& link : s.links)
++    {
++        const tok::Rgba color = link.isSupply ? SUPPLY : DELIVERY;
++        const std::vector<PointF> points = getPoints(world, *s.anchor, link.nodes);
++        const PointF partner = link.isSupply ? points.front() : points.back();
++        const MapPoint partnerPt = link.isSupply ? link.nodes.front() : link.nodes.back();
++        if(viewer.getVisibility(partnerPt) == Visibility::Visible)
++            uiPainter::glow(partner, PARTNER_PX * perPixel, tok::withAlpha(color, p.opacity));
++        // The pulse runs along the whole way: those to the workshop arrive when those from it leave
++        const std::vector<float> lengths = motion::getArcLengths(points);
++        const motion::Pulse pulse{link.isSupply ? 0.f : p.period / 2.f, p.period, PULSE_SPEED_PX * perPixel,
++                                  PULSE_LENGTH_PX * perPixel};
++        const std::optional<motion::Span> span =
++          p.pulse > 0.f ? motion::getPulse(pulse, lengths.back(), seconds) : std::nullopt;
++        for(const std::vector<size_t>& run : getSeenRuns(viewer, link.nodes))
++        {
++            if(run.size() < 2)
++                continue;
++            std::vector<PointF> part;
++            std::vector<float> partLengths;
++            for(const size_t i : run)
++            {
++                part.push_back(points[i]);
++                partLengths.push_back(lengths[i]);
++            }
++            uiPainter::taperedLine(part, std::vector<float>(part.size(), ROAD_PX * perPixel),
++                                   tok::withAlpha(color, p.opacity * ROAD_SHARE), scale);
++            if(!span || span->to <= partLengths.front() || span->from >= partLengths.back())
++                continue;
++            // (the lengths of the part start where the part starts on the way)
++            const motion::Span inPart{std::max(span->from, partLengths.front()) - partLengths.front(),
++                                      std::min(span->to, partLengths.back()) - partLengths.front()};
++            for(float& length : partLengths)
++                length -= lengths[run.front()];
++            const std::vector<PointF> lit = motion::cutPolyline(part, partLengths, inPart);
++            if(lit.size() < 2)
++                continue;
++            // A glow round the pulse, brightest at its head
++            const std::vector<float> litLengths = motion::getArcLengths(lit);
++            std::vector<float> glowWidths(lit.size()), widths(lit.size());
++            for(size_t i = 0; i < lit.size(); i++)
++            {
++                const float along = litLengths.back() > 0.f ? litLengths[i] / litLengths.back() : 1.f;
++                glowWidths[i] = GLOW_PX * perPixel * along;
++                widths[i] = PULSE_PX * perPixel * along;
++            }
++            uiPainter::taperedLine(lit, glowWidths, tok::withAlpha(color, p.opacity * p.pulse * GLOW_SHARE), scale);
++            uiPainter::taperedLine(lit, widths, tok::withAlpha(CHOSEN, p.opacity * p.pulse), scale);
++        }
++    }
++    glPopAttrib();
++}
++
++} // namespace graphicsMod::farView::workshopChain
+diff --git a/libs/s25main/graphicsMod/farview/FarViewWorkshopChain.h b/libs/s25main/graphicsMod/farview/FarViewWorkshopChain.h
+new file mode 100644
+index 000000000..08e5d50f2
+--- /dev/null
++++ b/libs/s25main/graphicsMod/farview/FarViewWorkshopChain.h
+@@ -0,0 +1,75 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "gameTypes/BuildingType.h"
++#include "gameTypes/GoodTypes.h"
++#include "gameTypes/MapCoordinates.h"
++#include <optional>
++#include <vector>
++
++class GameWorldBase;
++class GameWorldViewer;
++class GamePlayer;
++class nobUsual;
++namespace graphicsMod::frame {
++struct FrameContext;
++}
++
++/// The chain of the workshop chosen in the workshops view as a plan: a click on an own workshop chooses it, and the
++/// roads to its nearest suppliers and to its nearest consumers light up with a pulse running along them the way the
++/// goods go, in bronze to it and in patina from it. Display only: reads the buildings, stores and roads of the viewer.
++namespace graphicsMod::farView::workshopChain {
++
++/// The values of the settings in their units
++struct Params
++{
++    float opacity; ///< "far_view_workshop_chain_percent" as a share, 0 no chain
++    float pulse;   ///< "far_view_workshop_chain_pulse_percent" as a share, 0 the roads only
++    float period;  ///< "far_view_workshop_chain_period_s": seconds from one pulse to the next
++};
++Params getParams();
++
++/// The goods a type of building needs (it consumes them in the chain of the goods and roads view)
++std::vector<GoodType> getInputs(BuildingType type);
++/// The goods a type of building makes
++std::vector<GoodType> getOutputs(BuildingType type);
++/// The types of buildings that make the good (no stores)
++std::vector<BuildingType> getProducers(GoodType good);
++/// The types of buildings that need the good straight on (no stores)
++std::vector<BuildingType> getConsumers(GoodType good);
++
++/// The way of a good between the chosen workshop and one of its partners: the nodes from the building it leaves over
++/// the roads to the building it goes to
++struct Link
++{
++    bool isSupply; ///< to the chosen workshop, else from it
++    GoodType good;
++    std::vector<MapPoint> nodes;
++};
++/// The links of the workshop: for each good it needs the nearest own workshop making it over the roads (else the
++/// nearest store holding it), for each good it makes the nearest own workshop of each type needing it (else the nearest
++/// store), at most maxConsumers of those, the nearest first
++std::vector<Link> getLinks(const GameWorldBase& world, const GamePlayer& player, const nobUsual& building,
++                           size_t maxConsumers);
++
++/// A click of the viewer on the node pt of the map: in the workshops view as a plan it chooses the own workshop there
++/// and forgets the one before if there is none (the click goes on to the game as before)
++void choose(const GameWorldViewer& viewer, MapPoint pt);
++/// The node of the workshop chosen, none if none is
++std::optional<MapPoint> getChosen();
++/// Forgets the chosen workshop
++void forget();
++
++/// The frame starts: no building drawn yet
++void beginFrame();
++/// A building of the viewer at pt is drawn at pos (pixels of the world as the objects are drawn): the chain is placed
++/// from it
++void addDrawn(MapPoint pt, const PointF& pos);
++/// The roads of the chain with their pulses over the map of the far view, in the matrices of the objects
++void draw(const frame::FrameContext& context);
++
++} // namespace graphicsMod::farView::workshopChain
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index a57b759e9..6c2ea856a 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2886,3 +2886,35 @@ msgstr ""
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Size of the causes (px)"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Chain of the chosen workshop"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: opacity in percent of the roads to the nearest suppliers and consumers of the workshop chosen by a click (0 no chain)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Pulse of the chain"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: brightness in percent of the pulse running along the roads of the chain the way the goods go, bronze to the workshop and patina from it (0 no pulse)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: seconds from one pulse along the roads of the chain to the next"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Chain (percent)"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Pulse of the chain (percent)"
++msgstr ""
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Period of the chain (s)"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index a5a929ec4..a3fa1ab38 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2886,3 +2886,35 @@ msgstr "Ursachen unter (Prozent)"
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Size of the causes (px)"
+ msgstr "Größe der Ursachen (px)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Chain of the chosen workshop"
++msgstr "Kette des gewählten Betriebs"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: opacity in percent of the roads to the nearest suppliers and consumers of the workshop chosen by a click (0 no chain)"
++msgstr "Betriebe als Plan: Deckkraft in Prozent der Wege zu den nächsten Zulieferern und Abnehmern des per Klick gewählten Betriebs (0 keine Kette)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Pulse of the chain"
++msgstr "Puls der Kette"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: brightness in percent of the pulse running along the roads of the chain the way the goods go, bronze to the workshop and patina from it (0 no pulse)"
++msgstr "Betriebe als Plan: Helligkeit in Prozent des Pulses, der in Flussrichtung der Waren über die Wege der Kette läuft, Bronze zum Betrieb hin, Patina von ihm weg (0 kein Puls)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Workshops view as a plan: seconds from one pulse along the roads of the chain to the next"
++msgstr "Betriebe als Plan: Sekunden von einem Puls über die Wege der Kette bis zum nächsten"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Chain (percent)"
++msgstr "Kette (Prozent)"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Pulse of the chain (percent)"
++msgstr "Puls der Kette (Prozent)"
++
++#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
++msgid "Period of the chain (s)"
++msgstr "Periode der Kette (s)"
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index 59d9dea5b..228d0f9fe 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -186,12 +186,16 @@ const std::array<SliderPage, 11> sliderPages = {{
+      graphicsMod::reg::Key::far_view_workshop_pulse_percent, graphicsMod::reg::Key::far_view_workshop_pulse_period_s,
+      graphicsMod::reg::Key::far_view_workshop_area_percent, graphicsMod::reg::Key::far_view_workshop_look,
+      graphicsMod::reg::Key::far_view_workshop_plinth_ornament, graphicsMod::reg::Key::far_view_workshop_plinth_px,
+-     graphicsMod::reg::Key::far_view_workshop_cause_below_percent, graphicsMod::reg::Key::far_view_workshop_cause_px}},
++     graphicsMod::reg::Key::far_view_workshop_cause_below_percent, graphicsMod::reg::Key::far_view_workshop_cause_px,
++     graphicsMod::reg::Key::far_view_workshop_chain_percent,
++     graphicsMod::reg::Key::far_view_workshop_chain_pulse_percent,
++     graphicsMod::reg::Key::far_view_workshop_chain_period_s}},
+    {{gettext_noop("Radius of the spots (nodes)"), gettext_noop("Opacity of the spots (tenths)"),
+      gettext_noop("Pulse (percent)"), gettext_noop("Period of the pulse (s)"), gettext_noop("Work areas (percent)"),
+      gettext_noop("Look of the productivity (0 to 3)"), gettext_noop("Ornament of the plate (0 gears, 1 ears)"),
+      gettext_noop("Width of the plate (px)"), gettext_noop("Causes below (percent)"),
+-     gettext_noop("Size of the causes (px)")}}},
++     gettext_noop("Size of the causes (px)"), gettext_noop("Chain (percent)"),
++     gettext_noop("Pulse of the chain (percent)"), gettext_noop("Period of the chain (s)")}}},
+ }};
+ 
+ /// The page and the class of the colour balance shown last, kept for the next time the window opens
+diff --git a/tests/s25Main/integration/testFarViewWorkshopChain.cpp b/tests/s25Main/integration/testFarViewWorkshopChain.cpp
+new file mode 100644
+index 000000000..8d4dab5ea
+--- /dev/null
++++ b/tests/s25Main/integration/testFarViewWorkshopChain.cpp
+@@ -0,0 +1,97 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "GamePlayer.h"
++#include "buildings/nobUsual.h"
++#include "factories/BuildingFactory.h"
++#include "graphicsMod/farview/FarViewWorkshopChain.h"
++#include "worldFixtures/CreateEmptyWorld.h"
++#include "worldFixtures/WorldFixture.h"
++#include <boost/test/unit_test.hpp>
++#include <vector>
++
++namespace chain = graphicsMod::farView::workshopChain;
++
++namespace {
++/// Two players, the workshops five nodes east and west of the headquarters of the first
++using ChainFixture = WorldFixture<CreateEmptyWorld, 2, 40, 40>;
++
++constexpr unsigned VIEWER = 0;
++constexpr size_t MAX_CONSUMERS = 6;
++
++nobUsual& buildConnected(ChainFixture& fixture, const BuildingType type, const int dx)
++{
++    GameWorld& world = fixture.world;
++    const MapPoint hq = world.getPlayer(VIEWER).getHQPos();
++    const MapPoint pt(static_cast<MapCoord>(hq.x + dx), hq.y);
++    auto* building = dynamic_cast<nobUsual*>(BuildingFactory::createBuilding(world, type, pt, VIEWER, Nation::Romans));
++    BOOST_TEST_REQUIRE(building);
++    world.BuildRoad(VIEWER, false, world.getNeighbour(pt, Direction::SouthEast),
++                    std::vector<Direction>(std::abs(dx), dx > 0 ? Direction::West : Direction::East));
++    return *building;
++}
++
++/// Each node of the link follows the one before it on the map
++bool isContinuous(const GameWorldBase& world, const chain::Link& link)
++{
++    for(size_t i = 1; i < link.nodes.size(); i++)
++    {
++        if(world.calcDistance(link.nodes[i - 1], link.nodes[i]) != 1)
++            return false;
++    }
++    return true;
++}
++} // namespace
++
++BOOST_AUTO_TEST_SUITE(FarViewWorkshopChainWorldSuite)
++
++BOOST_FIXTURE_TEST_CASE(ASawmillAloneGetsItsWoodFromTheStoreAndDeliversToIt, ChainFixture)
++{
++    addStartResources();
++    const nobUsual& sawmill = buildConnected(*this, BuildingType::Sawmill, 5);
++    const MapPoint hq = world.getPlayer(VIEWER).getHQPos();
++    const std::vector<chain::Link> links = chain::getLinks(world, world.getPlayer(VIEWER), sawmill, MAX_CONSUMERS);
++    BOOST_TEST_REQUIRE(links.size() == 2u);
++    BOOST_TEST(links[0].isSupply);
++    BOOST_TEST((links[0].good == GoodType::Wood));
++    BOOST_TEST((links[0].nodes.front() == hq));
++    BOOST_TEST((links[0].nodes.back() == sawmill.getPos()));
++    BOOST_TEST(isContinuous(world, links[0]));
++    BOOST_TEST(!links[1].isSupply);
++    BOOST_TEST((links[1].good == GoodType::Boards));
++    BOOST_TEST((links[1].nodes.front() == sawmill.getPos()));
++    BOOST_TEST((links[1].nodes.back() == hq));
++    BOOST_TEST(isContinuous(world, links[1]));
++}
++
++BOOST_FIXTURE_TEST_CASE(AWoodcutterSuppliesTheSawmillBeforeTheStore, ChainFixture)
++{
++    addStartResources();
++    const nobUsual& sawmill = buildConnected(*this, BuildingType::Sawmill, 5);
++    const nobUsual& woodcutter = buildConnected(*this, BuildingType::Woodcutter, -5);
++    const std::vector<chain::Link> links = chain::getLinks(world, world.getPlayer(VIEWER), sawmill, MAX_CONSUMERS);
++    BOOST_TEST_REQUIRE(!links.empty());
++    BOOST_TEST(links[0].isSupply);
++    BOOST_TEST((links[0].nodes.front() == woodcutter.getPos()));
++    BOOST_TEST((links[0].nodes.back() == sawmill.getPos()));
++    BOOST_TEST(isContinuous(world, links[0]));
++    // The woodcutter delivers to the sawmill
++    const std::vector<chain::Link> fromWoodcutter =
++      chain::getLinks(world, world.getPlayer(VIEWER), woodcutter, MAX_CONSUMERS);
++    BOOST_TEST_REQUIRE(fromWoodcutter.size() == 1u);
++    BOOST_TEST(!fromWoodcutter[0].isSupply);
++    BOOST_TEST((fromWoodcutter[0].nodes.back() == sawmill.getPos()));
++}
++
++BOOST_FIXTURE_TEST_CASE(AWorkshopWithoutRoadsHasNoLinks, ChainFixture)
++{
++    addStartResources();
++    const MapPoint pt = world.getPlayer(VIEWER).getHQPos() + MapPoint(5, 0);
++    auto* sawmill = dynamic_cast<nobUsual*>(
++      BuildingFactory::createBuilding(world, BuildingType::Sawmill, pt, VIEWER, Nation::Romans));
++    BOOST_TEST_REQUIRE(sawmill);
++    BOOST_TEST(chain::getLinks(world, world.getPlayer(VIEWER), *sawmill, MAX_CONSUMERS).empty());
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testFarViewWorkshopChain.cpp b/tests/s25Main/simple/testFarViewWorkshopChain.cpp
+new file mode 100644
+index 000000000..0a3763ef9
+--- /dev/null
++++ b/tests/s25Main/simple/testFarViewWorkshopChain.cpp
+@@ -0,0 +1,40 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/farview/FarViewWorkshopChain.h"
++#include "helpers/containerUtils.h"
++#include <boost/test/unit_test.hpp>
++#include <vector>
++
++namespace chain = graphicsMod::farView::workshopChain;
++
++BOOST_AUTO_TEST_SUITE(FarViewWorkshopChainSuite)
++
++BOOST_AUTO_TEST_CASE(ASawmillNeedsWoodAndMakesBoards)
++{
++    BOOST_TEST((chain::getInputs(BuildingType::Sawmill) == std::vector<GoodType>{GoodType::Wood}));
++    BOOST_TEST((chain::getOutputs(BuildingType::Sawmill) == std::vector<GoodType>{GoodType::Boards}));
++}
++
++BOOST_AUTO_TEST_CASE(AWoodcutterNeedsNothing)
++{
++    BOOST_TEST(chain::getInputs(BuildingType::Woodcutter).empty());
++    BOOST_TEST((chain::getOutputs(BuildingType::Woodcutter) == std::vector<GoodType>{GoodType::Wood}));
++}
++
++BOOST_AUTO_TEST_CASE(TheWoodcutterSuppliesTheSawmill)
++{
++    BOOST_TEST(helpers::contains(chain::getProducers(GoodType::Wood), BuildingType::Woodcutter));
++    BOOST_TEST(helpers::contains(chain::getConsumers(GoodType::Wood), BuildingType::Sawmill));
++    BOOST_TEST(!helpers::contains(chain::getConsumers(GoodType::Wood), BuildingType::Woodcutter));
++}
++
++BOOST_AUTO_TEST_CASE(AMineNeedsFood)
++{
++    const std::vector<GoodType> inputs = chain::getInputs(BuildingType::CoalMine);
++    for(const GoodType food : {GoodType::Fish, GoodType::Meat, GoodType::Bread})
++        BOOST_TEST(helpers::contains(inputs, food));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

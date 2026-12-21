@@ -1,0 +1,317 @@
+From 932e3d90020070067b2363d6f936c52f857810d4 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 280/677] Graphics mod: the colour pass of the map look draws
+ the overlay of the views over the ground only, not over buildings, trees and
+ figures (prototype)
+
+---
+ .../graphicsMod/farview/FarViewGame.cpp       |  5 +-
+ .../s25main/graphicsMod/farview/FarViewGame.h |  4 +-
+ .../maplook/MapLook.colour.frag.glsl          | 25 +++++--
+ libs/s25main/graphicsMod/maplook/MapLook.cpp  | 71 ++++++++++++++-----
+ libs/s25main/graphicsMod/maplook/MapLook.h    |  3 -
+ 5 files changed, 77 insertions(+), 31 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 86f25230a..11d0b7b77 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -7,9 +7,9 @@
+ #include "buildings/nobMilitary.h"
+ #include "buildings/nobUsual.h"
+ #include "figures/nofPassiveSoldier.h"
++#include "graphicsMod/farview/FarViewOverlay.h"
+ #include "graphicsMod/farview/FarViewRenderer.h"
+ #include "graphicsMod/frame/FrameContext.h"
+-#include "graphicsMod/maplook/MapLook.h"
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldViewer.h"
+ #include "nodeObjs/noBase.h"
+@@ -26,6 +26,7 @@ namespace {
+         for(const nofPassiveSoldier& soldier : building.getTroops())
+             facts.soldiersByRank[std::min<unsigned>(soldier.getRank(), NUM_RANKS - 1)]++;
+         facts.coinsAccepted = !building.isGoldDisabled();
++        facts.reachNodes = building.getMilitaryRadius();
+         return facts;
+     }
+ } // namespace
+@@ -67,7 +68,7 @@ void observeObject(const frame::FrameContext& context, const GameWorldBase& worl
+     facts.y = static_cast<float>(pos.y);
+     facts.color = world.getPlayer(owner).color;
+     for(const Spot& spot : renderer->getSpots(facts))
+-        mapLook::addSpot(context, spot.x, spot.y, spot.radius, spot.strength, spot.color);
++        overlay::add(spot);
+ }
+ 
+ } // namespace graphicsMod::farView
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.h b/libs/s25main/graphicsMod/farview/FarViewGame.h
+index d692a368b..25608b24f 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.h
+@@ -15,8 +15,8 @@ struct FrameContext;
+ namespace graphicsMod::farView {
+ 
+ /// An object the world view draws, with its foot at pos: if it is one of the own buildings of the viewer and the far
+-/// view shows a view that draws for it, the spots of that view go into the glow of the map look. Reads the game state
+-/// only, of the buildings of the viewer and nothing of other players (so nothing the fog of war hides).
++/// view shows a view that draws for it, the spots of that view go into the overlay of the far view (FarViewOverlay).
++/// Reads the game state only, of the buildings of the viewer and nothing of other players (so nothing the fog of war hides).
+ void observeObject(const frame::FrameContext& context, const GameWorldBase& world, const noBase& object,
+                    const DrawPoint& pos);
+ 
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl b/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
+index 81621fd4e..d0d64e7fb 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
++++ b/libs/s25main/graphicsMod/maplook/MapLook.colour.frag.glsl
+@@ -32,12 +32,14 @@ const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+ // colours stay and only the light is added
+ uniform int style;
+ #include "maplook/MapLook.sepia.glsl"
++#include "farview/FarViewOverlay.glsl"
+ 
+ void main()
+ {
+     vec2 uv = gl_FragCoord.xy * invSize;
+     vec3 rgb = texture2D(image, uv).rgb;
+-    vec3 covered = texture2D(cover, uv).rgb;
++    vec4 coverTexel = texture2D(cover, uv);
++    vec3 covered = coverTexel.rgb;
+     float luma = dot(rgb, LUMA);
+     float high = max(rgb.r, max(rgb.g, rgb.b));
+     float low = min(rgb.r, min(rgb.g, rgb.b));
+@@ -55,13 +57,26 @@ void main()
+     keep = mix(keep, 1.0, covered.r);
+     float shift = (luma - pivot) * (contrast - 1.0) * (1.0 - covered.r);
+     vec3 grey = luma * paper;
+-    vec3 roadLit = roadLight * (covered.b * (1.0 - covered.r));
++    // Only the ground takes the light of the roads and the overlay of the views: not what stands on it (coverTexel.a holds
++    // every object, covered.r those that keep their colour)
++    float ground = 1.0 - max(covered.r, coverTexel.a);
++    vec3 roadLit = roadLight * (covered.b * ground);
+     vec3 glowLit = texture2D(glow, uv).rgb;
+     vec3 light = roadLit + glowLit;
++    vec3 result;
+     if(style == 1)
+-        gl_FragColor = vec4(clamp(sepiaPlan(uv, rgb, covered, player, roadLit, glowLit), 0.0, 1.0), 1.0);
++        result = clamp(sepiaPlan(uv, rgb, covered, player, roadLit, glowLit), 0.0, 1.0);
+     else if(style == 2)
+-        gl_FragColor = vec4(clamp(rgb + light, 0.0, 1.0), 1.0);
++        result = clamp(rgb + light, 0.0, 1.0);
+     else
+-        gl_FragColor = vec4(clamp(grey + (rgb - grey) * keep + shift + light, 0.0, 1.0), 1.0);
++        result = clamp(grey + (rgb - grey) * keep + shift + light, 0.0, 1.0);
++    if(fvCount > 0)
++    {
++        vec4 ink;
++        vec3 add;
++        vec3 mark;
++        fvOverlay(planOrigin + gl_FragCoord.xy * planScale, ink, add, mark);
++        result = result * (1.0 - ink.a * ground) + (ink.rgb + add) * ground + mark;
++    }
++    gl_FragColor = vec4(clamp(result, 0.0, 1.0), 1.0);
+ }
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.cpp b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+index da1166806..736418148 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.cpp
++++ b/libs/s25main/graphicsMod/maplook/MapLook.cpp
+@@ -16,6 +16,7 @@
+ #include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/core/MathHelpers.h"
+ #include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/farview/FarViewOverlay.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/frame/SpriteDraw.h"
+ #include "graphicsMod/roadglow/RoadGlow.h"
+@@ -90,6 +91,8 @@ namespace {
+         unsigned texture;
+         float minAlpha;
+         captureMask::Layer layer;
++        /// Only for the cover of the ground (trees, rocks): not an object that keeps its colour
++        bool onlyCover;
+         size_t first;
+         size_t count;
+     };
+@@ -117,6 +120,9 @@ namespace {
+         /// The objects of this frame are kept for the colours and the mask of the far view (isFarView at beginObjects
+         /// of the image)
+         bool spritesCollected = false;
++        /// The objects that do not keep their colour are collected too, for the cover of the ground (the overlay of the
++        /// views of the far view lies on the ground only)
++        bool coverObjects = false;
+         std::vector<Sprite> sprites;
+         std::vector<GLfloat> spriteVertices, spriteTexCoords;
+         std::vector<GLfloat> vertices, texCoords;
+@@ -565,8 +571,15 @@ namespace {
+ 
+     /// The sprites kept into red of the bound target: for the cover by their opacity above their alpha test, as
+     /// layers flat with the value of their layer where they are a body (red only)
+-    void drawSprites(State& s, const bool asLayers)
++    enum class SpriteMode
+     {
++        Cover,  ///< the objects that keep their colour into red
++        Layers, ///< those as flat layers
++        Alpha   ///< all collected objects into the alpha of the target by their opacity (cover of the ground)
++    };
++    void drawSprites(State& s, const SpriteMode mode)
++    {
++        const bool asLayers = mode == SpriteMode::Layers;
+         if(s.sprites.empty())
+             return;
+         // The sprites keep their vertices where they were collected: sorted by texture, alpha test and layer in place
+@@ -601,6 +614,8 @@ namespace {
+                 if(sprite.texture != first.texture || sprite.minAlpha != first.minAlpha
+                    || (asLayers && sprite.layer != first.layer))
+                     break;
++                if(sprite.onlyCover && mode != SpriteMode::Alpha)
++                    continue;
+                 const auto from = static_cast<std::ptrdiff_t>(sprite.first * 2u);
+                 const auto to = static_cast<std::ptrdiff_t>((sprite.first + sprite.count) * 2u);
+                 s.vertices.insert(s.vertices.end(), s.spriteVertices.begin() + from, s.spriteVertices.begin() + to);
+@@ -615,10 +630,13 @@ namespace {
+                 glAlphaFunc(GL_GREATER, first.minAlpha);
+                 glColor4f(1.f, 0.f, 0.f, 1.f);
+             }
+-            glBindTexture(GL_TEXTURE_2D, first.texture);
+-            glVertexPointer(2, GL_FLOAT, 0, s.vertices.data());
+-            glTexCoordPointer(2, GL_FLOAT, 0, s.texCoords.data());
+-            glDrawArrays(GL_QUADS, 0, static_cast<GLsizei>(s.vertices.size() / 2u));
++            if(!s.vertices.empty())
++            {
++                glBindTexture(GL_TEXTURE_2D, first.texture);
++                glVertexPointer(2, GL_FLOAT, 0, s.vertices.data());
++                glTexCoordPointer(2, GL_FLOAT, 0, s.texCoords.data());
++                glDrawArrays(GL_QUADS, 0, static_cast<GLsizei>(s.vertices.size() / 2u));
++            }
+             s.vertices.clear();
+             s.texCoords.clear();
+             begin = end;
+@@ -646,8 +664,17 @@ namespace {
+         glClear(GL_COLOR_BUFFER_BIT);
+         if(colouring)
+         {
++            // The roads and the objects that keep their colour into the colours of the cover, the opacity of all objects
++            // into its alpha
++            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+             drawRoads(g, s);
+-            drawSprites(s, false);
++            drawSprites(s, SpriteMode::Cover);
++            if(s.coverObjects)
++            {
++                glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
++                drawSprites(s, SpriteMode::Alpha);
++            }
++            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         }
+         g.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, g.glowFbo.get());
+         glClear(GL_COLOR_BUFFER_BIT);
+@@ -697,8 +724,8 @@ namespace {
+         return plan;
+     }
+ 
+-    void drawColour(Gl& g, const Params& p, const Plan& plan, const Colours& playerColours, unsigned width,
+-                    unsigned height)
++    void drawColour(Gl& g, const State& s, const Params& p, const Plan& plan, const Colours& playerColours,
++                    unsigned width, unsigned height)
+     {
+         glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_VIEWPORT_BIT);
+         glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+@@ -732,6 +759,7 @@ namespace {
+         glUniform1f(g.planStrong, plan.isStrong ? 1.f : 0.f);
+         glUniform2fv(g.planOrigin, 1, plan.origin.data());
+         glUniform2fv(g.planScale, 1, plan.scale.data());
++        farView::overlay::upload(g.program.get(), s.mapOffset);
+         glBegin(GL_QUADS);
+         glVertex2f(-1.f, -1.f);
+         glVertex2f(1.f, -1.f);
+@@ -794,6 +822,13 @@ namespace {
+         return layer == captureMask::Layer::Building || layer == captureMask::Layer::Flag
+                || layer == captureMask::Layer::Figure;
+     }
++
++    /// What is drawn now stands on the ground, so the overlay of a view leaves it free: trees, rocks and the like
++    bool coversGround(const captureMask::Layer layer)
++    {
++        return layer == captureMask::Layer::Tree || layer == captureMask::Layer::Nature
++               || layer == captureMask::Layer::Other;
++    }
+ } // namespace
+ 
+ static_assert(static_cast<int>(MAX_STAGE) == reg::entry(reg::Key::map_look).maxValue);
+@@ -899,7 +934,9 @@ void beginObjects(const frame::FrameContext& context, const DrawPoint& mapOffset
+     s.spriteVertices.clear();
+     s.spriteTexCoords.clear();
+     s.spritesCollected = isFarView(context);
++    s.coverObjects = farView::isEnabled() && farView::current() != farView::View::Off;
+     s.mapOffset = mapOffset;
++    farView::overlay::begin();
+ }
+ 
+ void addStone(const frame::FrameContext& context, const float x, const float y, const float dx, const float dy,
+@@ -926,13 +963,6 @@ void addFlag(const frame::FrameContext& context, const float x, const float y, c
+                             .color = color});
+ }
+ 
+-void addSpot(const frame::FrameContext& context, const float x, const float y, const float radius, const float strength,
+-             const unsigned color)
+-{
+-    addLight(context,
+-             Light{.x = x, .y = y, .dx = 0.f, .dy = 0.f, .radius = radius, .strength = strength, .color = color});
+-}
+-
+ bool isGlowing(const frame::FrameContext& context)
+ {
+     return isMapStage(context) && context.farViewGlowShare() > 0.f;
+@@ -988,7 +1018,9 @@ float getRoadLightRadius(const float screenPerWorld, const unsigned roadStage)
+ void addSprite(const unsigned texture, const int numVertices, const float minAlpha, const frame::SpriteArrays* arrays)
+ {
+     State& s = state();
+-    if(!s.spritesCollected || numVertices <= 0 || !keepsColour(captureMask::getLayer())
++    const captureMask::Layer layer = captureMask::getLayer();
++    const bool onlyCover = !keepsColour(layer);
++    if(!s.spritesCollected || numVertices <= 0 || (onlyCover && !(s.coverObjects && coversGround(layer)))
+        || frame::current().isMaskPass())
+         return;
+     const GLfloat* vertices = arrays ? arrays->vertices : nullptr;
+@@ -1008,7 +1040,8 @@ void addSprite(const unsigned texture, const int numVertices, const float minAlp
+     const auto count = static_cast<size_t>(numVertices);
+     s.sprites.push_back(Sprite{.texture = texture,
+                                .minAlpha = minAlpha,
+-                               .layer = captureMask::getLayer(),
++                               .layer = layer,
++                               .onlyCover = onlyCover,
+                                .first = s.spriteVertices.size() / 2u,
+                                .count = count});
+     s.spriteVertices.insert(s.spriteVertices.end(), vertices, vertices + (count * 2u));
+@@ -1038,7 +1071,7 @@ void drawObjectLayers()
+     glEnableClientState(GL_VERTEX_ARRAY);
+     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+     glDisableClientState(GL_COLOR_ARRAY);
+-    drawSprites(s, true);
++    drawSprites(s, SpriteMode::Layers);
+     glBindTexture(GL_TEXTURE_2D, 0);
+     glPopClientAttrib();
+     glPopAttrib();
+@@ -1080,7 +1113,7 @@ void apply(const frame::FrameContext& context)
+         p.roadGlow = 0.f;
+     const Plan plan = getPlan(context, s.mapOffset, viewport[2], viewport[3]);
+     drawTargets(g, s, p, isColouring(context), static_cast<GLuint>(prevFbo));
+-    drawColour(g, p, plan, getLightColours(s.lights), width, height);
++    drawColour(g, s, p, plan, getLightColours(s.lights), width, height);
+     clearFrame(s);
+     // The texture cache of the video driver: texture 0 is bound
+     VIDEODRIVER.bindTexture(0);
+diff --git a/libs/s25main/graphicsMod/maplook/MapLook.h b/libs/s25main/graphicsMod/maplook/MapLook.h
+index 39953cf7f..bca2cdadf 100644
+--- a/libs/s25main/graphicsMod/maplook/MapLook.h
++++ b/libs/s25main/graphicsMod/maplook/MapLook.h
+@@ -143,9 +143,6 @@ bool isColouring(const frame::FrameContext& context);
+ void addStone(const frame::FrameContext& context, float x, float y, float dx, float dy, unsigned color);
+ /// A flag with its foot at (x, y) of a player with color is drawn
+ void addFlag(const frame::FrameContext& context, float x, float y, unsigned color);
+-/// A round light of a view of the far view (graphicsMod/farview): centre (x, y) and radius in pixels as the objects
+-/// draw them, strength 0 to 1, colour 0xAARRGGBB (alpha ignored). Only while the glow of the far view is shown.
+-void addSpot(const frame::FrameContext& context, float x, float y, float radius, float strength, unsigned color);
+ /// Lights collected in this frame
+ const std::vector<Light>& getLights();
+ 

@@ -1,0 +1,194 @@
+From 01951c9a286abbdb705e410a0c200bb781c70911 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 553/677] Video drivers: vertical sync by the SDL2 driver
+ itself, so it also works on Wayland, and the state of the window (bugfix)
+
+The extensions VideoDriverWrapper loads do not reach Wayland: glXSwapIntervalSGI fails there with a nonzero
+result, which counted as success, so the game ran without any limit (thousands of frames per second).
+
+The driver offers both through the optional interface IWindowDriver (driver/WindowDriver.h), so IVideoDriver
+stays as it is; the SDL2 driver implements it in SdlWindowWatch.h. A driver without it keeps the old behaviour.
+---
+ extras/videoDrivers/SDL2/SdlWindowWatch.h   | 56 +++++++++++++++++++++
+ extras/videoDrivers/SDL2/VideoSDL2.cpp      |  1 +
+ extras/videoDrivers/SDL2/VideoSDL2.h        |  3 +-
+ libs/driver/include/driver/WindowDriver.h   | 51 +++++++++++++++++++
+ libs/s25main/drivers/VideoDriverWrapper.cpp |  3 ++
+ 5 files changed, 113 insertions(+), 1 deletion(-)
+ create mode 100644 extras/videoDrivers/SDL2/SdlWindowWatch.h
+ create mode 100644 libs/driver/include/driver/WindowDriver.h
+
+diff --git a/extras/videoDrivers/SDL2/SdlWindowWatch.h b/extras/videoDrivers/SDL2/SdlWindowWatch.h
+new file mode 100644
+index 000000000..d98e57f64
+--- /dev/null
++++ b/extras/videoDrivers/SDL2/SdlWindowWatch.h
+@@ -0,0 +1,56 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "driver/WindowDriver.h"
++#include <SDL.h>
++#include <algorithm>
++
++/// Vertical sync and the state of an SDL window for the SDL2 driver
++class SdlWindowWatch : public IWindowDriver
++{
++public:
++    bool setVSync(bool enabled) override { return SDL_GL_SetSwapInterval(enabled ? 1 : 0) == 0; }
++
++    WindowState getWindowState() const override
++    {
++        WindowState state = state_;
++        state.timeSinceInput = std::chrono::milliseconds(SDL_GetTicks() - lastInputTicks_);
++        return state;
++    }
++
++protected:
++    /// To be called for every event before it is handled
++    void watchEvent(const SDL_Event& ev, SDL_Window* window)
++    {
++        // Keyboard, mouse, controller and touch
++        if(ev.type >= SDL_KEYDOWN && ev.type < SDL_CLIPBOARDUPDATE)
++            lastInputTicks_ = SDL_GetTicks();
++        else if(ev.type == SDL_WINDOWEVENT)
++            update(window);
++    }
++
++private:
++    /// Read the state of the window and of its display
++    void update(SDL_Window* window)
++    {
++        const auto flags = SDL_GetWindowFlags(window);
++        const bool hasFocus = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
++        // A window that never got the focus (e.g. without a window system) counts as seen
++        hadFocus_ = hadFocus_ || hasFocus;
++        state_.isHidden = hadFocus_ && (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) != 0;
++        state_.isInBackground = hadFocus_ && !hasFocus;
++        SDL_DisplayMode mode;
++        const int display = SDL_GetWindowDisplayIndex(window);
++        state_.refreshRate = (display >= 0 && SDL_GetCurrentDisplayMode(display, &mode) == 0) ?
++                               static_cast<unsigned>(std::max(0, mode.refresh_rate)) :
++                               0u;
++    }
++
++    WindowState state_;
++    bool hadFocus_ = false;
++    /// SDL_GetTicks of the last input of the player
++    Uint32 lastInputTicks_ = 0;
++};
+diff --git a/extras/videoDrivers/SDL2/VideoSDL2.cpp b/extras/videoDrivers/SDL2/VideoSDL2.cpp
+index ee6433675..88e380125 100644
+--- a/extras/videoDrivers/SDL2/VideoSDL2.cpp
++++ b/extras/videoDrivers/SDL2/VideoSDL2.cpp
+@@ -346,6 +346,7 @@ bool VideoSDL2::messageLoop()
+     SDL_Event ev;
+     while(SDL_PollEvent(&ev))
+     {
++        watchEvent(ev, window);
+         switch(ev.type)
+         {
+             default: break;
+diff --git a/extras/videoDrivers/SDL2/VideoSDL2.h b/extras/videoDrivers/SDL2/VideoSDL2.h
+index d77a93b40..e31a1f163 100644
+--- a/extras/videoDrivers/SDL2/VideoSDL2.h
++++ b/extras/videoDrivers/SDL2/VideoSDL2.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include "SdlWindowWatch.h"
+ #include "driver/PointerHold.h"
+ #include "driver/VideoDriver.h"
+ #include <SDL.h>
+@@ -11,7 +12,7 @@
+ class VideoDriverLoaderInterface;
+ struct VideoMode;
+ 
+-class VideoSDL2 final : public VideoDriver
++class VideoSDL2 final : public VideoDriver, public SdlWindowWatch
+ {
+     void cleanUp();
+ 
+diff --git a/libs/driver/include/driver/WindowDriver.h b/libs/driver/include/driver/WindowDriver.h
+new file mode 100644
+index 000000000..ff5aaed66
+--- /dev/null
++++ b/libs/driver/include/driver/WindowDriver.h
+@@ -0,0 +1,51 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "VideoInterface.h"
++#include <boost/config.hpp>
++#include <chrono>
++
++/// What a video driver knows about the window, its display and the player, so that no more frames are drawn than seen.
++/// A driver that does not know one of it leaves the default: the frames are drawn as always.
++struct WindowState
++{
++    /// Nothing of the window is seen (minimized)
++    bool isHidden = false;
++    /// The player uses another window
++    bool isInBackground = false;
++    /// Refresh rate of the display in Hz, 0 if unknown
++    unsigned refreshRate = 0;
++    /// Time since the last input of the player
++    std::chrono::milliseconds timeSinceInput{0};
++};
++
++/// Optional interface of a video driver besides IVideoDriver: vertical sync and the state of the window
++class BOOST_SYMBOL_VISIBLE IWindowDriver
++{
++public:
++    virtual ~IWindowDriver() = default;
++
++    /// Let swapBuffers wait for the vertical sync of the display. False if the driver cannot set that
++    virtual bool setVSync(bool enabled) = 0;
++    virtual WindowState getWindowState() const = 0;
++};
++
++namespace windowDriver {
++/// State of the window of the driver, the default for a driver without IWindowDriver
++inline WindowState getState(const IVideoDriver* driver)
++{
++    const auto* windowDriver = dynamic_cast<const IWindowDriver*>(driver);
++    return windowDriver ? windowDriver->getWindowState() : WindowState();
++}
++
++/// Vertical sync set by the driver itself. The extensions of OpenGL for it do not reach every window system, e.g. none
++/// on Wayland. False if the driver cannot set it (or has no IWindowDriver)
++inline bool setVSync(IVideoDriver* driver, bool enabled)
++{
++    auto* windowDriver = dynamic_cast<IWindowDriver*>(driver);
++    return windowDriver && windowDriver->setVSync(enabled);
++}
++} // namespace windowDriver
+diff --git a/libs/s25main/drivers/VideoDriverWrapper.cpp b/libs/s25main/drivers/VideoDriverWrapper.cpp
+index b22d979e2..e56de5610 100644
+--- a/libs/s25main/drivers/VideoDriverWrapper.cpp
++++ b/libs/s25main/drivers/VideoDriverWrapper.cpp
+@@ -6,6 +6,7 @@
+ #include "FrameCounter.h"
+ #include "WindowManager.h"
+ #include "driver/VideoInterface.h"
++#include "driver/WindowDriver.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/ui/UiFooter.h"
+ #include "helpers/containerUtils.h"
+@@ -274,6 +275,8 @@ Extent VideoDriverWrapper::calcPreferredTextureSize(const Extent& minSize) const
+ 
+ bool VideoDriverWrapper::setHwVSync(bool enabled)
+ {
++    if(windowDriver::setVSync(videodriver.get(), enabled))
++        return true;
+     if(!wglSwapIntervalEXT)
+         return false;
+     return wglSwapIntervalEXT(enabled ? 1 : 0) != 0;

@@ -1,0 +1,893 @@
+From 26366f874f1f27e4c2be39bbbdb2d22107c46f89 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 025/677] Graphics mod: wall light
+
+---
+ libs/s25main/graphicsMod/WallLight.cpp        | 549 ++++++++++++++++++
+ libs/s25main/graphicsMod/WallLight.h          | 229 ++++++++
+ .../light/WallLight.filter.frag.glsl          |  46 ++
+ .../graphicsMod/light/WallLight.vert.glsl     |   9 +
+ libs/s25main/graphicsMod/light/switches.inc   |   9 +
+ 5 files changed, 842 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/WallLight.cpp
+ create mode 100644 libs/s25main/graphicsMod/WallLight.h
+ create mode 100644 libs/s25main/graphicsMod/light/WallLight.filter.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/light/WallLight.vert.glsl
+
+diff --git a/libs/s25main/graphicsMod/WallLight.cpp b/libs/s25main/graphicsMod/WallLight.cpp
+new file mode 100644
+index 000000000..cad166627
+--- /dev/null
++++ b/libs/s25main/graphicsMod/WallLight.cpp
+@@ -0,0 +1,549 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/WallLight.h"
++#include "CaptureMask.h"
++#include "graphicsMod/MaskProgram.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "hd/HdAssets.h"
++#include "world/GameWorldBase.h"
++#include "s25util/Log.h"
++#include <algorithm>
++#include <cmath>
++#include <stdexcept>
++#include <string>
++
++namespace graphicsMod::wallLight {
++
++namespace {
++    struct Gl
++    {
++        bool tried = false;
++        gl::Program filterProgram;
++        GLint filterInvSize = -1, filterK = -1, filterKBright = -1, filterShoulder = -1, filterRange = -1,
++              filterView = -1;
++        /// 1x1 map of the neutral value 128 for objects without a map on a shaded slope (created on first use)
++        gl::Texture neutralTexture;
++    };
++
++    struct State
++    {
++        int k = 0;
++        bool view = false;
++        /// Share kept by the far zoom simplification (setFarKeep)
++        float farKeep = 1.f;
++        /// Node of the object drawn now and the y of its foot (NodeScope), only while recording
++        const GameWorldBase* world = nullptr;
++        MapPoint node;
++        float footY = 0.f;
++        /// Shadow of the terrain of the frame of the NodeScope (frame::World::shadowField)
++        const terrainShadow::Field* shadowField = nullptr;
++        unsigned slopeSprites = 0;
++        float slopeMin = 0.f;
++        unsigned objectSprites = 0;
++        unsigned sunSprites = 0;
++        /// Between beginMask and endMask: the light is written into the mask
++        bool recording = false;
++        /// The mask of this frame holds the light
++        bool recorded = false;
++        unsigned lightTexture = 0;
++        PointF lightScale = PointF(1.f, 1.f);
++        unsigned sprites = 0;
++        Stats stats;
++        Gl gl;
++    };
++    State& state()
++    {
++        static State s;
++        return s;
++    }
++
++    void release(bool /*contextCurrent*/)
++    {
++        State& s = state();
++        s.gl = Gl{};
++    }
++
++    // Full screen pass, position in clip space
++    const graphicsMod::glsl::Source VERTEX_SHADER("light/WallLight.vert.glsl");
++
++    // Image * 2^(k * w) in linear light, w from the alpha of the mask
++    const graphicsMod::glsl::Source FILTER_SHADER("light/WallLight.filter.frag.glsl");
++
++    /// The filter program and the program of the mask pass (maskProgram), false if the driver lacks GLSL or a shader
++    /// fails (logged once)
++    bool ensurePrograms()
++    {
++        State& s = state();
++        if(reg::isFailed(reg::Key::wall_light))
++            return false;
++        if(s.gl.tried)
++            return s.gl.filterProgram.isValid() && maskProgram::get();
++        s.gl.tried = true;
++        static const bool registered = (glContext::addReleaser(release), true);
++        (void)registered;
++        if(!glCreateShader || !glCreateProgram || !glUseProgram || !glActiveTexture)
++        {
++            reg::fail(reg::Key::wall_light, "no GLSL");
++            LOG.write("Wall light: no GLSL, drawing without it\n");
++            return false;
++        }
++        try
++        {
++            s.gl.filterProgram = glProgram::build(VERTEX_SHADER, FILTER_SHADER, "wall light shader (vertex)",
++                                                  "wall light shader (filter)", "wall light shader (link filter)");
++            glUseProgram(s.gl.filterProgram.get());
++            glUniform1i(glGetUniformLocation(s.gl.filterProgram.get(), "image"), 0);
++            glUniform1i(glGetUniformLocation(s.gl.filterProgram.get(), "mask"), 1);
++            s.gl.filterInvSize = glGetUniformLocation(s.gl.filterProgram.get(), "invSize");
++            s.gl.filterK = glGetUniformLocation(s.gl.filterProgram.get(), "k");
++            s.gl.filterKBright = glGetUniformLocation(s.gl.filterProgram.get(), "kBright");
++            s.gl.filterShoulder = glGetUniformLocation(s.gl.filterProgram.get(), "shoulder");
++            s.gl.filterRange = glGetUniformLocation(s.gl.filterProgram.get(), "range");
++            s.gl.filterView = glGetUniformLocation(s.gl.filterProgram.get(), "view");
++            glUseProgram(0);
++        } catch(const std::exception& e)
++        {
++            glUseProgram(0);
++            release(true);
++            s.gl.tried = true;
++            reg::fail(reg::Key::wall_light, e.what());
++            LOG.write("Wall light is not available: %1%\n") % e.what();
++            return false;
++        }
++        return maskProgram::get() != 0;
++    }
++
++    /// Shadow of the terrain at the node of the object drawn now, nullptr without the field of this map
++    const terrainShadow::NodeShadow* nodeShadow(const terrainShadow::Field* field, const GameWorldBase& world,
++                                                const MapPoint pt)
++    {
++        if(!field || field->empty() || field->getWidth() != world.getWidth() || field->getHeight() != world.getHeight()
++           || pt.x >= field->getWidth() || pt.y >= field->getHeight())
++            return nullptr;
++        return &field->get(static_cast<unsigned>(pt.y) * field->getWidth() + pt.x);
++    }
++
++    /// The neutral map (value 128) on texture unit 1, created once; 0 if that fails
++    GLuint neutralTexture()
++    {
++        State& s = state();
++        if(!s.gl.neutralTexture.isValid())
++        {
++            const uint8_t neutral = 128;
++            // The mask pass keeps its map bound on unit 1 between the draws (captureMask): put it back
++            GLint bound = 0;
++            glActiveTexture(GL_TEXTURE1);
++            glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
++            s.gl.neutralTexture.create();
++            glBindTexture(GL_TEXTURE_2D, s.gl.neutralTexture.get());
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE8, 1, 1, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, &neutral);
++            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++            glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(bound));
++            glActiveTexture(GL_TEXTURE0);
++        }
++        return s.gl.neutralTexture.get();
++    }
++
++    /// Ground light in stops under the object drawn now: mean shade of its node and the neighbours west, north west
++    /// and north east (where big buildings stand)
++    float groundStopsAtNode(const GameWorldBase& world, const MapPoint pt)
++    {
++        const float shade =
++          (groundShade(world.getNode(pt).shadow) + groundShade(world.getNeighbourNode(pt, Direction::West).shadow)
++           + groundShade(world.getNeighbourNode(pt, Direction::NorthWest).shadow)
++           + groundShade(world.getNeighbourNode(pt, Direction::NorthEast).shadow))
++          / 4.f;
++        return groundStops(shade);
++    }
++} // namespace
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::wall_light).maxValue);
++void setLevel(unsigned level)
++{
++    reg::set(reg::Key::wall_light, static_cast<int>(std::min(level, MAX_LEVEL)));
++}
++
++unsigned getLevel()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::wall_light));
++}
++
++void setK(int hundredths)
++{
++    state().k = std::clamp(hundredths, -MAX_K, MAX_K);
++}
++
++int getK()
++{
++    return state().k;
++}
++
++Curve getCurve(unsigned level, int hundredths)
++{
++    if(level == 0)
++        return LEVELS[0];
++    Curve curve = LEVELS[std::min(level, MAX_LEVEL)];
++    if(hundredths != 0)
++        curve.dark = curve.bright = static_cast<float>(std::clamp(hundredths, -MAX_K, MAX_K)) / 100.f;
++    return curve;
++}
++
++float getK(unsigned level, int hundredths)
++{
++    return getCurve(level, hundredths).dark;
++}
++
++void setFarKeep(float keep)
++{
++    state().farKeep = keep;
++}
++
++Curve getEffectiveCurve()
++{
++    Curve curve = getCurve(static_cast<unsigned>(reg::value(reg::Key::wall_light)), state().k);
++    // (faded out far out, the shoulder stays: with nothing to bend it does nothing)
++    curve.dark *= state().farKeep;
++    curve.bright *= state().farKeep;
++    return curve;
++}
++
++float getEffectiveK()
++{
++    return getEffectiveCurve().dark;
++}
++
++static_assert(static_cast<int>(MAX_SLOPE) == reg::entry(reg::Key::wall_light_slope).maxValue);
++void setSlope(unsigned level)
++{
++    reg::set(reg::Key::wall_light_slope, static_cast<int>(std::min(level, MAX_SLOPE)));
++}
++
++unsigned getSlope()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::wall_light_slope));
++}
++
++static_assert(static_cast<int>(MAX_SLOPE_OBJECTS) == reg::entry(reg::Key::wall_light_slope_objects).maxValue);
++void setSlopeObjects(unsigned level)
++{
++    reg::set(reg::Key::wall_light_slope_objects, static_cast<int>(std::min(level, MAX_SLOPE_OBJECTS)));
++}
++
++unsigned getSlopeObjects()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::wall_light_slope_objects));
++}
++
++static_assert(static_cast<int>(MAX_SUN_HEIGHT) == reg::entry(reg::Key::wall_light_sun_height).maxValue);
++void setSunHeight(unsigned level)
++{
++    reg::set(reg::Key::wall_light_sun_height, static_cast<int>(std::min(level, MAX_SUN_HEIGHT)));
++}
++
++unsigned getSunHeight()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::wall_light_sun_height));
++}
++
++float getSunRamp(const terrainShadow::NodeShadow& shadow, unsigned level)
++{
++    return std::max(shadow.soft, SUN_RAMP[std::min(level, MAX_SUN_HEIGHT)]);
++}
++
++float getSunCenter(const terrainShadow::NodeShadow& shadow, unsigned level)
++{
++    return shadow.height + (shadow.soft - getSunRamp(shadow, level)) / 2.f;
++}
++
++float getObjectLit(float h, const terrainShadow::NodeShadow& shadow, unsigned level)
++{
++    if(level == 0)
++        return 1.f;
++    level = std::min(level, MAX_SUN_HEIGHT);
++    const float ramp = std::max(getSunRamp(shadow, level), 1e-3f);
++    const float lit = std::clamp((std::max(h, 0.f) - getSunCenter(shadow, level)) / ramp + 0.5f, 0.f, 1.f);
++    const unsigned steps = SUN_STEPS[level];
++    if(steps < 2)
++        return lit;
++    const float n = static_cast<float>(steps - 1);
++    return std::floor(lit * n + 0.5f) / n;
++}
++
++float getSunMaskValue(float d, float lit, float fullSunScale, float fullSteps)
++{
++    const float sunScale = fullSunScale + (1.f - fullSunScale) * lit;
++    return std::clamp(std::floor((d > 0.f ? d * sunScale : d) + (1.f - lit) * fullSteps + 0.5f), -63.f, 63.f);
++}
++
++bool takesSlopeWithoutMap(uint8_t layer)
++{
++    // Figures and flags (with the wares at them) are game elements whose readability counts: they stay
++    return static_cast<unsigned>(reg::value(reg::Key::wall_light_slope_objects)) > 0
++           && layer != static_cast<uint8_t>(captureMask::Layer::Figure)
++           && layer != static_cast<uint8_t>(captureMask::Layer::Flag);
++}
++
++float groundShade(unsigned shadow)
++{
++    // TerrainRenderer::updateVertexColor
++    const auto color = [](float s) { return -1.f / (256.f * 256.f) * s * s + 1.f / 90.f * s + 0.38f; };
++    return color(static_cast<float>(std::min(shadow, 128u))) / color(64.f);
++}
++
++float groundStops(float shade)
++{
++    if(!(shade < 1.f))
++        return 0.f;
++    // The terrain multiplies the sRGB texture: about the power 2.2 in linear light
++    return 2.2f * std::log2(std::max(shade, 0.01f));
++}
++
++SlopeEffect getSlopeEffect(float groundStops, unsigned level)
++{
++    SlopeEffect effect;
++    const float g = std::min(groundStops, 0.f) * SLOPE_STRENGTH[std::min(level, MAX_SLOPE)];
++    effect.sunScale = std::clamp(1.f + g, 0.f, 1.f);
++    effect.offset = g;
++    return effect;
++}
++
++SlopeEffect getFullShadowEffect(unsigned slopeLevel)
++{
++    return getSlopeEffect(groundStops(groundShade(0)), slopeLevel);
++}
++
++NodeScope::NodeScope(const frame::FrameContext& context, const GameWorldBase& world, const MapPoint pt,
++                     const float footY)
++    : set_(state().recording)
++{
++    if(set_)
++    {
++        state().world = &world;
++        state().shadowField = context.world.shadowField;
++        state().node = pt;
++        state().footY = footY;
++    }
++}
++
++NodeScope::~NodeScope()
++{
++    if(set_)
++        state().world = nullptr;
++}
++
++void setView(bool on)
++{
++    state().view = on;
++}
++
++bool getView()
++{
++    return state().view;
++}
++
++float decode(unsigned value, float range)
++{
++    const float w = (static_cast<float>(value) - 128.f) / 127.f * range;
++    return std::clamp(w, -range, range);
++}
++
++uint8_t maskAlpha(unsigned value)
++{
++    const float v = static_cast<float>(std::clamp(value, 1u, 255u));
++    const int d = std::clamp(static_cast<int>(std::floor((v - 128.f) * 0.5f + 0.5f)), -63, 63);
++    return static_cast<uint8_t>(ALPHA_NEUTRAL + d);
++}
++
++float decodeMaskAlpha(uint8_t alpha, float range)
++{
++    if(alpha >= ALPHA_FIRST_NONE)
++        return 0.f;
++    return decode(128u + 2u * alpha - 2u * ALPHA_NEUTRAL, range);
++}
++
++bool isWanted()
++{
++    const Curve curve = getEffectiveCurve();
++    return (state().view || curve.dark != 0.f || curve.bright != 0.f) && hdAssets::isShown()
++           && hdAssets::getNumLightMaps() > 0;
++}
++
++bool beginMask()
++{
++    State& s = state();
++    s.recording = s.recorded = false;
++    s.sprites = s.slopeSprites = s.objectSprites = s.sunSprites = 0;
++    s.slopeMin = 0.f;
++    s.world = nullptr;
++    if(!isWanted() || !ensurePrograms())
++        return false;
++    s.recording = true;
++    return true;
++}
++
++void endMask()
++{
++    State& s = state();
++    s.recorded = s.recording;
++    s.recording = false;
++    s.stats.sprites = s.sprites;
++    s.stats.slopeSprites = s.slopeSprites;
++    s.stats.slopeMin = s.slopeMin;
++    s.stats.objectSprites = s.objectSprites;
++    s.stats.sunSprites = s.sunSprites;
++    s.world = nullptr;
++    s.stats.shown = false;
++}
++
++bool isRecording()
++{
++    return state().recording;
++}
++
++SpriteScope::SpriteScope(unsigned lightTexture, const PointF& scale)
++    : prevTexture_(state().lightTexture), prevScale_(state().lightScale)
++{
++    state().lightTexture = lightTexture;
++    state().lightScale = scale;
++}
++
++SpriteScope::~SpriteScope()
++{
++    state().lightTexture = prevTexture_;
++    state().lightScale = prevScale_;
++}
++
++bool getMaskBody(uint8_t layer, GLfloat minAlpha, maskProgram::Values& values, GLuint& lightTexture)
++{
++    State& s = state();
++    if(!s.recording)
++        return false;
++    const Curve curve = getEffectiveCurve();
++    const bool slopeOn = getSlope() && s.world && curve.dark > 0.f;
++    const float range = hdAssets::getLightRange();
++    // Slope in steps of the mask (one step = 2/127 of the range), offset divided by k of the shadow side so that the
++    // darkening in the image is strength * ground light
++    const auto toSteps = [&](const SlopeEffect& e) {
++        const float steps = range > 0.f ? e.offset / curve.dark * 127.f / (2.f * range) : 0.f;
++        return std::isfinite(steps) ? steps : 0.f;
++    };
++    // Sun height: the shadow of the terrain at the node replaces the slope (not for figures and flags, and only with
++    // the field of this map; without it the slope stays)
++    const terrainShadow::NodeShadow* sun = nullptr;
++    if(slopeOn && getSunHeight() && layer != static_cast<uint8_t>(captureMask::Layer::Figure)
++       && layer != static_cast<uint8_t>(captureMask::Layer::Flag))
++        sun = nodeShadow(s.shadowField, *s.world, s.node);
++    // The terrain may hide some of the object (lit < 1 at its foot), else it is all in the sun
++    const float sunRamp = sun ? getSunRamp(*sun, getSunHeight()) : 0.f;
++    const float sunCenter = sun ? getSunCenter(*sun, getSunHeight()) : 0.f;
++    const bool sunShades = sun && sunCenter > -sunRamp / 2.f;
++    SlopeEffect slope;
++    float offsetSteps = 0.f;
++    lightTexture = s.lightTexture;
++    if(!lightTexture)
++    {
++        // Bodies without a map keep their flat body (no map to bind, no light), except objects on a shaded slope with
++        // wall_light_slope_objects: a neutral map moved by the slope
++        if(!slopeOn || !takesSlopeWithoutMap(layer))
++            return false;
++        if(sun)
++        {
++            // With the sun height: only where the terrain may hide some of it
++            if(!sunShades || !(toSteps(getFullShadowEffect(getSlope())) <= -0.5f))
++                return false;
++        } else
++        {
++            slope = getSlopeEffect(groundStopsAtNode(*s.world, s.node), getSlope());
++            offsetSteps = toSteps(slope);
++            // Rounded to no step the mask would say neutral, the same as no light
++            if(!(offsetSteps <= -0.5f))
++                return false;
++        }
++        lightTexture = neutralTexture();
++        if(!lightTexture)
++            return false;
++        s.objectSprites++;
++    } else
++    {
++        s.sprites++;
++        // Slope: the mean ground under the object (not with the sun height: an object in the sun stays as it is)
++        if(slopeOn && !sun)
++        {
++            const float g = groundStopsAtNode(*s.world, s.node);
++            slope = getSlopeEffect(g, getSlope());
++            if(g < 0.f)
++            {
++                s.slopeSprites++;
++                s.slopeMin = std::min(s.slopeMin, g);
++            }
++        }
++        offsetSteps = toSteps(slope);
++    }
++    values.layer = layer / 255.f;
++    values.minAlpha = minAlpha;
++    values.lightScale = {s.lightScale.x, s.lightScale.y};
++    if(sunShades)
++    {
++        s.sunSprites++;
++        const SlopeEffect full = getFullShadowEffect(getSlope());
++        values.mode = maskProgram::Mode::Sun;
++        values.foot = s.footY;
++        values.shadow = {sunCenter, sunRamp};
++        values.steps = static_cast<float>(SUN_STEPS[getSunHeight()]);
++        values.full = {full.sunScale, toSteps(full)};
++    } else
++    {
++        values.mode = maskProgram::Mode::Light;
++        values.slope = {slope.sunScale, offsetSteps};
++    }
++    return true;
++}
++
++void filterImage(unsigned imageTexture, unsigned maskTexture, unsigned width, unsigned height)
++{
++    State& s = state();
++    if(!s.recorded || !s.gl.filterProgram.isValid() || !width || !height)
++        return;
++    s.recorded = false;
++    glUseProgram(s.gl.filterProgram.get());
++    glUniform2f(s.gl.filterInvSize, 1.f / static_cast<float>(width), 1.f / static_cast<float>(height));
++    const Curve curve = getEffectiveCurve();
++    glUniform1f(s.gl.filterK, curve.dark);
++    glUniform1f(s.gl.filterKBright, curve.bright);
++    glUniform1f(s.gl.filterShoulder, curve.shoulder);
++    glUniform1f(s.gl.filterRange, hdAssets::getLightRange());
++    glUniform1f(s.gl.filterView, s.view ? 1.f : 0.f);
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, maskTexture);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, imageTexture);
++    glBegin(GL_QUADS);
++    glVertex2f(-1.f, -1.f);
++    glVertex2f(1.f, -1.f);
++    glVertex2f(1.f, 1.f);
++    glVertex2f(-1.f, 1.f);
++    glEnd();
++    glActiveTexture(GL_TEXTURE1);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glActiveTexture(GL_TEXTURE0);
++    glBindTexture(GL_TEXTURE_2D, 0);
++    glUseProgram(0);
++    s.stats.shown = true;
++}
++
++Stats getStats()
++{
++    return state().stats;
++}
++
++} // namespace graphicsMod::wallLight
+diff --git a/libs/s25main/graphicsMod/WallLight.h b/libs/s25main/graphicsMod/WallLight.h
+new file mode 100644
+index 000000000..99cfb85a0
+--- /dev/null
++++ b/libs/s25main/graphicsMod/WallLight.h
+@@ -0,0 +1,228 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "graphicsMod/MaskProgram.h"
++#include "graphicsMod/TerrainShadow.h"
++#include "gameTypes/MapCoordinates.h"
++#include <glad/glad.h>
++#include <array>
++#include <cstdint>
++
++/// Wall light of the HD graphics (graphics mod): the light and shadow side painted into the buildings, made
++/// stronger or flatter with one parameter k. The HD package has a light map per building graphic (layer "licht", half
++/// the resolution of the image, 8 bit, 128 = neutral): w in stops, w > 0 the sunny side, w < 0 the side in shadow. The
++/// image is drawn with rgb_linear * 2^(k * w): k = 0 changes nothing, k > 0 makes the sides stronger, k < 0 flatter.
++///
++/// How it is drawn: the mask pass of the world look (worldLook::DrawScope) draws the world a second time sprite by
++/// sprite. While wall light is on, the body of every sprite writes the light value of its map into the alpha channel
++/// of the mask (alpha test as for the layer, so the topmost sprite wins and nothing bleeds out of the silhouette;
++/// sprites without a map write "no light"). Before the passes of the look run, the image is multiplied once with
++/// 2^(k * w) per pixel (filterImage). The sprites themselves are drawn as always.
++///
++/// Display only: no game state. Only while the world look with a package is shown (the mask pass belongs to it) and
++/// the switch (setting "wall_light") is on; the mask of the capture mode stays as it is. Without it, everything is
++/// drawn as in the original, bit for bit.
++class GameWorldBase;
++namespace graphicsMod::frame {
++struct FrameContext;
++} // namespace graphicsMod::frame
++
++namespace graphicsMod::wallLight {
++
++/// Curve of a level: k on the shadow side (w < 0) and on the sunny side (w > 0), and the soft shoulder of the sunny
++/// side (0..1). With the shoulder the gain of the brightest channel m (linear) is damped like Reinhard: gain
++/// d = m * (2^(k * w) - 1), room h = 1 - m, m' = m + d / (1 + shoulder * d / h). Light then approaches white instead
++/// of clipping; all channels are scaled with m' / m (the hue stays).
++struct Curve
++{
++    float dark;
++    float bright;
++    float shoulder;
++};
++/// Setting "wall_light": 0 off, 1..3 stronger sides (k 0.35, 0.7, 1), 4 flatter sides (negative k), 5 "level 2.5":
++/// shadow side stronger than the sunny side, soft shoulder; 6 and 7 the same weaker and stronger
++constexpr unsigned MAX_LEVEL = 7;
++constexpr std::array<Curve, MAX_LEVEL + 1> LEVELS = {{{0.f, 0.f, 0.f},
++                                                      {0.35f, 0.35f, 0.f},
++                                                      {0.7f, 0.7f, 0.f},
++                                                      {1.f, 1.f, 0.f},
++                                                      {-0.5f, -0.5f, 0.f},
++                                                      {1.f, 0.75f, 1.f},
++                                                      {0.85f, 0.6f, 1.f},
++                                                      {1.2f, 0.9f, 1.f}}};
++/// Setting "wall_light_k": k in hundredths instead of that of the level (0: the level), -MAX_K..MAX_K
++constexpr int MAX_K = 100;
++
++void setLevel(unsigned level);
++unsigned getLevel();
++void setK(int hundredths);
++int getK();
++/// Curve of a level with an own k in hundredths (0: that of the level; else k on both sides, shoulder of the level);
++/// all 0 for level 0
++Curve getCurve(unsigned level, int hundredths);
++/// k on the shadow side of getCurve
++float getK(unsigned level, int hundredths);
++/// Far zoom simplification (FrameContext::farZoomKeep, set by the world look per frame): share of the light kept,
++/// 1 full, 0 none (the mask pass then needs no light)
++void setFarKeep(float keep);
++/// Curve and k (shadow side) in effect now
++Curve getEffectiveCurve();
++float getEffectiveK();
++/// Setting "wall_light_slope": buildings on a shaded slope take on the shade of the ground below them (0 off, 1..3
++/// stronger). The ground light g in stops (linear light, only g < 0 counts, groundStops) darkens the whole building by
++/// strength * g and scales its sunny side with 1 + strength * g (0 at the least): on a steep shaded slope the sun
++/// does not reach the walls. Flat ground and sunny slopes change nothing.
++constexpr unsigned MAX_SLOPE = 3;
++constexpr std::array<float, MAX_SLOPE + 1> SLOPE_STRENGTH = {0.f, 0.35f, 0.6f, 0.85f};
++void setSlope(unsigned level);
++unsigned getSlope();
++/// Setting "wall_light_slope_objects": which sprites take on the shade of a shaded slope (strength: wall_light_slope).
++/// 0 only those with a light map (buildings, trees of the package). 1 also all other objects drawn at a node without a
++/// map (granite, environment and static objects like rocks, cacti, bushes, skeletons, fields, original graphics), as
++/// one uniform darkening of the whole sprite, so that nothing glows in the shade. Figures, fights and flags stay as
++/// they are (readability).
++constexpr unsigned MAX_SLOPE_OBJECTS = 1;
++void setSlopeObjects(unsigned level);
++unsigned getSlopeObjects();
++/// Setting "wall_light_sun_height": objects in the cast shadow of the terrain (graphicsMod::terrainShadow) are lit per
++/// pixel by their height above their foot instead of taking on the slope of their node (wall_light_slope): where the
++/// terrain hides the sun from a pixel it gets the full shadow, above it the sun. A building one step below its
++/// neighbour is lit at the top, one on a shaded slope that nothing hides stays in the sun. 0 off (the slope as before),
++/// 1 a soft ramp, 2 four steps of brightness, 3 three steps. Acts on the bodies with a light map and, with
++/// wall_light_slope_objects, on the objects without one; figures and flags stay as they are. The strength of
++/// wall_light_slope gives the full shadow (getFullShadowEffect).
++constexpr unsigned MAX_SUN_HEIGHT = 3;
++/// Width of the ramp between shadow and sun on an object per level (pixels of height, at least the soft edge of the
++/// node) and its number of steps of brightness (0: no steps)
++constexpr std::array<float, MAX_SUN_HEIGHT + 1> SUN_RAMP = {0.f, 16.f, 24.f, 24.f};
++constexpr std::array<unsigned, MAX_SUN_HEIGHT + 1> SUN_STEPS = {0, 0, 4, 3};
++void setSunHeight(unsigned level);
++unsigned getSunHeight();
++/// Width of the ramp of an object on a node with this shadow
++float getSunRamp(const terrainShadow::NodeShadow& shadow, unsigned level);
++/// Height above the foot at which an object on a node with this shadow is half lit. The top of the ramp lies where the
++/// ground is fully lit (shadow height + half the soft edge of the node), a ramp wider than that edge reaches down from
++/// there: where the terrain hides nothing of the ground, the foot of an object stays in the full sun.
++float getSunCenter(const terrainShadow::NodeShadow& shadow, unsigned level);
++/// Share of the sun (0 shadow, 1 sun) at a height h above the foot of an object (world pixels) whose foot node has this
++/// shadow, with the steps of the level (the same as the mask shader); 1 for level 0. Pixels below the foot (h < 0, the
++/// front of the sprite) count as at the foot.
++float getObjectLit(float h, const terrainShadow::NodeShadow& shadow, unsigned level);
++/// Light value of a pixel in steps of the mask (d: that of its map) with a share lit of the sun: sunny side times
++/// mix(full.sunScale, 1, lit), then plus (1 - lit) * fullSteps, rounded and clamped as in the mask shader. lit = 1
++/// leaves d as it is, lit = 0 is the slope with the effect full.
++float getSunMaskValue(float d, float lit, float fullSunScale, float fullSteps);
++/// Brightness of the ground at a node relative to flat ground, from the shadow of the node (0..128, 64 flat) as the
++/// terrain renderer shades it (TerrainRenderer::updateVertexColor)
++float groundShade(unsigned shadow);
++/// Ground light in stops of linear light from a mean groundShade (the terrain multiplies the sRGB texture), 0 for
++/// flat ground and sunny slopes (only the shade counts)
++float groundStops(float shade);
++/// Effect of the slope on the light values of a sprite: sunny side times sunScale, then all plus offset (stops)
++struct SlopeEffect
++{
++    float sunScale = 1.f;
++    float offset = 0.f;
++};
++SlopeEffect getSlopeEffect(float groundStops, unsigned level);
++/// Effect of the full shadow of the terrain on an object (wall_light_sun_height): that of the darkest slope
++/// (groundShade(0)) with the strength of wall_light_slope; at strength 0.6 the -1.9 stops of the ground at
++/// terrain_shadow level 2
++SlopeEffect getFullShadowEffect(unsigned slopeLevel);
++/// GameWorldView::drawObject: the node of the object drawn now (mean ground of the node and its neighbours west,
++/// north west and north east, where big buildings stand) and its foot. Only stored while the mask pass records the
++/// light.
++class NodeScope
++{
++public:
++    /// footY: y of the node point in the drawing space of the sprites (the height above the foot of a pixel of the
++    /// object is footY - its y, wall_light_sun_height)
++    NodeScope(const frame::FrameContext& context, const GameWorldBase& world, MapPoint pt, float footY);
++    ~NodeScope();
++    NodeScope(const NodeScope&) = delete;
++    NodeScope& operator=(const NodeScope&) = delete;
++
++private:
++    bool set_;
++};
++
++/// Diagnosis (control channel): the image shows the light value of the mask as gray (128 = none) instead
++void setView(bool on);
++bool getView();
++
++/// Light value w in stops of a value v of a map: (v - 128) / 127 * range, clamped to +-range
++float decode(unsigned value, float range);
++/// Alpha written into the mask for a map value v (1..255): ALPHA_NEUTRAL + round((v - 128) / 2), 0..126 (one step is
++/// 2/127 of the range). Alpha from ALPHA_FIRST_NONE up is no light: the bodies without a map keep their flat body
++/// and write the alpha of their texture (above 0.5 by the alpha test), ALPHA_NONE is the cleared mask.
++constexpr uint8_t ALPHA_NEUTRAL = 63;
++constexpr uint8_t ALPHA_FIRST_NONE = 127;
++constexpr uint8_t ALPHA_NONE = 255;
++uint8_t maskAlpha(unsigned value);
++/// Light value of an alpha of the mask: 0 from ALPHA_FIRST_NONE up
++float decodeMaskAlpha(uint8_t alpha, float range);
++
++/// True if the world look has to draw the mask for the wall light: switched on (level > 0 and a k != 0, or the view)
++/// and the HD package has light maps (range: hdAssets::getLightRange)
++bool isWanted();
++/// worldLook::DrawScope around the mask pass. begin returns whether the light is written into the mask (false without
++/// GLSL), end whether the image is to be filtered in this frame.
++bool beginMask();
++void endMask();
++/// True while the mask pass writes the light (captureMask::drawSprite)
++bool isRecording();
++
++/// spriteHook::draw: the light map of the sprite drawn now (0: none) and the factor of its texture coordinates
++/// (texture coordinate of the image * scale = that of the map)
++class SpriteScope
++{
++public:
++    SpriteScope(unsigned lightTexture, const PointF& scale);
++    ~SpriteScope();
++    SpriteScope(const SpriteScope&) = delete;
++    SpriteScope& operator=(const SpriteScope&) = delete;
++
++private:
++    unsigned prevTexture_;
++    PointF prevScale_;
++};
++
++/// Mask pass while recording: how the body of the current sprite writes its light (red = layer, green = blue = 0,
++/// alpha = light (maskAlpha), only where the alpha of the texture is above minAlpha), drawn by captureMask with the
++/// program of the mask pass: the values of maskProgram (mode Light) and the map for texture unit 1. Sprites with a
++/// map, and with wall_light_slope_objects objects without one on a shaded slope (a neutral map moved by the slope).
++/// With wall_light_sun_height the shadow height of the node replaces the slope (mode Sun, height above the foot per
++/// pixel); objects without a map then take the program only where the terrain may hide some of them. False for all
++/// other sprites (the caller draws its flat body and writes the alpha of the texture, which means no light) or
++/// without GLSL.
++bool getMaskBody(uint8_t layer, GLfloat minAlpha, maskProgram::Values& values, GLuint& lightTexture);
++/// Whether a sprite of the mask layer (captureMask::Layer) without a light map takes on the shade of the slope with
++/// wall_light_slope_objects (not figures and flags)
++bool takesSlopeWithoutMap(uint8_t layer);
++
++/// The look (PostChain source filter): draws image * 2^(k * w) into the current framebuffer, image and mask are
++/// textures of size width x height. Only call when endMask returned true.
++void filterImage(unsigned imageTexture, unsigned maskTexture, unsigned width, unsigned height);
++
++/// Statistics of the last frame (control channel)
++struct Stats
++{
++    /// Filtered in the last frame
++    bool shown = false;
++    /// Sprites with a light map drawn in the last mask pass
++    unsigned sprites = 0;
++    /// Of these on a shaded slope (wall_light_slope), and the darkest ground light under one in stops
++    unsigned slopeSprites = 0;
++    float slopeMin = 0.f;
++    /// Objects without a map darkened on a shaded slope (wall_light_slope_objects)
++    unsigned objectSprites = 0;
++    /// Objects drawn with their height above the foot in the shadow of the terrain (wall_light_sun_height)
++    unsigned sunSprites = 0;
++};
++Stats getStats();
++
++} // namespace graphicsMod::wallLight
+diff --git a/libs/s25main/graphicsMod/light/WallLight.filter.frag.glsl b/libs/s25main/graphicsMod/light/WallLight.filter.frag.glsl
+new file mode 100644
+index 000000000..f1349cdf5
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/WallLight.filter.frag.glsl
+@@ -0,0 +1,46 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform sampler2D image;
++uniform sampler2D mask;
++uniform vec2 invSize;
++uniform float k;
++uniform float kBright;
++uniform float shoulder;
++uniform float range;
++uniform float view;
++#include "core/glsl/color.glsl"
++void main()
++{
++    vec2 uv = gl_FragCoord.xy * invSize;
++    vec4 c = texture2D(image, uv);
++    float a = floor(texture2D(mask, uv).a * 255.0 + 0.5);
++    if(view > 0.5)
++    {
++        gl_FragColor = vec4(vec3(a > 126.5 ? 128.0 / 255.0 : (128.0 + 2.0 * (a - 63.0)) / 255.0), 1.0);
++        return;
++    }
++    // No light (alpha 127 and above: bodies without a map, nothing drawn) or neutral: the pixel stays exactly as it is
++    if(a > 126.5 || abs(a - 63.0) < 0.5)
++    {
++        gl_FragColor = c;
++        return;
++    }
++    float w = clamp(2.0 * (a - 63.0) / 127.0 * range, -range, range);
++    // k on the shadow side, kBright on the sunny side (Curve)
++    float e = w < 0.0 ? k * w : kBright * w;
++    vec3 lin = toLinear(c.rgb);
++    float g = exp2(e);
++    if(e > 0.0 && shoulder > 0.0)
++    {
++        // Soft shoulder on the gain of the brightest channel (Reinhard): approaches white, no clipping
++        float m = max(max(lin.r, lin.g), lin.b);
++        float d = m * (g - 1.0);
++        float m2 = m + d / (1.0 + shoulder * d / max(1.0 - m, 1e-6));
++        g = m > 0.0 ? m2 / max(m, 1e-12) : g;
++    }
++    vec3 lit = clamp(lin * g, 0.0, 1.0);
++    gl_FragColor = vec4(toSrgb(lit), c.a);
++}
+diff --git a/libs/s25main/graphicsMod/light/WallLight.vert.glsl b/libs/s25main/graphicsMod/light/WallLight.vert.glsl
+new file mode 100644
+index 000000000..950c631c4
+--- /dev/null
++++ b/libs/s25main/graphicsMod/light/WallLight.vert.glsl
+@@ -0,0 +1,9 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++void main()
++{
++    gl_Position = gl_Vertex;
++}
+diff --git a/libs/s25main/graphicsMod/light/switches.inc b/libs/s25main/graphicsMod/light/switches.inc
+index d5e95a3bb..66874f8de 100644
+--- a/libs/s25main/graphicsMod/light/switches.inc
++++ b/libs/s25main/graphicsMod/light/switches.inc
+@@ -6,6 +6,15 @@
+ // in English (the translations are in graphicsMod/languages):
+ // GM_SWITCH(key, tab, onOff, saved, min, max, menuStages, default, onValue, art, status, date, group, subgroup,
+ //           menuItem, dependsOn, text)
++GM_SWITCH(wall_light, Light, false, true, 0, 7, 0, 5, 5, Switch, Accepted, "2026-10-24",
++          gettext_noop("Light & shadow"), gettext_noop("Light"), gettext_noop("Wall light"), "",
++          gettext_noop("Wall light (0 off, 4 flatter, 5 level 2.5)"))
++GM_SWITCH(wall_light_slope, Light, false, false, 0, 3, 0, 2, 2, Internal, Accepted, "2026-10-24",
++          gettext_noop("Light & shadow"), gettext_noop("Light"), gettext_noop("Wall light: fine values"), "wall_light",
++          gettext_noop("Wall light: buildings on a shaded slope (0 off)"))
++GM_SWITCH(wall_light_slope_objects, Light, false, false, 0, 1, 0, 1, 1, Internal, Accepted, "2026-10-24",
++          gettext_noop("Light & shadow"), gettext_noop("Light"), gettext_noop("Wall light: fine values"), "wall_light",
++          gettext_noop("Wall light: stones and decoration on a shaded slope (0 off)"))
+ GM_SWITCH(wall_light_sun_height, Light, false, false, 0, 3, 0, 1, 1, Internal, Accepted, "2026-10-24",
+           gettext_noop("Light & shadow"), gettext_noop("Light"), gettext_noop("Wall light: fine values"), "wall_light",
+           gettext_noop("Wall light: objects in the mountain shadow by height (0 off, 1 soft, 2/3 steps)"))

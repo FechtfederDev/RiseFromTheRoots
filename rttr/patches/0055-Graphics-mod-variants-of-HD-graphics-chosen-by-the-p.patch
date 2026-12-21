@@ -1,0 +1,778 @@
+From a6db6b76f973fe867f3e16a85cc73effd4242e64 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 055/677] Graphics mod: variants of HD graphics chosen by the
+ position of a tree
+
+An entry of an HD package may be one of several variants of its graphic
+(field "variante", 0 without it). While a VariantScope is open, a sprite
+takes the layers of that variant, or those of variant 0 if none of its
+layers has one, and the original where these have none either. The
+textures of the variants are kept apart from those of variant 0 and are
+preloaded with them.
+
+The object hook gives every tree the variant chosen by its node
+(hdAssets::chooseVariant, a hash of the position), in every state: swaying,
+growing and falling, so a tree does not change when it is grown. The number
+of variants is the highest of all tree sprites. Display only; the
+prototype switch hd_variants (0) shows variant 0 everywhere. Without the
+field nothing changes.
+---
+ libs/s25main/graphicsMod/ObjectHook.cpp       |  35 ++-
+ libs/s25main/graphicsMod/ObjectHook.h         |  10 +-
+ .../graphicsMod/languages/graphicsMod.pot     |   8 +
+ libs/s25main/graphicsMod/languages/rttr-de.po |   8 +
+ libs/s25main/hd/HdAssets.cpp                  | 215 +++++++++++++++---
+ libs/s25main/hd/HdAssets.h                    |  27 +++
+ libs/s25main/world/GameWorldView.cpp          |   2 +-
+ tests/s25Main/UI/testHdAssets.cpp             | 122 ++++++++++
+ 8 files changed, 387 insertions(+), 40 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index ba750f382..37211c230 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -152,6 +152,26 @@ namespace {
+         return effects;
+     }
+ 
++    /// Number of HD variants of the trees in the image drawn now (set by beginObjects), 1: none or switched off
++    unsigned numTreeVariants = 1;
++
++    /// The highest number of HD variants of a sprite of the trees (hdAssets::getNumVariants). The variant of a tree
++    /// stays the same in all its states; a tree type with fewer variants than this shows variant 0 for the others.
++    unsigned countTreeVariants()
++    {
++        // (the switch is looked up by its key, without it the variants are shown)
++        static const reg::Entry* const entry = reg::find("hd_variants");
++        if(!hdAssets::isActive() || (entry && reg::value(reg::keyOf(*entry)) == 0))
++            return 1;
++        unsigned result = 1;
++        for(unsigned type = 0; type < LOADER.tree_cache.size(); type++)
++        {
++            for(const glSmartBitmap& sprite : LOADER.tree_cache[type])
++                result = std::max(result, hdAssets::getNumVariants(sprite));
++        }
++        return result;
++    }
++
+     /// Trees counted by the image (noTree::queryDrawCounter, for the bird sounds) while the mask pass draws the objects
+     /// again: they do not count twice
+     std::optional<unsigned short> treesOfImage;
+@@ -256,7 +276,7 @@ namespace {
+                     RTTR_Assert(e.scope == Kind::Fow ? e.fow != nullptr : e.world && e.object);
+                     if(e.scope == Kind::Fow)
+                     {
+-                        const FowScope scope(*e.fow, e.pos);
++                        const FowScope scope(*e.fow, e.pt, e.pos);
+                         e.fow->draw(e.pos);
+                     } else if(e.scope == Kind::Node)
+                     {
+@@ -289,7 +309,7 @@ namespace {
+                 case Kind::Fow:
+                 {
+                     RTTR_Assert(e.fow != nullptr);
+-                    const FowScope scope(*e.fow, e.pos);
++                    const FowScope scope(*e.fow, e.pt, e.pos);
+                     i = drawList(list, i);
+                     break;
+                 }
+@@ -350,6 +370,7 @@ bool beginObjects(const GameWorldView& view)
+         castShadow::beginObjects(frameContext());
+     }
+     objectEffects().beginObjects();
++    numTreeVariants = countTreeVariants();
+     const objectList::Key key = keyOf(view);
+     if(captureMask::isActive())
+         treesOfImage = noTree::queryDrawCounter();
+@@ -497,6 +518,9 @@ NodeScope::NodeScope(const GameWorldBase& world, const MapPoint pt, const DrawPo
+       plumes_(objectList::isRecording() && canSmoke(obj) ? std::optional<unsigned>(smoke::getDrawCount()) :
+                                                            std::nullopt)
+ {
++    // A tree shows the HD variant of its node in every state (swaying, growing, falling)
++    if(numTreeVariants > 1 && obj.getGOT() == GO_Type::Tree)
++        variant_.emplace(hdAssets::chooseVariant(pt, numTreeVariants));
+     if(canSmoke(obj))
+     {
+         objectEffects().beginSmoke(checkedCast<const noCoordBase*>(&obj)->getPos());
+@@ -558,10 +582,11 @@ FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawP
+         ownShadow_.emplace(figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
+ }
+ 
+-FowScope::FowScope(const FOWObject& obj, const DrawPoint& pos)
+-    : list_(objectList::Kind::Fow, nullptr, nullptr, &obj, MapPoint::invalid(), pos),
+-      maskLayer_(captureMask::layerOf(obj.getType()))
++FowScope::FowScope(const FOWObject& obj, const MapPoint pt, const DrawPoint& pos)
++    : list_(objectList::Kind::Fow, nullptr, nullptr, &obj, pt, pos), maskLayer_(captureMask::layerOf(obj.getType()))
+ {
++    if(numTreeVariants > 1 && obj.getType() == FoW_Type::Tree)
++        variant_.emplace(hdAssets::chooseVariant(pt, numTreeVariants));
+     if(!castShadow::isActive())
+         return;
+     switch(obj.getType())
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index 553b2713d..1d0334f7f 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -11,6 +11,7 @@
+ #include "graphicsMod/ObjectList.h"
+ #include "graphicsMod/SpriteHook.h"
+ #include "graphicsMod/WallLight.h"
++#include "hd/HdAssets.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include <optional>
+ 
+@@ -35,6 +36,7 @@ class noBase;
+ ///   their sprites cast where they draw a shadow bitmap of the original on their own,
+ /// - the sprites of the original that an effect of the mod replaces (spriteHook::ReplaceScope): the smoke of working
+ ///   buildings and charcoal piles (smoke::draw), the fire sprites of a noFire (the charred heap, then fire::draw),
++/// - the HD variant of a tree, chosen by its node (hdAssets::VariantScope, switch hd_variants),
+ /// - the object list of the mask pass (objectList): the image records its objects, the mask pass of the same frame
+ ///   draws the list instead of going through the objects again (beginObjects).
+ ///
+@@ -83,6 +85,8 @@ private:
+     std::optional<unsigned> plumes_;
+     /// Smoke or fire of the mod instead of sprites of the object
+     std::optional<spriteHook::ReplaceScope> effects_;
++    /// HD variant of a tree
++    std::optional<hdAssets::VariantScope> variant_;
+ };
+ 
+ /// GameWorldView::drawFigures and the objects drawn between the rows: the figure (settler, animal, ship, fight) drawn
+@@ -101,11 +105,11 @@ private:
+     std::optional<castShadow::OwnShadowScope> ownShadow_;
+ };
+ 
+-/// GameWorldView::Draw: the object in the fog of war drawn at pos
++/// GameWorldView::Draw: the object in the fog of war at node pt, drawn at pos
+ class FowScope
+ {
+ public:
+-    FowScope(const FOWObject& obj, const DrawPoint& pos);
++    FowScope(const FOWObject& obj, MapPoint pt, const DrawPoint& pos);
+     FowScope(const FowScope&) = delete;
+     FowScope& operator=(const FowScope&) = delete;
+ 
+@@ -113,6 +117,8 @@ private:
+     objectList::Scope list_;
+     captureMask::ScopedLayer maskLayer_;
+     std::optional<castShadow::Caster> caster_;
++    /// HD variant of a tree (the same as when it is visible)
++    std::optional<hdAssets::VariantScope> variant_;
+ };
+ 
+ /// GameWorldView::drawBoundaryStone: the boundary stones of a node (mask layer of the borders)
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 2a7f17e71..fe463175b 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -255,6 +255,14 @@ msgstr ""
+ msgid "HD textures world"
+ msgstr ""
+ 
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "HD variants"
++msgstr ""
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "HD variants by position (0 variant 0 everywhere)"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/terrain/switches.inc
+ msgid "Holes in the middle"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index c63f7a778..b2ef8b172 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -255,6 +255,14 @@ msgstr "HD-Texturen aktiv"
+ msgid "HD textures world"
+ msgstr "HD-Texturen Welt"
+ 
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "HD variants"
++msgstr "HD-Varianten"
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "HD variants by position (0 variant 0 everywhere)"
++msgstr "HD-Varianten je Position (0 überall Variante 0)"
++
+ #: libs/s25main/graphicsMod/terrain/switches.inc
+ msgid "Holes in the middle"
+ msgstr "Löcher in der Wegmitte"
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 2af178c56..08bdb5b36 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -5,8 +5,10 @@
+ #include "HdAssets.h"
+ #include "HdPng.h"
+ #include "Loader.h"
++#include "RTTR_Assert.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/MathHelpers.h"
+ #include "helpers/containerUtils.h"
+ #include "ogl/glBitmapItem.h"
+ #include "ogl/glSmartBitmap.h"
+@@ -19,6 +21,7 @@
+ #include "s25util/Log.h"
+ #include <glad/glad.h>
+ #include <boost/filesystem/path.hpp>
++#include <boost/functional/hash.hpp>
+ #include <boost/property_tree/json_parser.hpp>
+ #include <boost/property_tree/ptree.hpp>
+ #include <algorithm>
+@@ -73,6 +76,8 @@ namespace {
+         Area area = Area::World;
+         /// Landscape of the entry in the names of the package, empty: every landscape
+         std::string landscape;
++        /// Variant of the graphic (field "variante"), 0: the graphic without variants
++        unsigned variant = 0;
+         /// Resource id of the archive, nullopt if the name is invalid
+         std::optional<ResourceId> resId;
+         /// Loaded original bitmap this layer matches (nullptr: not loaded or not matching). It replaces it if it is for
+@@ -96,6 +101,11 @@ namespace {
+     template<typename T>
+     using PerArea = std::array<T, NUM_AREAS>;
+     using SpecMap = std::unordered_map<const libsiedler2::ArchivItem_BitmapBase*, const LayerSpec*>;
++    /// A graphic in one of its variants from 1 on
++    template<typename T>
++    using VariantKey = std::pair<const T*, unsigned>;
++    template<typename T, typename Value>
++    using VariantMap = std::unordered_map<VariantKey<T>, Value, boost::hash<VariantKey<T>>>;
+ 
+     struct State
+     {
+@@ -115,6 +125,14 @@ namespace {
+         PerArea<std::unordered_map<const glSmartBitmap*, std::optional<Texture>>> textures;
+         PerArea<std::unordered_map<const libsiedler2::ArchivItem_BitmapBase*, std::optional<DirectTexture>>>
+           directTextures;
++        /// Layers of the variants from 1 on (variant 0: byBitmap), the highest variant bound to a bitmap (only bitmaps
++        /// with variants) and the textures made of them
++        PerArea<VariantMap<libsiedler2::ArchivItem_BitmapBase, const LayerSpec*>> byVariant;
++        PerArea<std::unordered_map<const libsiedler2::ArchivItem_BitmapBase*, unsigned>> maxVariant;
++        PerArea<VariantMap<glSmartBitmap, std::optional<Texture>>> variantTextures;
++        PerArea<VariantMap<libsiedler2::ArchivItem_BitmapBase, std::optional<DirectTexture>>> directVariantTextures;
++        /// Variant drawn right now (VariantScope)
++        unsigned currentVariant = 0;
+         /// Bytes uploaded to HD textures (without mipmaps), for the log
+         size_t uploadedBytes = 0;
+         /// Softening of the player color mask (setPlayerSmooth): 0 the blocks of the original, 1 and 2 softer
+@@ -145,27 +163,13 @@ namespace {
+         return hdState;
+     }
+ 
+-    void deleteTextures()
++    /// Delete the GL textures of the HD textures in the maps and empty them
++    template<typename Map>
++    void deleteTextures(PerArea<Map>& perArea)
+     {
+-        for(auto& textures : state().textures)
++        for(Map& textures : perArea)
+         {
+-            for(auto& it : textures)
+-            {
+-                if(!it.second)
+-                    continue;
+-                VIDEODRIVER.deleteTexture(it.second->texture);
+-                for(const unsigned map : {it.second->lightTexture, it.second->heightTexture, it.second->normalTexture,
+-                                          it.second->groundTexture})
+-                {
+-                    if(map)
+-                        VIDEODRIVER.deleteTexture(map);
+-                }
+-            }
+-            textures.clear();
+-        }
+-        for(auto& textures : state().directTextures)
+-        {
+-            for(auto& it : textures)
++            for(const auto& it : textures)
+             {
+                 if(!it.second)
+                     continue;
+@@ -181,6 +185,15 @@ namespace {
+         }
+     }
+ 
++    void deleteTextures()
++    {
++        State& s = state();
++        deleteTextures(s.textures);
++        deleteTextures(s.directTextures);
++        deleteTextures(s.variantTextures);
++        deleteTextures(s.directVariantTextures);
++    }
++
+     void releaseGl(bool contextCurrent)
+     {
+         if(contextCurrent)
+@@ -189,6 +202,10 @@ namespace {
+             textures.clear();
+         for(auto& textures : state().directTextures)
+             textures.clear();
++        for(auto& textures : state().variantTextures)
++            textures.clear();
++        for(auto& textures : state().directVariantTextures)
++            textures.clear();
+     }
+ 
+     /// Upload with mipmaps and linear filtering
+@@ -643,17 +660,53 @@ namespace {
+         }
+     }
+ 
+-    std::optional<Texture> createTexture(const glSmartBitmap& bmp, Area area)
++    /// Layer bound to the bitmap in the area for the variant (nullptr: none, the original)
++    const LayerSpec* findLayer(const libsiedler2::ArchivItem_BitmapBase* bmp, Area area, unsigned variant)
++    {
++        const State& s = state();
++        if(variant)
++        {
++            const auto& byVariant = s.byVariant[idx(area)];
++            const auto it = byVariant.find({bmp, variant});
++            return it != byVariant.end() ? it->second : nullptr;
++        }
++        const SpecMap& byBitmap = s.byBitmap[idx(area)];
++        const auto it = byBitmap.find(bmp);
++        return it != byBitmap.end() ? it->second : nullptr;
++    }
++
++    unsigned numVariants(const glSmartBitmap& bmp, Area area)
++    {
++        const auto& maxVariant = state().maxVariant[idx(area)];
++        unsigned result = 1;
++        if(maxVariant.empty())
++            return result;
++        for(const glBitmapItem& item : bmp.getItems())
++        {
++            const auto it = maxVariant.find(item.bmp);
++            if(it != maxVariant.end())
++                result = std::max(result, it->second + 1);
++        }
++        return result;
++    }
++
++    /// True if a layer of the sprite has an entry of the variant in the area
++    bool hasVariant(const glSmartBitmap& bmp, Area area, unsigned variant)
++    {
++        return std::any_of(bmp.getItems().begin(), bmp.getItems().end(), [area, variant](const glBitmapItem& item) {
++            return findLayer(item.bmp, area, variant) != nullptr;
++        });
++    }
++
++    std::optional<Texture> createTexture(const glSmartBitmap& bmp, Area area, unsigned variant)
+     {
+-        const SpecMap& byBitmap = state().byBitmap[idx(area)];
+         unsigned factor = 0, margin = 0;
+         for(const glBitmapItem& item : bmp.getItems())
+         {
+-            const auto it = byBitmap.find(item.bmp);
+-            if(it != byBitmap.end())
++            if(const LayerSpec* spec = findLayer(item.bmp, area, variant))
+             {
+-                factor = std::max(factor, it->second->factor);
+-                margin = std::max(margin, it->second->border);
++                factor = std::max(factor, spec->factor);
++                margin = std::max(margin, spec->border);
+             }
+         }
+         if(!factor)
+@@ -677,8 +730,7 @@ namespace {
+         {
+             if(item.size.x == 0 || item.size.y == 0)
+                 continue;
+-            const auto it = byBitmap.find(item.bmp);
+-            const LayerSpec* spec = it != byBitmap.end() ? it->second : nullptr;
++            const LayerSpec* spec = findLayer(item.bmp, area, variant);
+             if(spec && spec->factor != factor)
+             {
+                 spec->warn("factor differs from the other layers of the sprite");
+@@ -892,17 +944,32 @@ namespace {
+         State& s = state();
+         for(SpecMap& byBitmap : s.byBitmap)
+             byBitmap.clear();
++        for(auto& byVariant : s.byVariant)
++            byVariant.clear();
++        for(auto& maxVariant : s.maxVariant)
++            maxVariant.clear();
++        const auto bind = [&s](const LayerSpec& spec) {
++            const unsigned area = idx(spec.area);
++            if(!spec.variant)
++            {
++                s.byBitmap[area][spec.bitmap] = &spec;
++                return;
++            }
++            s.byVariant[area][{spec.bitmap, spec.variant}] = &spec;
++            unsigned& maxVariant = s.maxVariant[area][spec.bitmap];
++            maxVariant = std::max(maxVariant, spec.variant);
++        };
+         for(const LayerSpec& spec : s.specs)
+         {
+             if(spec.bitmap && spec.landscape.empty())
+-                s.byBitmap[idx(spec.area)][spec.bitmap] = &spec;
++                bind(spec);
+         }
+         if(s.landscape.empty())
+             return;
+         for(const LayerSpec& spec : s.specs)
+         {
+             if(spec.bitmap && spec.landscape == s.landscape)
+-                s.byBitmap[idx(spec.area)][spec.bitmap] = &spec;
++                bind(spec);
+         }
+     }
+ } // namespace
+@@ -965,6 +1032,14 @@ bool load(const std::string& dir)
+                     throw std::runtime_error("'landschaft' must be 'gruen', 'oed' or 'winter'");
+                 spec.landscape = *landscape;
+             }
++            if(entry.get_child_optional("variante"))
++            {
++                // (without a default: a value that is no whole number is an error, not variant 0)
++                const int variant = entry.get<int>("variante");
++                if(variant < 0 || std::cmp_greater(variant, MAX_VARIANT))
++                    throw std::runtime_error("'variante' must be in [0, " + std::to_string(MAX_VARIANT) + "]");
++                spec.variant = static_cast<unsigned>(variant);
++            }
+             if(const auto player = entry.get_optional<std::string>("ebenen.spieler"))
+                 spec.player = (dirPath / *player).string();
+             // Wall light (optional): on the top level of the entry, not in "ebenen"
+@@ -997,6 +1072,7 @@ bool load(const std::string& dir)
+                 shadow.factor = spec.factor;
+                 shadow.area = spec.area;
+                 shadow.landscape = spec.landscape;
++                shadow.variant = spec.variant;
+                 shadow.isShadow = true;
+                 shadow.owner = static_cast<int>(specs.size()) - 1;
+                 specs.push_back(shadow);
+@@ -1044,6 +1120,10 @@ void unload()
+     deleteTextures();
+     for(SpecMap& byBitmap : s.byBitmap)
+         byBitmap.clear();
++    for(auto& byVariant : s.byVariant)
++        byVariant.clear();
++    for(auto& maxVariant : s.maxVariant)
++        maxVariant.clear();
+     s.specs.clear();
+     s.numEntries = 0;
+     s.numLightMaps = 0;
+@@ -1169,9 +1249,35 @@ unsigned getNumResolved()
+     size_t result = 0;
+     for(const SpecMap& byBitmap : state().byBitmap)
+         result += byBitmap.size();
++    for(const auto& byVariant : state().byVariant)
++        result += byVariant.size();
+     return static_cast<unsigned>(result);
+ }
+ 
++unsigned getNumVariants(const glSmartBitmap& bmp)
++{
++    return numVariants(bmp, state().currentArea);
++}
++
++unsigned chooseVariant(const MapPoint pt, const unsigned numVariants)
++{
++    RTTR_Assert(numVariants > 0);
++    constexpr graphicsMod::math::GridHash gridHash(graphicsMod::math::HASH_KEYS_C);
++    // Any salt other than those of the ground features (the letters "vari"): the variants do not follow their patterns
++    constexpr uint32_t VARIANT_SALT = 0x76617269u;
++    return gridHash(pt.x, pt.y, VARIANT_SALT) % numVariants;
++}
++
++VariantScope::VariantScope(const unsigned variant) : prevVariant_(state().currentVariant)
++{
++    state().currentVariant = variant;
++}
++
++VariantScope::~VariantScope()
++{
++    state().currentVariant = prevVariant_;
++}
++
+ WorldScope::WorldScope() : prevArea_(state().currentArea)
+ {
+     state().currentArea = Area::World;
+@@ -1257,8 +1363,16 @@ void repeatPreload()
+         }
+         if(!hasLayer)
+             continue;
+-        const auto it = s.textures[world].emplace(sprite, createTexture(*sprite, Area::World)).first;
++        const auto it = s.textures[world].emplace(sprite, createTexture(*sprite, Area::World, 0)).first;
+         numTextures += it->second ? 1 : 0;
++        for(unsigned variant = 1; variant < numVariants(*sprite, Area::World); variant++)
++        {
++            if(!hasVariant(*sprite, Area::World, variant))
++                continue;
++            const auto itVariant = s.variantTextures[world].emplace(VariantKey<glSmartBitmap>(sprite, variant),
++                                                                    createTexture(*sprite, Area::World, variant));
++            numTextures += itVariant.first->second ? 1 : 0;
++        }
+     }
+     // Bitmaps drawn on their own: everything in the UI, in the world only what is not part of a sprite
+     for(const Area area : {Area::World, Area::Ui})
+@@ -1284,12 +1398,23 @@ const Texture* getTexture(const glSmartBitmap& bmp)
+ {
+     State& s = state();
+     const Area area = s.currentArea;
+-    if(!isActive() || s.byBitmap[idx(area)].empty())
++    if(!isActive())
++        return nullptr;
++    if(s.currentVariant && !s.byVariant[idx(area)].empty() && hasVariant(bmp, area, s.currentVariant))
++    {
++        auto& textures = s.variantTextures[idx(area)];
++        const VariantKey<glSmartBitmap> key(&bmp, s.currentVariant);
++        auto it = textures.find(key);
++        if(it == textures.end())
++            it = textures.emplace(key, createTexture(bmp, area, s.currentVariant)).first;
++        return it->second ? &*it->second : nullptr;
++    }
++    if(s.byBitmap[idx(area)].empty())
+         return nullptr;
+     auto& textures = s.textures[idx(area)];
+     auto it = textures.find(&bmp);
+     if(it == textures.end())
+-        it = textures.emplace(&bmp, createTexture(bmp, area)).first;
++        it = textures.emplace(&bmp, createTexture(bmp, area, 0)).first;
+     return it->second ? &*it->second : nullptr;
+ }
+ 
+@@ -1299,6 +1424,18 @@ const DirectTexture* getDirectTexture(const libsiedler2::ArchivItem_BitmapBase&
+     if(!isActive())
+         return nullptr;
+     const unsigned area = idx(s.currentArea);
++    if(s.currentVariant)
++    {
++        if(const LayerSpec* spec = findLayer(&bmp, s.currentArea, s.currentVariant))
++        {
++            auto& textures = s.directVariantTextures[area];
++            const VariantKey<libsiedler2::ArchivItem_BitmapBase> key(&bmp, s.currentVariant);
++            auto it = textures.find(key);
++            if(it == textures.end())
++                it = textures.emplace(key, createDirectTexture(bmp, *spec)).first;
++            return it->second ? &*it->second : nullptr;
++        }
++    }
+     const auto spec = s.byBitmap[area].find(&bmp);
+     if(spec == s.byBitmap[area].end())
+         return nullptr;
+@@ -1355,6 +1492,20 @@ void forget(const glSmartBitmap& bmp)
+             VIDEODRIVER.deleteTexture(it->second->texture);
+         textures.erase(it);
+     }
++    for(auto& textures : state().variantTextures)
++    {
++        for(auto it = textures.begin(); it != textures.end();)
++        {
++            if(it->first.first != &bmp)
++            {
++                ++it;
++                continue;
++            }
++            if(it->second)
++                VIDEODRIVER.deleteTexture(it->second->texture);
++            it = textures.erase(it);
++        }
++    }
+ }
+ 
+ } // namespace hdAssets
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index 4a20da9e0..9e66141cd 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -6,6 +6,7 @@
+ 
+ #include "Point.h"
+ #include "Rect.h"
++#include "gameTypes/MapCoordinates.h"
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -48,6 +49,32 @@ std::optional<Area> parseAreaName(const std::string& name);
+ /// "winterworld"; any other name: only the entries for every landscape). A change maps the entries again.
+ void setLandscape(const std::string& landscapeName);
+ 
++/// An entry may be one of several variants of its graphic (field "variante", 0 without it, at most MAX_VARIANT), so
++/// that equal objects of the world do not all look the same. Variant 0 is the graphic as without variants. While a
++/// VariantScope with variant v exists, a sprite takes the layers of the entries of variant v; if none of its layers has
++/// one, it takes those of variant 0 (and the original where these have none either). Which variant an object shows is
++/// up to the code that draws it (chooseVariant), it is display only.
++constexpr unsigned MAX_VARIANT = 15;
++/// Number of variants of the sprite in the current area: 1 + the highest variant of an entry bound to one of its
++/// layers (1 if it has none)
++unsigned getNumVariants(const glSmartBitmap& bmp);
++/// Variant of the object at the node pt if numVariants (> 0) are there: fixed by the position and well spread, so
++/// neighbours differ without a pattern
++unsigned chooseVariant(MapPoint pt, unsigned numVariants);
++
++/// While an instance exists, the graphics drawn take the given variant
++class VariantScope
++{
++public:
++    explicit VariantScope(unsigned variant);
++    ~VariantScope();
++    VariantScope(const VariantScope&) = delete;
++    VariantScope& operator=(const VariantScope&) = delete;
++
++private:
++    unsigned prevVariant_;
++};
++
+ struct Texture
+ {
+     unsigned texture = 0;
+diff --git a/libs/s25main/world/GameWorldView.cpp b/libs/s25main/world/GameWorldView.cpp
+index 89fe51fbc..bdfdc9d64 100644
+--- a/libs/s25main/world/GameWorldView.cpp
++++ b/libs/s25main/world/GameWorldView.cpp
+@@ -220,7 +220,7 @@ void GameWorldView::draw(const RoadBuildState& rb, const MapPoint selected, bool
+                 const FOWObject* fowobj = gwv.getYoungestFOWObject(MapPoint(curPt));
+                 if(fowobj)
+                 {
+-                    const graphicsMod::worldViewHook::FowScope objectScope(*fowobj, curPos);
++                    const graphicsMod::worldViewHook::FowScope objectScope(*fowobj, curPt, curPos);
+                     fowobj->draw(curPos);
+                 }
+             }
+diff --git a/tests/s25Main/UI/testHdAssets.cpp b/tests/s25Main/UI/testHdAssets.cpp
+index a0da0afc1..88ec9688e 100644
+--- a/tests/s25Main/UI/testHdAssets.cpp
++++ b/tests/s25Main/UI/testHdAssets.cpp
+@@ -20,6 +20,7 @@
+ #include <boost/nowide/fstream.hpp>
+ #include <boost/test/unit_test.hpp>
+ #include <array>
++#include <cmath>
+ #include <cstdint>
+ #include <memory>
+ #include <optional>
+@@ -593,6 +594,127 @@ BOOST_AUTO_TEST_CASE(EntriesForALandscape)
+     BOOST_TEST(!hdAssets::load(dir.get().string()));
+ }
+ 
++BOOST_AUTO_TEST_CASE(VariantsOfAGraphic)
++{
++    if(!hdAssets::isPngSupported())
++        return;
++    // Variant 1 is told apart by its ground mask, variant 2 by its light map
++    writePng(dir / "map.png", PixelBufferBGRA(4, 3, ColorBGRA(0xFFFFFFFF)));
++    const std::string base = entry("testarch", 1, "img.png", 2);
++    const std::string variant1 = withField(withField(base, "bodenmaske", "\"map.png\""), "variante", "1");
++    const std::string variant2 = withField(withLight(base, "map.png"), "variante", "2");
++    enum class Shown
++    {
++        Original,
++        Variant0,
++        Variant1,
++        Variant2
++    };
++    const auto shownBy = [](const auto* tex) {
++        if(!tex)
++            return Shown::Original;
++        if(tex->groundTexture)
++            return Shown::Variant1;
++        return tex->lightTexture ? Shown::Variant2 : Shown::Variant0;
++    };
++    const auto archive = makeArchive();
++    auto& bmp = dynamic_cast<libsiedler2::baseArchivItem_Bitmap&>(*(*archive)[1]);
++    glSmartBitmap sprite;
++    sprite.add(&bmp);
++    // As a sprite and as a bitmap drawn on its own
++    const auto shown = [&](unsigned variant) {
++        const hdAssets::WorldScope world;
++        const hdAssets::VariantScope scope(variant);
++        const Shown bySprite = shownBy(hdAssets::getTexture(sprite));
++        BOOST_TEST((shownBy(hdAssets::getDirectTexture(bmp)) == bySprite), variant);
++        return bySprite;
++    };
++
++    writePackage(dir, variant2 + ", " + base + ", " + variant1);
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++    BOOST_TEST(hdAssets::getNumResolved() == 3u);
++    {
++        const hdAssets::WorldScope world;
++        BOOST_TEST(hdAssets::getNumVariants(sprite) == 3u);
++        BOOST_TEST((shownBy(hdAssets::getTexture(sprite)) == Shown::Variant0));
++    }
++    BOOST_TEST((shown(0) == Shown::Variant0));
++    BOOST_TEST((shown(1) == Shown::Variant1));
++    BOOST_TEST((shown(2) == Shown::Variant2));
++    // A variant the graphic does not have: variant 0
++    BOOST_TEST((shown(3) == Shown::Variant0));
++    // The same texture on every call
++    {
++        const hdAssets::WorldScope world;
++        const hdAssets::VariantScope scope(1);
++        BOOST_TEST(hdAssets::getTexture(sprite) == hdAssets::getTexture(sprite));
++    }
++
++    // Without variant 0 the others keep the original
++    writePackage(dir, variant1);
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++    BOOST_TEST((shown(0) == Shown::Original));
++    BOOST_TEST((shown(1) == Shown::Variant1));
++    BOOST_TEST((shown(2) == Shown::Original));
++
++    // Without variants a variant scope changes nothing: the same texture as without it
++    writePackage(dir, base);
++    BOOST_TEST_REQUIRE(hdAssets::load(dir.get().string()));
++    hdAssets::onArchiveLoaded(ResourceId("testarch"), *archive);
++    {
++        const hdAssets::WorldScope world;
++        BOOST_TEST(hdAssets::getNumVariants(sprite) == 1u);
++        const hdAssets::Texture* tex = hdAssets::getTexture(sprite);
++        BOOST_TEST_REQUIRE(tex);
++        const hdAssets::VariantScope scope(1);
++        BOOST_TEST(hdAssets::getTexture(sprite) == tex);
++    }
++
++    for(const std::string invalid : {"-1", "16", "1.5"})
++    {
++        writePackage(dir, withField(base, "variante", invalid));
++        BOOST_TEST(!hdAssets::load(dir.get().string()), invalid);
++    }
++    sprite.reset();
++}
++
++BOOST_AUTO_TEST_CASE(VariantIsFixedByThePositionAndWellSpread)
++{
++    constexpr unsigned NUM_VARIANTS = 3;
++    constexpr unsigned MAP_SIZE = 64;
++    // Share of the nodes per variant and of neighbours in each direction (east, south-east, south, south-west) with
++    // the same variant: as by chance, 1 / NUM_VARIANTS, without stripes or diagonals
++    std::array<unsigned, NUM_VARIANTS> perVariant{};
++    std::array<unsigned, 4> sameAsNeighbour{};
++    const std::array<std::array<int, 2>, 4> directions = {{{1, 0}, {1, 1}, {0, 1}, {-1, 1}}};
++    for(unsigned y = 0; y < MAP_SIZE; y++)
++    {
++        for(unsigned x = 0; x < MAP_SIZE; x++)
++        {
++            const MapPoint pt(x, y);
++            const unsigned variant = hdAssets::chooseVariant(pt, NUM_VARIANTS);
++            BOOST_TEST_REQUIRE(variant < NUM_VARIANTS);
++            BOOST_TEST(hdAssets::chooseVariant(pt, NUM_VARIANTS) == variant);
++            BOOST_TEST(hdAssets::chooseVariant(pt, 1) == 0u);
++            perVariant[variant]++;
++            for(unsigned dir = 0; dir < directions.size(); dir++)
++            {
++                const MapPoint other((x + MAP_SIZE + directions[dir][0]) % MAP_SIZE,
++                                     (y + directions[dir][1]) % MAP_SIZE);
++                sameAsNeighbour[dir] += hdAssets::chooseVariant(other, NUM_VARIANTS) == variant ? 1 : 0;
++            }
++        }
++    }
++    constexpr float NUM_NODES = MAP_SIZE * MAP_SIZE;
++    constexpr float TOLERANCE = 0.05f;
++    for(const unsigned count : perVariant)
++        BOOST_TEST(std::abs(count / NUM_NODES - 1.f / NUM_VARIANTS) < TOLERANCE);
++    for(const unsigned count : sameAsNeighbour)
++        BOOST_TEST(std::abs(count / NUM_NODES - 1.f / NUM_VARIANTS) < TOLERANCE);
++}
++
+ BOOST_AUTO_TEST_CASE(WallLightMaps)
+ {
+     if(!hdAssets::isPngSupported())

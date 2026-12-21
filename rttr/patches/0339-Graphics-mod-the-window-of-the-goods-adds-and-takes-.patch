@@ -1,0 +1,1032 @@
+From 2527d548a572ffa16b977e1d30283d9c8030daae Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 339/677] Graphics mod: the window of the goods adds and takes
+ out goods, sets the depth of the chain and lists its buildings
+
+The armory makes shields as well as swords, so both have the same chain. The links after the producers follow what
+the consumers make. Of the military buildings only those that take coins or hold some consume them.
+---
+ .../graphicsMod/farview/FarViewBlueprint.cpp  |  10 +-
+ .../graphicsMod/farview/FarViewGame.cpp       |   9 +
+ .../graphicsMod/farview/FarViewGoods.cpp      | 221 ++++++++++++++----
+ .../graphicsMod/farview/FarViewGoods.h        |  67 ++++--
+ .../graphicsMod/farview/FarViewGoodsPanel.cpp | 169 +++++++++++++-
+ .../graphicsMod/farview/FarViewGoodsPanel.h   |  25 +-
+ .../graphicsMod/languages/graphicsMod.pot     |  28 ++-
+ libs/s25main/graphicsMod/languages/rttr-de.po |  32 ++-
+ libs/s25main/graphicsMod/main/switches.inc    |   4 -
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |   7 +-
+ 10 files changed, 473 insertions(+), 99 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+index 613828592..2f51bb400 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewBlueprint.cpp
+@@ -54,7 +54,7 @@ namespace {
+         /// The goods and roads view: the chain of the good with links of suppliers instead of the group
+         bool isGoods = false;
+         std::vector<GoodType> goods;
+-        unsigned links = 0;
++        goods::Depth depth;
+         bool isValid = false;
+         /// The edges of the gold roads with their share of the gold
+         std::unordered_map<unsigned, float> edges;
+@@ -192,7 +192,7 @@ namespace {
+             };
+             for(const GoodType good : c.goods)
+             {
+-                const goods::PlaceTable chainPlaces = goods::getChainPlaces(good, c.links, has);
++                const goods::PlaceTable chainPlaces = goods::getChainPlaces(good, c.depth, has);
+                 goods::mergePlaces(c.chainPlaces, chainPlaces);
+                 const std::vector<goods::ChainMember> members =
+                   goods::getChainMembers(player, good, chainPlaces, MAX_CHAIN_MEMBERS);
+@@ -317,16 +317,16 @@ GoldRoads::GoldRoads(const GameWorldViewer& viewer)
+     const Group group = getGroup();
+     const bool isGoods = showsGoodsPlan();
+     const std::vector<GoodType> goods = goods::getGoods();
+-    const unsigned links = goods::getParams().links;
++    const goods::Depth depth = goods::getParams().depth;
+     if(!c.isValid || c.world != &world || c.period != period || c.group != group || c.isGoods != isGoods
+-       || (isGoods && (c.goods != goods || c.links != links)) || c.player != viewer.getPlayerId())
++       || (isGoods && (c.goods != goods || c.depth != depth)) || c.player != viewer.getPlayerId())
+     {
+         c.world = &world;
+         c.period = period;
+         c.group = group;
+         c.isGoods = isGoods;
+         c.goods = goods;
+-        c.links = links;
++        c.depth = depth;
+         c.player = viewer.getPlayerId();
+         c.isValid = true;
+         search(c, viewer);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index f1ed5e276..11a39a7ca 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -80,6 +80,15 @@ namespace {
+                 facts.role = facts.stored > 0 ? ChainRole::Store : ChainRole::None;
+                 break;
+             }
++            case GO_Type::NobMilitary:
++            {
++                const auto& military = static_cast<const nobMilitary&>(building);
++                const goods::ChainPlace& place = blueprint::getChainPlace(building.getBuildingType());
++                const bool isConsuming = goods::takesCoins(military.isGoldDisabledVirtual(), military.getNumCoins());
++                facts.role = isConsuming ? place.role : ChainRole::None;
++                facts.stage = place.stage;
++                break;
++            }
+             default:
+             {
+                 const goods::ChainPlace& place = blueprint::getChainPlace(building.getBuildingType());
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+index 98b8ed405..f7e82915a 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+@@ -20,6 +20,7 @@
+ #include "graphicsMod/maplook/MapLook.h"
+ #include "graphicsMod/ui/UiTokens.h"
+ #include "helpers/EnumRange.h"
++#include "helpers/containerUtils.h"
+ #include "mygettext/mygettext.h"
+ #include "world/GameWorldBase.h"
+ #include "gameData/BuildingConsts.h"
+@@ -86,10 +87,21 @@ namespace {
+         return f;
+     }
+ 
+-    bool produces(const BuildingType type, const GoodType good)
++    /// What a type of building makes: the armory makes shields in turn with the swords, though its description names
++    /// the swords alone
++    std::vector<GoodType> getProducts(const BuildingType type)
+     {
+         const auto* made = boost::variant2::get_if<GoodType>(&BLD_WORK_DESC[type].producedWare);
+-        return made && *made == good;
++        if(!made)
++            return {};
++        if(*made == GoodType::Sword)
++            return {GoodType::Sword, GoodType::ShieldRomans};
++        return {*made};
++    }
++
++    bool produces(const BuildingType type, const GoodType good)
++    {
++        return helpers::contains(getProducts(type), convertShields(good));
+     }
+ 
+     bool needs(const BuildingType type, const GoodType good)
+@@ -144,16 +156,72 @@ namespace {
+         return distance;
+     }
+ 
++    /// After how many links (1 for a consumer of the good itself) a type of building consumes what the chain of good
++    /// makes, up to maxLinks
++    std::optional<unsigned> getConsumeLinks(const GoodType good, const BuildingType type, const unsigned maxLinks)
++    {
++        std::vector<GoodType> made = {good};
++        std::vector<bool> isSeen(helpers::NumEnumValues_v<GoodType>, false);
++        isSeen[static_cast<unsigned>(good)] = true;
++        for(unsigned link = 1; link <= maxLinks && !made.empty(); link++)
++        {
++            if(std::ranges::any_of(made, [type](const GoodType g) { return needs(type, g); }))
++                return link;
++            std::vector<GoodType> next;
++            for(const BuildingType user : helpers::EnumRange<BuildingType>{})
++            {
++                if(!std::ranges::any_of(made, [user](const GoodType g) {
++                       return needs(user, g) && !(BuildingProperties::isMine(user) && isProvision(g));
++                   }))
++                    continue;
++                for(const GoodType product : getProducts(user))
++                {
++                    if(isSeen[static_cast<unsigned>(product)])
++                        continue;
++                    isSeen[static_cast<unsigned>(product)] = true;
++                    next.push_back(product);
++                }
++            }
++            made = std::move(next);
++        }
++        return std::nullopt;
++    }
++
+     unsigned getStored(const nobBaseWarehouse& store, const GoodType good) { return store.getInventory()[good]; }
+ } // namespace
+ 
+ namespace {
+     /// The good chosen in the window (none: the good of the register); a category chosen in the window is the register
+     /// far_view_goods_category, so scenes can choose one
+-    std::optional<GoodType>& windowGood()
++    /// The goods picked in the window, while there is a pick (else the registers choose)
++    std::optional<std::vector<GoodType>>& picked()
++    {
++        static std::optional<std::vector<GoodType>> goods;
++        return goods;
++    }
++
++    /// The goods the registers choose: all of the category, else the good
++    std::vector<GoodType> getRegisterGoods()
++    {
++        const int value = reg::value(reg::Key::far_view_goods_category);
++        if(value >= 1 && value <= static_cast<int>(NUM_CATEGORIES))
++            return getGoodsOf(static_cast<Category>(value - 1));
++        return {getGood()};
++    }
++
++    /// Starts a pick of the window from what is shown, so a click adds to it
++    std::vector<GoodType>& startPick()
++    {
++        if(!picked())
++            picked() = getGoods();
++        return *picked();
++    }
++
++    /// The goods in the order of GOODS
++    void sortGoods(std::vector<GoodType>& goods)
+     {
+-        static std::optional<GoodType> good;
+-        return good;
++        std::ranges::sort(goods, {},
++                          [](const GoodType good) { return std::ranges::find(GOODS, good) - GOODS.begin(); });
+     }
+ 
+     void setCategoryValue(const int value)
+@@ -170,29 +238,34 @@ GoodType getGood()
+ 
+ std::string getGoodName()
+ {
+-    if(const std::optional<Category> category = getChosenCategory())
+-        return getCategoryName(*category);
+-    return _(WARE_NAMES[windowGood().value_or(getGood())]);
++    const std::vector<GoodType> goods = getGoods();
++    for(unsigned i = 0; i < NUM_CATEGORIES; ++i)
++    {
++        if(goods == getGoodsOf(static_cast<Category>(i)))
++            return getCategoryName(static_cast<Category>(i));
++    }
++    return goods.empty() ? std::string() : _(WARE_NAMES[goods.front()]);
+ }
+ 
+ void choose(const int step)
+ {
+-    windowGood().reset();
++    picked().reset();
+     setCategoryValue(0);
+     const auto num = static_cast<int>(CHOICES.size());
+     const auto at = std::ranges::find(CHOICES, getGood()) - CHOICES.begin();
+     switches::setByKey(reg::entry(reg::Key::far_view_goods).key, static_cast<int>((((at + step) % num) + num) % num));
+ }
+ 
+-ChainPlace getPlace(const GoodType good, const BuildingType type, const unsigned maxLinks)
++ChainPlace getPlace(const GoodType good, const BuildingType type, const Depth depth)
+ {
++    RTTR_Assert(depth.up <= MAX_DEPTH && depth.down <= MAX_DEPTH);
+     if(produces(type, good))
+         return ChainPlace{ChainRole::Producer, type, 0};
+-    if(needs(type, good))
+-        return ChainPlace{ChainRole::Consumer, type, 1};
+-    if(maxLinks > 0)
++    if(const std::optional<unsigned> links = getConsumeLinks(good, type, depth.down))
++        return ChainPlace{ChainRole::Consumer, type, static_cast<int>(*links)};
++    if(depth.up > 0)
+     {
+-        if(const std::optional<unsigned> links = getSupplyLinks(good, type, maxLinks))
++        if(const std::optional<unsigned> links = getSupplyLinks(good, type, depth.up))
+             return ChainPlace{ChainRole::Supplier, type, -static_cast<int>(*links)};
+     }
+     return ChainPlace{ChainRole::None, type, 0};
+@@ -274,40 +347,54 @@ std::string getCategoryName(const Category category)
+     return _("Other");
+ }
+ 
+-void chooseGood(const GoodType good)
++void toggleGood(const GoodType good)
+ {
+-    RTTR_Assert(std::ranges::find(GOODS, convertShields(good)) != GOODS.end());
+-    windowGood() = convertShields(good);
+-    setCategoryValue(0);
++    const GoodType general = convertShields(good);
++    RTTR_Assert(std::ranges::find(GOODS, general) != GOODS.end());
++    std::vector<GoodType>& goods = startPick();
++    if(const auto it = std::ranges::find(goods, general); it != goods.end())
++        goods.erase(it);
++    else
++    {
++        goods.push_back(general);
++        sortGoods(goods);
++    }
+ }
+ 
+-void chooseCategory(const Category category)
++void toggleCategory(const Category category)
+ {
+-    windowGood().reset();
+-    setCategoryValue(static_cast<int>(category) + 1);
++    const bool isChosenBefore = isCategoryChosen(category);
++    std::vector<GoodType>& goods = startPick();
++    for(const GoodType good : getGoodsOf(category))
++    {
++        const auto it = std::ranges::find(goods, good);
++        if(isChosenBefore)
++            goods.erase(it);
++        else if(it == goods.end())
++            goods.push_back(good);
++    }
++    sortGoods(goods);
+ }
+ 
+-std::optional<Category> getChosenCategory()
++bool isCategoryChosen(const Category category)
+ {
+-    const int value = reg::value(reg::Key::far_view_goods_category);
+-    if(value < 1 || value > static_cast<int>(NUM_CATEGORIES))
+-        return std::nullopt;
+-    return static_cast<Category>(value - 1);
++    const std::vector<GoodType> ofCategory = getGoodsOf(category);
++    return !ofCategory.empty() && std::ranges::all_of(ofCategory, [](const GoodType good) { return isChosen(good); });
++}
++
++void resetPicked()
++{
++    picked().reset();
+ }
+ 
+ std::vector<GoodType> getGoods()
+ {
+-    if(const std::optional<Category> category = getChosenCategory())
+-        return getGoodsOf(*category);
+-    return {windowGood().value_or(getGood())};
++    return picked() ? *picked() : getRegisterGoods();
+ }
+ 
+ bool isChosen(const GoodType good)
+ {
+-    const GoodType general = convertShields(good);
+-    if(const std::optional<Category> category = getChosenCategory())
+-        return std::ranges::find(GOODS, general) != GOODS.end() && getCategory(general) == *category;
+-    return general == windowGood().value_or(getGood());
++    return helpers::contains(getGoods(), convertShields(good));
+ }
+ 
+ void mergePlaces(PlaceTable& into, const PlaceTable& from)
+@@ -319,6 +406,7 @@ void mergePlaces(PlaceTable& into, const PlaceTable& from)
+             case ChainRole::Producer: return 0;
+             case ChainRole::Supplier: return -place.stage;
+             case ChainRole::Consumer:
++                return std::numeric_limits<int>::max() - 1 - static_cast<int>(MAX_DEPTH) + place.stage;
+             case ChainRole::Store: return std::numeric_limits<int>::max() - 1;
+             case ChainRole::None: break;
+         }
+@@ -331,22 +419,22 @@ void mergePlaces(PlaceTable& into, const PlaceTable& from)
+     }
+ }
+ 
+-ChainRole getRole(const GoodType good, const BuildingType type, const unsigned maxLinks)
++ChainRole getRole(const GoodType good, const BuildingType type, const Depth depth)
+ {
+-    return getPlace(good, type, maxLinks).role;
++    return getPlace(good, type, depth).role;
+ }
+ 
+-PlaceTable getChainPlaces(const GoodType good, const unsigned maxLinks, const std::function<bool(BuildingType)>& has)
++PlaceTable getChainPlaces(const GoodType good, const Depth depth, const std::function<bool(BuildingType)>& has)
+ {
+     PlaceTable places;
+     for(const BuildingType type : helpers::EnumRange<BuildingType>{})
+     {
+-        places[type] = getPlace(good, type, maxLinks);
++        places[type] = getPlace(good, type, depth);
+         if(!has(type))
+             places[type].role = ChainRole::None;
+     }
+     // The suppliers link by link away from the producers: kept where a building of the link before is kept
+-    for(int stage = -1; stage >= -static_cast<int>(maxLinks); stage--)
++    for(int stage = -1; stage >= -static_cast<int>(depth.up); stage--)
+     {
+         for(const BuildingType type : helpers::EnumRange<BuildingType>{})
+         {
+@@ -361,12 +449,27 @@ PlaceTable getChainPlaces(const GoodType good, const unsigned maxLinks, const st
+                 place.role = ChainRole::None;
+         }
+     }
++    // (a consumer after the first link only where a building of the player makes what it needs)
++    for(int stage = 2; stage <= static_cast<int>(depth.down); stage++)
++    {
++        for(const BuildingType type : helpers::EnumRange<BuildingType>{})
++        {
++            ChainPlace& place = places[type];
++            if(place.role != ChainRole::Consumer || place.stage != stage)
++                continue;
++            bool isFed = false;
++            for(const BuildingType from : helpers::EnumRange<BuildingType>{})
++                isFed = isFed || (places[from].role != ChainRole::None && isNextLink(good, places[from], place));
++            if(!isFed)
++                place.role = ChainRole::None;
++        }
++    }
+     return places;
+ }
+ 
+ float getLinkShare(const int stage)
+ {
+-    const int beyondFirst = -stage - 1;
++    const int beyondFirst = std::abs(stage) - 1;
+     return beyondFirst > 0 ? std::pow(FARTHER_LINK_SHARE, static_cast<float>(beyondFirst)) : 1.f;
+ }
+ 
+@@ -381,9 +484,20 @@ bool isNextLink(const GoodType good, const ChainPlace& from, const ChainPlace& t
+             const auto* made = boost::variant2::get_if<GoodType>(&BLD_WORK_DESC[from.type].producedWare);
+             return made && needs(to.type, *made) && !(BuildingProperties::isMine(to.type) && isProvision(*made));
+         }
+-        case ChainRole::Producer: return to.role == ChainRole::Consumer || to.role == ChainRole::Store;
++        case ChainRole::Producer:
++            return (to.role == ChainRole::Consumer && to.stage == 1) || to.role == ChainRole::Store;
+         case ChainRole::Consumer:
++        {
++            if(to.role == ChainRole::Consumer && to.stage == from.stage + 1)
++            {
++                const std::vector<GoodType> made = getProducts(from.type);
++                return std::ranges::any_of(made, [&to](const GoodType g) { return needs(to.type, g); })
++                       && !BuildingProperties::isMine(from.type);
++            }
++            if(from.stage != 1)
++                return false;
+             return (to.role == ChainRole::Producer && produces(to.type, good)) || to.role == ChainRole::Store;
++        }
+         case ChainRole::Store:
+         case ChainRole::None: break;
+     }
+@@ -418,7 +532,10 @@ getLinks(const GoodType good, const std::vector<ChainPlace>& places,
+ Params getParams()
+ {
+     const auto share = [](const reg::Key key) { return static_cast<float>(reg::value(key)) / 100.f; };
+-    return Params{static_cast<unsigned>(reg::value(reg::Key::far_view_goods_links)),
++    const auto links = [](const reg::Key key) {
++        return static_cast<unsigned>(std::clamp(reg::value(key), 0, static_cast<int>(MAX_DEPTH)));
++    };
++    return Params{Depth{links(reg::Key::far_view_goods_up), links(reg::Key::far_view_goods_down)},
+                   share(reg::Key::far_view_goods_threads_percent), share(reg::Key::far_view_goods_tint_percent)};
+ }
+ 
+@@ -442,7 +559,10 @@ std::vector<ChainMember> getChainMembers(const GamePlayer& player, const GoodTyp
+     if(good == GoodType::Coins)
+     {
+         for(const nobMilitary* building : reg.getMilitaryBuildings())
+-            add(*building, places[building->getBuildingType()]);
++        {
++            if(takesCoins(building->isGoldDisabledVirtual(), building->getNumCoins()))
++                add(*building, places[building->getBuildingType()]);
++        }
+     }
+     for(const nobBaseWarehouse* store : reg.getStorehouses())
+     {
+@@ -455,6 +575,23 @@ std::vector<ChainMember> getChainMembers(const GamePlayer& player, const GoodTyp
+     return members;
+ }
+ 
++bool takesCoins(const bool isGoldDisabled, const unsigned numCoins)
++{
++    return !isGoldDisabled || numCoins > 0;
++}
++
++std::vector<ChainPlace> getChainTypes(const std::vector<GoodType>& goods, const Depth depth)
++{
++    PlaceTable places;
++    for(const GoodType good : goods)
++        mergePlaces(places, getChainPlaces(good, depth, [](BuildingType) { return true; }));
++    std::vector<ChainPlace> types;
++    std::ranges::copy_if(places, std::back_inserter(types),
++                         [](const ChainPlace& place) { return place.role != ChainRole::None; });
++    std::ranges::stable_sort(types, {}, [](const ChainPlace& place) { return place.stage; });
++    return types;
++}
++
+ unsigned getRoleColor(const ChainRole role)
+ {
+     switch(role)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoods.h b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+index 957ef0fef..007bc7fb0 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoods.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGoods.h
+@@ -72,26 +72,41 @@ Category getCategory(GoodType good);
+ std::vector<GoodType> getGoodsOf(Category category);
+ /// Name of a category in the language of the game
+ std::string getCategoryName(Category category);
+-/// Chooses a good of GOODS in the window: the view shows its chain
+-void chooseGood(GoodType good);
+-/// Chooses a category in the window: the view shows the chains of all its goods at once
+-void chooseCategory(Category category);
+-/// The category chosen in the window (register far_view_goods_category), none while a good is chosen
+-std::optional<Category> getChosenCategory();
+-/// The goods the view shows: those of the chosen category, else the good chosen in the window, else the one of the
+-/// register. A shield stands for the shields of all nations.
++/// Adds a good of GOODS to the goods the view shows, or takes it out again if it is shown (a click in the window): the
++/// view shows the chains of all of them at once
++void toggleGood(GoodType good);
++/// Adds all goods of a category to the goods the view shows, or takes them all out again if all are shown
++void toggleCategory(Category category);
++/// All goods of the category are shown (by the window or the category of the register far_view_goods_category)
++bool isCategoryChosen(Category category);
++/// Forgets the goods picked in the window, so the registers choose again (as at the start of a game)
++void resetPicked();
++/// The goods the view shows in the order of GOODS: those picked in the window (maybe none), else those of the category
++/// of the register, else the good of the register. A shield stands for the shields of all nations.
+ std::vector<GoodType> getGoods();
+ /// The good is one the view shows (a shield of any nation for a chosen shield)
+ bool isChosen(GoodType good);
+ 
++/// How many links of the chain are shown before the producers and after them
++struct Depth
++{
++    unsigned up = 1;   ///< links of suppliers before the producers
++    unsigned down = 1; ///< links of consumers after them: the first ones need the good, the next what those make
++
++    bool operator==(const Depth&) const = default;
++};
++/// Most links on either side of the producers: more light up half of the economy over coal and iron
++constexpr unsigned MAX_DEPTH = 2;
++
+ /// The role of a type of building in the chain of good. A producer makes the good, a supplier makes what a producer
+-/// (or a supplier nearer to it) needs, at most maxLinks links before the producers, a consumer needs the good. The
+-/// provisions of the miners are no material of what a mine yields: the chain does not follow them. Stores have no
+-/// type of their own here (None).
+-ChainRole getRole(GoodType good, BuildingType type, unsigned maxLinks);
++/// (or a supplier nearer to it) needs, at most depth.up links before the producers, a consumer needs the good (or,
++/// up to depth.down links after the producers, what a consumer nearer to them makes). The provisions of the miners are
++/// no material of what a mine yields: the chain does not follow them. Stores have no type of their own here (None).
++ChainRole getRole(GoodType good, BuildingType type, Depth depth);
+ 
+ /// The place of a type of building in the chain of good: its role and its stage along the flow of the good, the
+-/// suppliers by their links before the producers (-1, -2, ...), the producers 0, the consumers and the stores 1
++/// suppliers by their links before the producers (-1, -2, ...), the producers 0, the consumers by their links after
++/// them (1, 2) and the stores 1
+ struct ChainPlace
+ {
+     ChainRole role = ChainRole::None;
+@@ -99,7 +114,7 @@ struct ChainPlace
+     int stage = 0;
+ };
+ /// The place of a type of building that is no store (role None if it is not in the chain)
+-ChainPlace getPlace(GoodType good, BuildingType type, unsigned maxLinks);
++ChainPlace getPlace(GoodType good, BuildingType type, Depth depth);
+ /// The place of a store holding the good
+ ChainPlace getStorePlace(BuildingType type);
+ 
+@@ -111,10 +126,11 @@ float getLinkShare(int stage);
+ /// place that is nearer the heart of a chain, a producer before a supplier before a consumer
+ using PlaceTable = helpers::EnumArray<ChainPlace, BuildingType>;
+ void mergePlaces(PlaceTable& into, const PlaceTable& from);
+-/// The places of all types of buildings in the chain of good with maxLinks links of suppliers, of the types the player
+-/// has (has): a supplier only where the player has a building it delivers to straight on, so the chain shows what the
+-/// economy of the player makes of the good
+-PlaceTable getChainPlaces(GoodType good, unsigned maxLinks, const std::function<bool(BuildingType)>& has);
++/// The places of all types of buildings in the chain of good with the links of depth, of the types the player has
++/// (has): a supplier only where the player has a building it delivers to straight on, a consumer after the first link
++/// only where the player has one that makes what it needs, so the chain shows what the economy of the player makes of
++/// the good
++PlaceTable getChainPlaces(GoodType good, Depth depth, const std::function<bool(BuildingType)>& has);
+ 
+ /// Whether the good of the chain goes from a building at the place from straight on to one at the place to: a supplier
+ /// to a building of the next stage that needs what it makes, a producer to a consumer or a store. A consumer takes the
+@@ -131,20 +147,27 @@ getLinks(GoodType good, const std::vector<ChainPlace>& places,
+ /// The values of the settings in their units
+ struct Params
+ {
+-    unsigned links; ///< "far_view_goods_links": links of suppliers
+-    float threads;  ///< "far_view_goods_threads_percent" as a share
+-    float tint;     ///< "far_view_goods_tint_percent" as a share
++    Depth depth;   ///< "far_view_goods_up" and "far_view_goods_down": links before and after the producers
++    float threads; ///< "far_view_goods_threads_percent" as a share
++    float tint;    ///< "far_view_goods_tint_percent" as a share
+ };
+ Params getParams();
+ 
+ /// The buildings of the player at the places of the chain of good, and the stores that hold the good, with their places
+-/// (as many as max at most, the nearest links to the producers first)
++/// (as many as max at most, the nearest links to the producers first). Of the military buildings only those that take
++/// coins (or hold some) consume them.
+ struct ChainMember
+ {
+     const noBaseBuilding* building;
+     ChainPlace place;
+ };
+ std::vector<ChainMember> getChainMembers(const GamePlayer& player, GoodType good, const PlaceTable& places, size_t max);
++/// A military building with the coins it holds consumes them only while it takes them (the virtual state the window of
++/// the building shows) or holds some
++bool takesCoins(bool isGoldDisabled, unsigned numCoins);
++/// The types of buildings in the chains of all goods with the links of depth (no stores), whatever the player has, in
++/// the order of the flow: the farthest suppliers first, the last consumers at the end
++std::vector<ChainPlace> getChainTypes(const std::vector<GoodType>& goods, Depth depth);
+ 
+ /// Colour of the light a role gives the ground round its building (0xAARRGGBB), each in a hue of its own that reads on
+ /// the slate blue and against the gold of the roads: the producers gold, the suppliers copper red, the consumers the
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp b/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+index ace8b437e..9e765c8f6 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+@@ -3,10 +3,14 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/farview/FarViewGoodsPanel.h"
++#include "BuildingRegister.h"
+ #include "CollisionDetection.h"
+ #include "GamePlayer.h"
+ #include "Loader.h"
++#include "buildings/nobMilitary.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/GraphicsModSwitches.h"
++#include "graphicsMod/Register.h"
+ #include "graphicsMod/farview/FarViewMode.h"
+ #include "graphicsMod/farview/FarViewTransportOrder.h"
+ #include "graphicsMod/ui/UiFont.h"
+@@ -17,6 +21,8 @@
+ #include "ogl/FontStyle.h"
+ #include "ogl/ITexture.h"
+ #include "ogl/glFont.h"
++#include "gameData/BuildingConsts.h"
++#include "gameData/BuildingProperties.h"
+ #include "gameData/ShieldConsts.h"
+ #include <algorithm>
+ #include <cmath>
+@@ -47,6 +53,18 @@ namespace {
+     constexpr int ORDER_LINE_GAP = 4;
+     /// Half the size of the arrow at the end of the line of the transport order
+     constexpr float ORDER_ARROW_SIZE = 4.f;
++    /// A field of a control of the depth: wide enough for its number
++    constexpr int DEPTH_BOX_WIDTH = 16;
++    /// Free space between the fields of the first control and the name of the second
++    constexpr int DEPTH_HALF_GAP = 6;
++    /// Height of a row of the buildings of the chain, two fields side by side
++    constexpr int CHAIN_ROW_HEIGHT = 17;
++    constexpr int CHAIN_COLUMNS = 2;
++    /// At most this many rows of the buildings of the chain, fewer where the screen is lower
++    constexpr int CHAIN_MOST_ROWS = 6;
++    constexpr float CHAIN_TEXT_SIZE = 12.f;
++    /// Width of the number before the name of a building of the chain
++    constexpr int CHAIN_COUNT_WIDTH = 22;
+ 
+     uiPainter::RectF toRect(const Rect& rect) { return uiPainter::toRectF(rect); }
+ 
+@@ -59,7 +77,7 @@ namespace {
+     void drawHeading(const Heading& heading)
+     {
+         drawHeadingLine(heading.rect, goods::getCategoryName(heading.category),
+-                        goods::getChosenCategory() == heading.category);
++                        goods::isCategoryChosen(heading.category));
+     }
+ 
+     /// The line of the transport order with an arrow at its end that points to the list: out while it is closed, back
+@@ -94,6 +112,75 @@ namespace {
+         drawText(uiFont::Face::Text, AMOUNT_TEXT_SIZE, amountPos, std::to_string(amount),
+                  FontStyle::CENTER | FontStyle::VCENTER, amount == 0 ? tok::BAD : tok::TEXT);
+     }
++
++    /// The types of buildings in the chains of the goods shown, computed again only when they or the depth change
++    const std::vector<goods::ChainPlace>& getChainTypes()
++    {
++        static std::vector<GoodType> goodsOf;
++        static goods::Depth depthOf;
++        static std::vector<goods::ChainPlace> types;
++        static bool isComputed = false;
++        const std::vector<GoodType> shown = goods::getGoods();
++        const goods::Depth depth = goods::getParams().depth;
++        if(!isComputed || shown != goodsOf || !(depth == depthOf))
++        {
++            goodsOf = shown;
++            depthOf = depth;
++            types = goods::getChainTypes(shown, depth);
++            isComputed = true;
++        }
++        return types;
++    }
++
++    void drawDepthLine(const Rect& line, const std::string& name)
++    {
++        const DrawPoint pos(line.left, getCentre(line).y);
++        drawText(uiFont::Face::Text, AMOUNT_TEXT_SIZE, pos, name, FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT);
++    }
++
++    void drawDepthBox(const DepthBox& box)
++    {
++        const goods::Depth depth = goods::getParams().depth;
++        const bool isChosen = (box.isUp ? depth.up : depth.down) == box.links;
++        const uiPainter::RectF r = toRect(box.rect).grown(-1.f);
++        if(isChosen)
++        {
++            uiPainter::fillRoundRect(r, tok::RADIUS, tok::ACCENT_SOFT);
++            uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, tok::ORNAMENT);
++        } else
++            uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, tok::LINE);
++        drawText(uiFont::Face::Text, AMOUNT_TEXT_SIZE, getCentre(box.rect), std::to_string(box.links),
++                 FontStyle::CENTER | FontStyle::VCENTER, isChosen ? tok::TEXT_SELECTED : tok::TEXT);
++    }
++
++    /// The buildings of the chain, each with its number in the own land in the colour of its role; the last field
++    /// tells how many more there are where they do not all fit
++    void drawChain(const Layout& layout, const GamePlayer& player)
++    {
++        const std::vector<goods::ChainPlace>& types = getChainTypes();
++        if(layout.chainCells.empty() || goods::getGoods().empty())
++            return;
++        drawHeadingLine(layout.chainHeading, _("Buildings of the chain"), false);
++        const size_t numCells = layout.chainCells.size();
++        for(size_t i = 0; i < std::min(numCells, types.size()); ++i)
++        {
++            const Rect& rect = layout.chainCells[i].rect;
++            const int centreY = getCentre(rect).y;
++            if(i + 1 == numCells && types.size() > numCells)
++            {
++                drawText(uiFont::Face::Text, CHAIN_TEXT_SIZE, DrawPoint(rect.left, centreY),
++                         "+" + std::to_string(types.size() - i), FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT);
++                break;
++            }
++            const unsigned count = getChainCount(player, types[i].type);
++            drawText(uiFont::Face::Text, CHAIN_TEXT_SIZE, DrawPoint(rect.left + CHAIN_COUNT_WIDTH - 4, centreY),
++                     std::to_string(count), FontStyle::RIGHT | FontStyle::VCENTER, count == 0 ? tok::BAD : tok::TEXT);
++            const unsigned color = goods::getRoleColor(types[i].role);
++            const tok::Rgba roleColor((color >> 16u) & 0xFFu, (color >> 8u) & 0xFFu, color & 0xFFu, 0xFF);
++            drawText(uiFont::Face::Text, CHAIN_TEXT_SIZE, DrawPoint(rect.left + CHAIN_COUNT_WIDTH, centreY),
++                     _(BUILDING_NAMES[types[i].type]), FontStyle::LEFT | FontStyle::VCENTER, roleColor);
++        }
++    }
+ } // namespace
+ 
+ void drawText(const uiFont::Face face, const float size, const DrawPoint& pos, const std::string& text,
+@@ -160,16 +247,57 @@ Layout getLayout(const Extent& screenSize)
+         }
+         y += static_cast<int>(CELL_SIZE.y);
+     }
+-    layout.orderLine = Rect(Position(left + PAD, y + ORDER_LINE_GAP), Extent(width - 2 * PAD, HEADING_HEIGHT));
++    const int innerWidth = width - 2 * PAD;
++    layout.orderLine = Rect(Position(left + PAD, y + ORDER_LINE_GAP), Extent(innerWidth, HEADING_HEIGHT));
+     y += ORDER_LINE_GAP + HEADING_HEIGHT;
++    // (both controls in one row, each in its half: the name at the left, the fields at the right)
++    const int halfWidth = innerWidth / 2;
++    for(const bool isUp : {true, false})
++    {
++        const int halfLeft = left + PAD + (isUp ? 0 : halfWidth);
++        Rect& line = isUp ? layout.upLine : layout.downLine;
++        line = Rect(Position(halfLeft, y), Extent(halfWidth, HEADING_HEIGHT));
++        for(unsigned links = 0; links <= goods::MAX_DEPTH; ++links)
++        {
++            const int boxLeft = halfLeft + halfWidth - static_cast<int>(goods::MAX_DEPTH + 1 - links) * DEPTH_BOX_WIDTH
++                                - (isUp ? DEPTH_HALF_GAP : 0);
++            layout.depthBoxes.push_back(
++              DepthBox{Rect(Position(boxLeft, y + 1), Extent(DEPTH_BOX_WIDTH, HEADING_HEIGHT - 2)), isUp, links});
++        }
++    }
++    y += HEADING_HEIGHT;
++    // (as many rows of the buildings of the chain as the screen has room for below the rest, none on a low screen)
++    const int roomRows =
++      (static_cast<int>(screenSize.y) - 2 * SCREEN_MARGIN - (y + ORDER_LINE_GAP + HEADING_HEIGHT + PAD))
++      / CHAIN_ROW_HEIGHT;
++    const int rows = std::clamp(roomRows, 0, CHAIN_MOST_ROWS);
++    if(rows > 0)
++    {
++        layout.chainHeading = Rect(Position(left + PAD, y + ORDER_LINE_GAP), Extent(innerWidth, HEADING_HEIGHT));
++        y += ORDER_LINE_GAP + HEADING_HEIGHT;
++    }
++    const int cellWidth = innerWidth / CHAIN_COLUMNS;
++    for(int row = 0; row < rows; ++row)
++    {
++        for(int column = 0; column < CHAIN_COLUMNS; ++column)
++            layout.chainCells.push_back(
++              ChainCell{Rect(Position(left + PAD + column * cellWidth, y), Extent(cellWidth, CHAIN_ROW_HEIGHT))});
++        y += CHAIN_ROW_HEIGHT;
++    }
+     const int height = y + PAD;
+     const int top = std::max(SCREEN_MARGIN, (static_cast<int>(screenSize.y) - height) / 2);
+     layout.frame = Rect(Position(left, top), Extent(width, height));
++    const Position down(0, top);
+     for(Heading& heading : layout.headings)
+-        heading.rect.move(Position(0, top));
++        heading.rect.move(down);
+     for(Cell& cell : layout.cells)
+-        cell.rect.move(Position(0, top));
+-    layout.orderLine.move(Position(0, top));
++        cell.rect.move(down);
++    for(DepthBox& box : layout.depthBoxes)
++        box.rect.move(down);
++    for(ChainCell& cell : layout.chainCells)
++        cell.rect.move(down);
++    for(Rect* rect : {&layout.orderLine, &layout.upLine, &layout.downLine, &layout.chainHeading})
++        rect->move(down);
+     return layout;
+ }
+ 
+@@ -189,6 +317,11 @@ Hit getHit(const Layout& layout, const Position& pos)
+     }
+     if(isPointInRect(pos, layout.orderLine))
+         return Hit{true, std::nullopt, std::nullopt, true};
++    for(const DepthBox& box : layout.depthBoxes)
++    {
++        if(isPointInRect(pos, box.rect))
++            return Hit{true, std::nullopt, std::nullopt, false, box};
++    }
+     return Hit{true, std::nullopt, std::nullopt};
+ }
+ 
+@@ -202,6 +335,18 @@ unsigned getAmount(const GamePlayer& player, const GoodType good)
+     return player.getInventory()[convertShields(good)];
+ }
+ 
++unsigned getChainCount(const GamePlayer& player, const BuildingType type)
++{
++    const BuildingRegister& buildings = player.getBuildingRegister();
++    if(!BuildingProperties::isMilitary(type))
++        return buildings.getBuildingNums().buildings[type];
++    const auto& military = buildings.getMilitaryBuildings();
++    return static_cast<unsigned>(std::ranges::count_if(military, [type](const nobMilitary* building) {
++        return building->getBuildingType() == type
++               && goods::takesCoins(building->isGoldDisabledVirtual(), building->getNumCoins());
++    }));
++}
++
+ void draw(const GamePlayer& player)
+ {
+     if(!isShown())
+@@ -213,6 +358,11 @@ void draw(const GamePlayer& player)
+     for(const Cell& cell : layout.cells)
+         drawCell(cell, player);
+     drawOrderLine(layout.orderLine);
++    drawDepthLine(layout.upLine, _("Before"));
++    drawDepthLine(layout.downLine, _("After"));
++    for(const DepthBox& box : layout.depthBoxes)
++        drawDepthBox(box);
++    drawChain(layout, player);
+     transportOrder::draw(player, layout.frame);
+ }
+ 
+@@ -225,11 +375,16 @@ bool onClick(const Position& pos, const GamePlayer& player)
+         return true;
+     const Hit hit = getHit(layout, pos);
+     if(hit.good)
+-        goods::chooseGood(*hit.good);
++        goods::toggleGood(*hit.good);
+     else if(hit.category)
+-        goods::chooseCategory(*hit.category);
++        goods::toggleCategory(*hit.category);
+     else if(hit.isOrderLine)
+         transportOrder::toggle();
++    else if(hit.depth)
++    {
++        const reg::Key key = hit.depth->isUp ? reg::Key::far_view_goods_up : reg::Key::far_view_goods_down;
++        switches::setByKey(reg::entry(key).key, static_cast<int>(hit.depth->links));
++    }
+     return hit.isInside;
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.h b/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.h
+index 4220c5e3a..56c29048a 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.h
+@@ -21,7 +21,7 @@ class ITexture;
+ 
+ /// The window of the goods at the left of the goods and roads view as a plan: all goods of goods::GOODS by their
+ /// categories with the amounts in the stock of the player, as the window of the stock shows them. A click on a good or
+-/// on the name of a category chooses it (goods::chooseGood, goods::chooseCategory). Display only: it reads the stock of
++/// on the name of a category chooses it (goods::toggleGood, goods::toggleCategory). Display only: it reads the stock of
+ /// the own player and nothing else. The line under the goods opens the list of the transport order beside the window
+ /// (FarViewTransportOrder).
+ namespace graphicsMod::farView::goodsPanel {
+@@ -39,6 +39,18 @@ struct Cell
+     GoodType good;
+ };
+ /// Where the parts of the window stand on the screen, in pixels of the interface
++/// A field of a control of the depth of the chain: the links before the producers (isUp) or after them
++struct DepthBox
++{
++    Rect rect;
++    bool isUp;
++    unsigned links;
++};
++/// A field of the buildings of the chain: a type of building with its number in the own land
++struct ChainCell
++{
++    Rect rect;
++};
+ struct Layout
+ {
+     Rect frame;
+@@ -46,6 +58,14 @@ struct Layout
+     std::vector<Cell> cells;
+     /// The line under the goods that opens and closes the list of the transport order
+     Rect orderLine;
++    /// The two controls of the depth of the chain under it side by side (links before and after the producers), each
++    /// with its name at the left and a field for each depth
++    Rect upLine, downLine;
++    std::vector<DepthBox> depthBoxes;
++    /// The buildings of the chain of the goods shown under them: the heading and the fields, two in each row (none
++    /// where the screen is too low)
++    Rect chainHeading;
++    std::vector<ChainCell> chainCells;
+ };
+ /// The window for a screen of this size, floating a little off its left edge and centred in its height
+ Layout getLayout(const Extent& screenSize);
+@@ -57,6 +77,7 @@ struct Hit
+     std::optional<GoodType> good;
+     std::optional<goods::Category> category;
+     bool isOrderLine = false;
++    std::optional<DepthBox> depth;
+ };
+ Hit getHit(const Layout& layout, const Position& pos);
+ 
+@@ -64,6 +85,8 @@ Hit getHit(const Layout& layout, const Position& pos);
+ bool isShown();
+ /// The amount of a good of goods::GOODS in the stock of player, a shield for those of all nations
+ unsigned getAmount(const GamePlayer& player, GoodType good);
++/// The number of buildings of a type of the chain in the own land: of the military buildings those that take coins
++unsigned getChainCount(const GamePlayer& player, BuildingType type);
+ /// Draws the window with the stock of player, if it is shown
+ void draw(const GamePlayer& player);
+ /// Chooses what a click hits; true if it is inside the window or the list of the transport order (the click is used
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 19b4abbe9..1303b71ba 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2427,11 +2427,19 @@ msgid "Goods and roads view: the good whose chain is shown, in the order of the
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Links of the chain"
++msgid "Links before"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Goods and roads view: how many links of suppliers before the producers are shown (0 only producers, consumers and stores)"
++msgid "Goods and roads view: how many links of suppliers before the producers are shown, set in the window of the goods (0 none)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Links after"
++msgstr ""
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view: how many links of consumers after the producers are shown, set in the window of the goods (0 none, 2 also those that need what the consumers make)"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+@@ -2458,10 +2466,6 @@ msgstr ""
+ msgid "Good (key W)"
+ msgstr ""
+ 
+-#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Links of suppliers"
+-msgstr ""
+-
+ #: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+ msgid "Building materials"
+ msgstr ""
+@@ -2502,6 +2506,18 @@ msgstr ""
+ msgid "Transport order"
+ msgstr ""
+ 
++#: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
++msgid "Before"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
++msgid "After"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
++msgid "Buildings of the chain"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/main/switches.inc
+ msgid "Blueprint outline of the highlighted"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 4b8bcb55f..cbc955159 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2428,12 +2428,20 @@ msgid "Goods and roads view: the good whose chain is shown, in the order of the
+ msgstr "Ansicht Waren und Wege: die Ware, deren Kette gezeigt wird, in der Reihenfolge der Auswahl unter dem Namen der Ansicht (Taste W, Umschalt+W zurück)"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Links of the chain"
+-msgstr "Glieder der Kette"
++msgid "Links before"
++msgstr "Glieder davor"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+-msgid "Goods and roads view: how many links of suppliers before the producers are shown (0 only producers, consumers and stores)"
+-msgstr "Ansicht Waren und Wege: wie viele Glieder von Zulieferern vor den Erzeugern gezeigt werden (0 nur Erzeuger, Verbraucher und Lager)"
++msgid "Goods and roads view: how many links of suppliers before the producers are shown, set in the window of the goods (0 none)"
++msgstr "Ansicht Waren und Wege: wie viele Glieder von Zulieferern vor den Erzeugern gezeigt werden, eingestellt im Warenfenster (0 keine)"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Links after"
++msgstr "Glieder danach"
++
++#: libs/s25main/graphicsMod/main/switches.inc
++msgid "Goods and roads view: how many links of consumers after the producers are shown, set in the window of the goods (0 none, 2 also those that need what the consumers make)"
++msgstr "Ansicht Waren und Wege: wie viele Glieder von Verbrauchern nach den Erzeugern gezeigt werden, eingestellt im Warenfenster (0 keine, 2 auch die, die brauchen, was die Verbraucher machen)"
+ 
+ #: libs/s25main/graphicsMod/main/switches.inc
+ msgid "Threads"
+@@ -2459,10 +2467,6 @@ msgstr "Weitsicht Waren und Wege"
+ msgid "Good (key W)"
+ msgstr "Ware (Taste W)"
+ 
+-#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Links of suppliers"
+-msgstr "Glieder der Zulieferer"
+-
+ #: libs/s25main/graphicsMod/farview/FarViewGoods.cpp
+ msgid "Building materials"
+ msgstr "Baustoffe"
+@@ -2503,6 +2507,18 @@ msgstr "Kategorie (Warenfenster)"
+ msgid "Transport order"
+ msgstr "Transportreihenfolge"
+ 
++#: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
++msgid "Before"
++msgstr "Davor"
++
++#: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
++msgid "After"
++msgstr "Danach"
++
++#: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
++msgid "Buildings of the chain"
++msgstr "Gebäude der Kette"
++
+ #: libs/s25main/graphicsMod/main/switches.inc
+ msgid "Blueprint outline of the highlighted"
+ msgstr "Bauplan-Kontur der Hervorgehobenen"
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index eacdc6203..33a342cf9 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -194,10 +194,6 @@ GM_SWITCH(far_view_goods_category, Main, false, true, 0, 6, 0, 0, 0, Switch, Pro
+           gettext_noop("Top level"), "", gettext_noop("Chosen category"), "far_view_goods_plan",
+           gettext_noop("Goods and roads view: the category whose goods are all shown at once, chosen in the window of "
+                        "the goods (0 none, 1 building materials, 2 food, 3 metal, 4 tools, 5 weapons, 6 other)"))
+-GM_SWITCH(far_view_goods_links, Main, false, true, 0, 3, 0, 1, 1, Switch, Prototype, "2026-11-23",
+-          gettext_noop("Top level"), "", gettext_noop("Links of the chain"), "far_view_goods_plan",
+-          gettext_noop("Goods and roads view: how many links of suppliers before the producers are shown (0 only "
+-                       "producers, consumers and stores)"))
+ GM_SWITCH(far_view_goods_up, Main, false, true, 0, 2, 0, 1, 1, Switch, Prototype, "2026-11-23",
+           gettext_noop("Top level"), "", gettext_noop("Links before"), "far_view_goods_plan",
+           gettext_noop("Goods and roads view: how many links of suppliers before the producers are shown, set in the "
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index e8c3aba26..d4ef23a43 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -154,10 +154,9 @@ const std::array<SliderPage, 7> sliderPages = {{
+   {gettext_noop("Far view goods and roads"),
+    graphicsMod::reg::Key::far_view_goods_plan,
+    {{graphicsMod::reg::Key::far_view_goods, graphicsMod::reg::Key::far_view_goods_category,
+-     graphicsMod::reg::Key::far_view_goods_links, graphicsMod::reg::Key::far_view_goods_threads_percent,
+-     graphicsMod::reg::Key::far_view_goods_tint_percent}},
+-   {{gettext_noop("Good (key W)"), gettext_noop("Category (window of the goods)"), gettext_noop("Links of suppliers"),
+-     gettext_noop("Threads"), gettext_noop("Tint of the roles")}}},
++     graphicsMod::reg::Key::far_view_goods_threads_percent, graphicsMod::reg::Key::far_view_goods_tint_percent}},
++   {{gettext_noop("Good (key W)"), gettext_noop("Category (window of the goods)"), gettext_noop("Threads"),
++     gettext_noop("Tint of the roles")}}},
+ }};
+ 
+ /// The page and the class of the colour balance shown last, kept for the next time the window opens

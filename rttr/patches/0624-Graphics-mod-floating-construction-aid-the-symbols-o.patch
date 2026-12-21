@@ -1,0 +1,706 @@
+From 060edde299ff06f9b5b687c95705487f010d4e9d Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 624/677] Graphics mod: floating construction aid, the symbols
+ of the building sites float over their HD shadow and pulse (prototype)
+
+A symbol of the building qualities whose HD replacement has a ground part
+(fields "bodenfleck" and "koerper": its shadow, and the symbol without it)
+is drawn as two quads instead of the bitmap: the shadow on the ground, the
+symbol a few pixels over it, pulsing gently about its middle. The shadow
+answers the pulse, smaller and fainter while its symbol grows. Each node keeps
+its own phase from a hash of its position, so the sites do not blink in step.
+The pose comes from the clock of the display (the wind clock: the game time in
+reproducible frames), never from the game.
+
+GameWorldView hands the node to the construction aid scope of the object hook,
+which replaces the bitmap through the sprite hook (new spriteHook::drawQuad,
+the batch or the draw of a single bitmap). Without HD graphics, without a
+ground part or with construction_aid_float off the symbols are drawn as in the
+original. The page of values of the developer menu holds the size and length
+of the pulse, the height, the answer of the shadow and the spread of the
+phases.
+---
+ libs/s25main/graphicsMod/FloatingAid.cpp      | 108 +++++++++++++
+ libs/s25main/graphicsMod/FloatingAid.h        | 103 ++++++++++++
+ libs/s25main/graphicsMod/ObjectHook.cpp       |  30 +++-
+ libs/s25main/graphicsMod/ObjectHook.h         |  21 ++-
+ libs/s25main/graphicsMod/SpriteHook.cpp       |  11 ++
+ libs/s25main/graphicsMod/SpriteHook.h         |   4 +
+ .../graphicsMod/chronicle/ChronicleMenu.cpp   |   4 +-
+ libs/s25main/graphicsMod/core/MathHelpers.h   |   2 +
+ .../graphicsMod/languages/graphicsMod.pot     |  24 +++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  24 +++
+ libs/s25main/graphicsMod/sprites/switches.inc |   7 +
+ libs/s25main/world/GameWorldView.cpp          |   2 +-
+ tests/s25Main/simple/testFloatingAid.cpp      | 151 ++++++++++++++++++
+ .../simple/testGraphicsModValuePages.cpp      |  10 ++
+ 14 files changed, 492 insertions(+), 9 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/FloatingAid.cpp
+ create mode 100644 libs/s25main/graphicsMod/FloatingAid.h
+ create mode 100644 tests/s25Main/simple/testFloatingAid.cpp
+
+diff --git a/libs/s25main/graphicsMod/FloatingAid.cpp b/libs/s25main/graphicsMod/FloatingAid.cpp
+new file mode 100644
+index 000000000..463652bd4
+--- /dev/null
++++ b/libs/s25main/graphicsMod/FloatingAid.cpp
+@@ -0,0 +1,108 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/FloatingAid.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "hd/HdAssets.h"
++#include "ogl/glArchivItem_Bitmap.h"
++#include "s25util/colors.h"
++#include <algorithm>
++#include <cmath>
++
++namespace graphicsMod::floatingAid {
++
++namespace {
++    constexpr float MS_PER_S = 1000.f;
++    /// A shadow that answers the pulse fully gets this many times fainter than it gets smaller: an object rising from
++    /// the ground leaves a fainter shadow sooner than a much smaller one
++    constexpr float SHADOW_FADE_PER_SIZE = 2.f;
++    /// A symbol is scaled about the point at this share of the way from its foot (the origin of the bitmap) to the
++    /// top of the bitmap: its middle, so it grows to all sides and its foot stays over the shadow
++    constexpr float PIVOT_SHARE = 0.5f;
++    /// The phases of the nodes: a stream of hashes of its own (the salt keeps it apart from other features with the
++    /// same keys)
++    constexpr math::GridHash PHASE_HASH(math::HASH_KEYS_C);
++    constexpr uint32_t PHASE_SALT = 0x464c4f54u;
++} // namespace
++
++Params getParams()
++{
++    Params params;
++    params.pulse = static_cast<float>(reg::value(reg::Key::construction_aid_pulse_percent)) / math::PERCENT;
++    params.periodS = static_cast<float>(reg::value(reg::Key::construction_aid_period_ms)) / MS_PER_S;
++    params.heightPx = static_cast<float>(reg::value(reg::Key::construction_aid_height_px));
++    params.shadowAnswer = static_cast<float>(reg::value(reg::Key::construction_aid_shadow_percent)) / math::PERCENT;
++    params.phaseSpread = static_cast<float>(reg::value(reg::Key::construction_aid_phase_percent)) / math::PERCENT;
++    params.shadowOpacity =
++      static_cast<float>(reg::value(reg::Key::construction_aid_shadow_opacity_percent)) / math::PERCENT;
++    return params;
++}
++
++float getPhase(const MapPoint pt, const float phaseSpread)
++{
++    RTTR_Assert(phaseSpread >= 0.f && phaseSpread <= 1.f);
++    return phaseSpread * PHASE_HASH.unit(pt.x, pt.y, PHASE_SALT);
++}
++
++Pose getPose(const double seconds, const float phase, const Params& params)
++{
++    RTTR_Assert(params.periodS > 0.f);
++    const double turns = seconds / static_cast<double>(params.periodS) + static_cast<double>(phase);
++    const auto wave = static_cast<float>(std::sin(math::TWO_PI * (turns - std::floor(turns))));
++    const float growth = params.pulse * wave;
++    const float shadowShrink = params.shadowAnswer * growth;
++    Pose pose;
++    pose.symbolScale = 1.f + growth;
++    pose.liftPx = params.heightPx;
++    pose.shadowScale = 1.f - shadowShrink;
++    pose.shadowAlpha = params.shadowOpacity * std::clamp(1.f - SHADOW_FADE_PER_SIZE * shadowShrink, 0.f, 1.f);
++    return pose;
++}
++
++Layer makeLayer(const unsigned texture, const Placement& placement, const PointF& pivot, const float scale,
++                const float liftPx, const unsigned color)
++{
++    RTTR_Assert(placement.texSize.x > 0.f && placement.texSize.y > 0.f);
++    const auto margin = static_cast<float>(placement.margin);
++    const PointF size = PointF(placement.size) + PointF::all(2.f * margin);
++    const PointF topLeft = PointF(placement.origin - placement.bitmapOrigin) - PointF::all(margin);
++    const PointF texEnd = size / placement.texSize;
++    const std::array<PointF, QUAD_CORNERS> corners = {topLeft, topLeft + PointF(0.f, size.y), topLeft + size,
++                                                      topLeft + PointF(size.x, 0.f)};
++    Layer layer;
++    layer.texture = texture;
++    layer.texCoords = {PointF(0.f, 0.f), PointF(0.f, texEnd.y), texEnd, PointF(texEnd.x, 0.f)};
++    for(unsigned i = 0; i < QUAD_CORNERS; i++)
++        layer.vertices[i] = pivot + (corners[i] - pivot) * scale - PointF(0.f, liftPx);
++    layer.color = color;
++    return layer;
++}
++
++std::optional<Symbol> getSymbol(const glArchivItem_Bitmap& bmp, const MapPoint pt, const Position& origin,
++                                const unsigned color)
++{
++    if(reg::value(reg::Key::construction_aid_float) == 0 || !hdAssets::isActive())
++        return std::nullopt;
++    const hdAssets::DirectTexture* hdTex = hdAssets::getDirectTexture(bmp);
++    if(!hdTex || !hdTex->patch.texture || !hdTex->patch.body)
++        return std::nullopt;
++    const Params params = getParams();
++    const Pose pose = getPose(frame::getWindSeconds(), getPhase(pt, params.phaseSpread), params);
++    const Placement placement{bmp.getSize(), bmp.getOrigin(), hdTex->margin, hdTex->texSize, origin};
++    const PointF foot(origin);
++    const PointF middle(foot.x, foot.y - static_cast<float>(bmp.getOrigin().y) * PIVOT_SHARE);
++    const auto shadowAlpha = static_cast<unsigned>(std::lround(static_cast<float>(getAlpha(color)) * pose.shadowAlpha));
++    Symbol symbol;
++    symbol.shadow =
++      makeLayer(hdTex->patch.texture, placement, foot, pose.shadowScale, 0.f, setAlpha(color, shadowAlpha));
++    symbol.body = makeLayer(hdTex->patch.body, placement, middle, pose.symbolScale, pose.liftPx, color);
++    symbol.texSize = hdTex->texSize;
++    symbol.margin = hdTex->margin;
++    return symbol;
++}
++
++} // namespace graphicsMod::floatingAid
+diff --git a/libs/s25main/graphicsMod/FloatingAid.h b/libs/s25main/graphicsMod/FloatingAid.h
+new file mode 100644
+index 000000000..7d983f511
+--- /dev/null
++++ b/libs/s25main/graphicsMod/FloatingAid.h
+@@ -0,0 +1,103 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++#include "gameTypes/MapCoordinates.h"
++#include <array>
++#include <optional>
++
++class glArchivItem_Bitmap;
++
++/// Floating construction aid: the symbols of the building qualities (GameWorldView::drawConstructionAid) float over
++/// their shadow and pulse gently, the shadow stays on the ground. Only a symbol whose HD replacement has a ground part
++/// (hdAssets::GroundPatch: its shadow as the patch, the symbol without it as the body) floats; every other bitmap, and
++/// every symbol without HD graphics or with the switch construction_aid_float off, is drawn as in the original.
++/// Display only: the pose comes from the clock of the display (frame::getWindSeconds) and the node, never from the
++/// game.
++namespace graphicsMod::floatingAid {
++
++/// The values of the switches, in their units
++struct Params
++{
++    /// Change of the size of a symbol in the pulse (0.05: 5 % larger and smaller)
++    float pulse = 0.f;
++    /// Length of one pulse in seconds
++    float periodS = 1.f;
++    /// Height of a symbol over its shadow in pixels at zoom 1
++    float heightPx = 0.f;
++    /// How much the shadow answers the pulse of its symbol: 1 as much smaller as the symbol grows, 0 not at all,
++    /// negative values make it grow with it
++    float shadowAnswer = 0.f;
++    /// Share of a period over which the pulses of the nodes are spread (0: all in step)
++    float phaseSpread = 0.f;
++    /// Opacity of the shadow at rest: the package gives only its shape (an opaque mask), the mod its darkness
++    float shadowOpacity = 1.f;
++};
++/// The values of the switches of the running game
++Params getParams();
++
++/// Phase of the pulse of the symbol at node pt in [0, phaseSpread): the share of a period it is ahead, the same in
++/// every frame and in every session
++float getPhase(MapPoint pt, float phaseSpread);
++
++/// How a symbol and its shadow are drawn in a frame
++struct Pose
++{
++    /// Size of the symbol relative to the original
++    float symbolScale = 1.f;
++    /// The symbol drawn this many pixels higher than its shadow
++    float liftPx = 0.f;
++    /// Size of the shadow relative to the original and its opacity (the mask of the package fully opaque: 1)
++    float shadowScale = 1.f;
++    float shadowAlpha = 1.f;
++};
++/// Pose of a symbol with phase at the time seconds of the clock of the display
++Pose getPose(double seconds, float phase, const Params& params);
++
++/// Number of the corners of a quad
++constexpr unsigned QUAD_CORNERS = 4;
++/// One layer of a symbol drawn as a quad, its corners in the order of glArchivItem_Bitmap::draw: top left, bottom
++/// left, bottom right, top right
++struct Layer
++{
++    unsigned texture = 0;
++    std::array<PointF, QUAD_CORNERS> vertices;
++    std::array<PointF, QUAD_CORNERS> texCoords;
++    unsigned color = 0;
++};
++
++/// Where a bitmap and its texture are drawn
++struct Placement
++{
++    /// Size and origin of the bitmap in pixels of the original
++    Extent size;
++    Position bitmapOrigin;
++    /// The texture reaches this many pixels beyond the bitmap on each side, texture coordinate = (position + margin) /
++    /// texSize
++    int margin = 0;
++    PointF texSize;
++    /// Where the origin of the bitmap is drawn
++    Position origin;
++};
++/// The layer of the whole bitmap at its placement as glArchivItem_Bitmap::draw draws it, but scaled by scale about
++/// pivot and liftPx pixels higher
++Layer makeLayer(unsigned texture, const Placement& placement, const PointF& pivot, float scale, float liftPx,
++                unsigned color);
++
++/// A floating symbol: its shadow on the ground, then the symbol over it, both with the texture size of the HD texture
++struct Symbol
++{
++    Layer shadow;
++    Layer body;
++    /// Texture size and margin of the HD texture, see Placement
++    PointF texSize;
++    int margin = 0;
++};
++/// The floating symbol of bmp drawn with its origin at origin in color as the construction aid of node pt; nothing if
++/// it does not float (switch off, no HD graphics, no ground part)
++std::optional<Symbol> getSymbol(const glArchivItem_Bitmap& bmp, MapPoint pt, const Position& origin, unsigned color);
++
++} // namespace graphicsMod::floatingAid
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 0c6dfbcd5..565cfff38 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -15,6 +15,7 @@
+ #include "graphicsMod/EffectBatch.h"
+ #include "graphicsMod/FarViewHooks.h"
+ #include "graphicsMod/Fire.h"
++#include "graphicsMod/FloatingAid.h"
+ #include "graphicsMod/GameTime.h"
+ #include "graphicsMod/Register.h"
+ #include "graphicsMod/ShipWake.h"
+@@ -44,6 +45,7 @@
+ #include "nodeObjs/noTree.h"
+ #include "gameTypes/GO_Type.h"
+ #include "gameData/MapConsts.h"
++#include "s25util/colors.h"
+ #include <glad/glad.h>
+ #include <algorithm>
+ #include <array>
+@@ -955,7 +957,33 @@ FowScope::FowScope(const FOWObject& obj, const MapPoint pt, const DrawPoint& pos
+ 
+ BorderScope::BorderScope() : maskLayer_(captureMask::Layer::Border) {}
+ 
+-ConstructionAidScope::ConstructionAidScope() : shadow_(castShadows()) {}
++ConstructionAidScope::ConstructionAidScope(const MapPoint pt) : shadow_(castShadows()), floating_(pt) {}
++
++ConstructionAidScope::FloatingSymbols::FloatingSymbols(const MapPoint pt) : pt_(pt), scope_(*this) {}
++
++bool ConstructionAidScope::FloatingSymbols::replace(const glArchivItem_Bitmap& bmp, const Position& origin,
++                                                    const unsigned color)
++{
++    const std::optional<floatingAid::Symbol> symbol = floatingAid::getSymbol(bmp, pt_, origin, color);
++    if(!symbol)
++        return false;
++    for(const floatingAid::Layer* layer : {&symbol->shadow, &symbol->body})
++    {
++        spriteHook::Texture texture;
++        texture.texture = layer->texture;
++        texture.texSize = symbol->texSize;
++        texture.margin = symbol->margin;
++        texture.hd = true;
++        texture.foot = origin;
++        spriteHook::Arrays arrays;
++        arrays.vertices = &layer->vertices[0].x;
++        arrays.texCoords = &layer->texCoords[0].x;
++        arrays.color = {static_cast<GLubyte>(getRed(layer->color)), static_cast<GLubyte>(getGreen(layer->color)),
++                        static_cast<GLubyte>(getBlue(layer->color)), static_cast<GLubyte>(getAlpha(layer->color))};
++        spriteHook::drawQuad(texture, arrays);
++    }
++    return true;
++}
+ 
+ StoneScope::StoneScope(const GameWorldBase& world, const MapPoint pt, const DrawPoint& foot, const float altitude)
+     : list_(objectList::Kind::Stone, &world, nullptr, nullptr, pt, foot, altitude),
+diff --git a/libs/s25main/graphicsMod/ObjectHook.h b/libs/s25main/graphicsMod/ObjectHook.h
+index f00f0b7a9..34a16ac0f 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.h
++++ b/libs/s25main/graphicsMod/ObjectHook.h
+@@ -247,19 +247,32 @@ private:
+     gbuffer::FigureScope gbuffer_;
+ };
+ 
+-/// GameWorldView::drawConstructionAid: the symbols of the building qualities are a help over the world, not a part of
+-/// it: they neither cast nor take on shadows (castShadow::Unshaded) and stay out of the mask pass
+-/// (objectList::Unrecorded)
++/// GameWorldView::drawConstructionAid of node pt: the symbols of the building qualities are a help over the world, not
++/// a part of it: they neither cast nor take on shadows (castShadow::Unshaded) and stay out of the mask pass
++/// (objectList::Unrecorded); a symbol with an HD shadow floats over it (floatingAid)
+ class ConstructionAidScope
+ {
+ public:
+-    ConstructionAidScope();
++    explicit ConstructionAidScope(MapPoint pt);
+     ConstructionAidScope(const ConstructionAidScope&) = delete;
+     ConstructionAidScope& operator=(const ConstructionAidScope&) = delete;
+ 
+ private:
++    /// A symbol with an HD shadow is drawn floating over it instead of the bitmap (floatingAid::getSymbol)
++    class FloatingSymbols final : public spriteHook::Replacement
++    {
++    public:
++        explicit FloatingSymbols(MapPoint pt);
++        bool replace(const glArchivItem_Bitmap& bmp, const Position& origin, unsigned color) override;
++
++    private:
++        MapPoint pt_;
++        spriteHook::ReplaceScope scope_;
++    };
++
+     castShadow::Unshaded shadow_;
+     objectList::Unrecorded list_;
++    FloatingSymbols floating_;
+ };
+ 
+ /// GameWorldView::Draw: the flying stone of a catapult (mask layer of the other objects)
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index 990bdc9e9..813026f90 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -416,6 +416,17 @@ bool collect(const Texture& wholeTexture, GLsizei numVertices, unsigned playerCo
+     return true;
+ }
+ 
++void drawQuad(const Texture& texture, const Arrays& arrays)
++{
++    if(collect(texture, QUAD_VERTICES, 0, false, arrays))
++        return;
++    glVertexPointer(2, GL_FLOAT, 0, arrays.vertices);
++    glTexCoordPointer(2, GL_FLOAT, 0, arrays.texCoords);
++    VIDEODRIVER.bindTexture(texture.texture);
++    glColor4ub(arrays.color[0], arrays.color[1], arrays.color[2], arrays.color[3]);
++    draw(texture, QUAD_VERTICES, 0, false, &arrays);
++}
++
+ void drawListed(const objectList::Entry& sprite)
+ {
+     RTTR_Assert(sprite.kind == objectList::Kind::Sprite);
+diff --git a/libs/s25main/graphicsMod/SpriteHook.h b/libs/s25main/graphicsMod/SpriteHook.h
+index c979090ae..27c6b8c4d 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.h
++++ b/libs/s25main/graphicsMod/SpriteHook.h
+@@ -189,6 +189,10 @@ void draw(const Texture& texture, GLsizei numVertices, unsigned playerColor = 0,
+ /// GL arrays. false: no batch, the sprite class draws as before (set up the arrays, then draw()).
+ bool collect(const Texture& texture, GLsizei numVertices, unsigned playerColor, bool shadow, const Arrays& arrays);
+ 
++/// A quad of a single bitmap whose arrays are set up (4 vertices, no player color): collected into the batch of the
++/// objects, else drawn now from these arrays with their color, as glArchivItem_Bitmap::draw draws a bitmap
++void drawQuad(const Texture& texture, const Arrays& arrays);
++
+ /// Mask pass: draws a sprite of the object list (graphicsMod::objectList) as draw() would draw it in the mask pass,
+ /// from its recorded vertex arrays (objectList::glData, bound with objectList::bindData)
+ void drawListed(const objectList::Entry& sprite);
+diff --git a/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp b/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp
+index f7ed3d8bc..98e52b60d 100644
+--- a/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp
++++ b/libs/s25main/graphicsMod/chronicle/ChronicleMenu.cpp
+@@ -79,8 +79,6 @@ namespace {
+     constexpr float FADE = 0.02f;
+     /// Part of the course a new border needs to grow out
+     constexpr float BORDER_GROW = 0.012f;
+-    /// Unit of the strength of the light in the register
+-    constexpr float PERCENT = 100.f;
+     /// The outline of a finished building glows like fresh gilding for this part of the light, the tip of the burin
+     /// tracing a new site is a spark of this radius (pixels of the world)
+     constexpr float GILDING = 0.6f;
+@@ -574,7 +572,7 @@ Light getLight()
+ {
+     const std::chrono::milliseconds duration(reg::value(reg::Key::ui_menu_chronicle_light_ms));
+     return Light{std::chrono::duration<float>(duration).count(),
+-                 static_cast<float>(reg::value(reg::Key::ui_menu_chronicle_light_percent)) / PERCENT};
++                 static_cast<float>(reg::value(reg::Key::ui_menu_chronicle_light_percent)) / math::PERCENT};
+ }
+ 
+ float getCycleSeconds()
+diff --git a/libs/s25main/graphicsMod/core/MathHelpers.h b/libs/s25main/graphicsMod/core/MathHelpers.h
+index aa91132fe..b19df9e54 100644
+--- a/libs/s25main/graphicsMod/core/MathHelpers.h
++++ b/libs/s25main/graphicsMod/core/MathHelpers.h
+@@ -20,6 +20,8 @@ namespace graphicsMod::math {
+ constexpr float PI = 3.14159265f;
+ /// A full turn in double precision, for the phases of the effects driven by the game time
+ constexpr double TWO_PI = 6.283185307179586;
++/// The whole in percent, for the values of the register in percent
++constexpr float PERCENT = 100.f;
+ 
+ /// count values at a and b the same bit for bit, unlike ==: -0 is not 0 and a NaN equals itself. For the keys of
+ /// caches that hold a result as long as its input stays the very same. T: no padding between its bytes.
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index f5fabdaf4..49ea1eb42 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -3947,3 +3947,27 @@ msgid ""
+ "Floating construction aid: opacity of the shadow on the ground in percent "
+ "(the package gives only its shape)"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Size of the pulse"
++msgstr ""
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Length of a pulse"
++msgstr ""
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Height over the shadow"
++msgstr ""
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Shadow against the pulse"
++msgstr ""
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Spread of the pulses"
++msgstr ""
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Opacity of the shadow"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index f55ff6ae5..467451d6c 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -3983,3 +3983,27 @@ msgid ""
+ msgstr ""
+ "Schwebende Bauhilfe: Deckkraft des Schattens am Boden in Prozent (das "
+ "Paket gibt nur seine Form)"
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Size of the pulse"
++msgstr "Stärke des Pulses"
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Length of a pulse"
++msgstr "Dauer eines Pulses"
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Height over the shadow"
++msgstr "Höhe über dem Schatten"
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Shadow against the pulse"
++msgstr "Schatten gegen den Puls"
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Spread of the pulses"
++msgstr "Verteilung der Pulse"
++
++#: libs/s25main/graphicsMod/sprites/switches.inc
++msgid "Opacity of the shadow"
++msgstr "Deckkraft des Schattens"
+diff --git a/libs/s25main/graphicsMod/sprites/switches.inc b/libs/s25main/graphicsMod/sprites/switches.inc
+index 7b616f1a0..bf73c0f93 100644
+--- a/libs/s25main/graphicsMod/sprites/switches.inc
++++ b/libs/s25main/graphicsMod/sprites/switches.inc
+@@ -38,6 +38,13 @@ GM_SWITCH(construction_aid_float, Hd, false, true, 0, 1, 0x03, 1, 1, Stages, Pro
+           gettext_noop("Sprites"), gettext_noop("HD"), gettext_noop("Floating construction aid"), "hd",
+           gettext_noop("The symbols of the building sites with an HD shadow float over their shadow and pulse gently "
+                        "(0 they stand on the ground as in the original)"))
++GM_VALUE_PAGE(construction_aid_float, 95, Listed, gettext_noop("Floating construction aid"))
++GM_SLIDER(construction_aid_pulse_percent, construction_aid_float, gettext_noop("Size of the pulse"))
++GM_SLIDER(construction_aid_period_ms, construction_aid_float, gettext_noop("Length of a pulse"))
++GM_SLIDER(construction_aid_height_px, construction_aid_float, gettext_noop("Height over the shadow"))
++GM_SLIDER(construction_aid_shadow_percent, construction_aid_float, gettext_noop("Shadow against the pulse"))
++GM_SLIDER(construction_aid_phase_percent, construction_aid_float, gettext_noop("Spread of the pulses"))
++GM_SLIDER(construction_aid_shadow_opacity_percent, construction_aid_float, gettext_noop("Opacity of the shadow"))
+ GM_SWITCH(construction_aid_pulse_percent, Hd, false, true, 0, 20, 0, 5, 5, Switch, Prototype, "2026-12-14",
+           gettext_noop("Sprites"), gettext_noop("HD"), gettext_noop("Floating construction aid"),
+           "construction_aid_float",
+diff --git a/libs/s25main/world/GameWorldView.cpp b/libs/s25main/world/GameWorldView.cpp
+index 154cda610..a5bf613a9 100644
+--- a/libs/s25main/world/GameWorldView.cpp
++++ b/libs/s25main/world/GameWorldView.cpp
+@@ -562,7 +562,7 @@ void GameWorldView::drawConstructionAid(const MapPoint& pt, const DrawPoint& cur
+     BuildingQuality bq = gwv.getBQ(pt);
+     if(bq != BuildingQuality::Nothing)
+     {
+-        const graphicsMod::worldViewHook::ConstructionAidScope modScope;
++        const graphicsMod::worldViewHook::ConstructionAidScope modScope(pt);
+         constexpr auto bqImgs = getBqImgs();
+         auto* bm = LOADER.getMapTexture(bqImgs[bq]);
+         // Draw building quality icon
+diff --git a/tests/s25Main/simple/testFloatingAid.cpp b/tests/s25Main/simple/testFloatingAid.cpp
+new file mode 100644
+index 000000000..96b1fad8a
+--- /dev/null
++++ b/tests/s25Main/simple/testFloatingAid.cpp
+@@ -0,0 +1,151 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/FloatingAid.h"
++#include "graphicsMod/Register.h"
++#include "ogl/glArchivItem_Bitmap_Raw.h"
++#include "s25util/colors.h"
++#include <boost/test/unit_test.hpp>
++#include <algorithm>
++#include <set>
++
++namespace fa = graphicsMod::floatingAid;
++namespace reg = graphicsMod::reg;
++
++namespace {
++struct SwitchFixture
++{
++    SwitchFixture() { reg::resetToDefaults(); }
++    ~SwitchFixture() { reg::resetToDefaults(); }
++};
++
++/// Steps over one period at which the pose is sampled
++constexpr unsigned NUM_SAMPLES = 64;
++constexpr float TOLERANCE = 1e-4f;
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(FloatingAidSuite, SwitchFixture)
++
++BOOST_AUTO_TEST_CASE(PrototypeOnWithItsValues)
++{
++    BOOST_TEST((reg::entry(reg::Key::construction_aid_float).status == reg::Status::Prototype));
++    BOOST_TEST(reg::value(reg::Key::construction_aid_float) == 1);
++    const fa::Params params = fa::getParams();
++    BOOST_TEST(params.pulse == 0.05f, boost::test_tools::tolerance(TOLERANCE));
++    BOOST_TEST(params.periodS == 2.4f, boost::test_tools::tolerance(TOLERANCE));
++    BOOST_TEST(params.heightPx == 4.f);
++    BOOST_TEST(params.shadowAnswer == 0.5f, boost::test_tools::tolerance(TOLERANCE));
++    BOOST_TEST(params.phaseSpread == 1.f);
++    BOOST_TEST(params.shadowOpacity == 0.62f, boost::test_tools::tolerance(TOLERANCE));
++}
++
++BOOST_AUTO_TEST_CASE(SymbolPulsesWithinItsSizeAndRepeatsAfterAPeriod)
++{
++    const fa::Params params = fa::getParams();
++    float smallest = 2.f, largest = 0.f;
++    for(unsigned i = 0; i < NUM_SAMPLES; i++)
++    {
++        const double seconds = params.periodS * static_cast<double>(i) / NUM_SAMPLES;
++        const fa::Pose pose = fa::getPose(seconds, 0.3f, params);
++        smallest = std::min(smallest, pose.symbolScale);
++        largest = std::max(largest, pose.symbolScale);
++        BOOST_TEST(fa::getPose(seconds + 7. * params.periodS, 0.3f, params).symbolScale == pose.symbolScale,
++                   boost::test_tools::tolerance(TOLERANCE));
++        BOOST_TEST(pose.liftPx == params.heightPx);
++    }
++    BOOST_TEST(largest == 1.f + params.pulse, boost::test_tools::tolerance(1e-3f));
++    BOOST_TEST(smallest == 1.f - params.pulse, boost::test_tools::tolerance(1e-3f));
++}
++
++BOOST_AUTO_TEST_CASE(ShadowAnswersThePulse)
++{
++    fa::Params params = fa::getParams();
++    // A quarter period: the symbol at its largest
++    const double largestAt = 0.25 * params.periodS;
++    const fa::Pose against = fa::getPose(largestAt, 0.f, params);
++    BOOST_TEST(against.symbolScale > 1.f);
++    BOOST_TEST(against.shadowScale < 1.f);
++    BOOST_TEST(against.shadowAlpha < against.shadowScale);
++    params.shadowAnswer = 0.f;
++    const fa::Pose still = fa::getPose(largestAt, 0.f, params);
++    BOOST_TEST(still.shadowScale == 1.f);
++    BOOST_TEST(still.shadowAlpha == params.shadowOpacity);
++    params.shadowAnswer = -1.f;
++    const fa::Pose with = fa::getPose(largestAt, 0.f, params);
++    BOOST_TEST(with.shadowScale == with.symbolScale, boost::test_tools::tolerance(TOLERANCE));
++    // (it gets no more opaque than at rest)
++    BOOST_TEST(with.shadowAlpha == params.shadowOpacity);
++    // The mask of the package gets its darkness from the mod
++    params.shadowOpacity = 0.f;
++    BOOST_TEST(fa::getPose(largestAt, 0.f, params).shadowAlpha == 0.f);
++}
++
++BOOST_AUTO_TEST_CASE(PhaseFixedPerNodeAndSpread)
++{
++    std::set<float> phases;
++    for(MapCoord y = 0; y < 8; y++)
++    {
++        for(MapCoord x = 0; x < 8; x++)
++        {
++            const MapPoint pt(x, y);
++            const float phase = fa::getPhase(pt, 1.f);
++            BOOST_TEST(phase >= 0.f);
++            BOOST_TEST(phase < 1.f);
++            BOOST_TEST(fa::getPhase(pt, 1.f) == phase);
++            BOOST_TEST(fa::getPhase(pt, 0.5f) == 0.5f * phase, boost::test_tools::tolerance(TOLERANCE));
++            BOOST_TEST(fa::getPhase(pt, 0.f) == 0.f);
++            phases.insert(phase);
++        }
++    }
++    // Neighbours do not pulse in step
++    BOOST_TEST(phases.size() > 60u);
++}
++
++BOOST_AUTO_TEST_CASE(LayerScaledAboutItsPivotAndLifted)
++{
++    fa::Placement placement;
++    placement.size = Extent(31, 31);
++    placement.bitmapOrigin = Position(14, 29);
++    placement.margin = 0;
++    placement.texSize = PointF(32.f, 32.f);
++    placement.origin = Position(100, 200);
++    // Unscaled: the rectangle of the bitmap with its origin at origin, the texture up to the size of the bitmap
++    const fa::Layer plain = fa::makeLayer(7, placement, PointF(100.f, 200.f), 1.f, 0.f, COLOR_WHITE);
++    BOOST_TEST(plain.texture == 7u);
++    BOOST_TEST(plain.vertices[0].x == 86.f);
++    BOOST_TEST(plain.vertices[0].y == 171.f);
++    BOOST_TEST(plain.vertices[2].x == 117.f);
++    BOOST_TEST(plain.vertices[2].y == 202.f);
++    BOOST_TEST(plain.texCoords[2].x == 31.f / 32.f);
++    BOOST_TEST(plain.texCoords[2].y == 31.f / 32.f);
++    // Scaled about a pivot: the pivot stays, the corners move away from it; lifted: all corners go up
++    const PointF pivot(100.f, 185.f);
++    const fa::Layer grown = fa::makeLayer(7, placement, pivot, 1.1f, 4.f, COLOR_WHITE);
++    for(unsigned i = 0; i < fa::QUAD_CORNERS; i++)
++    {
++        const PointF expected = pivot + (plain.vertices[i] - pivot) * 1.1f - PointF(0.f, 4.f);
++        BOOST_TEST(grown.vertices[i].x == expected.x, boost::test_tools::tolerance(TOLERANCE));
++        BOOST_TEST(grown.vertices[i].y == expected.y, boost::test_tools::tolerance(TOLERANCE));
++        BOOST_TEST((grown.texCoords[i] == plain.texCoords[i]));
++    }
++    // A margin of the texture widens the quad and its texture coordinates start at the corner of the texture
++    placement.margin = 2;
++    placement.texSize = PointF(35.f, 35.f);
++    const fa::Layer wide = fa::makeLayer(7, placement, pivot, 1.f, 0.f, COLOR_WHITE);
++    BOOST_TEST(wide.vertices[0].x == 84.f);
++    BOOST_TEST(wide.vertices[2].y == 204.f);
++    BOOST_TEST((wide.texCoords[0] == PointF(0.f, 0.f)));
++    BOOST_TEST(wide.texCoords[2].x == 35.f / 35.f);
++}
++
++BOOST_AUTO_TEST_CASE(OnlyHdSymbolsWithAShadowFloat)
++{
++    // Without HD graphics every symbol is drawn as in the original, with the switch on or off
++    const glArchivItem_Bitmap_Raw bmp;
++    BOOST_TEST(!fa::getSymbol(bmp, MapPoint(3, 4), Position(10, 10), COLOR_WHITE));
++    reg::set(reg::Key::construction_aid_float, 0);
++    BOOST_TEST(!fa::getSymbol(bmp, MapPoint(3, 4), Position(10, 10), COLOR_WHITE));
++}
++
++BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/simple/testGraphicsModValuePages.cpp b/tests/s25Main/simple/testGraphicsModValuePages.cpp
+index 71184ff1c..1ce0e2d57 100644
+--- a/tests/s25Main/simple/testGraphicsModValuePages.cpp
++++ b/tests/s25Main/simple/testGraphicsModValuePages.cpp
+@@ -159,6 +159,16 @@ BOOST_AUTO_TEST_CASE(PagesAsShown)
+          {"wind_forest_brighten_percent", "Lighter leaves", "0 %", "100 %"},
+          {"wind_forest_gust_gap_s", "Gust gap", "0 s", "600 s"},
+        }},
++      {"Floating construction aid",
++       "construction_aid_float",
++       {
++         {"construction_aid_pulse_percent", "Size of the pulse", "0 %", "20 %"},
++         {"construction_aid_period_ms", "Length of a pulse", "500 ms", "10000 ms"},
++         {"construction_aid_height_px", "Height over the shadow", "0 px", "16 px"},
++         {"construction_aid_shadow_percent", "Shadow against the pulse", "-100 %", "100 %"},
++         {"construction_aid_phase_percent", "Spread of the pulses", "0 %", "100 %"},
++         {"construction_aid_shadow_opacity_percent", "Opacity of the shadow", "0 %", "100 %"},
++       }},
+       {"Plants in groups",
+        "deco_clusters",
+        {

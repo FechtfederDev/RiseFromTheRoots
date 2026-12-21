@@ -1,0 +1,1575 @@
+From dbc58335e8eebf6328639130d698c1eb0f004a56 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 090/677] Graphics mod: list of graphics sets, the choice is
+ kept per landscape
+
+The upper list of the menu holds the original files, the texture packs for
+the landscape of the game and the HD packages, the latter with the prefix (HD).
+A choice applies to all landscapes the set has: an HD package to all of them,
+a texture pack to those it has files for, the original files to all of them.
+The saved value of each landscape is the name of a pack, "original" or empty
+for the HD package. The original files hold the new look back like a pack does.
+A chosen pack that is gone or has no files for the landscape counts as no
+choice, the HD package applies and the choice stays saved. A folder called
+original is no pack. The lower list holds the ground textures again and is
+greyed out while the new look is held back.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/CaptureControl.cpp               |  55 ++-
+ libs/s25main/desktops/dskGameInterface.cpp    |   1 +
+ .../graphicsMod/GraphicsModSettings.cpp       |   6 +-
+ .../s25main/graphicsMod/GraphicsModSettings.h |   8 +-
+ .../graphicsMod/GraphicsModSwitches.cpp       |  19 +-
+ libs/s25main/graphicsMod/LandscapeChoice.cpp  | 140 +++++--
+ libs/s25main/graphicsMod/LandscapeChoice.h    |  46 ++-
+ libs/s25main/graphicsMod/ModKeys.cpp          |   6 +-
+ .../graphicsMod/languages/graphicsMod.pot     |   8 +-
+ libs/s25main/graphicsMod/languages/rttr-de.po |  12 +-
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |  85 +++--
+ libs/s25main/ingameWindows/iwGraphicsMod.h    |  10 +-
+ libs/s25main/texturePacks/TexturePacks.cpp    |  66 +++-
+ libs/s25main/texturePacks/TexturePacks.h      |  13 +-
+ tests/s25Main/UI/testLandscapeChoice.cpp      | 354 +++++++++++++-----
+ tests/s25Main/UI/testTexturePacks.cpp         |  28 ++
+ .../simple/testGraphicsModSettings.cpp        |   9 +-
+ 17 files changed, 624 insertions(+), 242 deletions(-)
+
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index 38f9d2ebe..51b377c6a 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -764,7 +764,22 @@ namespace {
+                                      "fow",   "set",        "get",         "water",  "terrain",     "frame",  "world",
+                                      "quit",  "wall_light", "glsl_reload", "hd",     "texture_pack"};
+ 
+-    /// State of the texture packs of the list Landscape
++    /// The graphics set chosen for each landscape and what applies to the landscape of the game
++    json::object texturePackChoiceInfo()
++    {
++        const GraphicsModSettings& settings = SETTINGS.getGraphicsMod();
++        json::object chosen;
++        for(unsigned i = 0; i < GraphicsModSettings::NUM_TEXTURE_PACK_KEYS; i++)
++            chosen[GraphicsModSettings::TEXTURE_PACK_KEYS[i]] = settings.texturePacks[i];
++        const auto landscape = graphicsMod::landscapeChoice::getLandscape();
++        const texturePacks::Pack* active = texturePacks::getActive();
++        return json::object{{"chosen", std::move(chosen)},
++                            {"landscape", landscape ? json::value(*landscape) : json::value(nullptr)},
++                            {"held_back", graphicsMod::landscapeChoice::isHeldBack(settings)},
++                            {"active", active ? json::value(active->name) : json::value(nullptr)}};
++    }
++
++    /// State of the texture packs of the list of graphics sets
+     json::object texturePackInfo()
+     {
+         const auto hasFile = [](const auto& files) {
+@@ -782,13 +797,12 @@ namespace {
+                                          {"atlases", hasFile(pack.atlases)},
+                                          {"objects", hasFile(pack.objects)}});
+         }
+-        const texturePacks::Pack* active = texturePacks::getActive();
+         const std::string& failed = graphicsMod::landscapeChoice::getFailedPack();
+-        return json::object{{"chosen", SETTINGS.getGraphicsMod().texturePack},
+-                            {"active", active ? json::value(active->name) : json::value(nullptr)},
+-                            {"objects_shown", static_cast<uint64_t>(LOADER.getMapOverride().getNumShown())},
+-                            {"failed", failed.empty() ? json::value(nullptr) : json::value(failed)},
+-                            {"packs", std::move(packs)}};
++        json::object info = texturePackChoiceInfo();
++        info["objects_shown"] = static_cast<uint64_t>(LOADER.getMapOverride().getNumShown());
++        info["failed"] = failed.empty() ? json::value(nullptr) : json::value(failed);
++        info["packs"] = std::move(packs);
++        return info;
+     }
+ 
+     /// State of the main switch of the new look
+@@ -1000,6 +1014,7 @@ namespace {
+             res["window"] = toArray(windowSize.width, windowSize.height);
+             res["new_look"] = newLookInfo();
+             res["hd"] = hdInfo();
++            res["texture_pack"] = texturePackChoiceInfo();
+             res["look"] = lookInfo();
+             res["water"] = waterInfo();
+             res["terrain"] = terrainInfo();
+@@ -1275,9 +1290,9 @@ namespace {
+             res["hd"] = hdInfo();
+         } else if(cmd == "texture_pack")
+         {
+-            // Texture pack of the list Landscape ("": no pack, the ground chosen before it is back). The terrain and
+-            // the objects follow with the next frame. A damaged pack changes nothing and shows in "failed". Display
+-            // only, not saved in the settings file.
++            // Graphics set like in the menu: a texture pack for the landscapes it has files for, "original" for all
++            // of them, "": all of them follow the HD package again. The terrain and the objects follow with the next
++            // frame. A damaged pack changes nothing and shows in "failed". Not written to the settings file.
+             requireOnly(req, {"name"});
+             if(const json::value* name = req.if_contains("name"))
+             {
+@@ -1286,14 +1301,20 @@ namespace {
+                 namespace choice = graphicsMod::landscapeChoice;
+                 choice::findPacks();
+                 const std::string wanted(name->as_string());
+-                const auto entries = choice::getEntries();
+-                const hdAssets::PackageInfo* const ground = wanted.empty() ? hdAssets::getGroundPackage() : nullptr;
+-                const auto entry = helpers::findIf(entries, [&](const choice::Entry& cur) {
+-                    return cur.groundPackage == ground && cur.packName == wanted;
+-                });
+-                if(entry == entries.end())
++                GraphicsModSettings& settings = SETTINGS.getGraphicsMod();
++                const auto isKnownPack = [&wanted]() {
++                    return helpers::containsIf(
++                      texturePacks::findPacks(texturePacks::getDefaultRoots()),
++                      [&wanted](const texturePacks::Pack& pack) { return pack.name == wanted && !pack.isHd; });
++                };
++                if(wanted.empty())
++                    choice::useHdPackage(settings);
++                else if(wanted == texturePacks::ORIGINAL_NAME)
++                    choice::select(choice::Entry{}, settings);
++                else if(isKnownPack())
++                    choice::selectPack(wanted, settings);
++                else
+                     throw CommandError("unknown texture pack '" + wanted + "'");
+-                choice::select(*entry, SETTINGS.getGraphicsMod());
+             }
+             res["texture_pack"] = texturePackInfo();
+         } else if(cmd == "frame")
+diff --git a/libs/s25main/desktops/dskGameInterface.cpp b/libs/s25main/desktops/dskGameInterface.cpp
+index 34e6c74b0..9a24868f6 100644
+--- a/libs/s25main/desktops/dskGameInterface.cpp
++++ b/libs/s25main/desktops/dskGameInterface.cpp
+@@ -170,6 +170,7 @@ dskGameInterface::dskGameInterface(std::shared_ptr<Game> game, std::shared_ptr<c
+     initPlayer();
+     if(initOGL)
+     {
++        graphicsMod::landscapeChoice::enterGame(worldViewer.getWorld().getLandscapeType().value);
+         graphicsMod::landscapeChoice::sync(SETTINGS.getGraphicsMod());
+         worldViewer.initTerrainRenderer();
+     }
+diff --git a/libs/s25main/graphicsMod/GraphicsModSettings.cpp b/libs/s25main/graphicsMod/GraphicsModSettings.cpp
+index 5aee5aae9..673e3326a 100644
+--- a/libs/s25main/graphicsMod/GraphicsModSettings.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModSettings.cpp
+@@ -53,7 +53,8 @@ void GraphicsModSettings::load(const libsiedler2::ArchivItem_Ini* section)
+     hdPackage = section->getValue("hd_package", hdPackage);
+     hdPackageId = section->getValue("hd_package_id", hdPackageId);
+     hdGroundPackageId = section->getValue("hd_ground_package_id", hdGroundPackageId);
+-    texturePack = section->getValue("texture_pack", texturePack);
++    for(unsigned i = 0; i < NUM_TEXTURE_PACK_KEYS; i++)
++        texturePacks[i] = section->getValue(TEXTURE_PACK_KEYS[i], texturePacks[i]);
+     lookPackage = section->getValue("look_package", lookPackage);
+     overlayFont = section->getValue("overlay_font", overlayFont);
+     // Every saved switch of the register: on/off switches are on for every value other than 0, stages are clamped
+@@ -80,7 +81,8 @@ void GraphicsModSettings::save(libsiedler2::ArchivItem_Ini& section) const
+     section.setValue("hd_package", hdPackage);
+     section.setValue("hd_package_id", hdPackageId);
+     section.setValue("hd_ground_package_id", hdGroundPackageId);
+-    section.setValue("texture_pack", texturePack);
++    for(unsigned i = 0; i < NUM_TEXTURE_PACK_KEYS; i++)
++        section.setValue(TEXTURE_PACK_KEYS[i], texturePacks[i]);
+     section.setValue("look_package", lookPackage);
+     section.setValue("overlay_font", overlayFont);
+     for(unsigned i = 0; i < graphicsMod::reg::NUM_KEYS; i++)
+diff --git a/libs/s25main/graphicsMod/GraphicsModSettings.h b/libs/s25main/graphicsMod/GraphicsModSettings.h
+index e17cd4e71..a4e9ed694 100644
+--- a/libs/s25main/graphicsMod/GraphicsModSettings.h
++++ b/libs/s25main/graphicsMod/GraphicsModSettings.h
+@@ -21,6 +21,9 @@ class ArchivItem_Ini;
+ struct GraphicsModSettings
+ {
+     static constexpr const char* SECTION_NAME = "graphics_mod";
++    /// Keys of the graphics set chosen for each landscape, in the order of the landscapes
++    static constexpr std::array TEXTURE_PACK_KEYS = {"texture_pack_green", "texture_pack_waste", "texture_pack_winter"};
++    static constexpr unsigned NUM_TEXTURE_PACK_KEYS = TEXTURE_PACK_KEYS.size();
+ 
+     /// HD package folder loaded at start: one package (hd.json) or one in each sub folder (hdAssets::loadPackages),
+     /// empty: none. The command line option --hd takes precedence.
+@@ -29,8 +32,9 @@ struct GraphicsModSettings
+     std::string hdPackageId;
+     /// Id of the HD package the ground textures are from (hdAssets::selectGroundPackage), empty: the original ground
+     std::string hdGroundPackageId;
+-    /// Name of the texture pack chosen in the menu (graphicsMod::landscapeChoice), empty: none
+-    std::string texturePack;
++    /// Graphics set chosen for each landscape (greenland, wasteland, winter; graphicsMod::landscapeChoice): the name of
++    /// a texture pack, "original" or empty for the HD package hdPackageId
++    std::array<std::string, NUM_TEXTURE_PACK_KEYS> texturePacks;
+     /// Look package folder (look.json) loaded at start, empty: none. The command line option --look takes precedence.
+     std::string lookPackage;
+     /// Font folder (overlay_font.txt and its atlases) for the texts over the buildings, empty: original font. The
+diff --git a/libs/s25main/graphicsMod/GraphicsModSwitches.cpp b/libs/s25main/graphicsMod/GraphicsModSwitches.cpp
+index 553f15044..197a249b9 100644
+--- a/libs/s25main/graphicsMod/GraphicsModSwitches.cpp
++++ b/libs/s25main/graphicsMod/GraphicsModSwitches.cpp
+@@ -72,10 +72,21 @@ namespace graphicsMod { namespace switches {
+ 
+     const std::vector<std::string>& getOtherKeys()
+     {
+-        static const std::vector<std::string> keys = {
+-          "hd_package",  "hd_package_id", "hd_ground_package_id", "texture_pack", "look_package",       "overlay_font",
+-          "all_key",     "hd_key",        "shader_key",           "feature_key",  "feature_key_target", "dev_menu",
+-          "wall_light_k"};
++        static const std::vector<std::string> keys = {"hd_package",
++                                                      "hd_package_id",
++                                                      "hd_ground_package_id",
++                                                      "texture_pack_green",
++                                                      "texture_pack_waste",
++                                                      "texture_pack_winter",
++                                                      "look_package",
++                                                      "overlay_font",
++                                                      "all_key",
++                                                      "hd_key",
++                                                      "shader_key",
++                                                      "feature_key",
++                                                      "feature_key_target",
++                                                      "dev_menu",
++                                                      "wall_light_k"};
+         return keys;
+     }
+ 
+diff --git a/libs/s25main/graphicsMod/LandscapeChoice.cpp b/libs/s25main/graphicsMod/LandscapeChoice.cpp
+index 8136a375b..482b13517 100644
+--- a/libs/s25main/graphicsMod/LandscapeChoice.cpp
++++ b/libs/s25main/graphicsMod/LandscapeChoice.cpp
+@@ -15,6 +15,8 @@
+ 
+ namespace graphicsMod::landscapeChoice {
+ 
++static_assert(GraphicsModSettings::NUM_TEXTURE_PACK_KEYS == texturePacks::NUM_LANDSCAPES);
++
+ namespace {
+     std::vector<texturePacks::Pack> packs;
+     bool arePacksFound = false;
+@@ -23,6 +25,7 @@ namespace {
+     std::string terrainPack;
+     /// State of the all key while a pack is chosen, not set: as the setting of the main switch says
+     std::optional<bool> packKey;
++    std::optional<unsigned> gameLandscape;
+ 
+     const texturePacks::Pack* findPack(const std::string& name)
+     {
+@@ -33,16 +36,29 @@ namespace {
+         return it == packs.end() ? nullptr : &*it;
+     }
+ 
+-    bool activate(const std::string& name)
++    /// The pack the choice for the landscape of the game means, nullptr if it is none, it is gone or has no files for
++    /// it
++    const texturePacks::Pack* findChosenPack(const GraphicsModSettings& settings)
+     {
+-        const texturePacks::Pack* pack = findPack(name);
+-        if(pack && texturePacks::activate(*pack))
+-        {
+-            failedPack.clear();
+-            return true;
+-        }
+-        failedPack = name;
+-        return false;
++        if(!gameLandscape)
++            return nullptr;
++        const std::string& choice = settings.texturePacks[*gameLandscape];
++        if(choice.empty() || choice == failedPack)
++            return nullptr;
++        const texturePacks::Pack* pack = findPack(choice);
++        return pack && texturePacks::hasLandscape(*pack, *gameLandscape) ? pack : nullptr;
++    }
++
++    bool isOriginalChosen(const GraphicsModSettings& settings)
++    {
++        return gameLandscape && settings.texturePacks[*gameLandscape] == texturePacks::ORIGINAL_NAME;
++    }
++
++    bool isListed(const texturePacks::Pack& pack)
++    {
++        if(pack.isHd)
++            return false;
++        return !texturePacks::hasFiles(pack) || !gameLandscape || texturePacks::hasLandscape(pack, *gameLandscape);
+     }
+ 
+     std::string getActiveName()
+@@ -73,57 +89,83 @@ void findPacks()
+ std::vector<Entry> getEntries()
+ {
+     std::vector<Entry> entries(1);
+-    for(const hdAssets::PackageInfo* package : hdAssets::getGroundPackages())
+-    {
+-        Entry entry;
+-        entry.groundPackage = package;
+-        entries.push_back(std::move(entry));
+-    }
+     if(!arePacksFound)
+         findPacks();
+     for(const texturePacks::Pack& pack : packs)
+     {
+-        if(!pack.isHd)
++        if(isListed(pack))
+         {
+             Entry entry;
+             entry.packName = pack.name;
+             entries.push_back(std::move(entry));
+         }
+     }
++    for(const hdAssets::PackageInfo* package : hdAssets::getTexturePacks())
++    {
++        Entry entry;
++        entry.hdPackage = package;
++        entries.push_back(std::move(entry));
++    }
+     return entries;
+ }
+ 
+ unsigned getCurrent(const std::vector<Entry>& entries, const GraphicsModSettings& settings)
+ {
+-    const hdAssets::PackageInfo* ground = hdAssets::getGroundPackage();
+-    const bool isPackShown = !settings.texturePack.empty() && settings.texturePack != failedPack;
++    const texturePacks::Pack* pack = findChosenPack(settings);
++    const bool isOriginal = isOriginalChosen(settings);
++    const hdAssets::PackageInfo* hdPackage = hdAssets::getActivePackage();
+     const int index = helpers::indexOfIf(entries, [&](const Entry& entry) {
+-        return isPackShown ? entry.packName == settings.texturePack :
+-                             entry.groundPackage == ground && entry.packName.empty();
++        if(pack)
++            return entry.packName == pack->name;
++        return isOriginal ? entry.isOriginal() : entry.hdPackage && entry.hdPackage == hdPackage;
+     });
+     return index < 0 ? 0u : static_cast<unsigned>(index);
+ }
+ 
+ bool select(const Entry& entry, GraphicsModSettings& settings)
+ {
+-    if(entry.packName.empty())
++    if(!entry.packName.empty())
++        return selectPack(entry.packName, settings);
++    if(entry.hdPackage)
+     {
+-        const std::string groundId = entry.groundPackage ? entry.groundPackage->id : std::string();
+-        if(!hdAssets::selectGroundPackage(groundId))
++        if(!selectHdPackage(entry.hdPackage->id))
+             return false;
+-        settings.hdGroundPackageId = groundId;
++        settings.hdPackageId = entry.hdPackage->id;
++        useHdPackage(settings);
++    } else
++    {
++        settings.texturePacks.fill(texturePacks::ORIGINAL_NAME);
+         failedPack.clear();
+         packKey.reset();
+-    } else
++    }
++    return true;
++}
++
++bool selectPack(const std::string& name, GraphicsModSettings& settings)
++{
++    const texturePacks::Pack* pack = findPack(name);
++    if(!pack || !texturePacks::canRead(*pack))
+     {
+-        if(!activate(entry.packName))
+-            return false;
+-        packKey = true;
++        failedPack = name;
++        return false;
++    }
++    for(unsigned i = 0; i < texturePacks::NUM_LANDSCAPES; i++)
++    {
++        if(texturePacks::hasLandscape(*pack, i))
++            settings.texturePacks[i] = name;
+     }
+-    settings.texturePack = entry.packName;
++    failedPack.clear();
++    packKey = true;
+     return true;
+ }
+ 
++void useHdPackage(GraphicsModSettings& settings)
++{
++    settings.texturePacks.fill(std::string());
++    failedPack.clear();
++    packKey.reset();
++}
++
+ bool selectHdPackage(const std::string& id)
+ {
+     // The layers of a package bind to the graphics in the archives, which have to be those of the original files
+@@ -133,19 +175,32 @@ bool selectHdPackage(const std::string& id)
+     return isSelected;
+ }
+ 
++void enterGame(const unsigned landscape)
++{
++    gameLandscape =
++      landscape < texturePacks::NUM_LANDSCAPES ? std::optional<unsigned>(landscape) : std::optional<unsigned>();
++}
++
++std::optional<unsigned> getLandscape()
++{
++    return gameLandscape;
++}
++
+ bool sync(const GraphicsModSettings& settings)
+ {
+-    const std::string& wanted = settings.texturePack;
+-    bool isChosen = isPackChosen(settings);
+-    if(!isChosen)
++    const texturePacks::Pack* pack = findChosenPack(settings);
++    if(!pack)
+         packKey.reset();
+-    const bool isWanted = isChosen && isPackKeyOn(settings);
+-    if(isWanted && wanted != getActiveName() && !activate(wanted))
+-        isChosen = false;
+-    if(!isChosen || !isWanted)
++    const bool isWanted = pack && isPackKeyOn(settings);
++    if(isWanted && pack->name != getActiveName() && !texturePacks::activate(*pack))
++    {
++        failedPack = pack->name;
++        pack = nullptr;
++    }
++    if(!pack || !isWanted)
+         texturePacks::deactivate();
+     // First the new look: filling the caches makes the HD textures only if it is not held back
+-    holdBackNewLook(isChosen);
++    holdBackNewLook(pack || isOriginalChosen(settings));
+     texturePacks::syncObjects();
+     std::string active = getActiveName();
+     if(active == terrainPack)
+@@ -157,11 +212,20 @@ bool sync(const GraphicsModSettings& settings)
+ void leaveGame()
+ {
+     holdBackNewLook(false);
++    gameLandscape.reset();
++    arePacksFound = false;
++    failedPack.clear();
++    packKey.reset();
+ }
+ 
+ bool isPackChosen(const GraphicsModSettings& settings)
+ {
+-    return !settings.texturePack.empty() && settings.texturePack != failedPack;
++    return findChosenPack(settings) != nullptr;
++}
++
++bool isHeldBack(const GraphicsModSettings& settings)
++{
++    return isPackChosen(settings) || isOriginalChosen(settings);
+ }
+ 
+ bool togglePack(const GraphicsModSettings& settings)
+diff --git a/libs/s25main/graphicsMod/LandscapeChoice.h b/libs/s25main/graphicsMod/LandscapeChoice.h
+index 3c95755a9..120f0fa5a 100644
+--- a/libs/s25main/graphicsMod/LandscapeChoice.h
++++ b/libs/s25main/graphicsMod/LandscapeChoice.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include <optional>
+ #include <string>
+ #include <vector>
+ 
+@@ -12,42 +13,57 @@ namespace hdAssets {
+ struct PackageInfo;
+ }
+ 
+-/// What the landscape is drawn from, one choice of the menu: the original files, the ground textures of an HD package
+-/// (hdAssets::selectGroundPackage) or a texture pack (texturePacks). A texture pack is shown like the original game:
+-/// while one is chosen the new look (HD graphics, ground textures, look with its shaders, overlay font) is held back.
+-/// That is derived from the choice: the switches and settings of the new look keep their values and all of it is back
+-/// as soon as the pack is no longer chosen. The all key then switches between the pack and the original files. Display
+-/// only: nothing here touches game state, savegames, replays or network.
++/// The graphics sets of the menu: the original files, the texture packs (texturePacks) and the HD packages. Each
++/// landscape remembers its set and a choice applies to all landscapes the set has: an HD package has all of them, a
++/// texture pack those it has files for. A texture pack and the original files are shown like the original game: while
++/// one of them is chosen for the landscape of the game the new look (HD graphics, ground textures, look with its
++/// shaders, overlay font) is held back. That is derived from the choice: the switches and settings of the new look keep
++/// their values and all of it is back as soon as the set is an HD package again. The all key switches between a pack
++/// and the original files. A chosen pack that is gone or has no files for the landscape counts as no choice: the HD
++/// package applies and the choice stays saved. Display only: nothing here touches game state, savegames, replays or
++/// network.
+ namespace graphicsMod::landscapeChoice {
+ 
+ struct Entry
+ {
+-    /// The HD package with the ground textures
+-    const hdAssets::PackageInfo* groundPackage = nullptr;
++    /// The HD package
++    const hdAssets::PackageInfo* hdPackage = nullptr;
+     /// Name of the texture pack
+     std::string packName;
+     /// Neither of them: the original files
+-    bool isOriginal() const { return !groundPackage && packName.empty(); }
++    bool isOriginal() const { return !hdPackage && packName.empty(); }
+ };
+ 
+ /// Look for texture packs again, the folders can change while the game runs
+ void findPacks();
+-/// The original files, the HD packages with ground textures, the texture packs (not the HD packages among them)
++/// The original files, the texture packs for the landscape of the game, the HD packages. A pack without a file for any
++/// landscape is damaged and stays in the list.
+ std::vector<Entry> getEntries();
+-/// Index in the entries of what is shown when the new look is on. A pack that failed is not shown.
++/// Index in the entries of the set that applies to the landscape of the game
+ unsigned getCurrent(const std::vector<Entry>& entries, const GraphicsModSettings& settings);
+-/// Make the entry the choice in the settings (not saved). Returns false and keeps the choice for a pack that cannot
+-/// be read, its name is then getFailedPack.
++/// Make the entry the choice in the settings (not saved). Returns false and keeps the choice for a set that cannot be
++/// read, for a pack its name is then getFailedPack.
+ bool select(const Entry& entry, GraphicsModSettings& settings);
++/// Make the texture pack the choice for its landscapes (not saved), like select. It need not have the landscape of the
++/// game, then that one stays as it is.
++bool selectPack(const std::string& name, GraphicsModSettings& settings);
++/// All landscapes follow the chosen HD package again (not saved)
++void useHdPackage(GraphicsModSettings& settings);
+ /// Choose the HD package with the graphics of the buildings and the world. Returns false if it cannot be read.
+ bool selectHdPackage(const std::string& id);
++/// A game starts on this landscape, the choices of that landscape count until leaveGame
++void enterGame(unsigned landscape);
++/// Index of the landscape of the game, nullopt outside of a game and for a landscape packs cannot have files for
++std::optional<unsigned> getLandscape();
+ /// Bring the active texture pack, its objects and the new look in line with the choice and the all key. Needs the GL
+ /// context. Returns true if the textures cut from the atlases have to be made again. Call before the terrain is drawn.
+ bool sync(const GraphicsModSettings& settings);
+-/// The game ends: outside of a game nothing is held back
++/// The game ends: outside of a game nothing is held back and the next game looks for the packs again
+ void leaveGame();
+-/// True if a texture pack is chosen that did not fail. The new look is held back then.
++/// True if a texture pack applies to the landscape of the game that did not fail
+ bool isPackChosen(const GraphicsModSettings& settings);
++/// True if the set of the landscape of the game holds the new look back: a texture pack or the original files
++bool isHeldBack(const GraphicsModSettings& settings);
+ /// All key while a pack is chosen: switch between the pack and the original files. Returns true if the pack shows now.
+ bool togglePack(const GraphicsModSettings& settings);
+ /// Name of the pack that could not be read on the last try, empty if there is none
+diff --git a/libs/s25main/graphicsMod/ModKeys.cpp b/libs/s25main/graphicsMod/ModKeys.cpp
+index b76ca8aca..0f386e6ed 100644
+--- a/libs/s25main/graphicsMod/ModKeys.cpp
++++ b/libs/s25main/graphicsMod/ModKeys.cpp
+@@ -106,10 +106,10 @@ namespace graphicsMod { namespace modKeys {
+ 
+         std::string perform(Action action, const GraphicsModSettings& settings)
+         {
+-            // A texture pack holds the new look back, its parts have nothing to switch
+-            if(landscapeChoice::isPackChosen(settings))
++            // A texture pack or the original files hold the new look back, its parts have nothing to switch
++            if(landscapeChoice::isHeldBack(settings))
+             {
+-                if(action == Action::All)
++                if(action == Action::All && landscapeChoice::isPackChosen(settings))
+                     return switchNotice::allText(landscapeChoice::togglePack(settings), "");
+                 return {};
+             }
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 45118678c..af970f401 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -203,7 +203,7 @@ msgid "Ground details"
+ msgstr ""
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Landscape"
++msgid "Ground textures"
+ msgstr ""
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -630,11 +630,7 @@ msgid "Terrain shader"
+ msgstr ""
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "No texture pack"
+-msgstr ""
+-
+-#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Texture pack"
++msgid "Graphics set"
+ msgstr ""
+ 
+ #: libs/s25main/graphicsMod/GraphicsModMenu.cpp
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 9fd2faee1..eb1db6904 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -203,8 +203,8 @@ msgid "Ground details"
+ msgstr "Streudetails"
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Landscape"
+-msgstr "Landschaft"
++msgid "Ground textures"
++msgstr "Bodentexturen"
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+ msgid "Texture pack %1% is damaged"
+@@ -630,12 +630,8 @@ msgid "Terrain shader"
+ msgstr "Terrain-Shader"
+ 
+ #: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "No texture pack"
+-msgstr "Kein Texturpaket"
+-
+-#: libs/s25main/ingameWindows/iwGraphicsMod.cpp
+-msgid "Texture pack"
+-msgstr "Texturpaket"
++msgid "Graphics set"
++msgstr "Grafikset"
+ 
+ #: libs/s25main/graphicsMod/GraphicsModMenu.cpp
+ #: libs/s25main/graphicsMod/GraphicsModMenu.h
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index e3aa0278f..a077d6d9e 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -11,6 +11,7 @@
+ #include "controls/ctrlGroup.h"
+ #include "controls/ctrlOptionGroup.h"
+ #include "controls/ctrlText.h"
++#include "controls/ctrlTextDeepening.h"
+ #include "graphicsMod/GraphicsModMenu.h"
+ #include "graphicsMod/GraphicsModSettings.h"
+ #include "graphicsMod/GraphicsModSwitches.h"
+@@ -41,6 +42,7 @@ enum
+     ID_cbPackage,
+     ID_txtGround,
+     ID_cbGround,
++    ID_txtGroundHeldBack,
+     ID_btConsole,
+     ID_grpCategory = 10, // + group
+     ID_txtRow = 100,     // + index of the item
+@@ -62,10 +64,12 @@ constexpr unsigned buttonSpacing = 2;
+ constexpr int right = left;
+ /// Group shown above the others (Neue Optik, Farbwelt)
+ constexpr unsigned topGroup = 0;
+-/// Rows of the top group besides the items of the menu: the HD packages for the graphics and the landscape
++/// Rows of the top group besides the items of the menu: the graphics set and the ground textures
+ constexpr unsigned numExtraTopRows = 2;
+ /// Height of the opened list of a package choice
+ constexpr unsigned short packageListHeight = 150;
++/// In front of the name of an HD package in the list of graphics sets, the same in every language
++constexpr const char* hdSetPrefix = "(HD) ";
+ 
+ unsigned getGroupOf(const menu::Item& item)
+ {
+@@ -131,6 +135,14 @@ std::string getPackageLabel(const hdAssets::PackageInfo& package)
+     return package.isExperimental ? helpers::format(_("%1% (experimental)"), package.title) : package.title;
+ }
+ 
++/// Name of a graphics set in the menu
++std::string getSetLabel(const landscapeChoice::Entry& entry)
++{
++    if(entry.isOriginal())
++        return _("Original");
++    return entry.hdPackage ? hdSetPrefix + getPackageLabel(*entry.hdPackage) : entry.packName;
++}
++
+ /// Value of the item with the defaults of the register
+ unsigned getDefault(const menu::Item& item)
+ {
+@@ -179,8 +191,8 @@ iwGraphicsMod::iwGraphicsMod()
+                    LOADER.getImageN("resource", 41)),
+       shownGroup_(0)
+ {
+-    graphicsMod::landscapeChoice::findPacks();
+-    landscapes_ = graphicsMod::landscapeChoice::getEntries();
++    landscapeChoice::findPacks();
++    sets_ = landscapeChoice::getEntries();
+     const auto& items = menu::getItems();
+     const auto& groupNames = menu::getGroups();
+     const auto rows = countRows();
+@@ -195,24 +207,21 @@ iwGraphicsMod::iwGraphicsMod()
+         pos.y += rowHeight;
+     }
+     const Extent packageChoiceSize(getSize().x - right - contentX, ctrlHeight);
+-    addText(ID_txtPackage, pos + DrawPoint(0, 4), _("Texture pack"), COLOR_YELLOW, FontStyle{}, NormalFont);
++    addText(ID_txtPackage, pos + DrawPoint(0, 4), _("Graphics set"), COLOR_YELLOW, FontStyle{}, NormalFont);
+     ctrlComboBox* packages = addComboBox(ID_cbPackage, DrawPoint(contentX, pos.y), packageChoiceSize,
+                                          TextureColor::Grey, NormalFont, packageListHeight);
+-    for(const hdAssets::PackageInfo* package : hdAssets::getTexturePacks())
+-        packages->addItem(getPackageLabel(*package));
+-    if(packages->getNumItems() == 0)
+-        packages->addItem(_("No texture pack"));
++    for(const landscapeChoice::Entry& entry : sets_)
++        packages->addItem(getSetLabel(entry));
+     pos.y += rowHeight;
+-    addText(ID_txtGround, pos + DrawPoint(0, 4), _("Landscape"), COLOR_YELLOW, FontStyle{}, NormalFont);
++    addText(ID_txtGround, pos + DrawPoint(0, 4), _("Ground textures"), COLOR_YELLOW, FontStyle{}, NormalFont);
+     ctrlComboBox* grounds = addComboBox(ID_cbGround, DrawPoint(contentX, pos.y), packageChoiceSize, TextureColor::Grey,
+                                         NormalFont, packageListHeight);
+-    for(const landscapeChoice::Entry& entry : landscapes_)
+-    {
+-        if(entry.isOriginal())
+-            grounds->addItem(_("Original"));
+-        else
+-            grounds->addItem(entry.groundPackage ? getPackageLabel(*entry.groundPackage) : entry.packName);
+-    }
++    grounds->addItem(_("Original"));
++    for(const hdAssets::PackageInfo* package : hdAssets::getGroundPackages())
++        grounds->addItem(getPackageLabel(*package));
++    // Stands in for the list while the set of the landscape has no use for ground textures
++    addTextDeepening(ID_txtGroundHeldBack, DrawPoint(contentX, pos.y), packageChoiceSize, TextureColor::Grey,
++                     _("Original"), NormalFont, COLOR_GREY);
+     pos.y += rowHeight;
+     const int contentTop = pos.y + 10;
+ 
+@@ -296,9 +305,9 @@ void iwGraphicsMod::msgGroupOptionGroupChange(unsigned /*group_id*/, const unsig
+ void iwGraphicsMod::msgComboSelectItem(const unsigned ctrl_id, const unsigned selection)
+ {
+     if(ctrl_id == ID_cbPackage)
+-        selectPackage(selection);
++        selectSet(selection);
+     else if(ctrl_id == ID_cbGround)
+-        selectLandscape(selection);
++        selectGround(selection);
+ }
+ 
+ void iwGraphicsMod::msgButtonClick(const unsigned ctrl_id)
+@@ -331,21 +340,22 @@ void iwGraphicsMod::setItem(const unsigned index, const unsigned value)
+     updateRows();
+ }
+ 
+-void iwGraphicsMod::selectPackage(const unsigned index)
++void iwGraphicsMod::selectSet(const unsigned index)
+ {
+-    const auto texturePacks = hdAssets::getTexturePacks();
+-    if(index < texturePacks.size() && landscapeChoice::selectHdPackage(texturePacks[index]->id))
+-    {
+-        SETTINGS.getGraphicsMod().hdPackageId = texturePacks[index]->id;
++    if(index < sets_.size() && landscapeChoice::select(sets_[index], SETTINGS.getGraphicsMod()))
+         SETTINGS.save();
+-    }
+     updatePackageRows();
+ }
+ 
+-void iwGraphicsMod::selectLandscape(const unsigned index)
++void iwGraphicsMod::selectGround(const unsigned index)
+ {
+-    if(index < landscapes_.size() && landscapeChoice::select(landscapes_[index], SETTINGS.getGraphicsMod()))
++    const auto groundPackages = hdAssets::getGroundPackages();
++    const std::string id = index > 0 && index <= groundPackages.size() ? groundPackages[index - 1]->id : std::string();
++    if(hdAssets::selectGroundPackage(id))
++    {
++        SETTINGS.getGraphicsMod().hdGroundPackageId = id;
+         SETTINGS.save();
++    }
+     updatePackageRows();
+ }
+ 
+@@ -375,13 +385,22 @@ void iwGraphicsMod::updateRows()
+ 
+ void iwGraphicsMod::updatePackageRows()
+ {
+-    const auto texturePacks = hdAssets::getTexturePacks();
+-    showChoice(*getCtrl<ctrlComboBox>(ID_cbPackage), helpers::indexOf(texturePacks, hdAssets::getActivePackage()));
+-    // Something to choose from only with two texture packs or more
+-    getCtrl<ctrlText>(ID_txtPackage)->setTextColor(texturePacks.size() > 1 ? COLOR_YELLOW : COLOR_GREY);
+-    showChoice(*getCtrl<ctrlComboBox>(ID_cbGround),
+-               landscapeChoice::getCurrent(landscapes_, SETTINGS.getGraphicsMod()));
+-    getCtrl<ctrlText>(ID_txtGround)->setTextColor(landscapes_.size() > 1 ? COLOR_YELLOW : COLOR_GREY);
++    const GraphicsModSettings& settings = SETTINGS.getGraphicsMod();
++    showChoice(*getCtrl<ctrlComboBox>(ID_cbPackage), landscapeChoice::getCurrent(sets_, settings));
++    // Something to choose from only with two sets or more
++    getCtrl<ctrlText>(ID_txtPackage)->setTextColor(sets_.size() > 1 ? COLOR_YELLOW : COLOR_GREY);
++
++    const auto groundPackages = hdAssets::getGroundPackages();
++    const hdAssets::PackageInfo* ground = hdAssets::getGroundPackage();
++    auto* grounds = getCtrl<ctrlComboBox>(ID_cbGround);
++    showChoice(*grounds, ground ? helpers::indexOf(groundPackages, ground) + 1 : 0);
++    const bool isGroundUsable = !landscapeChoice::isHeldBack(settings);
++    grounds->setVisible(isGroundUsable);
++    auto* groundHeldBack = getCtrl<ctrlTextDeepening>(ID_txtGroundHeldBack);
++    groundHeldBack->setVisible(!isGroundUsable);
++    groundHeldBack->setText(grounds->getSelectedText().value_or(""));
++    getCtrl<ctrlText>(ID_txtGround)
++      ->setTextColor(isGroundUsable && !groundPackages.empty() ? COLOR_YELLOW : COLOR_GREY);
+     auto* hint = getCtrl<ctrlText>(ID_txtHint);
+     const std::string& failedPack = landscapeChoice::getFailedPack();
+     hint->setText(failedPack.empty() ? _("Acts at once, is saved") :
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.h b/libs/s25main/ingameWindows/iwGraphicsMod.h
+index f7eb32042..4274eff8f 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.h
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.h
+@@ -28,14 +28,14 @@ private:
+     void addRow(Window& parent, unsigned index, const DrawPoint& pos);
+     void setItem(unsigned index, unsigned value);
+     void showGroup(unsigned group);
+-    /// Loads the texture pack with this index in hdAssets::getTexturePacks and saves the choice in the settings
+-    void selectPackage(unsigned index);
+-    /// Draws the terrain from the entry with this index of landscapes_ and saves the choice in the settings
+-    void selectLandscape(unsigned index);
++    /// Chooses the graphics set with this index of sets_ and saves the choice in the settings
++    void selectSet(unsigned index);
++    /// Chooses the ground textures with this index in the list and saves the choice in the settings
++    void selectGround(unsigned index);
+     /// Selection of every row from the value in the running game (keys and control channel change it too)
+     void updateRows();
+     void updatePackageRows();
+ 
+     unsigned shownGroup_;
+-    std::vector<graphicsMod::landscapeChoice::Entry> landscapes_;
++    std::vector<graphicsMod::landscapeChoice::Entry> sets_;
+ };
+diff --git a/libs/s25main/texturePacks/TexturePacks.cpp b/libs/s25main/texturePacks/TexturePacks.cpp
+index c67ac9825..2391251f8 100644
+--- a/libs/s25main/texturePacks/TexturePacks.cpp
++++ b/libs/s25main/texturePacks/TexturePacks.cpp
+@@ -5,15 +5,16 @@
+ #include "TexturePacks.h"
+ #include "Loader.h"
+ #include "ObjectOverride.h"
++#include "RTTR_Assert.h"
+ #include "RttrConfig.h"
+ #include "files.h"
+-#include "helpers/containerUtils.h"
+ #include "ogl/glArchivItem_Bitmap.h"
+ #include "resources/ResourceId.h"
+ #include "libsiedler2/Archiv.h"
+ #include "libsiedler2/ErrorCodes.h"
+ #include "libsiedler2/libsiedler2.h"
+ #include "s25util/Log.h"
++#include <boost/algorithm/string/predicate.hpp>
+ #include <boost/filesystem/directory.hpp>
+ #include <boost/filesystem/operations.hpp>
+ #include <boost/nowide/fstream.hpp>
+@@ -180,8 +181,7 @@ namespace {
+     {
+         if(pack.isHd)
+             throw std::runtime_error("this is an HD package");
+-        const auto isSet = [](const bfs::path& file) { return !file.empty(); };
+-        if(!helpers::containsIf(pack.atlases, isSet) && !helpers::containsIf(pack.objects, isSet))
++        if(!hasFiles(pack))
+             throw std::runtime_error("no files of a texture pack");
+         PackFiles files;
+         const bfs::path* file = nullptr;
+@@ -202,8 +202,37 @@ namespace {
+         }
+         return files;
+     }
++
++    /// The files of the pack, nullopt with a log line if they cannot be used
++    std::optional<PackFiles> tryReadFiles(const Pack& pack)
++    {
++        try
++        {
++            return readFiles(pack);
++        } catch(const std::exception& e)
++        {
++            LOG.write("Texture pack %1%: %2%\n") % pack.name % e.what();
++            return std::nullopt;
++        }
++    }
+ } // namespace
+ 
++bool hasLandscape(const Pack& pack, const unsigned landscape)
++{
++    RTTR_Assert(landscape < NUM_LANDSCAPES);
++    return !pack.atlases[landscape].empty() || !pack.objects[landscape].empty();
++}
++
++bool hasFiles(const Pack& pack)
++{
++    for(unsigned i = 0; i < NUM_LANDSCAPES; i++)
++    {
++        if(hasLandscape(pack, i))
++            return true;
++    }
++    return false;
++}
++
+ std::optional<PackFile> parseFileName(const std::string& fileName)
+ {
+     static const std::regex pattern(R"(^(?:TEX([567])(?:\(.*\))?\.LBM|MAP_([012])_Z(?:\(.*\))?\.LST)$)",
+@@ -231,8 +260,13 @@ std::vector<Pack> findPacks(const std::vector<bfs::path>& roots)
+         for(bfs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
+         {
+             boost::system::error_code statusError;
+-            if(bfs::is_directory(it->path(), statusError))
+-                packs.emplace(it->path().filename().string(), readFolder(it->path()));
++            if(!bfs::is_directory(it->path(), statusError))
++                continue;
++            const std::string name = it->path().filename().string();
++            if(boost::algorithm::iequals(name, ORIGINAL_NAME))
++                LOG.write("Texture pack %1%: the name stands for the original files, the folder is ignored\n") % name;
++            else
++                packs.emplace(name, readFolder(it->path()));
+         }
+     }
+     std::vector<Pack> result;
+@@ -242,20 +276,20 @@ std::vector<Pack> findPacks(const std::vector<bfs::path>& roots)
+     return result;
+ }
+ 
++bool canRead(const Pack& pack)
++{
++    return tryReadFiles(pack).has_value();
++}
++
+ bool activate(const Pack& pack)
+ {
+-    try
+-    {
+-        PackFiles files = readFiles(pack);
+-        activeAtlases = std::move(files.atlases);
+-        activeObjects = files.objects;
+-        activePack = pack;
+-        return true;
+-    } catch(const std::exception& e)
+-    {
+-        LOG.write("Texture pack %1%: %2%\n") % pack.name % e.what();
++    std::optional<PackFiles> files = tryReadFiles(pack);
++    if(!files)
+         return false;
+-    }
++    activeAtlases = std::move(files->atlases);
++    activeObjects = files->objects;
++    activePack = pack;
++    return true;
+ }
+ 
+ void deactivate()
+diff --git a/libs/s25main/texturePacks/TexturePacks.h b/libs/s25main/texturePacks/TexturePacks.h
+index f3527a464..9131ea505 100644
+--- a/libs/s25main/texturePacks/TexturePacks.h
++++ b/libs/s25main/texturePacks/TexturePacks.h
+@@ -23,6 +23,8 @@ namespace texturePacks {
+ 
+ /// Landscapes a pack can have files for: greenland, wasteland, winter
+ constexpr unsigned NUM_LANDSCAPES = 3;
++/// Stands for the files of the original game wherever a pack is chosen by name, so no folder can be a pack of that name
++constexpr const char* ORIGINAL_NAME = "original";
+ 
+ enum class FileKind
+ {
+@@ -50,6 +52,11 @@ struct Pack
+     std::array<boost::filesystem::path, NUM_LANDSCAPES> objects;
+ };
+ 
++/// True if the pack has files for the landscape
++bool hasLandscape(const Pack& pack, unsigned landscape);
++/// True if the pack has files for any landscape
++bool hasFiles(const Pack& pack);
++
+ /// Meaning of a file in a pack, nullopt for a file to ignore. Case does not matter, a name in brackets may precede the
+ /// extension: TEX5(Tropical).LBM, tex7.lbm, MAP_2_Z(x).lst
+ std::optional<PackFile> parseFileName(const std::string& fileName);
+@@ -57,9 +64,13 @@ std::optional<PackFile> parseFileName(const std::string& fileName);
+ /// Folders with the packs, the ones of the user first
+ std::vector<boost::filesystem::path> getDefaultRoots();
+ /// Packs in the folders sorted by name. Of packs with the same name the one in the first folder counts. A missing
+-/// folder has no packs. The files are not read.
++/// folder has no packs and a folder called like ORIGINAL_NAME (in any case) is left out with a log line. The files are
++/// not read.
+ std::vector<Pack> findPacks(const std::vector<boost::filesystem::path>& roots);
+ 
++/// Read the files of the pack and tell if they can be used, nothing becomes active. Returns false with a log line if
++/// not.
++bool canRead(const Pack& pack);
+ /// Read the files of the pack and make it the active one. Returns false (with a log line) and changes nothing if a
+ /// file cannot be read or an atlas does not have the format of the original.
+ bool activate(const Pack& pack);
+diff --git a/tests/s25Main/UI/testLandscapeChoice.cpp b/tests/s25Main/UI/testLandscapeChoice.cpp
+index 31254f6ec..b9d39fc05 100644
+--- a/tests/s25Main/UI/testLandscapeChoice.cpp
++++ b/tests/s25Main/UI/testLandscapeChoice.cpp
+@@ -51,6 +51,10 @@ std::unique_ptr<glArchivItem_Bitmap_Raw> makeImage()
+     return image;
+ }
+ 
++constexpr unsigned GREENLAND = 0;
++constexpr unsigned WASTELAND = 1;
++constexpr unsigned WINTER = 2;
++
+ struct LandscapeFixture : uiHelper::Fixture
+ {
+     rttr::test::TmpFolder dir;
+@@ -64,28 +68,40 @@ struct LandscapeFixture : uiHelper::Fixture
+     {
+         RTTRCONFIG.overridePathMapping("USERDATA", dir / "user");
+         RTTRCONFIG.overridePathMapping("GAME", dir / "game");
+-        addPack("good");
+-        addPack("zweite");
++        addPack("good", "TEX5.LBM");
++        addPack("zweite", "TEX5.LBM");
++        addPack("winterOnly", "TEX7.LBM");
++        addPack("greenAndWinter", "TEX5.LBM");
++        addPack("greenAndWinter", "TEX7.LBM");
+         bfs::create_directories(dir / "user/textures/damaged");
+         writeFile(dir / "user/textures/damaged/TEX5.LBM", "not an image");
++        bfs::create_directories(dir / "user/textures/noFiles");
+         bfs::create_directories(dir / "user/textures/hdpack");
+         writeFile(dir / "user/textures/hdpack/hd.json", "{}");
++        addPack("Original", "TEX5.LBM");
+ 
+         const bfs::path hdDir = dir / "hd";
+         bfs::create_directories(hdDir / "ground");
+         writeFile(hdDir / "ground/hd.json", "{\"version\": 1, \"id\": \"ground\", \"eintraege\": [], "
+                                             "\"boden\": [{\"terrain\": \"gl_meadow1\", \"datei\": \"ground.png\"}]}");
++        bfs::create_directories(hdDir / "a");
++        writeFile(hdDir / "a/hd.json", "{\"version\": 1, \"id\": \"a\", \"titel\": \"Set A\", \"eintraege\": []}");
++        bfs::create_directories(hdDir / "b");
++        writeFile(hdDir / "b/hd.json", "{\"version\": 1, \"id\": \"b\", \"titel\": \"Set B\", \"experimentell\": true, "
++                                       "\"eintraege\": []}");
+         BOOST_TEST_REQUIRE(hdAssets::loadPackages(hdDir.string(), "", ""));
+         hdAssets::setShown(true);
+         choice::findPacks();
++        choice::enterGame(GREENLAND);
+         choice::sync(settings);
+     }
+     ~LandscapeFixture()
+     {
+         settings = GraphicsModSettings();
+         hdAssets::setShown(true);
+-        choice::select(choice::Entry{}, settings);
++        choice::useHdPackage(settings);
+         choice::sync(settings);
++        choice::leaveGame();
+         hdAssets::unload();
+         RTTRCONFIG.overridePathMapping("USERDATA", oldUser);
+         RTTRCONFIG.overridePathMapping("GAME", oldGame);
+@@ -97,91 +113,176 @@ struct LandscapeFixture : uiHelper::Fixture
+         boost::nowide::ofstream stream(file, std::ios::binary);
+         stream << text;
+     }
+-    void addPack(const std::string& name) const
++    void addPack(const std::string& name, const std::string& fileName) const
+     {
+         const bfs::path packDir = dir / "user/textures" / name;
+         bfs::create_directories(packDir);
+         libsiedler2::Archiv archive;
+         archive.push(makeImage());
+-        BOOST_TEST_REQUIRE(libsiedler2::write(packDir / "TEX5.LBM", archive) == 0);
++        BOOST_TEST_REQUIRE(libsiedler2::write(packDir / fileName, archive) == 0);
++    }
++    static std::string getName(const choice::Entry& entry)
++    {
++        if(entry.hdPackage)
++            return entry.hdPackage->id;
++        return entry.isOriginal() ? "<original>" : entry.packName;
++    }
++    static std::vector<std::string> getNames()
++    {
++        std::vector<std::string> names;
++        for(const choice::Entry& entry : choice::getEntries())
++            names.push_back(getName(entry));
++        return names;
+     }
+     static choice::Entry findEntry(const std::string& name)
+     {
+         const auto entries = choice::getEntries();
+-        const auto it = std::find_if(entries.begin(), entries.end(), [&name](const choice::Entry& entry) {
+-            return entry.packName == name || (entry.groundPackage && entry.groundPackage->id == name);
+-        });
++        const auto it = std::find_if(entries.begin(), entries.end(),
++                                     [&name](const choice::Entry& entry) { return getName(entry) == name; });
+         BOOST_TEST_REQUIRE((it != entries.end()));
+         return *it;
+     }
++    void selectEntry(const std::string& name) { BOOST_TEST_REQUIRE(choice::select(findEntry(name), settings)); }
++    /// Choice for the game on the landscape: as after a restart on a map of it
++    void startGameOn(const unsigned landscape)
++    {
++        choice::leaveGame();
++        choice::enterGame(landscape);
++        choice::sync(settings);
++    }
+     bool isPackAtlasShown() const { return &texturePacks::getAtlas(ResourceId("tex5"), *original) != original.get(); }
+-    unsigned getCurrent() const { return choice::getCurrent(choice::getEntries(), settings); }
++    std::string getCurrent() const
++    {
++        const auto entries = choice::getEntries();
++        return getName(entries[choice::getCurrent(entries, settings)]);
++    }
++    std::string getChoices() const
++    {
++        return settings.texturePacks[GREENLAND] + "|" + settings.texturePacks[WASTELAND] + "|"
++               + settings.texturePacks[WINTER];
++    }
+ };
+ } // namespace
+ 
+ BOOST_FIXTURE_TEST_SUITE(LandscapeChoice, LandscapeFixture)
+ 
+-BOOST_AUTO_TEST_CASE(EntriesAreOriginalThenGroundThenClassicPacks)
++BOOST_AUTO_TEST_CASE(EntriesAreOriginalThenPacksOfTheLandscapeThenHdPackages)
+ {
+-    const auto entries = choice::getEntries();
+-    BOOST_TEST_REQUIRE(entries.size() == 5u);
+-    BOOST_TEST(entries[0].isOriginal());
+-    BOOST_TEST_REQUIRE(entries[1].groundPackage);
+-    BOOST_TEST(entries[1].groundPackage->id == "ground");
+-    // The folder with the description of an HD package is not listed
+-    BOOST_TEST(entries[2].packName == "damaged");
+-    BOOST_TEST(entries[3].packName == "good");
+-    BOOST_TEST(entries[4].packName == "zweite");
+-    BOOST_TEST(getCurrent() == 0u);
++    // The folder with the description of an HD package is not listed, the one called like the original files neither,
++    // the one without any file is damaged and stays, and the package with nothing but ground textures is no set
++    const std::vector<std::string> onGreenland{"<original>", "damaged", "good", "greenAndWinter",
++                                               "noFiles",    "zweite",  "a",    "b"};
++    BOOST_TEST(getNames() == onGreenland, boost::test_tools::per_element());
++    BOOST_TEST(getCurrent() == "a");
++
++    startGameOn(WINTER);
++    const std::vector<std::string> onWinter{"<original>", "greenAndWinter", "noFiles", "winterOnly", "a", "b"};
++    BOOST_TEST(getNames() == onWinter, boost::test_tools::per_element());
++
++    startGameOn(WASTELAND);
++    const std::vector<std::string> onWasteland{"<original>", "noFiles", "a", "b"};
++    BOOST_TEST(getNames() == onWasteland, boost::test_tools::per_element());
+ }
+ 
+-BOOST_AUTO_TEST_CASE(PackHoldsTheHdGroundBackAndTheTerrainIsMadeAgainOnce)
++BOOST_AUTO_TEST_CASE(HdSetsAllLandscapesPackOnlyItsOwnOriginalAll)
++{
++    selectEntry("good");
++    BOOST_TEST(getChoices() == "good||");
++    selectEntry("greenAndWinter");
++    BOOST_TEST(getChoices() == "greenAndWinter||greenAndWinter");
++    selectEntry("good");
++    BOOST_TEST(getChoices() == "good||greenAndWinter");
++
++    selectEntry("<original>");
++    BOOST_TEST(getChoices() == "original|original|original");
++    BOOST_TEST(settings.hdPackageId.empty());
++    selectEntry("good");
++    BOOST_TEST(getChoices() == "good|original|original");
++
++    selectEntry("b");
++    BOOST_TEST(getChoices() == "||");
++    BOOST_TEST(settings.hdPackageId == "b");
++    BOOST_TEST(hdAssets::getActivePackage()->id == "b");
++}
++
++BOOST_AUTO_TEST_CASE(EachLandscapeShowsItsChoiceAtTheStartOfAGame)
+ {
+-    BOOST_TEST_REQUIRE(choice::select(findEntry("ground"), settings));
++    selectEntry("a");
++    selectEntry("good");
++    choice::sync(settings);
++    BOOST_TEST(texturePacks::getActive()->name == "good");
++    BOOST_TEST(getCurrent() == "good");
++    BOOST_TEST(!hdAssets::isShown());
++
++    startGameOn(WINTER);
++    BOOST_TEST(!texturePacks::getActive());
++    BOOST_TEST(getCurrent() == "a");
++    BOOST_TEST(hdAssets::isShown());
++    BOOST_TEST(!choice::isHeldBack(settings));
++
++    startGameOn(GREENLAND);
++    BOOST_TEST(texturePacks::getActive()->name == "good");
++    BOOST_TEST(choice::isHeldBack(settings));
++    BOOST_TEST(getChoices() == "good||");
++}
++
++BOOST_AUTO_TEST_CASE(PackForAnotherLandscapeLeavesTheGameAsItIs)
++{
++    selectEntry("a");
++    BOOST_TEST_REQUIRE(choice::selectPack("winterOnly", settings));
++    BOOST_TEST(getChoices() == "||winterOnly");
++    choice::sync(settings);
++    BOOST_TEST(!texturePacks::getActive());
++    BOOST_TEST(getCurrent() == "a");
++    BOOST_TEST(hdAssets::isShown());
++}
++
++BOOST_AUTO_TEST_CASE(OriginalShowsNothingOfTheNewLookAndKeepsTheValues)
++{
++    selectEntry("a");
++    BOOST_TEST_REQUIRE(hdAssets::selectGroundPackage("ground"));
++    settings.hdGroundPackageId = "ground";
++    selectEntry("<original>");
++    BOOST_TEST(!choice::sync(settings));
++    BOOST_TEST(getCurrent() == "<original>");
++    BOOST_TEST(choice::isHeldBack(settings));
++    BOOST_TEST(!choice::isPackChosen(settings));
++    BOOST_TEST(!texturePacks::getActive());
++    BOOST_TEST(!hdAssets::isShown());
++    BOOST_TEST(!newLook::isOn());
++    BOOST_TEST(settings.hdPackageId == "a");
+     BOOST_TEST(settings.hdGroundPackageId == "ground");
++
++    choice::useHdPackage(settings);
++    choice::sync(settings);
++    BOOST_TEST(getCurrent() == "a");
++    BOOST_TEST(hdAssets::isShown());
+     BOOST_TEST(hdAssets::getGroundPackage());
+-    BOOST_TEST(getCurrent() == 1u);
++}
++
++BOOST_AUTO_TEST_CASE(PackHoldsTheHdGroundBackAndTheTerrainIsMadeAgainOnce)
++{
++    BOOST_TEST_REQUIRE(hdAssets::selectGroundPackage("ground"));
+     BOOST_TEST(!choice::sync(settings));
+ 
+-    BOOST_TEST_REQUIRE(choice::select(findEntry("good"), settings));
+-    BOOST_TEST(settings.texturePack == "good");
+-    BOOST_TEST(getCurrent() == 3u);
++    selectEntry("good");
++    BOOST_TEST(getCurrent() == "good");
+     BOOST_TEST(choice::sync(settings));
+     BOOST_TEST(!choice::sync(settings));
+     BOOST_TEST(isPackAtlasShown());
+     BOOST_TEST(!hdAssets::isShown());
+     // The choice of the ground stays for the time after the pack
+-    BOOST_TEST(settings.hdGroundPackageId == "ground");
+     BOOST_TEST(hdAssets::getGroundPackage());
+ 
+-    BOOST_TEST_REQUIRE(choice::select(findEntry("zweite"), settings));
++    selectEntry("zweite");
+     BOOST_TEST(choice::sync(settings));
+     BOOST_TEST(texturePacks::getActive()->name == "zweite");
+ 
+-    BOOST_TEST_REQUIRE(choice::select(findEntry("ground"), settings));
+-    BOOST_TEST(settings.texturePack.empty());
++    selectEntry("a");
+     BOOST_TEST(choice::sync(settings));
+     BOOST_TEST(!isPackAtlasShown());
+     BOOST_TEST(hdAssets::isShown());
+     BOOST_TEST(hdAssets::getGroundPackage());
+-
+-    BOOST_TEST_REQUIRE(choice::select(choice::Entry{}, settings));
+-    BOOST_TEST(settings.hdGroundPackageId.empty());
+-    BOOST_TEST(!hdAssets::getGroundPackage());
+-    BOOST_TEST(getCurrent() == 0u);
+-    BOOST_TEST(!choice::sync(settings));
+-}
+-
+-BOOST_AUTO_TEST_CASE(SavedPackIsShownAndHoldsTheNewLookBack)
+-{
+-    settings.texturePack = "good";
+-    BOOST_TEST_REQUIRE(hdAssets::selectGroundPackage("ground"));
+-    BOOST_TEST(choice::sync(settings));
+-    BOOST_TEST(isPackAtlasShown());
+-    BOOST_TEST(!hdAssets::isShown());
+-    BOOST_TEST(!hdAssets::isActive());
+-    BOOST_TEST(!newLook::isOn());
+-    BOOST_TEST(hdAssets::getGroundPackage());
+ }
+ 
+ BOOST_DATA_TEST_CASE(SwitchesOfTheNewLookKeepTheirValuesWhileHeldBack, boost::unit_test::data::make({false, true}),
+@@ -189,23 +290,21 @@ BOOST_DATA_TEST_CASE(SwitchesOfTheNewLookKeepTheirValuesWhileHeldBack, boost::un
+ {
+     hdAssets::setShown(shownBefore);
+     graphicsMod::worldLook::setShown(shownBefore);
+-    const GraphicsModSettings settingsBefore = settings;
+ 
+-    BOOST_TEST_REQUIRE(choice::select(findEntry("good"), settings));
++    selectEntry("good");
+     choice::sync(settings);
+     BOOST_TEST(!hdAssets::isShown());
+     BOOST_TEST(!graphicsMod::worldLook::isShown());
+ 
+-    BOOST_TEST_REQUIRE(choice::select(choice::Entry{}, settings));
++    choice::useHdPackage(settings);
+     choice::sync(settings);
+     BOOST_TEST(hdAssets::isShown() == shownBefore);
+-    BOOST_TEST(settings.hdGroundPackageId == settingsBefore.hdGroundPackageId);
+     graphicsMod::worldLook::setShown(false);
+ }
+ 
+ BOOST_AUTO_TEST_CASE(AllKeySwitchesBetweenPackAndOriginalWithoutTheNewLook)
+ {
+-    BOOST_TEST_REQUIRE(choice::select(findEntry("good"), settings));
++    selectEntry("good");
+     BOOST_TEST(choice::sync(settings));
+ 
+     BOOST_TEST(!choice::togglePack(settings));
+@@ -214,8 +313,8 @@ BOOST_AUTO_TEST_CASE(AllKeySwitchesBetweenPackAndOriginalWithoutTheNewLook)
+     BOOST_TEST(!choice::sync(settings));
+     BOOST_TEST(!hdAssets::isShown());
+     // The choice stays
+-    BOOST_TEST(settings.texturePack == "good");
+-    BOOST_TEST(getCurrent() == 3u);
++    BOOST_TEST(getChoices() == "good||");
++    BOOST_TEST(getCurrent() == "good");
+ 
+     BOOST_TEST(choice::togglePack(settings));
+     BOOST_TEST(choice::sync(settings));
+@@ -226,66 +325,106 @@ BOOST_AUTO_TEST_CASE(AllKeySwitchesBetweenPackAndOriginalWithoutTheNewLook)
+ BOOST_AUTO_TEST_CASE(MainSwitchOffShowsTheOriginalUntilTheKeyOrTheMenuSaysOtherwise)
+ {
+     settings.set(graphicsMod::reg::Key::new_look, 0);
+-    settings.texturePack = "good";
++    settings.texturePacks[GREENLAND] = "good";
+     choice::sync(settings);
+     BOOST_TEST(!isPackAtlasShown());
+     BOOST_TEST(choice::togglePack(settings));
+     BOOST_TEST(choice::sync(settings));
+     BOOST_TEST(isPackAtlasShown());
+ 
+-    BOOST_TEST_REQUIRE(choice::select(choice::Entry{}, settings));
++    choice::useHdPackage(settings);
+     choice::sync(settings);
+-    BOOST_TEST_REQUIRE(choice::select(findEntry("good"), settings));
++    selectEntry("good");
+     choice::sync(settings);
+     BOOST_TEST(isPackAtlasShown());
+ }
+ 
+-BOOST_AUTO_TEST_CASE(LeavingTheGameEndsTheHoldUntilTheNextSync)
++BOOST_AUTO_TEST_CASE(SavedPackIsShownAndHoldsTheNewLookBack)
++{
++    settings.texturePacks[GREENLAND] = "good";
++    BOOST_TEST_REQUIRE(hdAssets::selectGroundPackage("ground"));
++    BOOST_TEST(choice::sync(settings));
++    BOOST_TEST(isPackAtlasShown());
++    BOOST_TEST(!hdAssets::isShown());
++    BOOST_TEST(!hdAssets::isActive());
++    BOOST_TEST(!newLook::isOn());
++    BOOST_TEST(hdAssets::getGroundPackage());
++}
++
++BOOST_AUTO_TEST_CASE(LeavingTheGameEndsTheHoldUntilTheNextGame)
+ {
+-    settings.texturePack = "good";
++    settings.texturePacks[GREENLAND] = "good";
+     choice::sync(settings);
+     BOOST_TEST(!hdAssets::isShown());
+     choice::leaveGame();
+     BOOST_TEST(hdAssets::isShown());
++    BOOST_TEST(!choice::getLandscape());
++    choice::enterGame(GREENLAND);
+     choice::sync(settings);
+     BOOST_TEST(!hdAssets::isShown());
+ }
+ 
+ BOOST_AUTO_TEST_CASE(DamagedPackKeepsTheChoiceAndIsReported)
+ {
+-    BOOST_TEST_REQUIRE(choice::select(findEntry("ground"), settings));
++    selectEntry("a");
++    selectEntry("zweite");
+     BOOST_TEST(!choice::select(findEntry("damaged"), settings));
+     BOOST_TEST(choice::getFailedPack() == "damaged");
+-    BOOST_TEST(settings.texturePack.empty());
+-    BOOST_TEST(settings.hdGroundPackageId == "ground");
+-    BOOST_TEST(hdAssets::getGroundPackage());
+-    BOOST_TEST(getCurrent() == 1u);
+-    BOOST_TEST(!choice::sync(settings));
+-    BOOST_TEST(!isPackAtlasShown());
++    BOOST_TEST(getChoices() == "zweite||");
++    BOOST_TEST(getCurrent() == "zweite");
+ 
+     BOOST_TEST(choice::select(findEntry("good"), settings));
+     BOOST_TEST(choice::getFailedPack().empty());
++
++    BOOST_TEST(!choice::select(findEntry("noFiles"), settings));
++    BOOST_TEST(choice::getFailedPack() == "noFiles");
++    BOOST_TEST(getChoices() == "good||");
++}
++
++BOOST_AUTO_TEST_CASE(SavedDamagedPackIsTriedOnceAndTheHdPackageApplies)
++{
++    settings.texturePacks[GREENLAND] = "damaged";
++    BOOST_TEST(!choice::sync(settings));
++    BOOST_TEST(choice::getFailedPack() == "damaged");
++    BOOST_TEST(!isPackAtlasShown());
++    BOOST_TEST(getCurrent() == "a");
++    BOOST_TEST(hdAssets::isShown());
++    logAcc.clearLog();
++    BOOST_TEST(!choice::sync(settings));
++    BOOST_TEST(logAcc.getLog(false).empty());
++    BOOST_TEST(getChoices() == "damaged||");
+ }
+ 
+-BOOST_AUTO_TEST_CASE(SavedDamagedOrMissingPackStaysOriginal)
++BOOST_AUTO_TEST_CASE(ChosenPackThatIsGoneOrHasNoFilesForTheLandscapeLeavesTheHdPackageAndStaysSaved)
+ {
+-    for(const std::string name : {"damaged", "gone", "hdpack"})
++    for(const std::string name : {"gone", "hdpack", "winterOnly"})
+     {
+         BOOST_TEST_CONTEXT(name)
+         {
+-            settings.texturePack = name;
+-            BOOST_TEST(!choice::sync(settings));
+-            BOOST_TEST(choice::getFailedPack() == name);
+-            BOOST_TEST(!isPackAtlasShown());
+-            BOOST_TEST(getCurrent() == 0u);
+-            // One try, not one per frame
+-            logAcc.clearLog();
++            settings.texturePacks[GREENLAND] = name;
+             BOOST_TEST(!choice::sync(settings));
+-            BOOST_TEST(logAcc.getLog(false).empty());
++            BOOST_TEST(choice::getFailedPack().empty());
++            BOOST_TEST(!texturePacks::getActive());
++            BOOST_TEST(getCurrent() == "a");
++            BOOST_TEST(hdAssets::isShown());
++            BOOST_TEST(settings.texturePacks[GREENLAND] == name);
+         }
+     }
+ }
+ 
++BOOST_AUTO_TEST_CASE(FolderDeletedBetweenGamesLeavesTheHdPackage)
++{
++    selectEntry("good");
++    choice::sync(settings);
++    BOOST_TEST_REQUIRE(texturePacks::getActive());
++    bfs::remove_all(dir / "user/textures/good");
++    startGameOn(GREENLAND);
++    BOOST_TEST(!texturePacks::getActive());
++    BOOST_TEST(choice::getFailedPack().empty());
++    BOOST_TEST(getCurrent() == "a");
++    BOOST_TEST(settings.texturePacks[GREENLAND] == "good");
++}
++
+ BOOST_AUTO_TEST_CASE(HdPackageChosenWhilePackIsShownBindsToTheOriginalGraphics)
+ {
+     constexpr unsigned mapIndex = 20;
+@@ -321,7 +460,7 @@ BOOST_AUTO_TEST_CASE(HdPackageChosenWhilePackIsShownBindsToTheOriginalGraphics)
+     hdAssets::setShown(true);
+     BOOST_TEST_REQUIRE(hdAssets::getNumResolved() == 1u);
+ 
+-    BOOST_TEST_REQUIRE(choice::select(findEntry("objects"), settings));
++    selectEntry("objects");
+     choice::sync(settings);
+     const glArchivItem_Bitmap* const shownBmp = LOADER.getMapImage(mapIndex);
+     BOOST_TEST(shownBmp != originalBmp);
+@@ -333,24 +472,34 @@ BOOST_AUTO_TEST_CASE(HdPackageChosenWhilePackIsShownBindsToTheOriginalGraphics)
+     BOOST_TEST(LOADER.getMapImage(mapIndex) == shownBmp);
+     BOOST_TEST(!hdAssets::isShown());
+ 
+-    BOOST_TEST_REQUIRE(choice::select(choice::Entry{}, settings));
++    choice::useHdPackage(settings);
+     choice::sync(settings);
+     BOOST_TEST(LOADER.getMapImage(mapIndex) == originalBmp);
+     BOOST_TEST(hdAssets::isShown());
+ }
+ 
+-BOOST_AUTO_TEST_CASE(MenuListsThePacksAndSavesTheChoice)
++BOOST_AUTO_TEST_CASE(MenuListsTheSetsAndSavesTheChoice)
+ {
+     GraphicsModSettings& saved = SETTINGS.getGraphicsMod();
+     const GraphicsModSettings before = saved;
++    saved = GraphicsModSettings();
+     {
+         iwGraphicsMod window;
+         const auto lists = window.getCtrls<ctrlComboBox>();
+         BOOST_TEST_REQUIRE(lists.size() == 2u);
+-        const ctrlComboBox& landscape = *lists[1];
+-        BOOST_TEST_REQUIRE(landscape.getNumItems() == 5u);
+-        BOOST_TEST(landscape.getText(3) == "good");
+-        BOOST_TEST(landscape.getSelection().value_or(99u) == 0u);
++        const ctrlComboBox& sets = *lists[0];
++        const ctrlComboBox& grounds = *lists[1];
++        const std::vector<std::string> labels{"Original", "damaged", "good",       "greenAndWinter",
++                                              "noFiles",  "zweite",  "(HD) Set A", "(HD) Set B (experimental)"};
++        BOOST_TEST_REQUIRE(sets.getNumItems() == labels.size());
++        for(unsigned i = 0; i < labels.size(); i++)
++            BOOST_TEST(sets.getText(i) == labels[i]);
++        BOOST_TEST(sets.getSelection().value_or(99u) == 6u);
++        // Only the original and the packages with ground textures
++        BOOST_TEST_REQUIRE(grounds.getNumItems() == 2u);
++        BOOST_TEST(grounds.getText(0) == "Original");
++        BOOST_TEST(grounds.getText(1) == "ground");
++        BOOST_TEST(grounds.isVisible());
+ 
+         const auto hasHint = [&window]() {
+             const auto texts = window.getCtrls<ctrlText>();
+@@ -359,17 +508,42 @@ BOOST_AUTO_TEST_CASE(MenuListsThePacksAndSavesTheChoice)
+             });
+         };
+         BOOST_TEST(!hasHint());
+-        window.msgComboSelectItem(landscape.getID(), 2);
++        window.msgComboSelectItem(sets.getID(), 1);
+         BOOST_TEST(hasHint());
+-        BOOST_TEST(saved.texturePack.empty());
+-        BOOST_TEST(landscape.getSelection().value_or(99u) == 0u);
++        BOOST_TEST(saved.texturePacks[GREENLAND].empty());
++        BOOST_TEST(sets.getSelection().value_or(99u) == 6u);
+ 
+-        window.msgComboSelectItem(landscape.getID(), 3);
++        window.msgComboSelectItem(sets.getID(), 2);
+         BOOST_TEST(!hasHint());
+-        BOOST_TEST(saved.texturePack == "good");
+-        BOOST_TEST(landscape.getSelection().value_or(99u) == 3u);
++        BOOST_TEST(saved.texturePacks[GREENLAND] == "good");
++        BOOST_TEST(sets.getSelection().value_or(99u) == 2u);
++        // The set has no use for ground textures: the list is greyed out
++        BOOST_TEST(!grounds.isVisible());
++
++        window.msgComboSelectItem(sets.getID(), 0);
++        BOOST_TEST(saved.texturePacks[WINTER] == "original");
++        BOOST_TEST(sets.getSelection().value_or(99u) == 0u);
++        BOOST_TEST(!grounds.isVisible());
++
++        window.msgComboSelectItem(sets.getID(), 7);
++        BOOST_TEST(saved.hdPackageId == "b");
++        BOOST_TEST(saved.texturePacks[GREENLAND].empty());
++        BOOST_TEST(sets.getSelection().value_or(99u) == 7u);
++        BOOST_TEST(grounds.isVisible());
+     }
+     saved = before;
+ }
+ 
++BOOST_AUTO_TEST_CASE(MenuListHidesThePacksWithoutTheLandscapeOfTheGame)
++{
++    startGameOn(WINTER);
++    iwGraphicsMod window;
++    const ctrlComboBox& sets = *window.getCtrls<ctrlComboBox>()[0];
++    const std::vector<std::string> labels{"Original",   "greenAndWinter", "noFiles",
++                                          "winterOnly", "(HD) Set A",     "(HD) Set B (experimental)"};
++    BOOST_TEST_REQUIRE(sets.getNumItems() == labels.size());
++    for(unsigned i = 0; i < labels.size(); i++)
++        BOOST_TEST(sets.getText(i) == labels[i]);
++}
++
+ BOOST_AUTO_TEST_SUITE_END()
+diff --git a/tests/s25Main/UI/testTexturePacks.cpp b/tests/s25Main/UI/testTexturePacks.cpp
+index 0a1cb66fb..72d258bd3 100644
+--- a/tests/s25Main/UI/testTexturePacks.cpp
++++ b/tests/s25Main/UI/testTexturePacks.cpp
+@@ -182,6 +182,34 @@ BOOST_AUTO_TEST_CASE(PacksAreFoundWithTheirFilesByLandscape)
+     BOOST_TEST(!packs[1].isHd);
+ }
+ 
++BOOST_AUTO_TEST_CASE(PackTellsItsLandscapes)
++{
++    writeFile(dir / "packs/a/TEX6.LBM", {1});
++    writeFile(dir / "packs/a/MAP_2_Z.LST", {1});
++    const auto packs = texturePacks::findPacks({dir / "packs"});
++    BOOST_TEST_REQUIRE(packs.size() == 1u);
++    BOOST_TEST(!texturePacks::hasLandscape(packs[0], 0));
++    BOOST_TEST(texturePacks::hasLandscape(packs[0], 1));
++    BOOST_TEST(texturePacks::hasLandscape(packs[0], 2));
++}
++
++BOOST_AUTO_TEST_CASE(FolderCalledLikeTheOriginalFilesIsNoPack)
++{
++    for(const std::string name : {"original", "Original", "ORIGINAL"})
++    {
++        BOOST_TEST_CONTEXT(name)
++        {
++            rttr::test::TmpFolder root;
++            writeFile(root / name / "TEX5.LBM", {1});
++            writeFile(root / "originals/TEX5.LBM", {1});
++            const auto packs = texturePacks::findPacks({root});
++            BOOST_TEST_REQUIRE(packs.size() == 1u);
++            BOOST_TEST(packs[0].name == "originals");
++            RTTR_REQUIRE_LOG_CONTAINS_SOME("ignored", false);
++        }
++    }
++}
++
+ BOOST_AUTO_TEST_CASE(PacksOfTheUserComeFirst)
+ {
+     const bfs::path oldUser = RTTRCONFIG.expandPath("<RTTR_USERDATA>");
+diff --git a/tests/s25Main/simple/testGraphicsModSettings.cpp b/tests/s25Main/simple/testGraphicsModSettings.cpp
+index 17a8f1feb..a02757eb7 100644
+--- a/tests/s25Main/simple/testGraphicsModSettings.cpp
++++ b/tests/s25Main/simple/testGraphicsModSettings.cpp
+@@ -106,7 +106,7 @@ BOOST_AUTO_TEST_CASE(SaveAndLoadPackagesAndKeys)
+     settings.hdPackage = "/data/hd/test";
+     settings.hdPackageId = "oshd";
+     settings.hdGroundPackageId = "boden-a";
+-    settings.texturePack = "tropical";
++    settings.texturePacks = {"tropical", "original", ""};
+     settings.lookPackage = "/data/look/farbe";
+     settings.overlayFont = "/data/font.ttf";
+     settings.wallLightK = -35;
+@@ -126,7 +126,12 @@ BOOST_AUTO_TEST_CASE(SaveAndLoadPackagesAndKeys)
+     BOOST_TEST(loaded.hdPackage == "/data/hd/test");
+     BOOST_TEST(loaded.hdPackageId == "oshd");
+     BOOST_TEST(loaded.hdGroundPackageId == "boden-a");
+-    BOOST_TEST(loaded.texturePack == "tropical");
++    BOOST_TEST(section.getValue("texture_pack_green") == "tropical");
++    BOOST_TEST(section.getValue("texture_pack_waste") == "original");
++    BOOST_TEST(section.getValue("texture_pack_winter") == "");
++    BOOST_TEST(loaded.texturePacks[0] == "tropical");
++    BOOST_TEST(loaded.texturePacks[1] == "original");
++    BOOST_TEST(loaded.texturePacks[2].empty());
+     BOOST_TEST(loaded.lookPackage == "/data/look/farbe");
+     BOOST_TEST(loaded.overlayFont == "/data/font.ttf");
+     BOOST_TEST(loaded.wallLightK == -35);

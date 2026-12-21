@@ -1,0 +1,617 @@
+From b3f00d400d9a8a1582f48daf3348d3b23bad97e2 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 062/677] Graphics mod: basalt look of the lava
+
+The look of the lava surface follows the switch "lava_look", looked up by
+its key: 0 the smooth plates as before, 1 a crust of basalt (also without
+the switch). Each look is its own program built from the same fragment
+shader, the basalt look with LAVA_BASALT defined, so look 0 draws exactly
+as before and binds nothing new.
+The basalt look reads a small mipmapped texture of detail on unit 5, baked
+from the world noise: the noise, its derivatives per texel and the distance
+to small cracks. With it the crust gets a relief of rock in four scales,
+torn edges of the plates, small cracks that glow where the crust is thin,
+a glow that bleeds into the crust, and skins drifting on the melt and
+between the stones of lava with stones.
+---
+ libs/s25main/graphicsMod/LavaSurface.cpp      | 172 ++++++++++++++++--
+ libs/s25main/graphicsMod/LavaSurface.h        |  20 +-
+ .../graphicsMod/languages/graphicsMod.pot     |   8 +
+ libs/s25main/graphicsMod/languages/rttr-de.po |   8 +
+ .../graphicsMod/terrain/LavaSurface.frag.glsl | 105 +++++++++++
+ tests/s25Main/simple/testLavaSurface.cpp      |  30 +++
+ 6 files changed, 320 insertions(+), 23 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/LavaSurface.cpp b/libs/s25main/graphicsMod/LavaSurface.cpp
+index f229ebe9a..b26370f2d 100644
+--- a/libs/s25main/graphicsMod/LavaSurface.cpp
++++ b/libs/s25main/graphicsMod/LavaSurface.cpp
+@@ -6,6 +6,7 @@
+ #include "CaptureMask.h"
+ #include "GameTime.h"
+ #include "Register.h"
++#include "TerrainDetailBase.h"
+ #include "graphicsMod/core/Fallback.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
+@@ -55,6 +56,19 @@ namespace {
+     /// Size of the plates of the crust in ground pixels (about half a node)
+     constexpr float CRUST_PX = 34.f;
+     // END LAVA NOISE LAYERS
++    /// Detail of the rock (basalt look): a repeating texture of DETAIL_SIZE texels square over DETAIL_TILE_PX ground
++    /// pixels (a texel about a ground pixel, the size of the finest grain at the usual zoom 2 to 3), mipmapped so it
++    /// fades when zoomed out. Channels: a noise of cells of about DETAIL_NOISE_PX, its derivative along x and y per
++    /// texel (so the shader lights the relief without derivatives of filtered 8 bit values, which show as contour
++    /// lines), and the distance to the small cracks of DETAIL_CRACK_CELLS cells across the texture.
++    constexpr unsigned DETAIL_SIZE = 256;
++    constexpr float DETAIL_TILE_PX = 256.f;
++    constexpr float DETAIL_NOISE_PX = 12.f;
++    constexpr unsigned DETAIL_CRACK_CELLS = 16;
++    /// Largest derivative of the noise per texel kept in the texture (DETAIL_SLOPE_RANGE in the shader)
++    constexpr float DETAIL_SLOPE_RANGE = 0.5f;
++    /// Lattice rotation of the noise of the detail: no common axis with the noise layers
++    constexpr std::array<float, 2> DETAIL_ROT = {{3.f, 2.f}};
+     /// Flow of the lava without a rim nearby: a slow constant drift (the middle of a lake creeps too)
+     constexpr std::array<float, 2> DRIFT = {{0.26f, 0.15f}};
+ 
+@@ -64,21 +78,25 @@ namespace {
+         GLint period = -1, base = -1, rot = -1, shift = -1, shadeScale = -1, groundY = -1, texture = -1, texel = -1;
+         GLint stones = -1, seam = -1, profile = -1, flow = -1, pulse = -1, crustCells = -1, rim = -1, rimBreaks = -1;
+         GLint seamWidth = -1, rimReach = -1, cells = -1, random = -1, ash = -1, rimLook = -1, bright = -1;
+-        GLint rimSoft = -1, sear = -1, stoneTone = -1, stoneHdUv = -1;
++        GLint rimSoft = -1, sear = -1, stoneTone = -1, stoneHdUv = -1, detail = -1, detailTiles = -1;
+     };
+     /// Texture units of the random values of the plates and of the table of random values (breaks of the rim, embers)
+     constexpr GLenum CELL_UNIT = GL_TEXTURE3;
+     constexpr GLenum RANDOM_UNIT = GL_TEXTURE4;
++    constexpr GLenum DETAIL_UNIT = GL_TEXTURE5;
+ 
+     struct State
+     {
+         std::string error;
+-        Program prog;
++        /// Program of each look
++        std::array<Program, MAX_LOOK + 1> progs;
+         /// Texture of the random values of the cells of the plates (getCellRandom), for this many cells
+         gl::Texture cellTexture;
+         std::array<unsigned, 2> cellSize = {{0, 0}};
+         /// Table of random values (RANDOM_SIZE texels square)
+         gl::Texture randomTexture;
++        /// Detail of the rock (basalt look)
++        gl::Texture detailTexture;
+     };
+     void releaseGl(bool /*contextCurrent*/);
+     State& state()
+@@ -93,24 +111,29 @@ namespace {
+     {
+         State& s = state();
+         s.randomTexture.reset();
+-        s.prog = Program{};
++        s.detailTexture.reset();
++        for(Program& p : s.progs)
++            p = Program{};
+         s.cellTexture.reset();
+         s.cellSize = {{0, 0}};
+     }
+ 
+-    /// Program for the current GL context, created on first use. nullptr if the driver lacks something.
++    /// Program of the current look for the current GL context, created on first use. nullptr if the driver lacks
++    /// something.
+     const Program* getProgram()
+     {
+         State& s = state();
+-        if(s.prog.program.isValid() || reg::isFailed(reg::Key::lava))
+-            return s.prog.program.isValid() ? &s.prog : nullptr;
++        const unsigned look = getLook();
++        Program& p = s.progs[look];
++        if(p.program.isValid() || reg::isFailed(reg::Key::lava))
++            return p.program.isValid() ? &p : nullptr;
+         try
+         {
+             graphicsMod::fallback::require(glCreateShader && glUseProgram && glClientActiveTexture,
+                                            "OpenGL shaders (2.0) are not available");
+-            Program& p = s.prog;
+-            p.program = graphicsMod::glProgram::build(getVertexShader(), getFragmentShader(), "lava shader (vertex)",
+-                                                      "lava shader (fragment)", "lava shader (link)");
++            p.program =
++              graphicsMod::glProgram::build(getVertexShader(), getFragmentShader(look), "lava shader (vertex)",
++                                            "lava shader (fragment)", "lava shader (link)");
+             const GLuint program = p.program.get();
+             p.period = glGetUniformLocation(program, "uPeriod");
+             p.base = glGetUniformLocation(program, "uBase");
+@@ -139,6 +162,8 @@ namespace {
+             p.bright = glGetUniformLocation(program, "uBright");
+             p.rimSoft = glGetUniformLocation(program, "uRimSoft");
+             p.sear = glGetUniformLocation(program, "uSear");
++            p.detail = glGetUniformLocation(program, "uDetail");
++            p.detailTiles = glGetUniformLocation(program, "uDetailTiles");
+             LOG.write("Lava surface shader ready\n");
+         } catch(const std::exception& e)
+         {
+@@ -147,7 +172,7 @@ namespace {
+             LOG.write("Lava surface shader is not available, drawing the original lava: %1%\n") % s.error;
+             return nullptr;
+         }
+-        return &s.prog;
++        return &p;
+     }
+ 
+     /// Number of plates of the crust across the map (a whole number, so they wrap with it)
+@@ -211,6 +236,100 @@ namespace {
+         return s.randomTexture.get();
+     }
+ 
++    /// The noise of the detail over the texture (0..1 for -BAKE_RANGE..BAKE_RANGE) and its derivatives along x and
++    /// y per texel (0..1 for -DETAIL_SLOPE_RANGE..DETAIL_SLOPE_RANGE), from the noise itself at half a texel around
++    /// each texel
++    std::array<std::vector<float>, 3> bakeDetailNoise()
++    {
++        const std::array<float, 2> tile = {{DETAIL_TILE_PX, DETAIL_TILE_PX}};
++        const std::array<float, 2> base = worldNoise::getBase(DETAIL_NOISE_PX, DETAIL_ROT, tile);
++        const auto at = [&](float x, float y) {
++            const auto size = static_cast<float>(DETAIL_SIZE);
++            return worldNoise::evaluate({{x / size * base[0], y / size * base[1]}}, base, DETAIL_ROT);
++        };
++        const auto toUnit = [](float v, float range) { return std::clamp(0.5f + (0.5f * v / range), 0.f, 1.f); };
++        std::array<std::vector<float>, 3> out;
++        for(auto& channel : out)
++            channel.resize(static_cast<size_t>(DETAIL_SIZE) * DETAIL_SIZE);
++        for(unsigned y = 0; y < DETAIL_SIZE; y++)
++        {
++            for(unsigned x = 0; x < DETAIL_SIZE; x++)
++            {
++                const float cx = static_cast<float>(x) + 0.5f, cy = static_cast<float>(y) + 0.5f;
++                const size_t i = (static_cast<size_t>(y) * DETAIL_SIZE) + x;
++                out[0][i] = toUnit(at(cx, cy), worldNoise::BAKE_RANGE);
++                out[1][i] = toUnit(at(cx + 0.5f, cy) - at(cx - 0.5f, cy), DETAIL_SLOPE_RANGE);
++                out[2][i] = toUnit(at(cx, cy + 0.5f) - at(cx, cy - 0.5f), DETAIL_SLOPE_RANGE);
++            }
++        }
++        return out;
++    }
++
++    /// Small cracks of the detail: per texel the distance to the nearest border between two cells of a jittered
++    /// lattice wrapped to the texture (second minus first distance in cells, up to 0.5, as 0..1)
++    std::vector<float> bakeDetailCracks()
++    {
++        const math::GridHash hash(math::HASH_KEYS_C);
++        constexpr unsigned n = DETAIL_CRACK_CELLS;
++        constexpr float cellsPerTexel = static_cast<float>(n) / static_cast<float>(DETAIL_SIZE);
++        std::vector<float> out(static_cast<size_t>(DETAIL_SIZE) * DETAIL_SIZE);
++        for(unsigned y = 0; y < DETAIL_SIZE; y++)
++        {
++            for(unsigned x = 0; x < DETAIL_SIZE; x++)
++            {
++                const float qx = (static_cast<float>(x) + 0.5f) * cellsPerTexel;
++                const float qy = (static_cast<float>(y) + 0.5f) * cellsPerTexel;
++                const auto ix = static_cast<int>(std::floor(qx));
++                const auto iy = static_cast<int>(std::floor(qy));
++                float d1 = 9.f, d2 = 9.f;
++                for(int oy = -1; oy <= 1; oy++)
++                {
++                    for(int ox = -1; ox <= 1; ox++)
++                    {
++                        const unsigned cx = math::wrapIndex(ix + ox, n), cy = math::wrapIndex(iy + oy, n);
++                        const float px = static_cast<float>(ix + ox) + 0.1f + (0.8f * hash.unit(cx, cy, 0));
++                        const float py = static_cast<float>(iy + oy) + 0.1f + (0.8f * hash.unit(cx, cy, 1));
++                        const float d = std::hypot(px - qx, py - qy);
++                        d2 = std::min(d2, std::max(d1, d));
++                        d1 = std::min(d1, d);
++                    }
++                }
++                out[(static_cast<size_t>(y) * DETAIL_SIZE) + x] = std::min(d2 - d1, 0.5f) * 2.f;
++            }
++        }
++        return out;
++    }
++
++    /// Texture of the detail of the rock, created once per GL context
++    GLuint getDetailTexture()
++    {
++        State& s = state();
++        if(s.detailTexture.isValid())
++            return s.detailTexture.get();
++        auto noise = bakeDetailNoise();
++        const auto levels = terrainDetail::makeMipmaps(
++          {{std::move(noise[0]), std::move(noise[1]), std::move(noise[2]), bakeDetailCracks()}}, DETAIL_SIZE);
++        s.detailTexture.create();
++        GLint prev = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
++        glBindTexture(GL_TEXTURE_2D, s.detailTexture.get());
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(levels.size() - 1));
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++        for(unsigned l = 0; l < levels.size(); l++)
++        {
++            const auto size = static_cast<GLsizei>(std::max(DETAIL_SIZE >> l, 1u));
++            glTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(l), GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE,
++                         levels[l].data());
++        }
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev));
++        return s.detailTexture.get();
++    }
++
+     /// Binds a texture on a unit, returns the texture bound there before (the active unit stays)
+     GLint bindOnUnit(GLenum target, GLuint texture)
+     {
+@@ -349,6 +468,13 @@ namespace {
+         glUniform1f(prog.rimReach, getRimReach());
+         glUniform1f(prog.stones, 0.f);
+         glUniform1f(prog.seam, 0.f);
++        if(prog.detail >= 0)
++        {
++            // (an even number of repeats across the map, so the detail wraps with it also at half the scale)
++            const auto tiles = [](float px) { return 2.f * std::max(1.f, std::round(px / (2.f * DETAIL_TILE_PX))); };
++            glUniform1i(prog.detail, static_cast<GLint>(DETAIL_UNIT - GL_TEXTURE0));
++            glUniform2f(prog.detailTiles, tiles(period[0]), tiles(period[1]));
++        }
+     }
+ } // namespace
+ 
+@@ -395,6 +521,13 @@ unsigned getRim()
+     return static_cast<unsigned>(reg::value(reg::Key::lava_rim));
+ }
+ 
++unsigned getLook()
++{
++    // The switch is looked up by its key, without it the basalt look
++    static const reg::Entry* const entry = reg::find("lava_look");
++    return entry ? std::min(static_cast<unsigned>(reg::value(reg::keyOf(*entry))), MAX_LOOK) : LOOK_BASALT;
++}
++
+ std::array<float, 2> getBrightFactors(unsigned bright)
+ {
+     switch(std::min(bright, MAX_BRIGHT))
+@@ -752,15 +885,18 @@ const char* getVertexShader()
+     return source.text();
+ }
+ 
+-const char* getFragmentShader()
++const char* getFragmentShader(unsigned look)
+ {
+-    // The functions of the world noise and of the triangle border go right after the #version line
+-    static graphicsMod::glsl::Joined source([] {
++    // The define of the look and the functions of the world noise and of the triangle border go right after the
++    // #version line
++    const auto join = [](const char* define) {
+         std::string s = FRAGMENT_SHADER.text();
+-        s.insert(s.find('\n') + 1, std::string(worldNoise::getGlsl()) + triangleBorder::getGlsl());
++        s.insert(s.find('\n') + 1, std::string(define) + worldNoise::getGlsl() + triangleBorder::getGlsl());
+         return s;
+-    });
+-    return source.text();
++    };
++    static graphicsMod::glsl::Joined smooth([join] { return join(""); });
++    static graphicsMod::glsl::Joined basalt([join] { return join("#define LAVA_BASALT\n"); });
++    return look >= LOOK_BASALT ? basalt.text() : smooth.text();
+ }
+ 
+ Info getInfo()
+@@ -790,6 +926,8 @@ DrawScope::DrawScope(const graphicsMod::frame::FrameContext& context, const Lava
+     prevCells_ =
+       bindOnUnit(CELL_UNIT, getCellTexture(getCrustCells({{periodPx[0], periodPx[1] * frame::GROUND_Y_SCALE}})));
+     prevRandom_ = bindOnUnit(RANDOM_UNIT, getRandomTexture());
++    if(prog->detail >= 0)
++        prevDetail_ = bindOnUnit(DETAIL_UNIT, getDetailTexture());
+     if(stones.texture)
+     {
+         const std::array<float, 2> texel = getTexel(stones.texture);
+@@ -837,6 +975,8 @@ DrawScope::~DrawScope()
+         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTexture_));
+     bindOnUnit(CELL_UNIT, static_cast<GLuint>(prevCells_));
+     bindOnUnit(RANDOM_UNIT, static_cast<GLuint>(prevRandom_));
++    if(prevDetail_ >= 0)
++        bindOnUnit(DETAIL_UNIT, static_cast<GLuint>(prevDetail_));
+     glUseProgram(0);
+ }
+ 
+diff --git a/libs/s25main/graphicsMod/LavaSurface.h b/libs/s25main/graphicsMod/LavaSurface.h
+index 8465022f6..b707b3806 100644
+--- a/libs/s25main/graphicsMod/LavaSurface.h
++++ b/libs/s25main/graphicsMod/LavaSurface.h
+@@ -29,8 +29,8 @@ struct FrameContext;
+ /// Game independent: the terrain renderer provides the triangles (2 per map node as in TerrainRenderer) and which of
+ /// them are lava, and binds its own vertex arrays. The shader reads the vertex position (world pixels), the vertex
+ /// color (shading, fog of war), the texture on unit 0 (stones) and the attributes of LavaField on units 1 and 2. It
+-/// binds two small textures of its own: the random values of the plates of the crust (unit 3, one texel per plate)
+-/// and a table of random values (unit 4).
++/// binds small textures of its own: the random values of the plates of the crust (unit 3, one texel per plate), a
++/// table of random values (unit 4) and, for the basalt look, the detail of the rock (unit 5).
+ namespace graphicsMod::lavaSurface {
+ 
+ /// Switch of the graphics mod (setting "lava"), default on
+@@ -63,6 +63,12 @@ constexpr float RIM_SOFT_BREAK_SCALE = 1.25f;
+ float getRimBreakScale();
+ void setRim(unsigned rim);
+ unsigned getRim();
++/// Look of the lava (setting "lava_look"): 0 smooth plates; 1 basalt: a rough crust of rock (fine relief, small
++/// cracks, torn edges of the plates), glowing cracks with a gradient of temperature that bleeds into the crust, and a
++/// molten surface with skins drifting on it. Each look is its own program. Without the switch the basalt look.
++constexpr unsigned MAX_LOOK = 1;
++constexpr unsigned LOOK_BASALT = 1;
++unsigned getLook();
+ /// True if built with RTTR_LAVA_SHADER
+ bool isAvailable();
+ /// True if lava drawn now uses the shader: available, switched on, the world look applies and the shader did not fail
+@@ -263,9 +269,9 @@ std::array<float, 3> getCellRandom(unsigned x, unsigned y);
+ double getTime();
+ 
+ /// GLSL sources (GLSL 1.20), exposed for tests and benchmarks. The fragment shader includes the
+-/// functions of worldNoise::getGlsl().
++/// functions of worldNoise::getGlsl(); look chooses its variant (lava_look).
+ const char* getVertexShader();
+-const char* getFragmentShader();
++const char* getFragmentShader(unsigned look = 0);
+ 
+ /// State for status displays
+ struct Info
+@@ -297,7 +303,7 @@ struct Stones
+ 
+ /// While it exists, drawing lava terrain uses the shader (inactive when not shown, see above).
+ /// Needs the vertex arrays of the terrain bound (position, texture coordinates, color). Binds its own program, the
+-/// arrays of texture units 1 and 2, its textures on units 3 and 4 and, for lava with stones, the texture on unit 0, and
++/// arrays of texture units 1 and 2, its textures on units 3 to 5 and, for lava with stones, the texture on unit 0, and
+ /// restores them.
+ class DrawScope
+ {
+@@ -315,8 +321,8 @@ public:
+ private:
+     bool active_;
+     int prevTexture_ = -1;
+-    /// Textures bound before on the units of the plates and of the table of random values
+-    int prevCells_ = 0, prevRandom_ = 0;
++    /// Textures bound before on the units of the plates, of the table of random values and of the detail of the rock
++    int prevCells_ = 0, prevRandom_ = 0, prevDetail_ = -1;
+ };
+ 
+ /// Vertex of the seam on the ground next to the lava (interleaved client array): position in world pixels, vertex
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index fe463175b..edd2a713a 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -287,6 +287,14 @@ msgstr ""
+ msgid "Lava"
+ msgstr ""
+ 
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "Lava look"
++msgstr ""
++
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "Lava look (0 smooth plates, 1 basalt crust)"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/terrain/switches.inc
+ msgid "Lava rim"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index b2ef8b172..2bdac4640 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -287,6 +287,14 @@ msgstr "Großflächige Variation"
+ msgid "Lava"
+ msgstr "Lava"
+ 
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "Lava look"
++msgstr "Lava-Optik"
++
++#: libs/s25main/graphicsMod/terrain/switches.inc
++msgid "Lava look (0 smooth plates, 1 basalt crust)"
++msgstr "Lava-Optik (0 glatte Platten, 1 Basaltkruste)"
++
+ #: libs/s25main/graphicsMod/terrain/switches.inc
+ msgid "Lava rim"
+ msgstr "Lavarand"
+diff --git a/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl b/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl
+index a82fdf7a3..a8635017f 100644
+--- a/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl
++++ b/libs/s25main/graphicsMod/terrain/LavaSurface.frag.glsl
+@@ -48,6 +48,52 @@ const float RANDOM_SIZE = 256.0;
+ // Colors: rock of the crust (basalt), charred ground and rock at the rim
+ const vec3 CRUST = vec3(0.10, 0.083, 0.074);
+ const vec3 CHAR = vec3(0.105, 0.088, 0.075);
++#ifdef LAVA_BASALT
++// Detail of the rock (lavaSurface DETAIL_*): r a noise (cells of about 12 ground pixels at k 1), gb its derivative per
++// texel, a the distance to the small cracks (0 on a crack, cells of 16 ground pixels at k 1); DETAIL_SIZE texels
++// repeated uDetailTiles times across the map
++uniform sampler2D uDetail;
++uniform vec2 uDetailTiles;
++const float DETAIL_SIZE = 256.0;
++const float DETAIL_BAKE_RANGE = 1.5;
++const float DETAIL_SLOPE_RANGE = 0.5;
++// Basalt: dark grey, a little warm, and the rust of old crust
++const vec3 BASALT = vec3(0.080, 0.080, 0.082);
++const vec3 BASALT_RUST = vec3(0.15, 0.085, 0.06);
++// Sheen of fresh glassy crust, light grey-blue
++const vec3 BASALT_SHEEN = vec3(0.55, 0.58, 0.64);
++// The viewer: from the front and above
++const vec3 VIEW = vec3(0.0, 0.55, 0.835);
++// Share of the warp of the smooth plates
++const float BASALT_WARP = 0.4;
++
++// Detail at ground position g with k repeats per repeat of the texture: x the noise, yz its derivative per ground
++// pixel, w the distance to the small cracks
++vec4 detailAt(vec2 g, float k)
++{
++    vec4 t = texture2D(uDetail, g / uPeriod * uDetailTiles * k);
++    vec2 texelPx = uPeriod / (uDetailTiles * DETAIL_SIZE * k);
++    return vec4((t.r * 2.0 - 1.0) * DETAIL_BAKE_RANGE, (t.gb * 2.0 - 1.0) * DETAIL_SLOPE_RANGE / texelPx, t.a);
++}
++
++// Torn edges of the plates: a fine warp of the position the plates are looked up at (ground pixels)
++vec2 tear(vec2 g)
++{
++    return vec2(detailAt(g, 1.0).x, detailAt(g + vec2(83.0, 29.0), 1.0).x) * 2.4
++           + vec2(detailAt(g + vec2(17.0, 41.0), 4.0).x, detailAt(g + vec2(5.0, 67.0), 4.0).x) * 0.8;
++}
++
++// Rock of the crust at a position moving with it: x relief (ground pixels), yz its derivative per ground pixel, w
++// distance to the small cracks (0 on a crack)
++vec4 basaltRock(vec2 g)
++{
++    vec4 a = detailAt(g, 0.5);
++    vec4 b = detailAt(g + vec2(37.0, 91.0), 1.0);
++    vec4 c = detailAt(g + vec2(13.0, 57.0), 2.0);
++    vec4 d = detailAt(g + vec2(71.0, 5.0), 4.0);
++    return vec4(a.xyz * 1.1 + b.xyz * 0.6 + c.xyz * 0.35 + d.xyz * 0.25, b.w);
++}
++#endif
+ // Value of noise layer k at g (ground pixels)
+ float layer(int k, vec2 g)
+ {
+@@ -308,7 +354,13 @@ void main()
+     // Flow: the crust moves along the flow of its node (flow map with two phases a half cycle apart; the phase varies
+     // with the still noise, so the crust does not reset everywhere at once)
+     vec2 flow = vField.yz;
++#ifdef LAVA_BASALT
++    // (the phase varies with the large hot streams instead of the still noise: a phase changing over a short distance
++    // shears the rock and the plates into streaks)
++    float ph0 = fract(uFlow.x + 0.5 * vStream.x);
++#else
+     float ph0 = fract(uFlow.x + 0.6 * still);
++#endif
+     float ph1 = fract(ph0 + 0.5);
+     // (each phase alone for most of its cycle, both only while one melts into the other: half the cost)
+     float w0 = smoothstep(0.38, 0.62, 1.0 - abs(2.0 * ph0 - 1.0));
+@@ -318,6 +370,19 @@ void main()
+     vec2 warp = 16.0 * stillN.yz + 0.35 * streamN.yz;
+     vec2 g0 = vGround - flow * (ph0 - 0.5) * uFlow.y + warp;
+     vec2 g1 = vGround - flow * (ph1 - 0.5) * uFlow.y + warp + vec2(113.0, 71.0);
++#ifdef LAVA_BASALT
++    // (the rock moves with the plates: looked up at the flowed positions, the two phases mixed like the cracks)
++    // (both phases outside of branches: the mipmaps need the derivatives of the positions in uniform control flow)
++    // (without the warp of the plates, which would whirl the rock into rings; the plates get a weaker one, their edges
++    // stay straighter, as the plates of a crust break)
++    vec2 drift0 = vGround - flow * (ph0 - 0.5) * uFlow.y;
++    vec2 drift1 = vGround - flow * (ph1 - 0.5) * uFlow.y + vec2(113.0, 71.0);
++    vec4 rk = mix(basaltRock(drift1 + vec2(29.0, 13.0)), basaltRock(drift0), w0);
++    g0 = drift0 + BASALT_WARP * warp;
++    g1 = drift1 + BASALT_WARP * warp;
++    g0 += tear(g0);
++    g1 += tear(g1);
++#endif
+     vec2 pl0 = vec2(0.0);
+     vec2 pl1 = vec2(0.0);
+     if(w0 > 0.0 && lavaShows)
+@@ -398,6 +463,15 @@ void main()
+     float aa = max(fwidth(edge), 0.004);
+     float molten = 1.0 - smoothstep(width - aa, width + aa, edge);
+     float tc = t + 0.4 * (1.0 - clamp(edge / max(width, 0.001), 0.0, 1.0)) - 0.12;
++#ifdef LAVA_BASALT
++    // Molten surface: darker skins cool on it and drift with it, the cracks hottest in their middle and uneven along
++    // them
++    // (a film of cooler skin in the cells of the small cracks, torn open along them, more where the lava is cooler)
++    float film = smoothstep(0.3, 0.75, rk.w) * (0.4 + 0.4 * thick) * (1.0 - 0.5 * pool)
++                 * smoothstep(0.15, 0.6, edge / max(width, 0.001));
++    float skinB = smoothstep(0.15, 0.7, rk.x) * (1.0 - 0.6 * pool);
++    tc += 0.1 * rk.x - 0.25 * skinB - 0.4 * film;
++#endif
+     vec3 hot = glowColor(tc) * glow * glowShade * uBright.y;
+     // Rim, one branch for both looks (as far as the crust cools: one branch is cheaper than two, and the rim rock has
+     // no step in color where the crust still shows it). From the ground (soft border): the mean color of the
+@@ -468,6 +542,32 @@ void main()
+         }
+     }
+ 
++#ifdef LAVA_BASALT
++    // Crust of basalt: plates raised a little with broken edges, rough rock (rough clinker where the crust is thick and
++    // old, smooth glassy ropes where it is thin and young), small cracks; the relief lit by the sun with a sheen on the
++    // young crust. The glow bleeds from the cracks into the crust, redder the further out.
++    float young = 1.0 - smoothstep(0.15, 0.85, thick);
++    float plateTop = smoothstep(0.0, 0.1, edge - width);
++    float smallCrack = (1.0 - smoothstep(0.04, 0.12, rk.w)) * plateTop;
++    // (the edges of the plates from the smooth distance field, the rock from the derivative in the texture)
++    vec2 dGround = vec2(dFdx(vGround.x), dFdy(vGround.y));
++    dGround = sign(dGround) * max(abs(dGround), vec2(1e-4));
++    vec2 slopeB = vec2(dFdx(plateTop), dFdy(plateTop)) / dGround * 1.8 + rk.yz * mix(1.0, 0.5, young);
++    vec3 nB = normalize(vec3(-slopeB.x, -slopeB.y, 1.0));
++    vec3 sunB = normalize(SUN_LIGHT);
++    float lightB = 0.35 + 1.0 * max(dot(nB, sunB), 0.0);
++    float sheen = pow(max(dot(nB, normalize(sunB + VIEW)), 0.0), 24.0) * (0.05 + 0.25 * young);
++    float grainB = clamp(0.5 + rk.x * 0.3, 0.0, 1.0);
++    vec3 basalt = BASALT * uBright.x * (0.75 + 0.4 * grainB + 0.25 * (plateId - 0.5));
++    basalt = mix(basalt, BASALT_RUST * uBright.x, 0.25 * smoothstep(0.6, 0.9, plateId) * thick);
++    vec3 rock = mix(basalt, rimRock * (0.8 + 0.4 * grainB), cool) * lightB * shade * (1.0 - 0.5 * smallCrack);
++    rock += BASALT_SHEEN * sheen * shade * (1.0 - cool);
++    float outB = max(edge - width, 0.0);
++    float bleed = exp(-outB / (0.03 + 0.04 * grainB)) * (0.4 + 0.8 * grainB) * (1.0 - 0.55 * thick);
++    rock += glowColor(t * 0.8 - 0.25 * smoothstep(0.0, 0.12, outB)) * glow * glowShade * uBright.y * 0.75 * bleed;
++    rock += glowColor(t * 0.55) * glow * glowShade * uBright.y * smallCrack * 0.6 * young * young;
++    rock += glowColor(t * 0.5) * glow * glowShade * uBright.y * (0.1 * young * young * young + 0.3 * pool);
++#else
+     // Crust: dark rock, plates a little raised and bumpy (light from the front left), warm near the glowing cracks
+     float h = smoothstep(0.0, 0.25, edge - width);
+     vec2 slope = vec2(dFdx(h), dFdy(h)) * 2.5 + 0.35 * vec2(dFdx(fine), dFdy(fine));
+@@ -480,6 +580,7 @@ void main()
+             * (1.0 - 0.6 * thick);
+     // (thin crust glows through a little)
+     rock += glowColor(t * 0.5) * glow * glowShade * uBright.y * (0.22 * (1.0 - thick) * (1.0 - thick) + 0.3 * pool);
++#endif
+     vec3 lava = mix(rock, hot, molten);
+ 
+     // Rim: cooled, charred rock between the logical border and the lava, glowing a little towards the lava, embers
+@@ -496,6 +597,10 @@ void main()
+                                                                   * uBright.y * 0.6 * seam,
+                          0.85 * seam);
+         float skin = smoothstep(0.1, 0.3, edge) * 0.5;
++#ifdef LAVA_BASALT
++        // (the skins and the film of the molten lava also between the stones)
++        skin = max(skin, 0.6 * smoothstep(0.3, 0.75, rk.w) + 0.3 * skinB);
++#endif
+         vec3 between = mix(color, glowColor(t + 0.12 - 0.3 * skin) * glow * glowShade * uBright.y,
+                            smoothstep(0.55, 0.95, vGeom.w) * (0.35 + 0.5 * smoothstep(0.05, 0.4, stone)));
+         color = mix(between, stoneColor, cover);
+diff --git a/tests/s25Main/simple/testLavaSurface.cpp b/tests/s25Main/simple/testLavaSurface.cpp
+index efa05aca1..0d59c34fd 100644
+--- a/tests/s25Main/simple/testLavaSurface.cpp
++++ b/tests/s25Main/simple/testLavaSurface.cpp
+@@ -5,6 +5,7 @@
+ #include "GlslInterface.h"
+ #include "graphicsMod/GameTime.h"
+ #include "graphicsMod/LavaSurface.h"
++#include "graphicsMod/Register.h"
+ #include "graphicsMod/core/TriangleBorder.h"
+ #include "graphicsMod/core/WorldNoise.h"
+ #include "graphicsMod/frame/FrameContext.h"
+@@ -344,6 +345,35 @@ BOOST_AUTO_TEST_CASE(ShadersOfTheLava)
+     BOOST_TEST((fs.uniforms.at("uRimBreaks") == glslTest::Variable{"vec2", ls::NUM_RIM_BREAKS}));
+     // The HD stones as the lattice of the HD ground maps the ground position (hdGround::Lattice::uv, row major 2 x 2)
+     BOOST_TEST((fs.uniforms.at("uStoneHdUv") == glslTest::Variable{"vec4"}));
++    // The basalt look is its own program: it links with the same vertex shader and reads the detail of the rock as
++    // the code binds it (a texture and its repeats across the map); the smooth look has no detail
++    const glslTest::Interface basalt = glslTest::parse(ls::getFragmentShader(ls::LOOK_BASALT));
++    BOOST_TEST(glslTest::getLinkErrors(vs, basalt).empty(), boost::test_tools::per_element());
++    BOOST_TEST(glslTest::getMissingFunctions(basalt, noise).empty(), boost::test_tools::per_element());
++    BOOST_TEST((basalt.uniforms.at("uDetail") == glslTest::Variable{"sampler2D"}));
++    BOOST_TEST((basalt.uniforms.at("uDetailTiles") == glslTest::Variable{"vec2"}));
++    BOOST_TEST(!fs.uniforms.count("uDetail"));
++    BOOST_TEST(std::string(ls::getFragmentShader(0)) == ls::getFragmentShader());
++}
++
++BOOST_AUTO_TEST_CASE(LookOfTheLava)
++{
++    namespace ls = graphicsMod::lavaSurface;
++    namespace reg = graphicsMod::reg;
++    // The switch is optional: without it the basalt look, with it its value
++    const reg::Entry* const entry = reg::find("lava_look");
++    if(!entry)
++    {
++        BOOST_TEST(ls::getLook() == ls::LOOK_BASALT);
++        return;
++    }
++    const reg::Key key = reg::keyOf(*entry);
++    const int prev = reg::value(key);
++    reg::set(key, 0);
++    BOOST_TEST(ls::getLook() == 0u);
++    reg::set(key, static_cast<int>(ls::LOOK_BASALT));
++    BOOST_TEST(ls::getLook() == ls::LOOK_BASALT);
++    reg::set(key, prev);
+ }
+ 
+ BOOST_AUTO_TEST_SUITE_END()

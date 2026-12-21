@@ -1,0 +1,598 @@
+From 4dbe5f33f3c671762f17bc4ea10f300179794cbd Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 051/677] Graphics mod: the tall grass in the color of the HD
+ ground
+
+---
+ libs/s25main/graphicsMod/TallGrass.cpp        | 12 +++--
+ libs/s25main/graphicsMod/TallGrass.h          | 10 +++--
+ libs/s25main/graphicsMod/TerrainHook.cpp      |  2 +-
+ libs/s25main/graphicsMod/TerrainHook.layers.h |  5 ++-
+ .../s25main/graphicsMod/TerrainHookGround.cpp | 14 ++++--
+ libs/s25main/graphicsMod/core/ColorMatrix.h   | 44 +++++++++++++++++++
+ .../graphicsMod/terrain/DecorationLayer.cpp   | 44 +++++++++++++++++--
+ .../graphicsMod/terrain/DecorationLayer.h     |  8 +++-
+ .../s25main/graphicsMod/terrain/GroundState.h |  4 ++
+ libs/s25main/graphicsMod/terrain/HdGround.cpp | 30 ++++++++++++-
+ libs/s25main/graphicsMod/terrain/HdGround.h   |  9 ++++
+ .../graphicsMod/terrain/TallGrass.frag.glsl   |  4 +-
+ tests/s25Main/simple/testHdGround.cpp         | 43 ++++++++++++++++++
+ tests/s25Main/simple/testTallGrass.cpp        |  2 +-
+ 14 files changed, 210 insertions(+), 21 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/core/ColorMatrix.h
+
+diff --git a/libs/s25main/graphicsMod/TallGrass.cpp b/libs/s25main/graphicsMod/TallGrass.cpp
+index 12f2448ae..9e5018d80 100644
+--- a/libs/s25main/graphicsMod/TallGrass.cpp
++++ b/libs/s25main/graphicsMod/TallGrass.cpp
+@@ -5,6 +5,7 @@
+ #include "TallGrass.h"
+ #include "GroundDecoration.h"
+ #include "Register.h"
++#include "graphicsMod/core/ColorMatrix.h"
+ #include "graphicsMod/core/Fallback.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
+@@ -626,7 +627,7 @@ namespace {
+     {
+         std::string error;
+         gl::Program program;
+-        GLint shadeScale = -1, atlasUnit = -1, dryTone = -1;
++        GLint shadeScale = -1, atlasUnit = -1, dryTone = -1, tone = -1;
+         /// The tint of the patches (far out the clumps fade into it)
+         gl::Program tintProgram;
+         GLint tintShadeScale = -1, tintColor = -1, tintShare = -1;
+@@ -738,6 +739,7 @@ namespace {
+             s.shadeScale = glGetUniformLocation(program, "uShadeScale");
+             s.atlasUnit = glGetUniformLocation(program, "uAtlas");
+             s.dryTone = glGetUniformLocation(program, "uDryTone");
++            s.tone = glGetUniformLocation(program, "uTone");
+             // The atlas with all its mip levels (painted on the CPU)
+             s.texture = upload(getAtlas());
+             LOG.write("Tall grass shader ready\n");
+@@ -1231,7 +1233,7 @@ void appendQuad(std::vector<Vertex>& out, const Clump& clump, float x, float y,
+ }
+ 
+ void draw(const graphicsMod::frame::FrameContext& context, const std::vector<Vertex>& vertices, float shadeScale,
+-          Profile profile)
++          const std::array<float, 9>& tone, Profile profile)
+ {
+     if(vertices.size() < 4 || !isShown(context, profile) || !prepare(profile))
+         return;
+@@ -1255,6 +1257,7 @@ void draw(const graphicsMod::frame::FrameContext& context, const std::vector<Ver
+     // (straw of the same luminance: the dry grass of the ground decoration; ochre in the wasteland)
+     const auto dry = getDryTone(profile);
+     glUniform3f(s.dryTone, dry[0], dry[1], dry[2]);
++    glUniformMatrix3fv(s.tone, 1, GL_TRUE, tone.data());
+     GLint active = GL_TEXTURE0, prevTexture = 0;
+     glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+     glActiveTexture(GL_TEXTURE3);
+@@ -1290,7 +1293,7 @@ void draw(const graphicsMod::frame::FrameContext& context, const std::vector<Ver
+ 
+ void drawTint(const graphicsMod::frame::FrameContext& context, const float* positions, const float* colors,
+               unsigned stride, const std::vector<float>& cover, const std::vector<unsigned>& indices, float share,
+-              float shadeScale, Profile profile)
++              float shadeScale, const std::array<float, 9>& tone, Profile profile)
+ {
+     if(indices.empty() || cover.empty() || share <= 0.f || !isShown(context, profile) || !prepare())
+         return;
+@@ -1299,7 +1302,8 @@ void drawTint(const graphicsMod::frame::FrameContext& context, const float* posi
+     glUniform1f(s.tintShadeScale, profile == Profile::Wasteland ? shadeScale * WASTELAND_BRIGHT : shadeScale);
+     glUniform1f(s.tintShare, share);
+     const MeanClump& mean = getMeanClump(profile);
+-    glUniform3f(s.tintColor, mean.color[0], mean.color[1], mean.color[2]);
++    const auto color = colorMatrix::apply(tone, mean.color);
++    glUniform3f(s.tintColor, color[0], color[1], color[2]);
+     GLint prevBuffer = 0, prevElements = 0;
+     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
+     glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, &prevElements);
+diff --git a/libs/s25main/graphicsMod/TallGrass.h b/libs/s25main/graphicsMod/TallGrass.h
+index 9c3dd457f..7d1bec9d2 100644
+--- a/libs/s25main/graphicsMod/TallGrass.h
++++ b/libs/s25main/graphicsMod/TallGrass.h
+@@ -280,17 +280,19 @@ struct Vertex
+ };
+ /// The four vertices of a clump with its root at (x, y) in world pixels, the sway of this frame, shading and opacity
+ void appendQuad(std::vector<Vertex>& out, const Clump& clump, float x, float y, float sway, float shade, float opacity);
+-/// Draw the clumps (4 vertices each, back to front as given), blended over what is drawn as the swamp plants
++/// Draw the clumps (4 vertices each, back to front as given), blended over what is drawn as the swamp plants, their
++/// colors through the color matrix tone (the ground they grow on against the original, hdGround::getTone)
+ void draw(const graphicsMod::frame::FrameContext& context, const std::vector<Vertex>& vertices, float shadeScale,
+-          Profile profile = Profile::Meadow);
++          const std::array<float, 9>& tone, Profile profile = Profile::Meadow);
+ /// Draw the tint of the patches in the mean color of the clumps (getMeanClump), before the clumps: triangles of nodes
+ /// (indices, 3 per triangle) with per node its position in world pixels (positions: x, y), the shading of the terrain
+ /// and 1 where the game shows nothing there, else 0 (colors: shading, free, any; both at the given stride in bytes, the
+ /// free share faded per fragment as getFreeFade) and the coverage of the clumps (cover, getCoverage), times share
+-/// (getTintShare). Drawn with the vertices of the ground decoration, no work per node on the CPU
++/// (getTintShare), its color through tone as the clumps. Drawn with the vertices of the ground decoration, no work per
++/// node on the CPU
+ void drawTint(const graphicsMod::frame::FrameContext& context, const float* positions, const float* colors,
+               unsigned stride, const std::vector<float>& cover, const std::vector<unsigned>& indices, float share,
+-              float shadeScale, Profile profile = Profile::Meadow);
++              float shadeScale, const std::array<float, 9>& tone, Profile profile = Profile::Meadow);
+ 
+ /// GLSL sources (GLSL 1.20), exposed for tests and benchmarks
+ const char* getVertexShader();
+diff --git a/libs/s25main/graphicsMod/TerrainHook.cpp b/libs/s25main/graphicsMod/TerrainHook.cpp
+index dc713e993..9800bd5fc 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.cpp
++++ b/libs/s25main/graphicsMod/TerrainHook.cpp
+@@ -145,7 +145,7 @@ std::unique_ptr<TerrainHook> TerrainHook::create(const TerrainRenderer& renderer
+     {
+         DecorationLayer* decoration = h.addLayer<DecorationLayer>(frameProfile::TerrainLayerDeco);
+         h.addLayer<Plants>(frameProfile::TerrainLayerPlants, h.water_, h.ground_);
+-        h.addLayer<GrassLayer>(frameProfile::TerrainLayerGrass, *decoration);
++        h.addLayer<GrassLayer>(frameProfile::TerrainLayerGrass, *decoration, h.ground_);
+     }
+     if(softRoads::isAvailable())
+         h.roads_ = h.addLayer<RoadsLayer>(frameProfile::TerrainLayerRoads);
+diff --git a/libs/s25main/graphicsMod/TerrainHook.layers.h b/libs/s25main/graphicsMod/TerrainHook.layers.h
+index 2821adc85..49af3d0a5 100644
+--- a/libs/s25main/graphicsMod/TerrainHook.layers.h
++++ b/libs/s25main/graphicsMod/TerrainHook.layers.h
+@@ -177,6 +177,7 @@ public:
+     const std::vector<terrainMountain::Look>& getMountainLooks() const override;
+     /// The terrain is the cobble ground at the lava (terrainLavaGround)
+     bool isLavaGround(unsigned terrain) const override;
++    std::array<float, 9> getTone(unsigned terrain) const override;
+     /// This frame: the coast is shown, with the swamp as water
+     bool isCoast() const { return coast_; }
+     bool isSwamp() const { return swamp_; }
+@@ -233,7 +234,9 @@ private:
+     bool prepared_ = false;
+     /// This frame: the HD ground texture per terrain (hdGround; without a tile its original texture)
+     std::vector<hdGround::Paint> hdPaints_;
+-    /// Mean color of the original texture per terrain, read once for the color match of an HD ground texture
++    /// This frame: getTone per terrain (empty: all the identity)
++    std::vector<std::array<float, 9>> hdTones_;
++    /// Mean color of the original texture per terrain, read once for an HD ground texture (color match, tone)
+     std::vector<std::optional<std::array<float, 3>>> originalMeans_;
+     std::vector<bool> isOriginalMeanRead_;
+ };
+diff --git a/libs/s25main/graphicsMod/TerrainHookGround.cpp b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+index ba5ad0c23..7d81f6575 100644
+--- a/libs/s25main/graphicsMod/TerrainHookGround.cpp
++++ b/libs/s25main/graphicsMod/TerrainHookGround.cpp
+@@ -9,6 +9,7 @@
+ #include "graphicsMod/TerrainHook.layers.h"
+ #include "graphicsMod/TerrainLavaGround.h"
+ #include "graphicsMod/TerrainSnow.h"
++#include "graphicsMod/core/ColorMatrix.h"
+ #include "graphicsMod/core/TriangleBorder.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/terrain/NodeCache.h"
+@@ -401,6 +402,7 @@ void TerrainHook::Ground::updateHdPaints()
+ {
+     const unsigned numTerrains = view_.getNumTerrains();
+     hdPaints_.assign(numTerrains, hdGround::Paint{});
++    hdTones_.clear();
+     if(!surface_)
+         return;
+     const hdAssets::PackageInfo* const package = hdAssets::getGroundPackage();
+@@ -423,17 +425,23 @@ void TerrainHook::Ground::updateHdPaints()
+             continue;
+         hdGround::Paint& paint = hdPaints_[t.value];
+         paint.tile = tile;
+-        if(tile->colorMatch <= 0.f)
+-            continue;
+         if(!isOriginalMeanRead_[t.value])
+         {
+             originalMeans_[t.value] = lavaSurface::getTextureMeanColor(getTexture(renderer_, t));
+             isOriginalMeanRead_[t.value] = true;
+         }
+-        paint.tint = hdGround::getTint(*tile, originalMeans_[t.value]);
++        if(tile->colorMatch > 0.f)
++            paint.tint = hdGround::getTint(*tile, originalMeans_[t.value]);
++        hdTones_.resize(numTerrains, colorMatrix::IDENTITY);
++        hdTones_[t.value] = hdGround::getTone(paint, originalMeans_[t.value]);
+     }
+ }
+ 
++std::array<float, 9> TerrainHook::Ground::getTone(unsigned terrain) const
++{
++    return terrain < hdTones_.size() ? hdTones_[terrain] : colorMatrix::IDENTITY;
++}
++
+ const hdGround::Paint* TerrainHook::Ground::getHdPaint(MapIdx<MapTerrain> t) const
+ {
+     return t.value < hdPaints_.size() && hdPaints_[t.value].tile ? &hdPaints_[t.value] : nullptr;
+diff --git a/libs/s25main/graphicsMod/core/ColorMatrix.h b/libs/s25main/graphicsMod/core/ColorMatrix.h
+new file mode 100644
+index 000000000..ecc1fdc30
+--- /dev/null
++++ b/libs/s25main/graphicsMod/core/ColorMatrix.h
+@@ -0,0 +1,44 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++
++/// 3 x 3 matrices on RGB colors (0..1), row by row; uploaded with glUniformMatrix3fv(..., GL_TRUE, ...)
++namespace graphicsMod::colorMatrix {
++
++using Matrix = std::array<float, 9>;
++using Color = std::array<float, 3>;
++
++constexpr Matrix IDENTITY = {{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}};
++/// Weights of the luma (as in the shaders of the mod)
++constexpr Color LUMA = {{0.299f, 0.587f, 0.114f}};
++
++inline float getLuma(const Color& color)
++{
++    return (LUMA[0] * color[0]) + (LUMA[1] * color[1]) + (LUMA[2] * color[2]);
++}
++
++/// The luma times brightness, the chroma (the color minus its luma) times saturation
++constexpr Matrix makeToneMatrix(float brightness, float saturation)
++{
++    Matrix m{};
++    for(unsigned row = 0; row < 3; row++)
++    {
++        for(unsigned col = 0; col < 3; col++)
++            m[(row * 3) + col] = brightness * (((1.f - saturation) * LUMA[col]) + (row == col ? saturation : 0.f));
++    }
++    return m;
++}
++
++inline Color apply(const Matrix& m, const Color& color)
++{
++    Color out{};
++    for(unsigned row = 0; row < 3; row++)
++        out[row] = (m[row * 3] * color[0]) + (m[(row * 3) + 1] * color[1]) + (m[(row * 3) + 2] * color[2]);
++    return out;
++}
++
++} // namespace graphicsMod::colorMatrix
+diff --git a/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp b/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp
+index 7b5c4bc54..9bfc7bc6a 100644
+--- a/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp
++++ b/libs/s25main/graphicsMod/terrain/DecorationLayer.cpp
+@@ -6,9 +6,11 @@
+ #include "graphicsMod/GroundDecoration.h"
+ #include "graphicsMod/TallGrass.h"
+ #include "graphicsMod/TerrainSurface.h"
++#include "graphicsMod/core/ColorMatrix.h"
+ #include "graphicsMod/core/FrameProfile.h"
+ #include "graphicsMod/frame/FrameContext.h"
+ #include "graphicsMod/terrain/ClumpOrder.h"
++#include "graphicsMod/terrain/GroundState.h"
+ #include "graphicsMod/terrain/MapGame.h"
+ #include "graphicsMod/terrain/TerrainKinds.h"
+ #include <glad/glad.h>
+@@ -75,6 +77,8 @@ struct TallGrassData
+     /// firstClump[t + 1]
+     std::vector<tallGrass::Clump> clumps;
+     std::vector<unsigned> firstClump;
++    /// Number of the clumps per terrain
++    std::vector<unsigned> terrainClumps;
+     /// Per node: clumps per triangle expected at the densest stage (tallGrass::getNodeAmount); the share of the ground
+     /// they cover at coverStage (tallGrass::getCoverage)
+     std::vector<float> nodeAmount;
+@@ -168,7 +172,9 @@ void DecorationLayer::draw(Stage stage)
+         drawDecoration();
+ }
+ 
+-GrassLayer::GrassLayer(const TerrainMap& map, DecorationLayer& decoration) : MapLayer(map), decoration_(decoration) {}
++GrassLayer::GrassLayer(const TerrainMap& map, DecorationLayer& decoration, const GroundState* ground)
++    : MapLayer(map), decoration_(decoration), ground_(ground)
++{}
+ 
+ GrassLayer::~GrassLayer() = default;
+ 
+@@ -472,6 +478,9 @@ void GrassLayer::buildTallGrass(const MapView& desc)
+         }
+     }
+     data->firstClump.back() = static_cast<unsigned>(data->clumps.size());
++    data->terrainClumps.assign(r.getNumTerrains(), 0);
++    for(unsigned t = 0; t < terrain.size() * 2; t++)
++        data->terrainClumps[terrain[t / 2][t % 2].value] += data->firstClump[t + 1] - data->firstClump[t];
+     std::array<unsigned, tallGrass::MAX_STAGE + 1> counts{};
+     for(unsigned stage = 1; stage <= tallGrass::MAX_STAGE; stage++)
+         counts[stage] = static_cast<unsigned>(
+@@ -487,6 +496,32 @@ void GrassLayer::buildTallGrass(const MapView& desc)
+     grassData_ = std::move(data);
+ }
+ 
++std::array<float, 9> GrassLayer::getGroundTone() const
++{
++    // (the mean of the deviations from the identity: exactly the identity where no ground has a tone)
++    std::array<float, 9> tone = colorMatrix::IDENTITY;
++    if(!ground_)
++        return tone;
++    std::array<double, 9> sum{};
++    double total = 0.;
++    for(unsigned t = 0; t < grass_->terrainClumps.size(); t++)
++    {
++        const unsigned n = grass_->terrainClumps[t];
++        if(n == 0)
++            continue;
++        const std::array<float, 9> ground = ground_->getTone(t);
++        total += n;
++        for(unsigned i = 0; i < ground.size(); i++)
++            sum[i] += n * (static_cast<double>(ground[i]) - colorMatrix::IDENTITY[i]);
++    }
++    if(total > 0.)
++    {
++        for(unsigned i = 0; i < tone.size(); i++)
++            tone[i] = colorMatrix::IDENTITY[i] + static_cast<float>(sum[i] / total);
++    }
++    return tone;
++}
++
+ void GrassLayer::drawTallGrass()
+ {
+     const frameProfile::Scope profile(frameProfile::Plants);
+@@ -613,13 +648,14 @@ void GrassLayer::drawTallGrass()
+     tallGrass::reportFrame(static_cast<unsigned>(g.vertices.size() / 4),
+                            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
+                            scale);
++    const std::array<float, 9> tone = getGroundTone();
+     // (the vertices of the decoration: position, shading in red, 1 in green where the game shows nothing)
+     if(!deco.vertices.empty())
+     {
+         const groundDecoration::Vertex& v0 = deco.vertices.front();
+         if(freeLevel == 0)
+             tallGrass::drawTint(frame(), &v0.x, &v0.r, sizeof(groundDecoration::Vertex), g.tintCover, deco.indices,
+-                                tintShare, textureColorDivisor_, g.profile);
++                                tintShare, textureColorDivisor_, tone, g.profile);
+         else
+         {
+             // (the free share of the tall grass per vertex, as the decoration sets its own: 1 where nothing is shown)
+@@ -633,9 +669,9 @@ void GrassLayer::drawTallGrass()
+             }
+             const float* t0 = g.tintVertices.front().data();
+             tallGrass::drawTint(frame(), t0, t0 + 2, sizeof(std::array<float, 5>), g.tintCover, deco.indices, tintShare,
+-                                textureColorDivisor_, g.profile);
++                                textureColorDivisor_, tone, g.profile);
+         }
+     }
+-    tallGrass::draw(frame(), g.vertices, textureColorDivisor_, g.profile);
++    tallGrass::draw(frame(), g.vertices, textureColorDivisor_, tone, g.profile);
+ }
+ } // namespace graphicsMod
+diff --git a/libs/s25main/graphicsMod/terrain/DecorationLayer.h b/libs/s25main/graphicsMod/terrain/DecorationLayer.h
+index 2bcd04b55..1d6cc8c4a 100644
+--- a/libs/s25main/graphicsMod/terrain/DecorationLayer.h
++++ b/libs/s25main/graphicsMod/terrain/DecorationLayer.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include "graphicsMod/terrain/TerrainLayer.h"
++#include <array>
+ #include <memory>
+ #include <utility>
+ #include <vector>
+@@ -12,6 +13,7 @@
+ namespace graphicsMod {
+ 
+ struct DecorationData;
++class GroundState;
+ struct TallGrassData;
+ 
+ /// Ground decoration (terrain/DecorationLayer.cpp): grass, flowers, pebbles, cracks on the land, left out where the
+@@ -52,7 +54,8 @@ private:
+ class GrassLayer final : public MapLayer
+ {
+ public:
+-    GrassLayer(const TerrainMap& map, DecorationLayer& decoration);
++    /// ground: the ground layer the grass takes the color of (nullptr: none, the colors of the original)
++    GrassLayer(const TerrainMap& map, DecorationLayer& decoration, const GroundState* ground);
+     ~GrassLayer() override;
+     /// The level of tallGrass::getFill (its patches)
+     unsigned getKey() const override;
+@@ -69,8 +72,11 @@ public:
+ private:
+     void buildTallGrass(const MapView& desc);
+     void drawTallGrass();
++    /// This frame: the tone of the ground (GroundState::getTone) over the clumps on each terrain
++    std::array<float, 9> getGroundTone() const;
+ 
+     DecorationLayer& decoration_;
++    const GroundState* const ground_;
+     /// Clumps of the tall grass per triangle (only if the map has meadows), this frame: shown
+     std::unique_ptr<TallGrassData> grassData_;
+     TallGrassData* grass_ = nullptr;
+diff --git a/libs/s25main/graphicsMod/terrain/GroundState.h b/libs/s25main/graphicsMod/terrain/GroundState.h
+index 8eb13297c..3f0baa01d 100644
+--- a/libs/s25main/graphicsMod/terrain/GroundState.h
++++ b/libs/s25main/graphicsMod/terrain/GroundState.h
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include "graphicsMod/TerrainMountain.h"
++#include <array>
+ #include <vector>
+ 
+ namespace graphicsMod {
+@@ -25,6 +26,9 @@ public:
+     virtual const std::vector<terrainMountain::Look>& getMountainLooks() const = 0;
+     /// The terrain is the cobble ground at the lava (terrainLavaGround)
+     virtual bool isLavaGround(unsigned terrain) const = 0;
++    /// This frame: color matrix from the original color of the terrain to the color its ground is drawn in (the HD
++    /// ground, hdGround::getTone; the identity: the original)
++    virtual std::array<float, 9> getTone(unsigned terrain) const = 0;
+ };
+ 
+ } // namespace graphicsMod
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.cpp b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+index 9aa125a9a..c1ae231db 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.cpp
++++ b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+@@ -3,6 +3,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "HdGround.h"
++#include "graphicsMod/core/ColorMatrix.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
+ #include "graphicsMod/core/Glsl.h"
+@@ -24,6 +25,8 @@
+ namespace graphicsMod::hdGround {
+ 
+ namespace {
++    /// A mean color channel below this is taken as black (no factor is derived from it)
++    constexpr float MIN_MEAN = 1.f / 255.f;
+     const graphicsMod::glsl::Source GLSL("terrain/HdGround.glsl");
+ 
+     struct LoadedTile
+@@ -464,7 +467,6 @@ std::array<float, 3> getTint(const Tile& tile, const std::optional<std::array<fl
+     if(!originalMean)
+         return tint;
+     // (a channel that is almost black in the texture keeps its value instead of being blown up)
+-    constexpr float MIN_MEAN = 1.f / 255.f;
+     for(unsigned c = 0; c < 3; c++)
+     {
+         if(tile.meanColor[c] >= MIN_MEAN)
+@@ -473,6 +475,32 @@ std::array<float, 3> getTint(const Tile& tile, const std::optional<std::array<fl
+     return tint;
+ }
+ 
++std::array<float, 9> getTone(const Paint& paint, const std::optional<std::array<float, 3>>& originalMean)
++{
++    if(!paint.tile || !originalMean)
++        return colorMatrix::IDENTITY;
++    std::array<float, 3> shown{};
++    for(unsigned c = 0; c < 3; c++)
++        shown[c] = paint.tile->meanColor[c] * paint.tint[c];
++    const auto chroma = [](const std::array<float, 3>& color) {
++        const float luma = colorMatrix::getLuma(color);
++        float sum = 0.f;
++        for(const float c : color)
++            sum += (c - luma) * (c - luma);
++        return std::sqrt(sum);
++    };
++    // (the saturation as the chroma against the luma, so the chroma ends at that of the ground with the brightness)
++    const float originalLuma = colorMatrix::getLuma(*originalMean), shownLuma = colorMatrix::getLuma(shown);
++    if(originalLuma < MIN_MEAN || shownLuma < MIN_MEAN)
++        return colorMatrix::IDENTITY;
++    const float brightness = std::clamp(shownLuma / originalLuma, MIN_TONE, MAX_TONE);
++    const float originalSaturation = chroma(*originalMean) / originalLuma;
++    const float saturation = originalSaturation < MIN_MEAN ?
++                               1.f :
++                               std::clamp(chroma(shown) / shownLuma / originalSaturation, MIN_TONE, MAX_TONE);
++    return colorMatrix::makeToneMatrix(brightness, saturation);
++}
++
+ std::array<float, MAX_MATERIALS> getBlendShares(const std::array<float, MAX_MATERIALS>& leads, unsigned numMaterials,
+                                                 float variety, float edge)
+ {
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.h b/libs/s25main/graphicsMod/terrain/HdGround.h
+index 4dc720c12..9faf89c28 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.h
++++ b/libs/s25main/graphicsMod/terrain/HdGround.h
+@@ -155,6 +155,15 @@ struct Paint
+     std::array<float, 3> tint = {{1.f, 1.f, 1.f}};
+ };
+ 
++/// Range of the brightness and the saturation of getTone
++constexpr float MIN_TONE = 0.5f;
++constexpr float MAX_TONE = 2.f;
++/// Color matrix (colorMatrix::makeToneMatrix) for what grows on the ground in the colors of the original: the luma and
++/// the chroma of the mean color of the original texture changed as in the mean color the ground is drawn in (the tile
++/// with its tint); the identity without a tile or an original mean color. Luma and chroma only, as a factor per
++/// channel would blow up the channels the original hardly has (the blue of the meadows)
++std::array<float, 9> getTone(const Paint& paint, const std::optional<std::array<float, 3>>& originalMean);
++
+ /// Expected share of each material in the blend of a terrain over the map (height left out), for its mean color
+ std::array<float, MAX_MATERIALS> getBlendShares(const std::array<float, MAX_MATERIALS>& leads, unsigned numMaterials,
+                                                 float variety, float edge);
+diff --git a/libs/s25main/graphicsMod/terrain/TallGrass.frag.glsl b/libs/s25main/graphicsMod/terrain/TallGrass.frag.glsl
+index 761cf4935..25a9bc337 100644
+--- a/libs/s25main/graphicsMod/terrain/TallGrass.frag.glsl
++++ b/libs/s25main/graphicsMod/terrain/TallGrass.frag.glsl
+@@ -6,6 +6,8 @@
+ uniform sampler2D uAtlas;
+ uniform float uShadeScale;
+ uniform vec3 uDryTone;
++// Color matrix: the ground against the original (tallGrass::draw)
++uniform mat3 uTone;
+ varying vec4 vColor;
+ void main()
+ {
+@@ -15,6 +17,6 @@ void main()
+         discard;
+     vec3 c = t.rgb;
+     float l = dot(c, vec3(0.299, 0.587, 0.114));
+-    c = mix(c, l * uDryTone, vColor.b) * (vColor.a * vColor.r * uShadeScale);
++    c = uTone * (mix(c, l * uDryTone, vColor.b) * (vColor.a * vColor.r * uShadeScale));
+     gl_FragColor = vec4(c * vColor.g, 1.0 - a);
+ }
+diff --git a/tests/s25Main/simple/testHdGround.cpp b/tests/s25Main/simple/testHdGround.cpp
+index 2388769a6..1fca30744 100644
+--- a/tests/s25Main/simple/testHdGround.cpp
++++ b/tests/s25Main/simple/testHdGround.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "GermanNumbers.h"
+ #include "GlslInterface.h"
++#include "graphicsMod/core/ColorMatrix.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/terrain/HdGround.h"
+ #include "rttr/test/TmpFolder.hpp"
+@@ -225,6 +226,48 @@ BOOST_AUTO_TEST_CASE(ColorMatchMovesTheMeanToTheOriginal)
+     BOOST_TEST(hdg::getTint(tile, std::nullopt) == (std::array<float, 3>{{1.f, 1.f, 1.f}}));
+ }
+ 
++BOOST_AUTO_TEST_CASE(ToneIsTheShownGroundAgainstTheOriginal)
++{
++    namespace cm = graphicsMod::colorMatrix;
++    const auto chroma = [](const cm::Color& color) {
++        const float luma = cm::getLuma(color);
++        return std::sqrt((color[0] - luma) * (color[0] - luma) + (color[1] - luma) * (color[1] - luma)
++                         + (color[2] - luma) * (color[2] - luma));
++    };
++    // A meadow: the original saturated green with hardly any blue, the HD ground paler and as bright
++    const cm::Color original = {{0.35f, 0.53f, 0.07f}};
++    hdg::Tile tile;
++    tile.meanColor = {{0.38f, 0.51f, 0.18f}};
++    hdg::Paint paint;
++    // Without an HD ground or an original color: the colors of the original
++    BOOST_TEST(hdg::getTone(paint, original) == cm::IDENTITY);
++    paint.tile = &tile;
++    BOOST_TEST(hdg::getTone(paint, std::nullopt) == cm::IDENTITY);
++    // The original color moves to the luma and the chroma of the ground, the hue of the original kept
++    const cm::Matrix tone = hdg::getTone(paint, original);
++    const cm::Color moved = cm::apply(tone, original);
++    BOOST_TEST(cm::getLuma(moved) == cm::getLuma(tile.meanColor), boost::test_tools::tolerance(1e-4f));
++    BOOST_TEST(chroma(moved) == chroma(tile.meanColor), boost::test_tools::tolerance(1e-3f));
++    BOOST_TEST(moved[1] > moved[0]);
++    BOOST_TEST(moved[0] > moved[2]);
++    // A clump of the original stays green, paler
++    const cm::Color clump = cm::apply(tone, {{0.2f, 0.4f, 0.05f}});
++    BOOST_TEST(clump[1] > clump[0]);
++    BOOST_TEST(clump[0] > clump[2]);
++    BOOST_TEST(clump[1] - clump[2] < 0.35f);
++    // The ground matched fully to the original: its color
++    tile.colorMatch = 1.f;
++    paint.tint = hdg::getTint(tile, original);
++    const cm::Matrix matched = hdg::getTone(paint, original);
++    for(unsigned i = 0; i < matched.size(); i++)
++        BOOST_TEST(matched[i] == cm::IDENTITY[i], boost::test_tools::tolerance(1e-4f));
++    // Limited for a gray original and a far off ground
++    paint.tint = {{1.f, 1.f, 1.f}};
++    BOOST_TEST(hdg::getTone(paint, cm::Color{{0.5f, 0.5f, 0.5f}})
++               == cm::makeToneMatrix(cm::getLuma(tile.meanColor) / 0.5f, 1.f));
++    BOOST_TEST(hdg::getTone(paint, cm::Color{{0.02f, 0.02f, 0.02f}}) == cm::makeToneMatrix(hdg::MAX_TONE, 1.f));
++}
++
+ BOOST_AUTO_TEST_CASE(TextureAndCellsWrapWithTheMap)
+ {
+     for(const float pxPerNode : {32.f, 64.f, 100.f, 128.f})
+diff --git a/tests/s25Main/simple/testTallGrass.cpp b/tests/s25Main/simple/testTallGrass.cpp
+index 5c9897869..3b0bed234 100644
+--- a/tests/s25Main/simple/testTallGrass.cpp
++++ b/tests/s25Main/simple/testTallGrass.cpp
+@@ -367,7 +367,7 @@ BOOST_AUTO_TEST_CASE(QuadsAndShaders)
+         BOOST_TEST(stage->version == glslTest::MOD_VERSION);
+     BOOST_TEST(glslTest::getLinkErrors(vs, fs).empty(), boost::test_tools::per_element());
+     BOOST_TEST(glslTest::getLinkErrors(vs, tint).empty(), boost::test_tools::per_element());
+-    BOOST_TEST(fs.getUniformNames() == (std::set<std::string>{"uAtlas", "uDryTone", "uShadeScale"}),
++    BOOST_TEST(fs.getUniformNames() == (std::set<std::string>{"uAtlas", "uDryTone", "uShadeScale", "uTone"}),
+                boost::test_tools::per_element());
+     BOOST_TEST(tint.getUniformNames() == (std::set<std::string>{"uShadeScale", "uShare", "uTintColor"}),
+                boost::test_tools::per_element());

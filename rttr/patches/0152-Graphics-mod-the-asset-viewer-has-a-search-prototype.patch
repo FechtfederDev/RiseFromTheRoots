@@ -1,0 +1,261 @@
+From 55b812e49a8cdc308a22d4bb3a4d8ed69775b5e4 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 152/677] Graphics mod: the asset viewer has a search
+ (prototype)
+
+A field "Search:" above the list keeps the entries whose shown name or the name of one of their parts has the text,
+in any case (also the umlauts of Latin-1). "Tannery" finds the building with its parts, "Door" every building with a
+door. Nothing found leaves the list and the pictures empty.
+---
+ libs/s25main/desktops/dskAssetViewer.cpp      | 52 +++++++++++++++++--
+ libs/s25main/desktops/dskAssetViewer.h        |  4 +-
+ .../graphicsMod/languages/graphicsMod.pot     |  5 ++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  5 ++
+ tests/s25Main/UI/testReturnToFuture.cpp       | 48 +++++++++++++++++
+ 5 files changed, 110 insertions(+), 4 deletions(-)
+
+diff --git a/libs/s25main/desktops/dskAssetViewer.cpp b/libs/s25main/desktops/dskAssetViewer.cpp
+index 5e35fb9e7..4970e492e 100644
+--- a/libs/s25main/desktops/dskAssetViewer.cpp
++++ b/libs/s25main/desktops/dskAssetViewer.cpp
+@@ -7,6 +7,7 @@
+ #include "WindowManager.h"
+ #include "controls/ctrlComboBox.h"
+ #include "controls/ctrlDeepening.h"
++#include "controls/ctrlEdit.h"
+ #include "controls/ctrlMultiline.h"
+ #include "controls/ctrlTable.h"
+ #include "controls/ctrlText.h"
+@@ -22,7 +23,9 @@
+ #include "gameTypes/BuildingType.h"
+ #include "gameData/BuildingConsts.h"
+ #include "s25util/colors.h"
++#include <s25util/utf8.h>
+ #include <boost/filesystem/path.hpp>
++#include <algorithm>
+ #include <array>
+ #include <cctype>
+ #include <mygettext/mygettext.h>
+@@ -42,6 +45,8 @@ enum
+     ID_cbCategory,
+     ID_txtPeople,
+     ID_cbPeople,
++    ID_txtSearch,
++    ID_edSearch,
+     ID_tblGroups,
+     ID_txtOriginal,
+     ID_txtVersion,
+@@ -67,7 +72,7 @@ constexpr unsigned short COMBO_LIST_HEIGHT = 200;
+ constexpr int SET_TOP = 70;
+ constexpr int ROW_HEIGHT = 26;
+ constexpr int ROW_TOP = SET_TOP + 2 * ROW_HEIGHT;
+-constexpr int TABLE_TOP = ROW_TOP + 2 * ROW_HEIGHT + 2;
++constexpr int TABLE_TOP = ROW_TOP + 3 * ROW_HEIGHT + 2;
+ constexpr int CONTENT_BOTTOM = 540;
+ constexpr int VIEW_LEFT = 330;
+ constexpr int VIEW_RIGHT = 780;
+@@ -184,6 +189,31 @@ std::string getPartName(const av::ListPart& part)
+     return PART_INDENT + (part.isWinter ? helpers::format(_("%1% (winter)"), name) : name);
+ }
+ 
++/// The text in small letters (also those of Latin-1 like the umlauts) to compare it without its case
++std::u32string getFolded(const std::string& text)
++{
++    // Capital letters of Latin-1 but the sign of multiplication are 32 before their small letters
++    constexpr char32_t FIRST_CAPITAL = 0xC0, LAST_CAPITAL = 0xDE, MULTIPLICATION_SIGN = 0xD7;
++    std::u32string folded = s25util::utf8to32(text);
++    for(char32_t& c : folded)
++    {
++        if((c >= U'A' && c <= U'Z') || (c >= FIRST_CAPITAL && c <= LAST_CAPITAL && c != MULTIPLICATION_SIGN))
++            c += U'a' - U'A';
++    }
++    return folded;
++}
++
++/// The entry is shown for the search: its name or that of a part has the text (folded), every entry for none
++bool isFound(const av::ListEntry& entry, const std::u32string& search)
++{
++    const auto has = [&search](const std::string& name) {
++        return getFolded(name).find(search) != std::u32string::npos;
++    };
++    return search.empty() || has(getEntryName(entry))
++           || std::any_of(entry.parts.begin(), entry.parts.end(),
++                          [&has](const av::ListPart& part) { return has(getPartName(part)); });
++}
++
+ } // namespace
+ 
+ dskAssetViewer::dskAssetViewer() : Desktop(LOADER.getImageN("setup013", 0))
+@@ -209,6 +239,8 @@ dskAssetViewer::dskAssetViewer() : Desktop(LOADER.getImageN("setup013", 0))
+                     COMBO_LIST_HEIGHT);
+         top += ROW_HEIGHT;
+     }
++    addText(ID_txtSearch, DrawPoint(LIST_LEFT, top + 3), _("Search:"), COLOR_YELLOW, FontStyle{}, NormalFont);
++    addEdit(ID_edSearch, DrawPoint(COMBO_LEFT, top), COMBO_SIZE, TextureColor::Grey, NormalFont, 0, false, false, true);
+     using SRT = ctrlTable::SortType;
+     addTable(ID_tblGroups, DrawPoint(LIST_LEFT, TABLE_TOP), Extent(LIST_WIDTH, CONTENT_BOTTOM - TABLE_TOP),
+              TextureColor::Grey, NormalFont,
+@@ -366,6 +398,12 @@ void dskAssetViewer::msgComboSelectItem(const unsigned ctrl_id, const unsigned s
+     }
+ }
+ 
++void dskAssetViewer::msgEditChange(const unsigned ctrl_id)
++{
++    if(ctrl_id == ID_edSearch)
++        fillGroups();
++}
++
+ void dskAssetViewer::msgTableSelectItem(const unsigned ctrl_id, const std::optional<unsigned>& selection)
+ {
+     if(ctrl_id != ID_tblGroups || isChangingRows_)
+@@ -525,8 +563,12 @@ void dskAssetViewer::fillGroups()
+           av::filterGroups(*catalog_, catalog_->categories[*category].id, wantedPeople),
+           [this](const av::Group& group, const av::Group& other) { return pictures_.isSameOriginal(group, other); });
+     }
++    const std::u32string search = getFolded(getCtrl<ctrlEdit>(ID_edSearch)->getText());
+     for(unsigned i = 0; i < entries_.size(); ++i)
+-        table->addRow(makeRow(RowKey{i, std::nullopt}));
++    {
++        if(isFound(entries_[i], search))
++            table->addRow(makeRow(RowKey{i, std::nullopt}));
++    }
+     std::optional<unsigned> keptRow = keptGroup ? findRow(*keptGroup) : std::nullopt;
+     if(!keptRow && keptGroup)
+     {
+@@ -546,10 +588,14 @@ void dskAssetViewer::fillGroups()
+         table->setSelection(keptRow);
+         imageIdx_ = keptImageIdx;
+         showImage();
+-    } else if(!entries_.empty())
++    } else if(table->getNumRows() > 0u)
+         table->setSelection(0u);
+     else
++    {
++        // Nothing in the list (or nothing found) shows nothing
++        group_ = nullptr;
+         showImage();
++    }
+ }
+ 
+ std::optional<av::PackageView> dskAssetViewer::getView() const
+diff --git a/libs/s25main/desktops/dskAssetViewer.h b/libs/s25main/desktops/dskAssetViewer.h
+index bbbe48990..93cf07fd1 100644
+--- a/libs/s25main/desktops/dskAssetViewer.h
++++ b/libs/s25main/desktops/dskAssetViewer.h
+@@ -22,7 +22,8 @@ struct PackageInfo;
+ /// missing version is marked as not converted. A building of a people is one entry of the list for both seasons, named
+ /// as in the game; a click on it opens its winter and its other states (construction, door) below it, the winter of a
+ /// state only where it looks different, and closes those of another building; a click on it again closes them. Only
+-/// shows files, nothing is made or changed. Offered while the theme of the interface is.
++/// shows files, nothing is made or changed. A search keeps the entries whose name or that of a part has its text.
++/// Offered while the theme of the interface is.
+ class dskAssetViewer : public Desktop
+ {
+ public:
+@@ -50,6 +51,7 @@ private:
+     void msgComboSelectItem(unsigned ctrl_id, unsigned selection) override;
+     void msgTableSelectItem(unsigned ctrl_id, const std::optional<unsigned>& selection) override;
+     void msgTableLeftButton(unsigned ctrl_id, const std::optional<unsigned>& selection) override;
++    void msgEditChange(unsigned ctrl_id) override;
+ 
+     /// Rectangle of a picture inside its frame (a control)
+     Rect getPictureRect(unsigned frameId) const;
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 296a26b3a..a21f270be 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -1112,6 +1112,11 @@ msgstr ""
+ msgid "People:"
+ msgstr ""
+ 
++#. Field above the list of the asset viewer: keeps the entries whose name has the text
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Search:"
++msgstr ""
++
+ #: libs/s25main/desktops/dskAssetViewer.cpp
+ msgid "Graphic"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 7b6202e67..61bedaa60 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -1112,6 +1112,11 @@ msgstr "Kategorie:"
+ msgid "People:"
+ msgstr "Volk:"
+ 
++#. Field above the list of the asset viewer: keeps the entries whose name has the text
++#: libs/s25main/desktops/dskAssetViewer.cpp
++msgid "Search:"
++msgstr "Suche:"
++
+ #: libs/s25main/desktops/dskAssetViewer.cpp
+ msgid "Graphic"
+ msgstr "Grafik"
+diff --git a/tests/s25Main/UI/testReturnToFuture.cpp b/tests/s25Main/UI/testReturnToFuture.cpp
+index 93bbdaf0f..1552c924e 100644
+--- a/tests/s25Main/UI/testReturnToFuture.cpp
++++ b/tests/s25Main/UI/testReturnToFuture.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "WindowManager.h"
+ #include "controls/ctrlComboBox.h"
++#include "controls/ctrlEdit.h"
+ #include "controls/ctrlMultiline.h"
+ #include "controls/ctrlTable.h"
+ #include "controls/ctrlText.h"
+@@ -444,6 +445,53 @@ BOOST_AUTO_TEST_CASE(BuildingShowsItsWinterAndTheStatesWhoseWinterLooksDifferent
+     logAcc.clearLog();
+ }
+ 
++BOOST_AUTO_TEST_CASE(SearchKeepsTheEntriesWhoseNameOrPartHasTheText)
++{
++    boost::nowide::ofstream((dir / av::CATALOG_FILE).string()) << R"({"version": 1,
++        "kategorien": [{"id": "gebaeude", "titel": "Buildings"}],
++        "archive": ["<RTTR_GAME>/DATA/MBOB/AFR_Z.LST"],
++        "gruppen": [
++          {"id": "gebaeude/Romans/sommer/Tannery/fertig", "kategorie": "gebaeude", "volk": "Romans",
++           "bilder": [[0, 250]]},
++          {"id": "gebaeude/Romans/sommer/Tannery/tuer", "kategorie": "gebaeude", "volk": "Romans",
++           "bilder": [[0, 252]]},
++          {"id": "gebaeude/Africans/sommer/Well/fertig", "kategorie": "gebaeude", "volk": "Africans",
++           "bilder": [[0, 300]]},
++          {"id": "gebaeude/gruen/Truppenfahne", "kategorie": "gebaeude", "volk": "", "bilder": [[0, 400]]}]})";
++    BOOST_TEST_REQUIRE(isLoaded);
++    dskAssetViewer desktop;
++    ctrlTable& table = *desktop.getCtrls<ctrlTable>().front();
++    const auto edits = desktop.getCtrls<ctrlEdit>();
++    BOOST_TEST_REQUIRE(edits.size() == 1u);
++    ctrlEdit& search = *edits.front();
++    const auto searchFor = [&desktop, &search](const std::string& text) {
++        search.setText(text);
++        static_cast<Window&>(desktop).msgEditChange(search.getID());
++    };
++    using Texts = std::vector<std::string>;
++    const std::string tannery = "Romans - Tannery";
++    const std::string well = "Africans - Well";
++    const std::string flag = "gruen/Truppenfahne";
++    BOOST_TEST((getColumn(table, 1) == Texts{tannery, well, flag}));
++
++    // In the shown name, without the case
++    searchFor("tANN");
++    BOOST_TEST((getColumn(table, 1) == Texts{tannery}));
++    BOOST_TEST((table.getSelection() == 0u));
++    searchFor("romans");
++    BOOST_TEST((getColumn(table, 1) == Texts{tannery}));
++    // A building stays if a part has the text
++    searchFor("Door");
++    BOOST_TEST((getColumn(table, 1) == Texts{tannery}));
++    searchFor("fahne");
++    BOOST_TEST((getColumn(table, 1) == Texts{flag}));
++    searchFor("nothing like it");
++    BOOST_TEST(table.getNumRows() == 0u);
++    searchFor("");
++    BOOST_TEST((getColumn(table, 1) == Texts{tannery, well, flag}));
++    logAcc.clearLog();
++}
++
+ BOOST_AUTO_TEST_CASE(WithoutCatalogTheListIsEmpty)
+ {
+     bfs::remove(dir / av::CATALOG_FILE);

@@ -1,0 +1,1102 @@
+From 7ffb3495103f9f81d7ffd53d599f997b7771d6f3 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 037/677] Capture mode for the graphics mod: look, hd, set/get,
+ G-buffer, profile
+
+---
+ libs/s25main/CaptureControl.cpp         | 823 +++++++++++++++++++++---
+ libs/s25main/CaptureControl.h           |   2 +-
+ libs/s25main/CaptureControlDisabled.cpp |   2 +-
+ libs/s25main/GameManager.cpp            |   2 +-
+ 4 files changed, 734 insertions(+), 95 deletions(-)
+
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index b8ccb3fb7..486bb4557 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -1,4 +1,4 @@
+-// Copyright (C) 2026 s2RttFuture
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+@@ -10,24 +10,63 @@
+ #include "WindowManager.h"
+ #include "desktops/dskGameInterface.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/CastShadow.h"
++#include "graphicsMod/EffectBatch.h"
++#include "graphicsMod/Fire.h"
++#include "graphicsMod/GBuffer.h"
++#include "graphicsMod/GraphicsModSwitches.h"
++#include "graphicsMod/GroundDecoration.h"
++#include "graphicsMod/LavaSurface.h"
++#include "graphicsMod/NewLook.h"
++#include "graphicsMod/ObjectList.h"
++#include "graphicsMod/ObjectShadow.h"
++#include "graphicsMod/RiverFlow.h"
++#include "graphicsMod/ShipWake.h"
++#include "graphicsMod/Smoke.h"
++#include "graphicsMod/SoftRoads.h"
++#include "graphicsMod/TallGrass.h"
++#include "graphicsMod/TerrainLavaGround.h"
++#include "graphicsMod/TerrainMountainMeadow.h"
++#include "graphicsMod/TerrainShadow.h"
++#include "graphicsMod/TerrainSnow.h"
++#include "graphicsMod/TerrainSurface.h"
++#include "graphicsMod/WallLight.h"
++#include "graphicsMod/WaterFish.h"
++#include "graphicsMod/WaterReflection.h"
++#include "graphicsMod/WaterSurface.h"
++#include "graphicsMod/WorldLook.h"
++#include "graphicsMod/core/DevConfig.h"
++#include "graphicsMod/core/FrameProfile.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlFramebuffer.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "hd/HdAssets.h"
++#include "helpers/format.hpp"
+ #include "network/GameClient.h"
+-#include "nodeObjs/noFighting.h"
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldView.h"
++#include "nodeObjs/noFighting.h"
++#include "gameTypes/RoadBuildState.h"
+ #include "gameData/GuiConsts.h"
+ #include "gameData/NationConsts.h"
+ #include "gameData/WorldDescription.h"
+-#include "gameTypes/RoadBuildState.h"
+-#include "helpers/format.hpp"
+ #include "s25util/Log.h"
+ #include <boost/json.hpp>
+ // Header-only Boost.JSON: compiled into this translation unit only
+-#include <boost/json/src.hpp>
+ #include <glad/glad.h>
++#include <boost/json/src.hpp>
++#include <algorithm>
++#include <array>
++#include <cmath>
+ #include <cstdio>
++#include <initializer_list>
++#include <limits>
+ #include <memory>
+ #include <optional>
+ #include <stdexcept>
++#include <string>
+ #include <vector>
+ #include <zlib.h>
+ #ifndef _WIN32
+@@ -48,7 +87,8 @@ namespace {
+     /// start, so the time source only jumps forward when the game starts.
+     constexpr unsigned TICK_BASE = 1u << 30;
+ 
+-    struct Pending
++    // The implicit assignment copies boost::json values, which may throw bad_alloc; that is an acceptable abort here
++    struct Pending // NOLINT(bugprone-exception-escape)
+     {
+         enum class Kind
+         {
+@@ -65,6 +105,11 @@ namespace {
+         Extent size;
+         /// World: path of the mask image, empty for none
+         std::string maskPath;
++        /// World: apply the world look (--look) to the image (not to the mask)
++        bool look = false;
++        /// Frame: path of the G-buffer image (graphicsMod::gbuffer) and of the mask of the world look, empty for none
++        std::string gbufferPath;
++        std::string lookMaskPath;
+     };
+ 
+     struct Server
+@@ -116,6 +161,24 @@ namespace {
+         return *view;
+     }
+ 
++    /// The frame profiler holds the zoom level and scrolls the world view for its measurement, also without the
++    /// control socket (nothing without its environment, graphicsMod::devConfig)
++    void applyProfilerCamera()
++    {
++        namespace frameProfile = graphicsMod::frameProfile;
++        GameWorldView* view = getView();
++        if(!view)
++            return;
++        if(const auto wish = frameProfile::getZoomWish())
++        {
++            const float wanted = ZOOM_FACTORS[wish->level];
++            if(view->getCurrentTargetZoomFactor() != wanted) //-V550
++                view->setZoomFactor(wanted, wish->smooth);
++        }
++        if(const auto pan = frameProfile::getPanWish(view->getEffectiveZoomFactor()))
++            view->moveBy(DrawPoint(pan->dx, pan->dy));
++    }
++
+     json::array toArray(int x, int y) { return json::array{x, y}; }
+ 
+     int getInt(const json::object& req, const char* key, std::optional<int> defaultValue = std::nullopt)
+@@ -150,11 +213,13 @@ namespace {
+         res["offset"] = toArray(view.getOffset().x, view.getOffset().y);
+     }
+ 
+-    /// Writes an RGB PNG. rgba holds the rows bottom-up as returned by glReadPixels.
+-    void writePng(const std::string& path, unsigned width, unsigned height, const std::vector<uint8_t>& rgba)
++    /// Writes an RGB PNG (alpha: RGBA). rgba holds the rows bottom-up as returned by glReadPixels.
++    void writePng(const std::string& path, unsigned width, unsigned height, const std::vector<uint8_t>& rgba,
++                  bool alpha = false)
+     {
++        const unsigned channels = alpha ? 4 : 3;
+         // Scanlines top-down with filter type 1 (Sub): smaller files, still cheap
+-        const size_t stride = 1 + width * 3;
++        const size_t stride = 1 + width * channels;
+         std::vector<uint8_t> raw(stride * height);
+         for(unsigned y = 0; y < height; y++)
+         {
+@@ -163,10 +228,10 @@ namespace {
+             dst[0] = 1;
+             for(unsigned x = 0; x < width; x++)
+             {
+-                for(unsigned c = 0; c < 3; c++)
++                for(unsigned c = 0; c < channels; c++)
+                 {
+                     const uint8_t left = x ? src[(x - 1) * 4 + c] : 0;
+-                    dst[1 + x * 3 + c] = static_cast<uint8_t>(src[x * 4 + c] - left);
++                    dst[1 + x * channels + c] = static_cast<uint8_t>(src[x * 4 + c] - left);
+                 }
+             }
+         }
+@@ -194,7 +259,8 @@ namespace {
+             for(int shift = 24; shift >= 0; shift -= 8)
+                 header.push_back(static_cast<uint8_t>(v >> shift));
+         }
+-        header.insert(header.end(), {8, 2, 0, 0, 0}); // 8 bit, RGB, deflate, adaptive filter, no interlace
++        // 8 bit, RGB or RGBA, deflate, adaptive filter, no interlace
++        header.insert(header.end(), {8, static_cast<uint8_t>(alpha ? 6 : 2), 0, 0, 0});
+         addChunk("IHDR", header);
+         addChunk("IDAT", compressed);
+         addChunk("IEND", {});
+@@ -212,79 +278,73 @@ namespace {
+         }
+     }
+ 
+-    /// Framebuffer objects (GL 3.0 / ARB_framebuffer_object, EXT as fallback). glad is generated for OpenGL 2.0
+-    /// without them, so they are loaded here on first use.
++    /// Framebuffer objects (graphicsMod::glFramebuffer), loaded on first use in each GL context
+     namespace fbo {
+-        constexpr GLenum FRAMEBUFFER = 0x8D40;
+-        constexpr GLenum RENDERBUFFER = 0x8D41;
+-        constexpr GLenum COLOR_ATTACHMENT0 = 0x8CE0;
+-        constexpr GLenum FRAMEBUFFER_COMPLETE = 0x8CD5;
+-        constexpr GLenum FRAMEBUFFER_BINDING = 0x8CA6;
+-
+-        void(APIENTRYP genFramebuffers)(GLsizei, GLuint*) = nullptr;
+-        void(APIENTRYP deleteFramebuffers)(GLsizei, const GLuint*) = nullptr;
+-        void(APIENTRYP bindFramebuffer)(GLenum, GLuint) = nullptr;
+-        GLenum(APIENTRYP checkFramebufferStatus)(GLenum) = nullptr;
+-        void(APIENTRYP framebufferRenderbuffer)(GLenum, GLenum, GLenum, GLuint) = nullptr;
+-        void(APIENTRYP genRenderbuffers)(GLsizei, GLuint*) = nullptr;
+-        void(APIENTRYP deleteRenderbuffers)(GLsizei, const GLuint*) = nullptr;
+-        void(APIENTRYP bindRenderbuffer)(GLenum, GLuint) = nullptr;
+-        void(APIENTRYP renderbufferStorage)(GLenum, GLenum, GLsizei, GLsizei) = nullptr;
+-
+-        template<typename T>
+-        bool load(T& fn, const std::string& name)
+-        {
+-            void* ptr = VIDEODRIVER.loadExtension(name);
+-            if(!ptr)
+-                ptr = VIDEODRIVER.loadExtension(name + "EXT");
+-            fn = reinterpret_cast<T>(ptr);
+-            return ptr != nullptr;
+-        }
+-
+-        bool loadAll()
+-        {
+-            static const bool loaded =
+-              load(genFramebuffers, "glGenFramebuffers") && load(deleteFramebuffers, "glDeleteFramebuffers")
+-              && load(bindFramebuffer, "glBindFramebuffer") && load(checkFramebufferStatus, "glCheckFramebufferStatus")
+-              && load(framebufferRenderbuffer, "glFramebufferRenderbuffer")
+-              && load(genRenderbuffers, "glGenRenderbuffers") && load(deleteRenderbuffers, "glDeleteRenderbuffers")
+-              && load(bindRenderbuffer, "glBindRenderbuffer") && load(renderbufferStorage, "glRenderbufferStorage");
+-            return loaded;
+-        }
++        using namespace graphicsMod::glFramebuffer;
+ 
+         /// Offscreen target for the world, kept between requests and recreated when the size changes
+         struct Target
+         {
+-            GLuint framebuffer = 0;
+-            GLuint colorBuffer = 0;
++            graphicsMod::gl::Framebuffer framebuffer;
++            graphicsMod::gl::Renderbuffer colorBuffer;
+             Extent size;
+         };
+-        Target target;
++        struct State
++        {
++            Functions gl;
++            /// graphicsMod::glContext id the functions and the target belong to
++            unsigned context = 0;
++            bool tried = false;
++            bool loaded = false;
++            Target target;
++        };
++        State& state()
++        {
++            static State s;
++            static const bool registered = [] {
++                graphicsMod::glContext::addReleaser([](bool /*contextCurrent*/) { fbo::state() = State{}; });
++                return true;
++            }();
++            (void)registered;
++            return s;
++        }
++
++        /// Functions for the current context, nullptr if not available
++        const Functions* get()
++        {
++            State& s = state();
++            const unsigned context = graphicsMod::glContext::getId();
++            if(!s.tried || s.context != context)
++            {
++                s.context = context;
++                s.tried = true;
++                s.loaded = s.gl.load(graphicsMod::glContext::getProcLoader());
++            }
++            return s.loaded ? &s.gl : nullptr;
++        }
+ 
+         void bindTarget(const Extent& size)
+         {
+-            if(!loadAll())
++            const Functions* gl = get();
++            if(!gl)
+                 throw CommandError("OpenGL framebuffer objects are not available");
+-            if(target.framebuffer && target.size != size)
+-            {
+-                deleteFramebuffers(1, &target.framebuffer);
+-                deleteRenderbuffers(1, &target.colorBuffer);
++            Target& target = state().target;
++            if(target.framebuffer.isValid() && target.size != size)
+                 target = Target{};
+-            }
+-            if(!target.framebuffer)
++            if(!target.framebuffer.isValid())
+             {
+-                genFramebuffers(1, &target.framebuffer);
+-                genRenderbuffers(1, &target.colorBuffer);
+-                bindRenderbuffer(RENDERBUFFER, target.colorBuffer);
+-                renderbufferStorage(RENDERBUFFER, GL_RGBA8, size.x, size.y);
+-                bindFramebuffer(FRAMEBUFFER, target.framebuffer);
+-                framebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0, RENDERBUFFER, target.colorBuffer);
++                target.framebuffer.create(*gl);
++                target.colorBuffer.create(*gl);
++                gl->bindRenderbuffer(RENDERBUFFER, target.colorBuffer.get());
++                gl->renderbufferStorage(RENDERBUFFER, GL_RGBA8, size.x, size.y);
++                gl->bindFramebuffer(FRAMEBUFFER, target.framebuffer.get());
++                gl->framebufferRenderbuffer(FRAMEBUFFER, COLOR_ATTACHMENT0, RENDERBUFFER, target.colorBuffer.get());
+                 target.size = size;
+             } else
+-                bindFramebuffer(FRAMEBUFFER, target.framebuffer);
+-            if(checkFramebufferStatus(FRAMEBUFFER) != FRAMEBUFFER_COMPLETE)
++                gl->bindFramebuffer(FRAMEBUFFER, target.framebuffer.get());
++            if(gl->checkFramebufferStatus(FRAMEBUFFER) != FRAMEBUFFER_COMPLETE)
+             {
+-                bindFramebuffer(FRAMEBUFFER, 0);
++                gl->bindFramebuffer(FRAMEBUFFER, 0);
+                 throw CommandError("framebuffer object is incomplete");
+             }
+         }
+@@ -293,8 +353,12 @@ namespace {
+     /// Draws only the game world (no UI, no mouse cursor, no road building) into an offscreen buffer of the given
+     /// size, independent of the window size. The current camera offset is the top left corner of the image.
+     /// Returns the pixels bottom-up as RGBA.
+-    std::vector<uint8_t> renderWorld(GameWorldView& view, const Extent& size, bool mask = false)
++    std::vector<uint8_t> renderWorld(GameWorldView& view, const Extent& size, bool mask = false, bool look = false)
+     {
++        // Raw images unless the world look is requested
++        std::optional<graphicsMod::worldLook::Suppress> noLook;
++        if(!look || mask)
++            noLook.emplace();
+         GLint prevFramebuffer = 0;
+         glGetIntegerv(fbo::FRAMEBUFFER_BINDING, &prevFramebuffer);
+         fbo::bindTarget(size);
+@@ -322,9 +386,8 @@ namespace {
+             std::vector<unsigned> playerColors;
+             for(unsigned i = 0; i < world.getNumPlayers(); i++)
+                 playerColors.push_back(world.getPlayer(i).isUsed() ? world.getPlayer(i).color : 0u);
+-            captureMask::begin(playerColors);
++            const graphicsMod::worldLook::MaskScope maskScope(std::move(playerColors));
+             view.draw(road, MapPoint::invalid(), false);
+-            captureMask::end();
+         } else
+             view.draw(road, MapPoint::invalid(), false);
+         view.setPos(oldPos);
+@@ -335,7 +398,7 @@ namespace {
+         glReadPixels(0, 0, size.x, size.y, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+ 
+         // Restore the state of the window frame
+-        fbo::bindFramebuffer(fbo::FRAMEBUFFER, static_cast<GLuint>(prevFramebuffer));
++        fbo::get()->bindFramebuffer(fbo::FRAMEBUFFER, static_cast<GLuint>(prevFramebuffer));
+         const auto windowSize = VIDEODRIVER.getWindowSize();
+         glViewport(0, 0, windowSize.width, windowSize.height);
+         glScissor(0, 0, windowSize.width, windowSize.height);
+@@ -346,12 +409,269 @@ namespace {
+         return rgba;
+     }
+ 
+-    void captureWorld(json::object& res, const std::string& path, const Extent& size, const std::string& maskPath)
++    /// State of the world look (--look): null without package and without the shaders of the world (--shaders)
++    json::value lookInfo()
++    {
++        if(!graphicsMod::worldLook::isAvailable())
++            return nullptr;
++        const graphicsMod::worldLook::Info info = graphicsMod::worldLook::getInfo();
++        json::object res;
++        res["name"] = info.name;
++        res["package"] = info.package;
++        res["shown"] = graphicsMod::worldLook::isShown();
++        res["passes"] = info.numPasses;
++        res["mask"] = info.needsMask;
++        res["failed"] = info.failed;
++        if(info.failed)
++            res["error"] = info.error;
++        if(info.gpuMs >= 0)
++            res["gpu_ms"] = info.gpuMs;
++        res["texture_mb"] = info.textureMB;
++        res["variant"] = info.variant;
++        res["mood"] = info.mood;
++        res["moods"] = info.numMoods;
++        return res;
++    }
++
++    /// State of the river flow (water_river): level, data view and the field of the map shown ("built" false until
++    /// the terrain renderer drew a frame with the flow wanted)
++    json::value riverInfo()
++    {
++        json::object res;
++        res["level"] = graphicsMod::riverFlow::getLevel();
++        res["lake"] = graphicsMod::riverFlow::getLake();
++        res["view"] = graphicsMod::riverFlow::isViewOn();
++        const graphicsMod::riverFlow::Field* field = graphicsMod::frame::current().world.riverField;
++        res["built"] = field != nullptr;
++        if(field)
++        {
++            res["width"] = field->getWidth();
++            res["height"] = field->getHeight();
++            res["nodes"] = field->getNumFlowing();
++            res["build_ms"] =
++              std::round(static_cast<double>(graphicsMod::frame::current().world.riverBuildMs) * 100.) / 100.;
++        }
++        return res;
++    }
++
++    /// Nodes with a flow as [x, y, strength, dx, dy, wildness] (rounded to 3 digits), for comparisons
++    /// with an offline reference
++    json::value riverNodes()
++    {
++        const graphicsMod::riverFlow::Field* field = graphicsMod::frame::current().world.riverField;
++        if(!field)
++            return nullptr;
++        const auto round3 = [](float v) { return std::round(static_cast<double>(v) * 1000.) / 1000.; };
++        json::array res;
++        for(unsigned y = 0; y < field->getHeight(); y++)
++        {
++            for(unsigned x = 0; x < field->getWidth(); x++)
++            {
++                const float strength = field->getStrength(x, y);
++                if(strength <= 0.f)
++                    continue;
++                const std::array<float, 2> dir = field->getDirection(x, y);
++                res.push_back(
++                  json::array{x, y, round3(strength), round3(dir[0]), round3(dir[1]), round3(field->getWild(x, y))});
++            }
++        }
++        return res;
++    }
++
++    /// State of the water surface shader: null if not built. "shown": the world look is shown and water is on,
++    /// so window images and world images with "look" show the shader water
++    json::value waterInfo()
++    {
++        const graphicsMod::waterSurface::Info info = graphicsMod::waterSurface::getInfo();
++        if(!info.available)
++            return nullptr;
++        json::object res;
++        res["enabled"] = info.enabled;
++        res["style"] = info.style;
++        res["waves"] = info.waves;
++        res["depth"] = info.depth;
++        res["swamp"] = info.swamp;
++        res["wet"] = info.wet;
++        res["mud_shore"] = info.mudShore;
++        res["surf"] = info.surf;
++        res["swash"] = info.swash;
++        res["surf_rock"] = info.surfRock;
++        res["swash_edge"] = info.swashEdge;
++        res["toxic"] = info.toxic;
++        res["route_alpha"] = info.routeAlpha;
++        res["reflection"] = json::object{{"level", graphicsMod::waterReflection::getLevel()},
++                                         {"shown", graphicsMod::waterReflection::wasShown()},
++                                         {"error", graphicsMod::waterReflection::getError()}};
++        res["wake"] = json::object{{"level", graphicsMod::shipWake::getLevel()},
++                                   {"points", graphicsMod::shipWake::getShownPoints()}};
++        res["fish"] = json::object{{"level", graphicsMod::waterFish::getLevel()},
++                                   {"drawn", graphicsMod::waterFish::getNumDrawn()},
++                                   {"shore_nodes", graphicsMod::waterFish::getNodeCounts().shore},
++                                   {"shore_empty_nodes", graphicsMod::waterFish::getNodeCounts().shoreEmpty},
++                                   {"open_nodes", graphicsMod::waterFish::getNodeCounts().open},
++                                   {"error", graphicsMod::waterFish::getError()}};
++        res["river"] = riverInfo();
++        res["shown"] = info.enabled && graphicsMod::worldLook::isShown() && !info.failed;
++        res["failed"] = info.failed;
++        if(info.failed)
++            res["error"] = info.error;
++        return res;
++    }
++
++    /// State of the terrain surface shader: null if not built. "shown": the world look is shown and terrain is on,
++    /// so window images and world images with "look" show the shader terrain
++    json::value terrainInfo()
++    {
++        const graphicsMod::terrainSurface::Info info = graphicsMod::terrainSurface::getInfo();
++        if(!info.available)
++            return nullptr;
++        json::object res;
++        res["enabled"] = info.enabled;
++        res["variation"] = info.variation;
++        res["blend"] = info.blend;
++        res["desert_edge"] = graphicsMod::terrainSurface::getDesertEdge();
++        res["detail"] = graphicsMod::terrainDetail::getLevel();
++        res["detail_style"] = graphicsMod::terrainDetail::getStyle();
++        res["zoom_soft"] = graphicsMod::terrainDetail::getZoomSoft();
++        res["snow"] = graphicsMod::terrainSnow::getLevel();
++        {
++            namespace ts = graphicsMod::terrainShadow;
++            const ts::Stats stats = ts::getStats();
++            res["shadow"] = ts::getLevel();
++            res["shadow_shown"] = ts::isShown(graphicsMod::frame::current());
++            res["shadow_built"] = stats.built;
++            res["shadow_nodes"] = stats.shadedNodes;
++            res["shadow_build_ms"] = stats.buildMs;
++            res["shadow_update_ms"] = stats.updateMs;
++            res["shadow_update_nodes"] = stats.updateNodes;
++            res["shadow_triangles"] = stats.triangles;
++        }
++        res["lava_ground"] = graphicsMod::terrainLavaGround::getLevel();
++        res["mountain_meadow"] = graphicsMod::terrainMountainMeadow::getLevel();
++        res["mountain_meadow_size"] = graphicsMod::terrainMountainMeadow::getSizeLevel();
++        res["shown"] = info.enabled && graphicsMod::worldLook::isShown() && !info.failed;
++        res["failed"] = info.failed;
++        if(info.failed)
++            res["error"] = info.error;
++        return res;
++    }
++
++    /// State of the lava surface shader: null if not built. "shown": the world look is shown and lava is on, so
++    /// window images and world images with "look" show the shader lava
++    json::value lavaInfo()
++    {
++        const graphicsMod::lavaSurface::Info info = graphicsMod::lavaSurface::getInfo();
++        if(!info.available)
++            return nullptr;
++        json::object res;
++        res["enabled"] = info.enabled;
++        res["style"] = info.style;
++        res["bright"] = info.bright;
++        res["rim"] = info.rim;
++        res["shown"] = info.enabled && graphicsMod::worldLook::isShown() && !info.failed;
++        res["failed"] = info.failed;
++        if(info.failed)
++            res["error"] = info.error;
++        return res;
++    }
++
++    /// State of the ground decoration: null if not built. "shown": the world look is shown and the decoration is on
++    json::value decoInfo()
++    {
++        const graphicsMod::groundDecoration::Info info = graphicsMod::groundDecoration::getInfo();
++        if(!info.available)
++            return nullptr;
++        json::object res;
++        res["enabled"] = info.enabled;
++        res["density"] = info.density;
++        res["wind"] = info.wind;
++        res["variation"] = info.variation;
++        res["bare"] = graphicsMod::groundDecoration::getBare();
++        res["greenland"] = info.landscapes[0];
++        res["wasteland"] = info.landscapes[1];
++        res["winter"] = info.landscapes[2];
++        res["wasteland_look"] = info.wastelandLook;
++        // (swamp plants: stage, clumps drawn in the last frame and the CPU time for them)
++        res["swamp"] = info.swamp;
++        res["coast"] = info.coast;
++        res["swamp_clumps"] = info.swampClumps;
++        res["swamp_cpu_ms"] = info.swampCpuMs;
++        // (coast: clumps of the whole map per stage 0 to 4 and the shore nodes: the density per length of shore)
++        res["coast_clumps"] = json::array(info.coastClumps.begin(), info.coastClumps.end());
++        res["coast_shore_nodes"] = info.coastShoreNodes;
++        // (tall grass: stage, clumps drawn in the last frame, the CPU time for them, the scale of the view, clumps of
++        // the whole map per stage)
++        const graphicsMod::tallGrass::Info grass = graphicsMod::tallGrass::getInfo();
++        res["grass"] = grass.stage;
++        res["grass_fill"] = graphicsMod::tallGrass::getFill();
++        res["grass_free"] = graphicsMod::tallGrass::getFree();
++        res["wasteland_grass"] = graphicsMod::wastelandGrass::getStage();
++        res["grass_clumps"] = grass.clumps;
++        res["grass_cpu_ms"] = grass.cpuMs;
++        res["grass_scale"] = grass.scale;
++        res["grass_map_clumps"] = json::array(grass.mapClumps.begin(), grass.mapClumps.end());
++        if(grass.failed)
++            res["grass_error"] = grass.error;
++        if(info.swampFailed)
++            res["swamp_error"] = info.swampError;
++        res["shown"] = info.enabled && graphicsMod::worldLook::isShown() && !info.failed;
++        // (last frame: decorated triangles and the CPU time to build them)
++        res["triangles"] = info.triangles;
++        res["cpu_ms"] = info.cpuMs;
++        res["failed"] = info.failed;
++        if(info.failed)
++            res["error"] = info.error;
++        return res;
++    }
++
++    /// State of the soft roads: null if not built. "shown": the world look is shown and the soft roads are on
++    json::value roadsInfo()
++    {
++        const graphicsMod::softRoads::Info info = graphicsMod::softRoads::getInfo();
++        if(!info.available)
++            return nullptr;
++        json::object res;
++        res["enabled"] = info.enabled;
++        res["round"] = info.round;
++        res["detail"] = info.detail;
++        res["wild"] = info.wild;
++        res["holes"] = info.holes;
++        res["shown"] = info.enabled && graphicsMod::worldLook::isShown() && !info.failed;
++        // (last frame drawn: pieces of road, bends between two pieces, of these rounded, largest distance of a rounded
++        // road from its node in world pixels, limit of the stage, CPU time)
++        res["segments"] = info.stats.segments;
++        res["bends"] = info.stats.bends;
++        res["rounded"] = info.stats.rounded;
++        res["max_deviation"] = info.stats.maxDeviation;
++        res["deviation_limit"] = graphicsMod::softRoads::getMaxDeviation(info.round);
++        res["cpu_ms"] = info.cpuMs;
++        res["failed"] = info.failed;
++        if(info.failed)
++            res["error"] = info.error;
++        return res;
++    }
++
++    void captureWorld(json::object& res, const std::string& path, const Extent& size, const std::string& maskPath,
++                      bool look)
+     {
+         GameWorldView* view = getView();
+         if(!view)
+             throw CommandError("game ended");
+-        writePng(path, size.x, size.y, renderWorld(*view, size));
++        if(look && !graphicsMod::worldLook::isShown())
++            throw CommandError("'look' needs a look package or the shaders (--shaders), switched on (look on)");
++        // The mask drawn right after the image takes its objects from the object list of the image
++        if(!maskPath.empty())
++            graphicsMod::objectList::request();
++        writePng(path, size.x, size.y, renderWorld(*view, size, false, look));
++        if(look)
++        {
++            res["look"] = lookInfo();
++            res["water"] = waterInfo();
++            res["terrain"] = terrainInfo();
++            res["lava"] = lavaInfo();
++            res["deco"] = decoInfo();
++            res["roads"] = roadsInfo();
++        }
+         res["path"] = path;
+         if(!maskPath.empty())
+         {
+@@ -362,7 +682,8 @@ namespace {
+         addGameInfo(res, *view);
+     }
+ 
+-    void captureFrame(json::object& res, const std::string& path)
++    void captureFrame(json::object& res, const std::string& path, const std::string& gbufferPath,
++                      const std::string& lookMaskPath)
+     {
+         const auto size = VIDEODRIVER.getWindowSize();
+         std::vector<uint8_t> rgba(static_cast<size_t>(size.width) * size.height * 4);
+@@ -373,6 +694,27 @@ namespace {
+         res["size"] = toArray(size.width, size.height);
+         if(const GameWorldView* view = getView())
+             addGameInfo(res, *view);
++        if(!gbufferPath.empty())
++        {
++            // The G-buffer of the mask pass of this frame: height and id, 16 bit each, packed into RGBA
++            std::vector<uint8_t> packed;
++            unsigned width = 0, height = 0;
++            if(!graphicsMod::gbuffer::read(packed, width, height))
++                throw CommandError("no G-buffer in this frame (gbuffer 1 and a world look with its mask pass)");
++            writePng(gbufferPath, width, height, packed, true);
++            res["gbuffer"] = json::object{
++              {"path", gbufferPath}, {"size", toArray(width, height)}, {"margin", graphicsMod::gbuffer::getMargin()}};
++        }
++        if(!lookMaskPath.empty())
++        {
++            // The mask of the world look of this frame (diagnosis: the same with and without the G-buffer)
++            std::vector<uint8_t> mask;
++            unsigned width = 0, height = 0;
++            if(!graphicsMod::worldLook::readMask(mask, width, height))
++                throw CommandError("no mask of the world look in this frame");
++            writePng(lookMaskPath, width, height, mask, true);
++            res["look_mask"] = lookMaskPath;
++        }
+     }
+ 
+ #ifndef _WIN32
+@@ -410,8 +752,177 @@ namespace {
+     void send(json::object&) {}
+ #endif
+ 
+-    const std::vector<const char*> COMMANDS = {"hello", "status", "pause", "resume", "step", "camera",
+-                                               "zoom",  "fow",    "frame", "world",  "quit"};
++    constexpr std::array COMMANDS = {"hello", "status", "pause", "resume",     "step",       "camera",
++                                     "zoom",  "fow",    "set",   "get",        "water",      "terrain",
++                                     "frame", "world",  "quit",  "wall_light", "glsl_reload"};
++
++    /// State of the main switch of the new look
++    json::value newLookInfo()
++    {
++        json::object info;
++        info["available"] = graphicsMod::newLook::isAvailable();
++        info["on"] = graphicsMod::newLook::isOn();
++        return info;
++    }
++
++    /// State of the HD graphics (--hd): null without package
++    json::value hdInfo()
++    {
++        if(!hdAssets::isLoaded())
++            return nullptr;
++        json::object info;
++        info["shown"] = hdAssets::isShown();
++        info["player_smooth"] = hdAssets::getPlayerSmooth();
++        info["entries"] = hdAssets::getNumEntries();
++        info["layers"] = hdAssets::getNumResolved();
++        json::object areas;
++        for(const auto area : {hdAssets::Area::World, hdAssets::Area::Ui})
++            areas[hdAssets::getAreaName(area)] = hdAssets::isAreaEnabled(area);
++        info["areas"] = areas;
++        return info;
++    }
++
++    /// G-buffer of the mask pass and the shadows of the objects made from it
++    json::value gbufferInfo()
++    {
++        return json::object{{"level", graphicsMod::gbuffer::getLevel()},
++                            {"margin", graphicsMod::gbuffer::getMargin()},
++                            {"error", graphicsMod::gbuffer::getError()}};
++    }
++
++    json::value objectShadowInfo()
++    {
++        namespace os = graphicsMod::objectShadow;
++        const os::Stats stats = os::getStats();
++        return json::object{
++          {"level", os::getLevel()}, {"shown", stats.shown}, {"strength", stats.strength}, {"error", os::getError()}};
++    }
++
++    /// Rendered smoke and fire: plumes and CPU time drawn since the last call, effects, runs and batches of their batch
++    json::value smokeInfo()
++    {
++        const graphicsMod::smoke::Stats stats = graphicsMod::smoke::getStats();
++        const graphicsMod::effectBatch::Stats batch = graphicsMod::effectBatch::getStats();
++        return json::object{
++          {"level", graphicsMod::smoke::getLevel()},
++          {"shown", graphicsMod::smoke::isShown(graphicsMod::frame::current())},
++          {"plumes", stats.plumes},
++          {"cpu_ms", stats.cpuMs},
++          {"batch", json::object{{"effects", batch.effects}, {"runs", batch.runs}, {"batches", batch.batches}}}};
++    }
++
++    json::value fireInfo()
++    {
++        namespace fi = graphicsMod::fire;
++        const fi::Stats stats = fi::getStats();
++        json::object info{{"level", fi::getLevel()}, {"shown", fi::isShown(graphicsMod::frame::current())}};
++        info["fires"] = stats.fires;
++        info["plumes"] = stats.plumes;
++        info["cpu_ms"] = stats.cpuMs;
++        return info;
++    }
++
++    /// Cast shadows of the last frame
++    json::value shadowInfo()
++    {
++        namespace cs = graphicsMod::castShadow;
++        const cs::Stats stats = cs::getStats();
++        return json::object{{"level", cs::getLevel()},
++                            {"strength", cs::getStrength()},
++                            {"length", cs::getLength()},
++                            {"soft", cs::getSoftness()},
++                            {"shown", cs::isShown(graphicsMod::frame::current())},
++                            {"casters", stats.casters},
++                            {"cpu_ms", stats.cpuMs}};
++    }
++
++    /// Wall light of the HD buildings: curve, maps of the package and sprites of the last mask pass
++    json::value wallLightInfo()
++    {
++        namespace wl = graphicsMod::wallLight;
++        const wl::Stats stats = wl::getStats();
++        const wl::Curve curve = wl::getEffectiveCurve();
++        return json::object{{"level", wl::getLevel()},
++                            {"k", wl::getK()},
++                            {"k_effective", curve.dark},
++                            {"k_bright", curve.bright},
++                            {"shoulder", curve.shoulder},
++                            {"view", wl::getView()},
++                            {"wanted", wl::isWanted()},
++                            {"range", hdAssets::getLightRange()},
++                            {"maps", hdAssets::getNumLightMaps()},
++                            {"shown", stats.shown},
++                            {"sprites", stats.sprites},
++                            {"slope", wl::getSlope()},
++                            {"slope_sprites", stats.slopeSprites},
++                            {"slope_min", stats.slopeMin},
++                            {"objects", wl::getSlopeObjects()},
++                            {"object_sprites", stats.objectSprites},
++                            {"sun_height", wl::getSunHeight()},
++                            {"sun_sprites", stats.sunSprites}};
++    }
++
++    /// Families of the switches: the state reported with a switch of its tab
++    void addFamilyInfo(json::object& res, graphicsMod::reg::Tab tab)
++    {
++        using Tab = graphicsMod::reg::Tab;
++        switch(tab)
++        {
++            case Tab::Main:
++                res["new_look"] = newLookInfo();
++                res["hd"] = hdInfo();
++                res["look"] = lookInfo();
++                break;
++            case Tab::Hd: res["hd"] = hdInfo(); break;
++            case Tab::Terrain: res["terrain"] = terrainInfo(); break;
++            case Tab::Water: res["water"] = waterInfo(); break;
++            case Tab::Lava: res["lava"] = lavaInfo(); break;
++            case Tab::Deco: res["deco"] = decoInfo(); break;
++            case Tab::Roads: res["roads"] = roadsInfo(); break;
++            case Tab::Light:
++                res["look"] = lookInfo();
++                res["shadow"] = shadowInfo();
++                res["object_shadow"] = objectShadowInfo();
++                res["wall_light"] = wallLightInfo();
++                break;
++            case Tab::Smoke:
++                res["smoke"] = smokeInfo();
++                res["fire"] = fireInfo();
++                break;
++            case Tab::Font: break;
++            case Tab::Diagnosis:
++                res["look"] = lookInfo();
++                res["gbuffer"] = gbufferInfo();
++                res["object_shadow"] = objectShadowInfo();
++                break;
++        }
++    }
++
++    /// Key, value and default of a switch of the register with the state of its family
++    void addSwitchInfo(json::object& res, const std::string& key)
++    {
++        const graphicsMod::switches::Switch* sw = graphicsMod::switches::find(key);
++        if(!sw)
++            throw CommandError("unknown key '" + key + "'");
++        res["key"] = key;
++        res["value"] = *graphicsMod::switches::getByKey(key);
++        res["default"] = graphicsMod::switches::getDefault(*sw);
++        res["available"] = !sw->available || sw->available();
++        addFamilyInfo(res, sw->group);
++    }
++
++    /// Commands that only measure or show something take no other parameters (no switch any more, see 'set')
++    void requireOnly(const json::object& req, std::initializer_list<const char*> allowed)
++    {
++        for(const auto& it : req)
++        {
++            const std::string name(it.key());
++            if(name == "cmd" || name == "id")
++                continue;
++            if(std::none_of(allowed.begin(), allowed.end(), [&name](const char* a) { return name == a; }))
++                throw CommandError("unknown parameter '" + name + "' (switches are set with 'set')");
++        }
++    }
+ 
+     /// Executes a request. Returns true if the response is complete, false if it is pending (step, frame).
+     bool execute(const json::object& req, json::object& res)
+@@ -434,6 +945,14 @@ namespace {
+             res["state"] = stateName(GAMECLIENT.getState());
+             const auto windowSize = VIDEODRIVER.getWindowSize();
+             res["window"] = toArray(windowSize.width, windowSize.height);
++            res["new_look"] = newLookInfo();
++            res["hd"] = hdInfo();
++            res["look"] = lookInfo();
++            res["water"] = waterInfo();
++            res["terrain"] = terrainInfo();
++            res["lava"] = lavaInfo();
++            res["deco"] = decoInfo();
++            res["roads"] = roadsInfo();
+             if(const GameWorldView* view = getView())
+             {
+                 const unsigned gf = GAMECLIENT.getGFNumber();
+@@ -469,14 +988,14 @@ namespace {
+                     if(!player.isUsed())
+                         continue;
+                     const MapPoint hq = player.getHQPos();
+-                    players.push_back(json::object{
+-                      {"id", i},
+-                      {"name", player.name},
+-                      {"nation", NationNames[player.nation]},
+-                      {"color", helpers::format("#%06x", player.color & 0xFFFFFF)},
+-                      {"ai", player.ps == PlayerState::AI},
+-                      {"defeated", player.isDefeated()},
+-                      {"hq", hq.isValid() ? json::value(toArray(hq.x, hq.y)) : json::value(nullptr)}});
++                    players.push_back(
++                      json::object{{"id", i},
++                                   {"name", player.name},
++                                   {"nation", NationNames[player.nation]},
++                                   {"color", helpers::format("#%06x", player.color & 0xFFFFFF)},
++                                   {"ai", player.ps == PlayerState::AI},
++                                   {"defeated", player.isDefeated()},
++                                   {"hq", hq.isValid() ? json::value(toArray(hq.x, hq.y)) : json::value(nullptr)}});
+                 }
+                 res["players"] = std::move(players);
+                 // Running fights: position and the two players involved (to find combat scenes)
+@@ -519,7 +1038,8 @@ namespace {
+                 throw CommandError("'draw' must be a bool");
+             const unsigned target = GAMECLIENT.getGFNumber() + static_cast<unsigned>(n);
+             GAMECLIENT.setCaptureHold(target);
+-            server->pending = Pending{Pending::Kind::Step, res, target, !draw || draw->as_bool(), {}, {}, {}};
++            server->pending =
++              Pending{Pending::Kind::Step, res, target, !draw || draw->as_bool(), {}, {}, {}, false, {}, {}};
+             return false;
+         } else if(cmd == "camera")
+         {
+@@ -557,12 +1077,118 @@ namespace {
+                 desktop->GI_UpdateMapVisibility();
+             res["fow"] = enabled->as_bool();
+             addGameInfo(res, view);
++        } else if(cmd == "set")
++        {
++            // Any switch of the register by its key (graphicsMod::switches), display only
++            const json::value* key = req.if_contains("key");
++            const json::value* value = req.if_contains("value");
++            if(!key || !key->is_string())
++                throw CommandError("missing 'key'");
++            if(!value || !(value->is_int64() || value->is_bool()))
++                throw CommandError("'value' must be an integer or a bool");
++            const int64_t number = value->is_bool() ? (value->as_bool() ? 1 : 0) : value->as_int64();
++            const std::string name(key->as_string());
++            const std::string error = graphicsMod::switches::setByKey(
++              name, static_cast<int>(
++                      std::clamp<int64_t>(number, std::numeric_limits<int>::min(), std::numeric_limits<int>::max())));
++            if(!error.empty())
++                throw CommandError(error);
++            addSwitchInfo(res, name);
++        } else if(cmd == "get")
++        {
++            // One switch with the state of its family, or the values of all switches
++            if(const json::value* key = req.if_contains("key"))
++            {
++                if(!key->is_string())
++                    throw CommandError("'key' must be a string");
++                addSwitchInfo(res, std::string(key->as_string()));
++            } else
++            {
++                json::object values;
++                for(const graphicsMod::switches::Switch& sw : graphicsMod::switches::getAll())
++                    values[sw.key] = *graphicsMod::switches::getByKey(sw.key);
++                res["values"] = std::move(values);
++            }
++        } else if(cmd == "water")
++        {
++            // Diagnosis of the water (the switches are set with 'set'): the nodes of the river field on request
++            requireOnly(req, {"river_nodes"});
++            if(const json::value* riverNodesWanted = req.if_contains("river_nodes"))
++            {
++                if(!riverNodesWanted->is_bool())
++                    throw CommandError("'river_nodes' must be a bool");
++                if(riverNodesWanted->as_bool())
++                    res["river_nodes"] = riverNodes();
++            }
++            res["water"] = waterInfo();
++        } else if(cmd == "terrain")
++        {
++            // Measurement only (the switches are set with 'set'): ice without its material, no setting
++            requireOnly(req, {"ice"});
++            if(!graphicsMod::terrainSurface::isAvailable())
++                throw CommandError("the terrain surface shader is not built (RTTR_TERRAIN_SHADER)");
++            if(const json::value* ice = req.if_contains("ice"))
++            {
++                if(!ice->is_int64() || ice->as_int64() < 0 || ice->as_int64() > 1)
++                    throw CommandError("'ice' must be 0 or 1");
++                graphicsMod::terrainSurface::setIceMaterial(ice->as_int64() != 0);
++            }
++            res["terrain"] = terrainInfo();
++        } else if(cmd == "wall_light")
++        {
++            // The curve and the view of the wall light (the switches are set with 'set')
++            requireOnly(req, {"k", "view"});
++            namespace wl = graphicsMod::wallLight;
++            if(const json::value* k = req.if_contains("k"))
++            {
++                if(!k->is_int64() || k->as_int64() < -wl::MAX_K || k->as_int64() > wl::MAX_K)
++                    throw CommandError("'k' must be -" + std::to_string(wl::MAX_K) + " to " + std::to_string(wl::MAX_K)
++                                       + " (hundredths, 0 = that of the level)");
++                wl::setK(static_cast<int>(k->as_int64()));
++            }
++            if(const json::value* view = req.if_contains("view"))
++            {
++                if(!view->is_bool())
++                    throw CommandError("'view' must be a bool");
++                wl::setView(view->as_bool());
++            }
++            res["wall_light"] = wallLightInfo();
++        } else if(cmd == "glsl_reload")
++        {
++            // Development: read the GLSL files of the mod again from the source folder and build all shaders anew
++            requireOnly(req, {});
++            namespace glsl = graphicsMod::glsl;
++            if(!glsl::isFromFiles())
++                throw CommandError("the switch glsl_reload is off (set glsl_reload 1 reads the files)");
++            const std::size_t files = glsl::reload();
++            graphicsMod::glContext::rebuild();
++            res["glsl"] = json::object{{"folder", glsl::getFolder()},
++                                       {"files", files},
++                                       {"generation", glsl::getGeneration()},
++                                       {"context", graphicsMod::glContext::getId()}};
+         } else if(cmd == "frame")
+         {
+             const json::value* path = req.if_contains("path");
+             if(!path || !path->is_string() || path->as_string().empty())
+                 throw CommandError("missing 'path'");
+-            server->pending = Pending{Pending::Kind::Frame, res, 0, true, std::string(path->as_string()), {}, {}};
++            const auto optionalPath = [&req](const char* key) {
++                const json::value* value = req.if_contains(key);
++                if(!value)
++                    return std::string();
++                if(!value->is_string() || value->as_string().empty())
++                    throw CommandError(std::string("'") + key + "' must be a path");
++                return std::string(value->as_string());
++            };
++            server->pending = Pending{Pending::Kind::Frame,
++                                      res,
++                                      0,
++                                      true,
++                                      std::string(path->as_string()),
++                                      {},
++                                      {},
++                                      false,
++                                      optionalPath("gbuffer"),
++                                      optionalPath("look_mask")};
+             return false;
+         } else if(cmd == "world")
+         {
+@@ -585,8 +1211,15 @@ namespace {
+                     throw CommandError("'mask' must be a path");
+                 maskPath = std::string(mask->as_string());
+             }
++            bool look = false;
++            if(const json::value* lookVal = req.if_contains("look"))
++            {
++                if(!lookVal->is_bool())
++                    throw CommandError("'look' must be a bool");
++                look = lookVal->as_bool();
++            }
+             server->pending =
+-              Pending{Pending::Kind::World, res, 0, true, std::string(path->as_string()), size, maskPath};
++              Pending{Pending::Kind::World, res, 0, true, std::string(path->as_string()), size, maskPath, look, {}, {}};
+             return false;
+         } else if(cmd == "quit")
+             GLOBALVARS.notdone = false;
+@@ -650,6 +1283,7 @@ bool start(const std::string& socketPath)
+     server = std::make_unique<Server>();
+     server->socketPath = socketPath;
+     server->listenFd = fd;
++    graphicsMod::devConfig::setReproducible(true);
+     VIDEODRIVER.setTickCountOverride([]() -> std::optional<unsigned> {
+         if(GAMECLIENT.getState() != ClientState::Game)
+             return std::nullopt;
+@@ -667,11 +1301,13 @@ void stop()
+     close(server->listenFd);
+     unlink(server->socketPath.c_str());
+     VIDEODRIVER.setTickCountOverride(nullptr);
++    graphicsMod::devConfig::setReproducible(false);
+     server.reset();
+ }
+ 
+ void poll()
+ {
++    applyProfilerCamera();
+     if(!server)
+         return;
+     if(server->clientFd < 0)
+@@ -715,7 +1351,10 @@ bool start(const std::string&)
+     return false;
+ }
+ void stop() {}
+-void poll() {}
++void poll()
++{
++    applyProfilerCamera();
++}
+ #endif
+ 
+ bool isAllVisible()
+@@ -755,9 +1394,9 @@ void afterDraw()
+             }
+             addGameInfo(res, *view);
+         } else if(pending.kind == Pending::Kind::World)
+-            captureWorld(res, pending.path, pending.size, pending.maskPath);
++            captureWorld(res, pending.path, pending.size, pending.maskPath, pending.look);
+         else
+-            captureFrame(res, pending.path);
++            captureFrame(res, pending.path, pending.gbufferPath, pending.lookMaskPath);
+     } catch(const std::exception& e)
+     {
+         res["ok"] = false;
+diff --git a/libs/s25main/CaptureControl.h b/libs/s25main/CaptureControl.h
+index 8260a747d..de5568b0b 100644
+--- a/libs/s25main/CaptureControl.h
++++ b/libs/s25main/CaptureControl.h
+@@ -1,4 +1,4 @@
+-// Copyright (C) 2026 s2RttFuture
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+diff --git a/libs/s25main/CaptureControlDisabled.cpp b/libs/s25main/CaptureControlDisabled.cpp
+index def73a1fd..6f64e8d68 100644
+--- a/libs/s25main/CaptureControlDisabled.cpp
++++ b/libs/s25main/CaptureControlDisabled.cpp
+@@ -1,4 +1,4 @@
+-// Copyright (C) 2026 s2RttFuture
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+diff --git a/libs/s25main/GameManager.cpp b/libs/s25main/GameManager.cpp
+index 36a356eb7..af234b26e 100644
+--- a/libs/s25main/GameManager.cpp
++++ b/libs/s25main/GameManager.cpp
+@@ -3,12 +3,12 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "GameManager.h"
++#include "CaptureControl.h"
+ #include "GlobalVars.h"
+ #include "Loader.h"
+ #include "RTTR_Assert.h"
+ #include "RttrConfig.h"
+ #include "Settings.h"
+-#include "CaptureControl.h"
+ #include "WindowManager.h"
+ #include "desktops/dskLobby.h"
+ #include "desktops/dskMainMenu.h"

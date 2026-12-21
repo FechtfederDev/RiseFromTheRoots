@@ -1,0 +1,438 @@
+From 681901ed56dcc38500925f3d76c81b22cd37e6c8 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 416/677] Graphics mod: on the map table the soldiers of
+ enemies where the viewer sees them now keep their colours and glow in the
+ colour of their owner, walking and fighting, as strong as
+ far_view_military_enemy_soldier_percent; never in the fog of war, never an
+ ally (prototype)
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ libs/s25main/graphicsMod/ObjectHook.cpp       |  2 +-
+ .../graphicsMod/farview/FarViewGame.cpp       | 46 ++++++----
+ .../s25main/graphicsMod/farview/FarViewGame.h | 30 ++++---
+ .../graphicsMod/farview/FarViewMapTable.cpp   |  8 +-
+ .../graphicsMod/farview/FarViewMapTable.h     | 10 ++-
+ .../farview/FarViewMilitaryPlan.cpp           |  9 ++
+ .../graphicsMod/farview/FarViewMilitaryPlan.h |  3 +
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |  6 +-
+ .../integration/testFarViewMapTable.cpp       | 90 +++++++++++++++++--
+ 9 files changed, 165 insertions(+), 39 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/ObjectHook.cpp b/libs/s25main/graphicsMod/ObjectHook.cpp
+index 3b0aeaa37..1ad5c9f73 100644
+--- a/libs/s25main/graphicsMod/ObjectHook.cpp
++++ b/libs/s25main/graphicsMod/ObjectHook.cpp
+@@ -642,7 +642,7 @@ NodeScope::~NodeScope()
+ FigureScope::FigureScope(const GameWorldBase& world, noBase& figure, const DrawPoint& pos, const MapPoint pt)
+     : list_(objectList::Kind::Figure, &world, &figure, nullptr, pt, pos), maskLayer_(figureLayer(figure)),
+       gbuffer_(frameContext(), world, figure, pos, pt), carrier_(frameContext(), figure, pos),
+-      soldier_(frameContext(), figure, pos), highlight_(frameContext(), figure, pt)
++      soldier_(frameContext(), figure, pos, pt), highlight_(frameContext(), figure, pt)
+ {
+     if(castShadow::isActive())
+         ownShadow_.emplace(figure.getGOT() == GO_Type::Ship ? castShadow::Foot::Hull : castShadow::Foot::Origin);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.cpp b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+index 014174215..be423029c 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.cpp
+@@ -246,13 +246,18 @@ namespace {
+ } // namespace
+ 
+ namespace {
++    /// Another player the viewer is not allied with
++    bool isEnemyPlayer(const GameWorldBase& world, const unsigned viewerId, const unsigned ownerId)
++    {
++        return !isOwnLand(viewerId, ownerId + 1u) && !world.getPlayer(viewerId).isAlly(ownerId);
++    }
++
+     /// A military building or catapult of a player the viewer is not allied with
+     bool isEnemyBuilding(const GameWorldBase& world, const unsigned viewerId, const noBaseBuilding& building)
+     {
+-        const unsigned char owner = building.getPlayer();
+         const bool isMilitary =
+           building.getGOT() == GO_Type::NobMilitary || building.getBuildingType() == BuildingType::Catapult;
+-        return isMilitary && !isOwnLand(viewerId, owner + 1u) && !world.getPlayer(viewerId).isAlly(owner);
++        return isMilitary && isEnemyPlayer(world, viewerId, building.getPlayer());
+     }
+ } // namespace
+ 
+@@ -472,13 +477,18 @@ bool glowsFlags()
+     return showsRoadLight();
+ }
+ 
+-std::optional<SoldierLight> getSoldierLight(const militaryPlan::Params& plan, const unsigned viewerId,
+-                                            const unsigned ownerId, const PointF& foot)
++std::optional<SoldierLight> getSoldierLight(const GameWorldBase& world, const SoldierLighting& lighting,
++                                            const unsigned viewerId, const unsigned ownerId,
++                                            const Visibility visibility, const PointF& foot)
+ {
+-    // Only the own soldiers: where those of others walk is no business of the viewer
+-    if(!isOwnLand(viewerId, ownerId + 1u))
++    if(isOwnLand(viewerId, ownerId + 1u))
++        return SoldierLight{1.f, militaryPlan::getSoldierSpot(lighting.plan, foot.x, foot.y)};
++    // Of the others only enemies the viewer sees now: where they walk in the fog of war is no business of him
++    if(!mapTable::lightsEnemySoldier(lighting.table, isEnemyPlayer(world, viewerId, ownerId), visibility))
+         return std::nullopt;
+-    return SoldierLight{1.f, militaryPlan::getSoldierSpot(plan, foot.x, foot.y)};
++    const float share = std::min(lighting.table.enemySoldiers, 1.f);
++    return SoldierLight{share,
++                        militaryPlan::getEnemySoldierSpot(share, foot.x, foot.y, world.getPlayer(ownerId).color)};
+ }
+ 
+ namespace {
+@@ -541,13 +551,14 @@ std::vector<Spot> FightLight::getSpots() const
+     return spots;
+ }
+ 
+-SoldierScope::SoldierScope(const frame::FrameContext& context, const noBase& figure, const DrawPoint& pos)
++SoldierScope::SoldierScope(const frame::FrameContext& context, const noBase& figure, const DrawPoint& pos,
++                           const MapPoint pt)
+ {
+     // (called for every figure drawn: the cheap tests first)
+     if(!showsMilitaryPlan() || !context.world.viewer || !mapLook::isGlowing(context))
+         return;
+     const GameWorldViewer& viewer = *context.world.viewer;
+-    const militaryPlan::Params plan = militaryPlan::getParams();
++    const GameWorldBase& world = viewer.getWorld();
+     switch(figure.getGOT())
+     {
+         case GO_Type::NofAttacker:
+@@ -557,13 +568,17 @@ SoldierScope::SoldierScope(const frame::FrameContext& context, const noBase& fig
+         case GO_Type::Fighting:
+         {
+             const auto& fight = static_cast<const noFighting&>(figure);
++            const SoldierLighting lighting{militaryPlan::getParams(), mapTable::getParams()};
+             const PointF foot(static_cast<float>(pos.x), static_cast<float>(pos.y));
++            // (a fight never walks: it stands on the node drawn)
++            const Visibility visibility = pt.isValid() ? viewer.getVisibility(pt) : Visibility::Invisible;
+             std::vector<FightLight::Fighter> fighters;
+-            for(unsigned player = 0; player < viewer.getWorld().getNumPlayers(); player++)
++            for(unsigned player = 0; player < world.getNumPlayers(); player++)
+             {
+                 if(fight.isSoldierOfPlayer(static_cast<unsigned char>(player)))
+-                    fighters.push_back(FightLight::Fighter{viewer.getWorld().getPlayer(player).color,
+-                                                           getSoldierLight(plan, viewer.getPlayerId(), player, foot)});
++                    fighters.push_back(FightLight::Fighter{
++                      world.getPlayer(player).color,
++                      getSoldierLight(world, lighting, viewer.getPlayerId(), player, visibility, foot)});
+             }
+             if(std::ranges::none_of(fighters, [](const FightLight::Fighter& f) { return f.light.has_value(); }))
+                 return;
+@@ -575,9 +590,10 @@ SoldierScope::SoldierScope(const frame::FrameContext& context, const noBase& fig
+     }
+     const auto& soldier = static_cast<const noFigure&>(figure);
+     const DrawPoint drawn = getDrawnPos(soldier, pos, isSoldierStanding(soldier));
+-    const std::optional<SoldierLight> light =
+-      getSoldierLight(plan, viewer.getPlayerId(), soldier.getPlayer(),
+-                      PointF(static_cast<float>(drawn.x), static_cast<float>(drawn.y)));
++    const SoldierLighting lighting{militaryPlan::getParams(), mapTable::getParams()};
++    const std::optional<SoldierLight> light = getSoldierLight(
++      world, lighting, viewer.getPlayerId(), soldier.getPlayer(), viewer.getVisibility(soldier.getPos()),
++      PointF(static_cast<float>(drawn.x), static_cast<float>(drawn.y)));
+     isLit_ = light.has_value();
+     if(!isLit_)
+         return;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGame.h b/libs/s25main/graphicsMod/farview/FarViewGame.h
+index 1ceeaf725..fa2b4898f 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGame.h
++++ b/libs/s25main/graphicsMod/farview/FarViewGame.h
+@@ -8,6 +8,7 @@
+ #include "Point.h"
+ #include "graphicsMod/SpriteHook.h"
+ #include "graphicsMod/farview/FarViewMapTable.h"
++#include "graphicsMod/farview/FarViewMilitaryPlan.h"
+ #include "gameTypes/MapCoordinates.h"
+ #include <cstdint>
+ #include <optional>
+@@ -25,9 +26,6 @@ enum class Visibility : uint8_t;
+ namespace graphicsMod::frame {
+ struct FrameContext;
+ }
+-namespace graphicsMod::farView::militaryPlan {
+-struct Params;
+-}
+ 
+ namespace graphicsMod::farView {
+ 
+@@ -95,9 +93,19 @@ struct SoldierLight
+     float highlight;
+     Spot spot;
+ };
+-/// How the military view as a plan lights a soldier of the player ownerId with his foot at foot for the viewer: an own
+-/// soldier keeps his colours and has the light of the plan (militaryPlan::getSoldierSpot); std::nullopt: not lit
+-std::optional<SoldierLight> getSoldierLight(const militaryPlan::Params& plan, unsigned viewerId, unsigned ownerId,
++/// The settings the soldiers are lit by: those of the plan and of the map table
++struct SoldierLighting
++{
++    militaryPlan::Params plan;
++    mapTable::Params table;
++};
++/// How the military view as a plan lights a soldier of the player ownerId with his foot at foot for the viewer, who
++/// sees his node as visibility: an own soldier keeps his colours and has the light of the plan
++/// (militaryPlan::getSoldierSpot); one of a player the viewer is not allied with, seen now, while the map table lights
++/// them (mapTable::lightsEnemySoldier), keeps his colours as much as set and glows in the colour of his owner
++/// (militaryPlan::getEnemySoldierSpot); std::nullopt: not lit
++std::optional<SoldierLight> getSoldierLight(const GameWorldBase& world, const SoldierLighting& lighting,
++                                            unsigned viewerId, unsigned ownerId, Visibility visibility,
+                                             const PointF& foot);
+ 
+ /// The two soldiers of a fight are drawn by the fight at its node (GO_Type::Fighting), not as figures. Told of the
+@@ -133,14 +141,14 @@ private:
+     std::optional<size_t> current_;
+ };
+ 
+-/// GameWorldView draws a figure at pos: in the military view as a plan an own soldier walking (to a building, to an
+-/// attack, to defend) keeps his colour and glows where he is drawn (walking, as far on his way as his Draw puts him),
+-/// an own soldier fighting the same at his side of the fight (FightLight). While it lives, what is drawn of him is
+-/// highlighted.
++/// GameWorldView draws a figure at pos standing on pt (MapPoint::Invalid(): walking, at his position): in the military
++/// view as a plan a soldier walking (to a building, to an attack, to defend) that is lit (getSoldierLight) keeps his
++/// colour and glows where he is drawn (walking, as far on his way as his Draw puts him), a soldier fighting the same at
++/// his side of the fight (FightLight). While it lives, what is drawn of him is highlighted.
+ class SoldierScope
+ {
+ public:
+-    SoldierScope(const frame::FrameContext& context, const noBase& figure, const DrawPoint& pos);
++    SoldierScope(const frame::FrameContext& context, const noBase& figure, const DrawPoint& pos, MapPoint pt);
+     ~SoldierScope();
+     SoldierScope(const SoldierScope&) = delete;
+     SoldierScope& operator=(const SoldierScope&) = delete;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp b/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
+index 304245266..60c0535e7 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewMapTable.cpp
+@@ -81,7 +81,8 @@ Params getParams()
+                   reg::value(reg::Key::far_view_military_enemy_mark) > 0,
+                   reg::value(reg::Key::far_view_military_rune_nation) > 0,
+                   static_cast<float>(reg::value(reg::Key::far_view_military_rune_rise_px)),
+-                  static_cast<unsigned>(reg::value(reg::Key::far_view_military_rune_motes))};
++                  static_cast<unsigned>(reg::value(reg::Key::far_view_military_rune_motes)),
++                  static_cast<float>(reg::value(reg::Key::far_view_military_enemy_soldier_percent)) / 100.f};
+ }
+ 
+ SpotKind getCircleKind(const bool hasNationOrnament, const Nation nation)
+@@ -172,6 +173,11 @@ bool highlightsEnemy(const Params& params, const bool isEnemy, const Visibility
+     return showsEnemy(params, isEnemy, visibility);
+ }
+ 
++bool lightsEnemySoldier(const Params& params, const bool isEnemy, const Visibility visibility)
++{
++    return isEnemy && params.isShown && params.enemySoldiers > 0.f && visibility == Visibility::Visible;
++}
++
+ bool marksEnemy(const Params& params, const bool isEnemy, const Visibility visibility)
+ {
+     return params.hasEnemyMark && showsEnemy(params, isEnemy, visibility);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMapTable.h b/libs/s25main/graphicsMod/farview/FarViewMapTable.h
+index 14e78bd3d..e228a1ca0 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMapTable.h
++++ b/libs/s25main/graphicsMod/farview/FarViewMapTable.h
+@@ -39,8 +39,10 @@ struct Params
+     float enemies = 0.f;       ///< "far_view_military_enemy_percent" as a share: the highlight of an enemy, 1 as an own
+     bool hasEnemyMark = false; ///< "far_view_military_enemy_mark": a mark of enemies besides the highlight
+     bool hasNationOrnament = false; ///< "far_view_military_rune_nation": the ornament of the nation in the circle
+-    float risePx = 0.f; ///< "far_view_military_rune_rise_px": world pixels the ornament of a strong circle rises
+-    unsigned motes = 0; ///< "far_view_military_rune_motes": motes of light rising from a strong circle
++    float risePx = 0.f;        ///< "far_view_military_rune_rise_px": world pixels the ornament of a strong circle rises
++    unsigned motes = 0;        ///< "far_view_military_rune_motes": motes of light rising from a strong circle
++    float enemySoldiers = 0.f; ///< "far_view_military_enemy_soldier_percent" as a share: the light of an enemy
++                               ///< soldier, 1 as an own
+ };
+ /// The values of the settings; isShown only while the military view as a plan is shown
+ Params getParams();
+@@ -92,6 +94,10 @@ float packRadiusAndPhase(float radiusPx, float phase);
+ /// Params::enemies): while the map table and the highlight of enemies are shown and only where the viewer sees the
+ /// building now, never in the fog of war (there the map shows what it saw last). Also with the mark of enemies.
+ bool highlightsEnemy(const Params& params, bool isEnemy, Visibility visibility);
++/// A soldier of a player the viewer is not allied with (isEnemy) keeps his colours and glows in the colour of his owner
++/// (by Params::enemySoldiers): while the map table and the light of enemy soldiers are shown and only where the viewer
++/// sees his node now
++bool lightsEnemySoldier(const Params& params, bool isEnemy, Visibility visibility);
+ /// Such a building bears the mark of an enemy besides: the same as highlightsEnemy with the mark of enemies chosen
+ bool marksEnemy(const Params& params, bool isEnemy, Visibility visibility);
+ /// The mark of an enemy round (x, y) in world pixels, the middle of the ground of the building, in the colour of its
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp
+index 463525ff8..de20fd28c 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.cpp
+@@ -54,6 +54,9 @@ namespace {
+     /// On the map table its light is fainter: a spot as bright as on the plan would read as the light of a building
+     constexpr float SOLDIER_TABLE_SHARE = 0.55f;
+     constexpr float SOLDIER_UP = 10.f;
++    /// The light of an enemy soldier at its full share: a little stronger than the own on the map table, a colour of
++    /// a player is darker than its bronze
++    constexpr float ENEMY_SOLDIER_SHARE = 0.7f;
+     /// The first of the bitmaps of the ranks in the map textures (as the window of a military building draws them)
+     constexpr unsigned RANK_TEXTURE = 2321;
+     /// Pixels of the screen between two symbols of the troops and between the row of them and the building below
+@@ -182,6 +185,12 @@ Spot getSoldierSpot(const Params& params, const float x, const float y)
+     return Spot{x, y - SOLDIER_UP, SOLDIER_RADIUS_NODES * NODE_WIDTH, SOLDIER_SHARE, SOLDIER_COLOR};
+ }
+ 
++Spot getEnemySoldierSpot(const float share, const float x, const float y, const unsigned color)
++{
++    RTTR_Assert(share > 0.f && share <= 1.f);
++    return Spot{x, y - SOLDIER_UP, SOLDIER_RADIUS_NODES * NODE_WIDTH, ENEMY_SOLDIER_SHARE * share, color};
++}
++
+ std::vector<SymbolPlace> getSymbolPlaces(const PointF& top, const std::array<unsigned, NUM_RANKS>& soldiersByRank,
+                                          const float width, const float step)
+ {
+diff --git a/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h
+index 4ca59dc97..7ee75c907 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h
++++ b/libs/s25main/graphicsMod/farview/FarViewMilitaryPlan.h
+@@ -97,6 +97,9 @@ private:
+ /// The light of an own soldier walking at (x, y), its foot as drawn: white on the plan, on the map table (a circle
+ /// under the buildings) fainter and of the bronze of the circles
+ Spot getSoldierSpot(const Params& params, float x, float y);
++/// The light of a soldier of an enemy at (x, y), his foot as drawn: as large as that of an own one, in the colour of
++/// his owner (0xAARRGGBB), as strong as share (above 0 to 1, 1 about as the own on the map table)
++Spot getEnemySoldierSpot(float share, float x, float y, unsigned color);
+ 
+ /// A symbol of a soldier over a building: the rank and the middle of its bitmap, in pixels of the world
+ struct SymbolPlace
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index 413f42f73..c56061df4 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -155,12 +155,14 @@ const std::array<SliderPage, 11> sliderPages = {{
+      graphicsMod::reg::Key::far_view_military_grid_nodes, graphicsMod::reg::Key::far_view_military_grid_width_percent,
+      graphicsMod::reg::Key::far_view_military_borders, graphicsMod::reg::Key::far_view_military_enemy_percent,
+      graphicsMod::reg::Key::far_view_military_enemy_mark, graphicsMod::reg::Key::far_view_military_rune_nation,
+-     graphicsMod::reg::Key::far_view_military_rune_rise_px, graphicsMod::reg::Key::far_view_military_rune_motes}},
++     graphicsMod::reg::Key::far_view_military_rune_rise_px, graphicsMod::reg::Key::far_view_military_rune_motes,
++     graphicsMod::reg::Key::far_view_military_enemy_soldier_percent}},
+    {{gettext_noop("Circle"), gettext_noop("Loop of a single private"), gettext_noop("Loop at full troops"),
+      gettext_noop("Grid"), gettext_noop("Nodes across a cell"), gettext_noop("Width of the lines"),
+      gettext_noop("Own border strong, others dashed"), gettext_noop("Highlight of enemies seen"),
+      gettext_noop("Mark of enemies (0 off, 1 on)"), gettext_noop("Ornament of the nations (0 off, 1 on)"),
+-     gettext_noop("Rise of the strong (px)"), gettext_noop("Motes of the strong")}}},
++     gettext_noop("Rise of the strong (px)"), gettext_noop("Motes of the strong"),
++     gettext_noop("Light of enemy soldiers seen")}}},
+   {gettext_noop("Far view blueprint"),
+    graphicsMod::reg::Key::far_view,
+    {{graphicsMod::reg::Key::far_view_blueprint_opacity_percent,
+diff --git a/tests/s25Main/integration/testFarViewMapTable.cpp b/tests/s25Main/integration/testFarViewMapTable.cpp
+index 61c12b4b6..b3fc22ca4 100644
+--- a/tests/s25Main/integration/testFarViewMapTable.cpp
++++ b/tests/s25Main/integration/testFarViewMapTable.cpp
+@@ -87,6 +87,14 @@ std::optional<farView::Spot> markOf(const GameWorld& world, const noBaseBuilding
+ 
+ /// The military view as a plan without the map table
+ const militaryPlan::Params PLAN{1.f, 0.2f, 1.f};
++
++/// The plan with the map table shown and the light of enemy soldiers
++farView::SoldierLighting getEnemyLighting()
++{
++    mapTable::Params table = getShownParams();
++    table.enemySoldiers = 0.8f;
++    return farView::SoldierLighting{PLAN, table};
++}
+ /// Where a fight is drawn in the tests (its node) and the quads of the bodies of its fighters left and right of it
+ const DrawPoint FIGHT(100, 200);
+ constexpr std::array<GLfloat, 8> LEFT_QUAD{80.f, 180.f, 80.f, 200.f, 96.f, 200.f, 96.f, 180.f};
+@@ -110,12 +118,20 @@ graphicsMod::spriteHook::Arrays arraysOf(const std::array<GLfloat, 8>& quad)
+     return arrays;
+ }
+ 
+-/// The fighters of a fight of the viewer against the enemy (the viewer drawn first), as the plan lights them
+-std::vector<farView::FightLight::Fighter> getFighters(const GameWorld& world)
++const PointF FIGHT_FOOT(static_cast<float>(FIGHT.x), static_cast<float>(FIGHT.y));
++
++std::optional<farView::SoldierLight> lightOf(const GameWorld& world, const farView::SoldierLighting& lighting,
++                                             const unsigned owner, const Visibility visibility)
++{
++    return farView::getSoldierLight(world, lighting, VIEWER, owner, visibility, FIGHT_FOOT);
++}
++
++/// The fighters of a fight of the viewer against the enemy (the viewer drawn first), seen now, as the plan lights them
++std::vector<farView::FightLight::Fighter> getFighters(const GameWorld& world,
++                                                      const farView::SoldierLighting& lighting = {PLAN, {}})
+ {
+-    const PointF foot(static_cast<float>(FIGHT.x), static_cast<float>(FIGHT.y));
+-    return {{world.getPlayer(VIEWER).color, farView::getSoldierLight(PLAN, VIEWER, VIEWER, foot)},
+-            {world.getPlayer(ENEMY).color, farView::getSoldierLight(PLAN, VIEWER, ENEMY, foot)}};
++    return {{world.getPlayer(VIEWER).color, lightOf(world, lighting, VIEWER, Visibility::Visible)},
++            {world.getPlayer(ENEMY).color, lightOf(world, lighting, ENEMY, Visibility::Visible)}};
+ }
+ } // namespace
+ 
+@@ -221,8 +237,8 @@ BOOST_FIXTURE_TEST_CASE(AnOwnSoldierFightingKeepsHisLightAtHisSideOfTheFight, Fi
+ {
+     const auto ownColor = world.getPlayer(VIEWER).color;
+     const auto enemyColor = world.getPlayer(ENEMY).color;
+-    const PointF foot(static_cast<float>(FIGHT.x), static_cast<float>(FIGHT.y));
+-    const std::optional<farView::SoldierLight> walking = farView::getSoldierLight(PLAN, VIEWER, VIEWER, foot);
++    const PointF foot = FIGHT_FOOT;
++    const std::optional<farView::SoldierLight> walking = lightOf(world, {PLAN, {}}, VIEWER, Visibility::Visible);
+     BOOST_TEST_REQUIRE(walking.has_value());
+     farView::FightLight fight(FIGHT, getFighters(world));
+     const auto left = arraysOf(LEFT_QUAD);
+@@ -267,4 +283,64 @@ BOOST_FIXTURE_TEST_CASE(AnOwnSoldierDyingInAFightKeepsHisLightAtTheSideOfHisSpri
+     BOOST_TEST(enemy.getSpots().empty());
+ }
+ 
++BOOST_FIXTURE_TEST_CASE(AnEnemySoldierGlowsInTheColourOfHisOwnerOnlyWhereSeenNow, EnemyFixture)
++{
++    const farView::SoldierLighting lighting = getEnemyLighting();
++    const std::optional<farView::SoldierLight> seen = lightOf(world, lighting, ENEMY, Visibility::Visible);
++    BOOST_TEST_REQUIRE(seen.has_value());
++    BOOST_TEST(seen->highlight == lighting.table.enemySoldiers);
++    BOOST_TEST(seen->spot.color == world.getPlayer(ENEMY).color);
++    BOOST_TEST(seen->spot.strength > 0.f);
++    // As large as the light of an own soldier, at the same place
++    const std::optional<farView::SoldierLight> own = lightOf(world, lighting, VIEWER, Visibility::Visible);
++    BOOST_TEST_REQUIRE(own.has_value());
++    BOOST_TEST(seen->spot.radius == own->spot.radius);
++    BOOST_TEST(seen->spot.x == own->spot.x);
++    BOOST_TEST(seen->spot.y == own->spot.y);
++    // In the fog of war and never seen: nothing, the own soldier lit wherever he is
++    BOOST_TEST(!lightOf(world, lighting, ENEMY, Visibility::FogOfWar));
++    BOOST_TEST(!lightOf(world, lighting, ENEMY, Visibility::Invisible));
++    BOOST_TEST(lightOf(world, lighting, VIEWER, Visibility::FogOfWar).has_value());
++}
++
++BOOST_FIXTURE_TEST_CASE(NoLightOfEnemySoldiersWithoutTheMapTableItsSettingOrOfAnAlly, EnemyFixture)
++{
++    farView::SoldierLighting lighting = getEnemyLighting();
++    lighting.table.enemySoldiers = 0.f;
++    BOOST_TEST(!lightOf(world, lighting, ENEMY, Visibility::Visible));
++    lighting = getEnemyLighting();
++    lighting.table.isShown = false;
++    BOOST_TEST(!lightOf(world, lighting, ENEMY, Visibility::Visible));
++    // The own soldier keeps the light of the plan without the map table
++    BOOST_TEST(lightOf(world, lighting, VIEWER, Visibility::Visible).has_value());
++    // An ally is no enemy
++    world.getPlayer(VIEWER).team = Team::Team1;
++    world.getPlayer(ENEMY).team = Team::Team1;
++    for(unsigned i = 0; i < world.getNumPlayers(); i++)
++        world.getPlayer(i).makeStartPacts();
++    BOOST_TEST_REQUIRE(world.getPlayer(VIEWER).isAlly(ENEMY));
++    BOOST_TEST(!lightOf(world, getEnemyLighting(), ENEMY, Visibility::Visible));
++}
++
++BOOST_FIXTURE_TEST_CASE(InAFightTheEnemySeenGlowsInHisColourAtHisSide, FightFixture)
++{
++    const farView::SoldierLighting lighting = getEnemyLighting();
++    farView::FightLight fight(FIGHT, getFighters(world, lighting));
++    const auto left = arraysOf(LEFT_QUAD);
++    const auto right = arraysOf(RIGHT_QUAD);
++    fight.onSprite(world.getPlayer(VIEWER).color, &left, 8);
++    BOOST_TEST(fight.getHighlight() == 1.f);
++    fight.onSprite(world.getPlayer(ENEMY).color, &right, 8);
++    BOOST_TEST(fight.getHighlight() == lighting.table.enemySoldiers);
++    // A sprite of a colour of no fighter is not highlighted
++    fight.onSprite(0xFF123456u, &right, 4);
++    BOOST_TEST(fight.getHighlight() == 0.f);
++    const std::vector<farView::Spot> spots = fight.getSpots();
++    BOOST_TEST_REQUIRE(spots.size() == 2u);
++    BOOST_TEST(spots[0].x < FIGHT_FOOT.x);
++    BOOST_TEST(spots[0].color != world.getPlayer(ENEMY).color);
++    BOOST_TEST(spots[1].x > FIGHT_FOOT.x);
++    BOOST_TEST(spots[1].color == world.getPlayer(ENEMY).color);
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

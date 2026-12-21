@@ -1,0 +1,749 @@
+From c680a0c1ee22ea2b67ff6a635954162d0157de3b Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 234/677] Graphics mod: the maps of the selection of maps as
+ pictures, with a switch between the table and the pictures (prototype)
+
+---
+ libs/s25main/graphicsMod/main/switches.inc   |   3 +
+ libs/s25main/graphicsMod/ui/UiMapGallery.cpp | 457 +++++++++++++++++++
+ libs/s25main/graphicsMod/ui/UiMapGallery.h   | 142 ++++++
+ libs/s25main/graphicsMod/ui/UiMenuTree.h     |  18 +-
+ libs/s25main/graphicsMod/ui/UiTable.cpp      |  42 +-
+ libs/s25main/graphicsMod/ui/UiTable.h        |   8 +
+ 6 files changed, 655 insertions(+), 15 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/ui/UiMapGallery.cpp
+ create mode 100644 libs/s25main/graphicsMod/ui/UiMapGallery.h
+
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index b816b9819..a4dd515b6 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -45,6 +45,9 @@ GM_SWITCH(ui_menu_tree, Main, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype,
+ GM_SWITCH(ui_menu_tree_at, Main, false, false, 0, 960, 0, 0, 0, Internal, Prototype, "2026-11-15",
+           gettext_noop("Top level"), "", gettext_noop("Main menu tree still"), "ui_menu_tree",
+           gettext_noop("Main menu as a tree: still at this time after it was first shown (frames of 1/30 s, 0 runs)"))
++GM_SWITCH(ui_map_gallery, Main, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-11-16",
++          gettext_noop("Top level"), "", gettext_noop("Map gallery"), "ui_menu_tree",
++          gettext_noop("Selection of maps: the maps as pictures instead of a table (0 table, 1 pictures)"))
+ GM_SWITCH(smooth_zoom, Main, false, true, 0, 1, 0x03, 0, 1, Stages, Prototype, "2026-11-08",
+           gettext_noop("Top level"), "", gettext_noop("Smooth wheel zoom"), "",
+           gettext_noop("Smooth wheel zoom (0 off, 1 on: quick ticks zoom faster, the view glides)"))
+diff --git a/libs/s25main/graphicsMod/ui/UiMapGallery.cpp b/libs/s25main/graphicsMod/ui/UiMapGallery.cpp
+new file mode 100644
+index 000000000..88e908448
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ui/UiMapGallery.cpp
+@@ -0,0 +1,457 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "UiMapGallery.h"
++#include "CollisionDetection.h"
++#include "Loader.h"
++#include "PreviewMinimap.h"
++#include "RTTR_Assert.h"
++#include "UiMenuTree.h"
++#include "UiMenuTreeControls.h"
++#include "UiTable.h"
++#include "UiTheme.h"
++#include "UiTokens.h"
++#include "controls/ctrlTable.h"
++#include "driver/MouseCoords.h"
++#include "graphicsMod/Register.h"
++#include "ogl/FontStyle.h"
++#include "ogl/glFont.h"
++#include "gameData/MinimapConsts.h"
++#include "libsiedler2/Archiv.h"
++#include "libsiedler2/ArchivItem_Map.h"
++#include "libsiedler2/prototypen.h"
++#include <boost/pointer_cast.hpp>
++#include <algorithm>
++#include <cmath>
++#include <optional>
++#include <tuple>
++
++namespace graphicsMod::uiMapGallery {
++
++namespace {
++    namespace tok = uiTokens;
++    using uiPainter::RectF;
++
++    /// A tile is at least this many lines of the text wide, so that its name stays legible
++    constexpr float MIN_TILE_LINES = 9.f;
++    /// Gap between the tiles and inside a tile around its picture, in lines of the text
++    constexpr float GAP_LINES = 0.6f;
++    constexpr float PAD_LINES = 0.35f;
++    /// The picture of a tile has the aspect of the preview of the selection, below it two lines of text
++    constexpr float PICTURE_ASPECT = 388.f / 448.f;
++    constexpr float TEXT_LINES = 2.4f;
++    /// On a low screen the pictures get smaller, down to this many lines of the text, so that two rows fit
++    constexpr float MIN_PICTURE_LINES = 5.f;
++    /// Pictures kept for scrolling back and forth, and pictures made in one frame (each reads a map file)
++    constexpr unsigned CACHE_CAPACITY = 48;
++    constexpr unsigned NEW_PICTURES_PER_FRAME = 2;
++    /// The strip with the bar of the scroll position is as wide as the scroll bar of a table, which takes its clicks;
++    /// its handle catches a finger over at least a line of the text
++    constexpr float SCROLL_STRIP_WIDTH = 20.f;
++    constexpr float MIN_HANDLE_LINES = 1.f;
++
++    /// Separates the players and the size below the name: a middle dot with spaces
++    constexpr const char* MIDDLE_DOT = " \u00B7 ";
++
++    constexpr tok::Rgba BRONZE_LIGHT(0xd8, 0xb7, 0x80, 0xff);
++    constexpr float CHOSEN_ALPHA = 0.16f;
++    constexpr float EDGE_ALPHA = 0.25f;
++    constexpr float SYMBOL_OFF_ALPHA = 0.45f;
++
++    const reg::Entry& getEntry()
++    {
++        static const reg::Entry* const entry = reg::find("ui_map_gallery");
++        RTTR_Assert(entry);
++        return *entry;
++    }
++
++    RectF moved(const RectF& rect, const DrawPoint& by)
++    {
++        const auto x = static_cast<float>(by.x);
++        const auto y = static_cast<float>(by.y);
++        return RectF(rect.left + x, rect.top + y, rect.right + x, rect.bottom + y);
++    }
++
++    Rect toRect(const RectF& rect)
++    {
++        const auto left = static_cast<int>(std::round(rect.left));
++        const auto top = static_cast<int>(std::round(rect.top));
++        return Rect(DrawPoint(left, top),
++                    Extent(static_cast<unsigned>(std::max(0, static_cast<int>(rect.right) - left)),
++                           static_cast<unsigned>(std::max(0, static_cast<int>(rect.bottom) - top))));
++    }
++
++    bool contains(const RectF& rect, const Position& pos) { return isPointInRect(pos, toRect(rect)); }
++} // namespace
++
++bool isChosen()
++{
++    return reg::value(reg::keyOf(getEntry())) != 0;
++}
++
++void choose(const bool isGallery)
++{
++    reg::set(reg::keyOf(getEntry()), isGallery ? 1 : 0);
++}
++
++Layout::Layout(const RectF& area, const float lineHeight) : area_(area), lineHeight_(lineHeight)
++{
++    const float gap = GAP_LINES * lineHeight;
++    numColumns_ = std::max(1u, static_cast<unsigned>((area.getWidth() + gap) / (MIN_TILE_LINES * lineHeight + gap)));
++    tileWidth_ = (area.getWidth() - gap * static_cast<float>(numColumns_ - 1u)) / static_cast<float>(numColumns_);
++    const float pad = PAD_LINES * lineHeight;
++    const float text = 2.f * pad + TEXT_LINES * lineHeight;
++    const float fullHeight = (tileWidth_ - 2.f * pad) * PICTURE_ASPECT + text;
++    const float minHeight = std::min(fullHeight, MIN_PICTURE_LINES * lineHeight + text);
++    numRows_ = std::max(1u, static_cast<unsigned>((area.getHeight() + gap) / (minHeight + gap)));
++    tileHeight_ =
++      std::max(minHeight, std::min(fullHeight, (area.getHeight() + gap) / static_cast<float>(numRows_) - gap));
++}
++
++unsigned Layout::getNumVisibleRows() const
++{
++    return numRows_;
++}
++
++RectF Layout::getTile(const unsigned visibleIndex) const
++{
++    const float gap = GAP_LINES * lineHeight_;
++    const unsigned column = visibleIndex % numColumns_;
++    const unsigned row = visibleIndex / numColumns_;
++    const float left = area_.left + static_cast<float>(column) * (tileWidth_ + gap);
++    const float top = area_.top + static_cast<float>(row) * (tileHeight_ + gap);
++    return RectF(left, top, left + tileWidth_, top + tileHeight_);
++}
++
++RectF Layout::getPicture(const RectF& tile) const
++{
++    const float pad = PAD_LINES * lineHeight_;
++    const float textTop = tile.bottom - pad - TEXT_LINES * lineHeight_;
++    return RectF(tile.left + pad, tile.top + pad, tile.right - pad, std::max(tile.top + pad, textTop));
++}
++
++float Layout::getNameMiddle(const RectF& tile) const
++{
++    return getPicture(tile).bottom + 0.75f * lineHeight_;
++}
++
++float Layout::getFactsMiddle(const RectF& tile) const
++{
++    return getNameMiddle(tile) + 1.05f * lineHeight_;
++}
++
++PictureCache::PictureCache(const unsigned capacity) : capacity_(capacity) {}
++
++PictureCache::~PictureCache() = default;
++
++PreviewMinimap* PictureCache::find(const std::string& path)
++{
++    const auto it =
++      std::find_if(pictures_.begin(), pictures_.end(), [&path](const auto& entry) { return entry.first == path; });
++    if(it == pictures_.end())
++        return nullptr;
++    pictures_.splice(pictures_.begin(), pictures_, it);
++    return pictures_.front().second.get();
++}
++
++PreviewMinimap* PictureCache::make(const std::string& path)
++{
++    if(PreviewMinimap* picture = find(path))
++        return picture;
++    std::unique_ptr<PreviewMinimap> picture;
++    libsiedler2::Archiv archive;
++    if(libsiedler2::loader::loadMAP(path, archive) == 0)
++    {
++        if(const auto* map = dynamic_cast<const libsiedler2::ArchivItem_Map*>(archive[0]))
++            picture = std::make_unique<PreviewMinimap>(map);
++    }
++    pictures_.emplace_front(path, std::move(picture));
++    if(pictures_.size() > capacity_)
++        pictures_.pop_back();
++    return pictures_.front().second.get();
++}
++
++Gallery::Gallery(Window* parent, const unsigned id, ctrlTable& table, const Columns columns)
++    : Window(parent, id, DrawPoint(0, 0)), table_(table), columns_(columns), pictures_(CACHE_CAPACITY)
++{
++    setVisible(false);
++}
++
++Gallery::~Gallery() = default;
++
++void Gallery::place(const RectF& area, const RectF& symbols)
++{
++    area_ = area;
++    symbols_ = symbols;
++    const RectF all(std::min(area.left, symbols.left), std::min(area.top, symbols.top),
++                    std::max(area.right, symbols.right), std::max(area.bottom, symbols.bottom));
++    const Rect rect = toRect(all);
++    setPos(rect.getOrigin());
++    resize(rect.getSize());
++    setVisible(true);
++    table_.setVisible(!isChosen());
++    isPlaced_ = true;
++}
++
++void Gallery::hide()
++{
++    drag_.reset();
++    setVisible(false);
++    setPos(DrawPoint(0, 0));
++    resize(Extent(0, 0));
++    isPlaced_ = false;
++}
++
++RectF Gallery::getArea() const
++{
++    return moved(area_, getParent()->getDrawPos());
++}
++
++Layout Gallery::getLayout() const
++{
++    const RectF area = getArea();
++    const RectF tiles(area.left, area.top, std::max(area.left, area.right - SCROLL_STRIP_WIDTH), area.bottom);
++    return Layout(tiles, NormalFont ? static_cast<float>(NormalFont->getHeight()) : 1.f);
++}
++
++unsigned Gallery::getNumTileRows(const Layout& layout) const
++{
++    const unsigned columns = layout.getNumColumns();
++    return (table_.getNumRows() + columns - 1u) / columns;
++}
++
++RectF Gallery::getScrollStrip() const
++{
++    const RectF area = getArea();
++    const Layout layout = getLayout();
++    const RectF lastRow = layout.getTile((layout.getNumVisibleRows() - 1u) * layout.getNumColumns());
++    return RectF(std::max(area.left, area.right - SCROLL_STRIP_WIDTH), area.top, area.right,
++                 std::min(area.bottom, lastRow.bottom));
++}
++
++std::optional<RectF> Gallery::getScrollHandle() const
++{
++    const Layout layout = getLayout();
++    const unsigned numTileRows = getNumTileRows(layout);
++    if(numTileRows <= layout.getNumVisibleRows())
++        return std::nullopt;
++    return uiTable::getScrollHandle(getScrollStrip(), numTileRows, layout.getNumVisibleRows(),
++                                    firstRow_ / layout.getNumColumns());
++}
++
++std::pair<RectF, RectF> Gallery::getSymbols() const
++{
++    const RectF all = moved(symbols_, getParent()->getDrawPos());
++    const float middle = (all.left + all.right) / 2.f;
++    return {RectF(all.left, all.top, middle, all.bottom), RectF(middle, all.top, all.right, all.bottom)};
++}
++
++std::optional<unsigned> Gallery::getRowAt(const Position& pos) const
++{
++    const Layout layout = getLayout();
++    const unsigned numTiles = layout.getNumVisibleRows() * layout.getNumColumns();
++    for(unsigned i = 0; i < numTiles && firstRow_ + i < table_.getNumRows(); ++i)
++    {
++        if(contains(layout.getTile(i), pos))
++            return firstRow_ + i;
++    }
++    return std::nullopt;
++}
++
++bool Gallery::msgLeftDown(const MouseCoords& mc)
++{
++    const auto [tableSymbol, gallerySymbol] = getSymbols();
++    if(contains(tableSymbol, mc.pos) || contains(gallerySymbol, mc.pos))
++    {
++        choose(contains(gallerySymbol, mc.pos));
++        table_.setVisible(!isChosen());
++        return true;
++    }
++    if(!isChosen() || !contains(getArea(), mc.pos))
++        return false;
++    if(contains(getScrollStrip(), mc.pos))
++        clickScrollStrip(mc.pos);
++    else if(const std::optional<unsigned> row = getRowAt(mc.pos))
++        table_.setSelection(*row);
++    return true;
++}
++
++void Gallery::clickScrollStrip(const Position& pos)
++{
++    const std::optional<RectF> handle = getScrollHandle();
++    if(!handle)
++        return;
++    const Layout layout = getLayout();
++    const float lineHeight = NormalFont ? static_cast<float>(NormalFont->getHeight()) : 1.f;
++    const float middle = (handle->top + handle->bottom) / 2.f;
++    const float half = std::max(handle->getHeight(), MIN_HANDLE_LINES * lineHeight) / 2.f;
++    const auto y = static_cast<float>(pos.y);
++    const int step = static_cast<int>(std::max(1u, layout.getNumVisibleRows() / 2u));
++    if(y < middle - half)
++        scroll(-step);
++    else if(y > middle + half)
++        scroll(step);
++    else
++        drag_.emplace(pos.y, firstRow_ / layout.getNumColumns());
++}
++
++bool Gallery::msgMouseMove(const MouseCoords& mc)
++{
++    if(!drag_)
++        return false;
++    if(!isChosen())
++    {
++        drag_.reset();
++        return false;
++    }
++    // The handle follows the mouse: the strip stands for all rows of tiles
++    const float height = getScrollStrip().getHeight();
++    if(height <= 0.f)
++        return true;
++    const auto moved = static_cast<float>(mc.pos.y - drag_->first);
++    const auto rows = static_cast<int>(std::round(moved / height * static_cast<float>(getNumTileRows(getLayout()))));
++    scrollTo(static_cast<int>(drag_->second) + rows);
++    return true;
++}
++
++bool Gallery::msgLeftUp(const MouseCoords& mc)
++{
++    if(drag_)
++    {
++        drag_.reset();
++        return true;
++    }
++    if(!isChosen() || !mc.dbl_click || !contains(getArea(), mc.pos))
++        return false;
++    // A double click on the chosen map starts it, as in the table
++    const std::optional<unsigned> row = getRowAt(mc.pos);
++    if(row && table_.getSelection() == row)
++        getParent()->msgTableChooseItem(table_.getID(), *row);
++    return true;
++}
++
++bool Gallery::msgWheelUp(const MouseCoords& mc)
++{
++    if(!isChosen() || !contains(getArea(), mc.pos))
++        return false;
++    scroll(-1);
++    return true;
++}
++
++bool Gallery::msgWheelDown(const MouseCoords& mc)
++{
++    if(!isChosen() || !contains(getArea(), mc.pos))
++        return false;
++    scroll(1);
++    return true;
++}
++
++void Gallery::scroll(const int rows)
++{
++    scrollTo(static_cast<int>(firstRow_ / getLayout().getNumColumns()) + rows);
++}
++
++void Gallery::scrollTo(const int tileRow)
++{
++    const Layout layout = getLayout();
++    const unsigned numTileRows = getNumTileRows(layout);
++    const unsigned lastFirst = numTileRows > layout.getNumVisibleRows() ? numTileRows - layout.getNumVisibleRows() : 0u;
++    firstRow_ = static_cast<unsigned>(std::clamp(tileRow, 0, static_cast<int>(lastFirst))) * layout.getNumColumns();
++}
++
++void Gallery::followSelection()
++{
++    const std::optional<unsigned>& selection = table_.getSelection();
++    if(selection == followed_)
++        return;
++    followed_ = selection;
++    const Layout layout = getLayout();
++    const unsigned columns = layout.getNumColumns();
++    const unsigned visible = layout.getNumVisibleRows() * columns;
++    if(firstRow_ >= table_.getNumRows())
++        firstRow_ = 0;
++    if(!selection)
++        return;
++    if(*selection < firstRow_)
++        firstRow_ = *selection / columns * columns;
++    else if(*selection >= firstRow_ + visible)
++        firstRow_ = (*selection / columns + 1u - layout.getNumVisibleRows()) * columns;
++}
++
++void Gallery::drawImpl()
++{
++    if(!isPlaced_ || !NormalFont)
++        return;
++    drawSymbols();
++    if(!isChosen())
++        return;
++    followSelection();
++    const float alpha = uiTheme::getEntranceAlpha();
++    const Layout layout = getLayout();
++    const unsigned numTiles = layout.getNumVisibleRows() * layout.getNumColumns();
++    unsigned numNew = 0;
++    for(unsigned i = 0; i < numTiles && firstRow_ + i < table_.getNumRows(); ++i)
++    {
++        const unsigned row = firstRow_ + i;
++        const RectF tile = layout.getTile(i);
++        const bool isChosenRow = table_.getSelection() == row;
++        if(isChosenRow)
++            uiPainter::fillRect(tile, tok::withAlpha(BRONZE_LIGHT, CHOSEN_ALPHA * alpha));
++        uiPainter::strokeRoundRect(uiPainter::snap(tile, uiPainter::getScale()), 0.f, tok::LINE_WIDTH,
++                                   tok::withAlpha(BRONZE_LIGHT, (isChosenRow ? 1.f : EDGE_ALPHA) * alpha));
++        // The picture keeps the aspect of the map, its width scaled for the triangles of the nodes
++        const std::string& path = table_.getItemText(row, columns_.path);
++        PreviewMinimap* picture = pictures_.find(path);
++        if(!picture && numNew < NEW_PICTURES_PER_FRAME)
++        {
++            ++numNew;
++            picture = pictures_.make(path);
++        }
++        const RectF room = layout.getPicture(tile);
++        if(picture && prodOfComponents(picture->getMapSize()) > 0)
++        {
++            const auto mapWidth = static_cast<float>(picture->getMapSize().x * MINIMAP_SCALE_X);
++            const auto mapHeight = static_cast<float>(picture->getMapSize().y);
++            const float scale = std::min(room.getWidth() / mapWidth, room.getHeight() / mapHeight);
++            const float width = mapWidth * scale;
++            const float height = mapHeight * scale;
++            const float left = (room.left + room.right - width) / 2.f;
++            const float top = (room.top + room.bottom - height) / 2.f;
++            picture->draw(toRect(RectF(left, top, left + width, top + height)));
++        }
++        const float textRoom = room.getWidth();
++        const unsigned textColor = tok::toArgb(tok::withAlpha(tok::TEXT, alpha));
++        const auto middleX = static_cast<int>(std::round((tile.left + tile.right) / 2.f));
++        uiTable::drawFineText(*NormalFont, DrawPoint(middleX, static_cast<int>(layout.getNameMiddle(tile))),
++                              table_.getItemText(row, columns_.name), FontStyle::CENTER | FontStyle::VCENTER, textColor,
++                              textRoom);
++        const std::string facts =
++          table_.getItemText(row, columns_.players) + MIDDLE_DOT + table_.getItemText(row, columns_.size);
++        uiTable::drawFineText(*NormalFont, DrawPoint(middleX, static_cast<int>(layout.getFactsMiddle(tile))), facts,
++                              FontStyle::CENTER | FontStyle::VCENTER,
++                              tok::toArgb(tok::withAlpha(tok::TEXT_QUIET, alpha)), textRoom);
++    }
++    uiTable::drawScrollBar(getScrollStrip(), getNumTileRows(layout), layout.getNumVisibleRows(),
++                           firstRow_ / layout.getNumColumns());
++}
++
++void Gallery::drawSymbols() const
++{
++    const float alpha = uiTheme::getEntranceAlpha();
++    const RectF visible = uiMenuTree::getVisible(getParent()->getSize());
++    const auto [tableSymbol, gallerySymbol] = getSymbols();
++    const bool isGallery = isChosen();
++    for(const auto& [rect, symbol, isOn] :
++        {std::tuple<RectF, uiMenuTree::Symbol, bool>{tableSymbol, uiMenuTree::Symbol::List, !isGallery},
++         std::tuple<RectF, uiMenuTree::Symbol, bool>{gallerySymbol, uiMenuTree::Symbol::Grid, isGallery}})
++    {
++        const tok::Rgba color =
++          tok::withAlpha(isOn ? BRONZE_LIGHT : tok::TEXT_QUIET, (isOn ? 1.f : SYMBOL_OFF_ALPHA) * alpha);
++        if(isOn)
++            uiPainter::strokeRoundRect(uiPainter::snap(rect, uiPainter::getScale()), 0.f, tok::LINE_WIDTH, color);
++        uiMenuTree::drawSymbol(symbol, visible, (rect.left + rect.right) / 2.f, (rect.top + rect.bottom) / 2.f, color);
++    }
++}
++
++} // namespace graphicsMod::uiMapGallery
+diff --git a/libs/s25main/graphicsMod/ui/UiMapGallery.h b/libs/s25main/graphicsMod/ui/UiMapGallery.h
+new file mode 100644
+index 000000000..25a77d406
+--- /dev/null
++++ b/libs/s25main/graphicsMod/ui/UiMapGallery.h
+@@ -0,0 +1,142 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "UiPainter.h"
++#include "Window.h"
++#include <list>
++#include <memory>
++#include <string>
++#include <utility>
++
++class ctrlTable;
++class PreviewMinimap;
++
++/// The maps of the selection of maps as pictures instead of a table: a tile for each row of the table with the drawn
++/// map, its name and below it the players and the size. The tiles show the rows of the table in its order, a click
++/// chooses the row of the table and a double click starts it, as in the table. The wheel of the mouse, or a click on or
++/// a drag of the thin bar at the right as at a table, scrolls the rows of tiles. Two symbols above it switch between
++/// the table and the pictures; the choice is kept (switch ui_map_gallery).
++namespace graphicsMod::uiMapGallery {
++
++/// The pictures are chosen instead of the table
++bool isChosen();
++void choose(bool isGallery);
++
++/// Columns of the table the tiles show
++struct Columns
++{
++    unsigned name;
++    unsigned players;
++    unsigned size;
++    /// Path of the map file
++    unsigned path;
++};
++
++/// Places of the tiles in units of the desktop
++class Layout
++{
++public:
++    /// area: room of the tiles; lineHeight: height of the text of the controls
++    Layout(const uiPainter::RectF& area, float lineHeight);
++
++    unsigned getNumColumns() const { return numColumns_; }
++    /// Rows of tiles that fit into the area, at least one
++    unsigned getNumVisibleRows() const;
++    /// The tile at the place in the area, counting from the first visible one
++    uiPainter::RectF getTile(unsigned visibleIndex) const;
++    /// The picture of the map in a tile and the middle of its two lines below it
++    uiPainter::RectF getPicture(const uiPainter::RectF& tile) const;
++    float getNameMiddle(const uiPainter::RectF& tile) const;
++    float getFactsMiddle(const uiPainter::RectF& tile) const;
++
++private:
++    uiPainter::RectF area_;
++    float lineHeight_;
++    unsigned numColumns_;
++    unsigned numRows_;
++    float tileWidth_;
++    float tileHeight_;
++};
++
++/// Pictures of maps drawn from their files, the last ones used kept
++class PictureCache
++{
++public:
++    explicit PictureCache(unsigned capacity);
++    ~PictureCache();
++    PictureCache(const PictureCache&) = delete;
++    PictureCache& operator=(const PictureCache&) = delete;
++
++    /// The picture of the map file, nullptr while it is not made or if the file cannot be read
++    PreviewMinimap* find(const std::string& path);
++    /// Makes the picture of the map file (reads the file), nullptr if it cannot be read
++    PreviewMinimap* make(const std::string& path);
++    unsigned size() const { return static_cast<unsigned>(pictures_.size()); }
++
++private:
++    unsigned capacity_;
++    /// Most recently used first; nullptr for files that cannot be read
++    std::list<std::pair<std::string, std::unique_ptr<PreviewMinimap>>> pictures_;
++};
++
++/// The tiles and the two symbols to switch between the table and the pictures, as a control of the desktop placed
++/// over the table and the line above it
++class Gallery : public Window
++{
++public:
++    Gallery(Window* parent, unsigned id, ctrlTable& table, Columns columns);
++    ~Gallery() override;
++
++    /// Places the tiles in the area and the symbols right in the line above it (units of the desktop); the table
++    /// is hidden while the pictures are chosen
++    void place(const uiPainter::RectF& area, const uiPainter::RectF& symbols);
++    /// Back to the table, as without the new menus
++    void hide();
++
++    /// Rectangles of the two symbols: the table and the pictures (units of the screen)
++    std::pair<uiPainter::RectF, uiPainter::RectF> getSymbols() const;
++    unsigned getFirstRow() const { return firstRow_; }
++    /// The strip at the right of the tiles with the bar of the scroll position, and its handle while not all tiles
++    /// are visible (units of the screen)
++    uiPainter::RectF getScrollStrip() const;
++    std::optional<uiPainter::RectF> getScrollHandle() const;
++
++    bool msgLeftDown(const MouseCoords& mc) override;
++    bool msgLeftUp(const MouseCoords& mc) override;
++    bool msgMouseMove(const MouseCoords& mc) override;
++    bool msgWheelUp(const MouseCoords& mc) override;
++    bool msgWheelDown(const MouseCoords& mc) override;
++
++protected:
++    void drawImpl() override;
++
++private:
++    Layout getLayout() const;
++    uiPainter::RectF getArea() const;
++    std::optional<unsigned> getRowAt(const Position& pos) const;
++    /// Rows of tiles of all maps
++    unsigned getNumTileRows(const Layout& layout) const;
++    /// A click on the strip: the handle is dragged, above or below it scrolls by half the visible rows
++    void clickScrollStrip(const Position& pos);
++    void scroll(int rows);
++    void scrollTo(int tileRow);
++    /// Scrolls so that the chosen row is visible after it changed
++    void followSelection();
++    void drawSymbols() const;
++
++    ctrlTable& table_;
++    Columns columns_;
++    uiPainter::RectF area_{0.f, 0.f, 0.f, 0.f};
++    uiPainter::RectF symbols_{0.f, 0.f, 0.f, 0.f};
++    bool isPlaced_ = false;
++    unsigned firstRow_ = 0;
++    std::optional<unsigned> followed_;
++    /// While the handle is dragged: the place where it was caught and the first row of tiles then
++    std::optional<std::pair<int, unsigned>> drag_;
++    PictureCache pictures_;
++};
++
++} // namespace graphicsMod::uiMapGallery
+diff --git a/libs/s25main/graphicsMod/ui/UiMenuTree.h b/libs/s25main/graphicsMod/ui/UiMenuTree.h
+index cd7507131..d233c46bd 100644
+--- a/libs/s25main/graphicsMod/ui/UiMenuTree.h
++++ b/libs/s25main/graphicsMod/ui/UiMenuTree.h
+@@ -102,7 +102,23 @@ enum class Symbol
+     Vikings,
+     Japanese,
+     Africans,
+-    Babylonians
++    Babylonians,
++    /// Quill: own maps
++    Quill,
++    /// Three waves: maps for seafaring
++    Waves,
++    /// Three dots: other maps
++    Dots,
++    /// Die: random map
++    Dice,
++    /// Arrow to the right: continue
++    Forward,
++    /// Plus in a circle: more to add
++    Plus,
++    /// Lines with a dot: show as a table
++    List,
++    /// Four tiles: show as pictures
++    Grid
+ };
+ /// Width of the symbol and the gap before the text, in units of the desktop
+ float getSymbolWidth(const uiPainter::RectF& visible);
+diff --git a/libs/s25main/graphicsMod/ui/UiTable.cpp b/libs/s25main/graphicsMod/ui/UiTable.cpp
+index 0570f7e24..121b8e1e3 100644
+--- a/libs/s25main/graphicsMod/ui/UiTable.cpp
++++ b/libs/s25main/graphicsMod/ui/UiTable.cpp
+@@ -229,21 +229,35 @@ bool draw(const View& view)
+              tok::withAlpha(BRONZE_LIGHT, RULE_ALPHA * alpha));
+ 
+     // A thin bar for the scroll position in the place of the scroll bar, which still takes the clicks
+-    if(view.numRows > view.numVisibleRows && view.numRows > 0u)
+-    {
+-        const float x = (right + static_cast<float>(view.area.right)) / 2.f;
+-        const float height = tableBottom - contentTop;
+-        uiPainter::fillRoundRect(
+-          RectF(x - SCROLL_TRACK_WIDTH / 2.f, contentTop, x + SCROLL_TRACK_WIDTH / 2.f, tableBottom),
+-          SCROLL_TRACK_WIDTH / 2.f, tok::withAlpha(BRONZE_LIGHT, SCROLL_TRACK_ALPHA * alpha));
+-        const float part = static_cast<float>(view.numVisibleRows) / static_cast<float>(view.numRows);
+-        const float start = static_cast<float>(view.firstRow) / static_cast<float>(view.numRows);
+-        const float thumbTop = contentTop + start * height;
+-        uiPainter::fillRoundRect(RectF(x - SCROLL_THUMB_WIDTH / 2.f, thumbTop, x + SCROLL_THUMB_WIDTH / 2.f,
+-                                       std::min(tableBottom, thumbTop + part * height)),
+-                                 SCROLL_THUMB_WIDTH / 2.f, tok::withAlpha(BRONZE_LIGHT, SCROLL_THUMB_ALPHA * alpha));
+-    }
++    drawScrollBar(RectF(right, contentTop, static_cast<float>(view.area.right), tableBottom), view.numRows,
++                  view.numVisibleRows, view.firstRow);
+     return true;
+ }
+ 
++RectF getScrollHandle(const RectF& strip, const unsigned numRows, const unsigned numVisibleRows,
++                      const unsigned firstRow)
++{
++    if(numRows == 0u)
++        return RectF(strip.left, strip.top, strip.right, strip.bottom);
++    const float height = strip.getHeight();
++    const float part = static_cast<float>(numVisibleRows) / static_cast<float>(numRows);
++    const float start = static_cast<float>(firstRow) / static_cast<float>(numRows);
++    const float top = strip.top + start * height;
++    return RectF(strip.left, top, strip.right, std::min(strip.bottom, top + part * height));
++}
++
++void drawScrollBar(const RectF& strip, const unsigned numRows, const unsigned numVisibleRows, const unsigned firstRow)
++{
++    if(numRows <= numVisibleRows)
++        return;
++    const float alpha = uiTheme::getEntranceAlpha();
++    const float x = (strip.left + strip.right) / 2.f;
++    uiPainter::fillRoundRect(RectF(x - SCROLL_TRACK_WIDTH / 2.f, strip.top, x + SCROLL_TRACK_WIDTH / 2.f, strip.bottom),
++                             SCROLL_TRACK_WIDTH / 2.f, tok::withAlpha(BRONZE_LIGHT, SCROLL_TRACK_ALPHA * alpha));
++    const RectF handle = getScrollHandle(strip, numRows, numVisibleRows, firstRow);
++    uiPainter::fillRoundRect(
++      RectF(x - SCROLL_THUMB_WIDTH / 2.f, handle.top, x + SCROLL_THUMB_WIDTH / 2.f, handle.bottom),
++      SCROLL_THUMB_WIDTH / 2.f, tok::withAlpha(BRONZE_LIGHT, SCROLL_THUMB_ALPHA * alpha));
++}
++
+ } // namespace graphicsMod::uiTable
+diff --git a/libs/s25main/graphicsMod/ui/UiTable.h b/libs/s25main/graphicsMod/ui/UiTable.h
+index 2928c9edd..2558dc30a 100644
+--- a/libs/s25main/graphicsMod/ui/UiTable.h
++++ b/libs/s25main/graphicsMod/ui/UiTable.h
+@@ -6,6 +6,7 @@
+ 
+ #include "DrawPoint.h"
+ #include "Rect.h"
++#include "UiPainter.h"
+ #include "ogl/FontStyle.h"
+ #include <functional>
+ #include <optional>
+@@ -61,4 +62,11 @@ struct View
+ /// Draws the table as a ledger, false while it is not shown: the table draws itself then
+ bool draw(const View& view);
+ 
++/// The handle of the scroll position in a strip at the right of rows (units of the screen): it covers the visible
++/// rows over the whole width of the strip
++uiPainter::RectF getScrollHandle(const uiPainter::RectF& strip, unsigned numRows, unsigned numVisibleRows,
++                                 unsigned firstRow);
++/// Draws the scroll position as a thin bar in the middle of the strip, nothing while all rows are visible
++void drawScrollBar(const uiPainter::RectF& strip, unsigned numRows, unsigned numVisibleRows, unsigned firstRow);
++
+ } // namespace graphicsMod::uiTable

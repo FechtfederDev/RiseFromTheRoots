@@ -1,0 +1,1556 @@
+From 18d0135f9666075329efb6d78d66fb270b68779a Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 015/677] Graphics mod: ground detail layer (base, styles,
+ matte, paint)
+
+---
+ libs/s25main/graphicsMod/RegisterFamilies.inc |   1 +
+ libs/s25main/graphicsMod/TerrainDetail.cpp    | 530 ++++++++++++++++++
+ libs/s25main/graphicsMod/TerrainDetail.h      | 142 +++++
+ .../s25main/graphicsMod/TerrainDetailBase.cpp |  43 ++
+ libs/s25main/graphicsMod/TerrainDetailBase.h  |  42 ++
+ libs/s25main/graphicsMod/TerrainMatte.cpp     | 224 ++++++++
+ libs/s25main/graphicsMod/TerrainMatte.h       |  61 ++
+ libs/s25main/graphicsMod/TerrainPaint.cpp     | 211 +++++++
+ libs/s25main/graphicsMod/TerrainPaint.h       |  50 ++
+ .../graphicsMod/terrain/TerrainDetail.glsl    | 136 +++++
+ libs/s25main/graphicsMod/terrain/switches.inc |  18 +
+ 11 files changed, 1458 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/TerrainDetail.cpp
+ create mode 100644 libs/s25main/graphicsMod/TerrainDetail.h
+ create mode 100644 libs/s25main/graphicsMod/TerrainDetailBase.cpp
+ create mode 100644 libs/s25main/graphicsMod/TerrainDetailBase.h
+ create mode 100644 libs/s25main/graphicsMod/TerrainMatte.cpp
+ create mode 100644 libs/s25main/graphicsMod/TerrainMatte.h
+ create mode 100644 libs/s25main/graphicsMod/TerrainPaint.cpp
+ create mode 100644 libs/s25main/graphicsMod/TerrainPaint.h
+ create mode 100644 libs/s25main/graphicsMod/terrain/TerrainDetail.glsl
+ create mode 100644 libs/s25main/graphicsMod/terrain/switches.inc
+
+diff --git a/libs/s25main/graphicsMod/RegisterFamilies.inc b/libs/s25main/graphicsMod/RegisterFamilies.inc
+index 4f0a7b660..abe8f0d54 100644
+--- a/libs/s25main/graphicsMod/RegisterFamilies.inc
++++ b/libs/s25main/graphicsMod/RegisterFamilies.inc
+@@ -6,3 +6,4 @@
+ // of the keys; within a tab of the developer menu it is the order of the rows.
+ #include "graphicsMod/main/switches.inc"
+ #include "graphicsMod/sprites/switches.inc"
++#include "graphicsMod/terrain/switches.inc"
+diff --git a/libs/s25main/graphicsMod/TerrainDetail.cpp b/libs/s25main/graphicsMod/TerrainDetail.cpp
+new file mode 100644
+index 000000000..737a0b948
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainDetail.cpp
+@@ -0,0 +1,530 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "TerrainDetail.h"
++#include "Register.h"
++#include "TerrainMatte.h"
++#include "TerrainPaint.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <cmath>
++#include <string>
++
++namespace graphicsMod::terrainDetail {
++namespace reg = graphicsMod::reg;
++
++namespace {
++    const graphicsMod::glsl::Source DETAIL_GLSL("terrain/TerrainDetail.glsl");
++
++    // BEGIN TERRAIN DETAIL WEIGHTS (parsed by external benchmarks)
++    // {patches, lichen} per Kind
++    constexpr std::array<Weights, NUM_KINDS> WEIGHTS = {{
++      {0.f, 0.f},    // None
++      {0.20f, 0.f},  // Meadow
++      {0.20f, 0.f},  // Steppe
++      {0.25f, 0.f},  // Dry
++      {0.28f, 0.4f}, // Rock
++      {0.12f, 0.f},  // Sand
++    }};
++    // END TERRAIN DETAIL WEIGHTS
++    // Weights times this per level
++    constexpr std::array<float, MAX_LEVEL + 1> LEVEL_GAINS = {{0.f, 0.6f, 1.f, 1.5f}};
++    // Per style: factor of the fine and the coarse terms, share of the detail taken away in the calm zone
++    constexpr std::array<float, MAX_STYLE + 1> FINE_GAINS = {{1.f, 0.5f, 0.f, 0.5f}};
++    constexpr std::array<float, MAX_STYLE + 1> COARSE_GAINS = {{1.f, 0.75f, 0.f, 0.5f}};
++    constexpr std::array<float, MAX_STYLE + 1> CALM_ZONES = {{0.f, 0.7f, 0.6f, 0.2f}};
++    // Calm of a node next to occupied ones: per occupied neighbour, at most
++    constexpr float CALM_PER_NEIGHBOUR = 0.25f;
++    constexpr float CALM_NEIGHBOURS_MAX = 0.5f;
++    // Smooth magnification of the terrain texture per level (share of the interpolated texture, zoomed in)
++    constexpr std::array<float, MAX_LEVEL + 1> SMOOTHING = {{0.f, 0.5f, 0.8f, 1.f}};
++    // Zoom: full up to ZOOM_NEAR world pixels per screen pixel, ZOOM_FAR_GAIN from ZOOM_FAR on (zoom 0.5 = 2)
++    constexpr float ZOOM_NEAR = 0.6f;
++    constexpr float ZOOM_FAR = 2.f;
++    constexpr float ZOOM_FAR_GAIN = 0.3f;
++    // Softening of the dithering of the texture zoomed in (setting terrain_zoom_soft, per level): share of the mean of
++    // the taps, widening of the taps at the closest zoom (zoom 3 shows one texel as 3 x 3 screen pixels)
++    constexpr std::array<float, MAX_ZOOM_SOFT + 1> ZOOM_SOFT_STRENGTH = {{0.f, 0.5f, 0.8f, 1.f}};
++    constexpr std::array<float, MAX_ZOOM_SOFT + 1> ZOOM_SOFT_WIDENING = {{1.f, 1.f, 1.5f, 2.f}};
++
++    // BEGIN TERRAIN DETAIL LAYERS (parsed by external benchmarks)
++    // Fine: about a third of a world pixel per texel (one screen pixel at zoom 3), on the screen as square (y in ground
++    // pixels is sqrt(3) times the screen), not rotated so the blades stand upright; middle and coarse rotated by 18.4
++    // and -26.6 degrees, isotropic on the ground. The middle layer is unused, the shader samples
++    // the fine and the coarse one
++    constexpr std::array<Layer, NUM_LAYERS> LAYERS = {{
++      {{{0.34f, 0.5889f}}, {{1, 0, 0, 1}}},
++      {{{0.6f, 0.6f}}, {{3, 1, -1, 3}}},
++      {{{1.6f, 1.6f}}, {{2, -1, 1, 2}}},
++    }};
++    // END TERRAIN DETAIL LAYERS
++    constexpr math::GridHash gridHash(math::HASH_KEYS_B);
++
++    /// Channel with mean 0.5 and standard deviation sd (clamped to 0..1)
++    void normalize(std::vector<float>& c, float sd)
++    {
++        double mean = 0., sq = 0.;
++        for(const float v : c)
++            mean += v;
++        mean /= static_cast<double>(c.size());
++        for(const float v : c)
++            sq += (v - mean) * (v - mean);
++        const double s = std::sqrt(sq / static_cast<double>(c.size()));
++        for(float& v : c)
++            v = std::clamp(static_cast<float>(0.5 + (v - mean) / std::max(s, 1e-6) * sd), 0.f, 1.f);
++    }
++
++    /// Grains: white noise, smoothed with 1-2-1 in both directions (wraps around)
++    std::vector<float> makeGrain(unsigned n)
++    {
++        std::vector<float> w(n * n), t(n * n);
++        for(unsigned y = 0; y < n; y++)
++            for(unsigned x = 0; x < n; x++)
++                w[y * n + x] = gridHash.unit(x, y, 1);
++        for(unsigned y = 0; y < n; y++)
++            for(unsigned x = 0; x < n; x++)
++                t[y * n + x] = 0.25f * w[y * n + math::wrapIndex(int(x) - 1, n)] + 0.5f * w[y * n + x]
++                               + 0.25f * w[y * n + math::wrapIndex(int(x) + 1, n)];
++        for(unsigned y = 0; y < n; y++)
++            for(unsigned x = 0; x < n; x++)
++                w[y * n + x] = 0.25f * t[math::wrapIndex(int(y) - 1, n) * n + x] + 0.5f * t[y * n + x]
++                               + 0.25f * t[math::wrapIndex(int(y) + 1, n) * n + x];
++        normalize(w, 0.2f);
++        return w;
++    }
++
++    struct Uniforms
++    {
++        unsigned program = 0;
++        GLint tex = -1, on = -1, uv0 = -1, uv2 = -1, mean = -1, patches = -1, w2 = -1;
++        GLint smooth = -1, texel = -1, texMax = -1, calm = -1;
++        GLint paintTex = -1, paintOn = -1, paintUv0 = -1, paintUv1 = -1, paintRelief = -1, paintMean = -1, paintW0 = -1,
++              paintW1 = -1, zoomSoft = -1;
++        GLint matteTex = -1, matteOn = -1, matteUv0 = -1, matteUv1 = -1, matteMean = -1, matteW0 = -1, matteW1 = -1,
++              matteDry = -1;
++    };
++
++    struct State
++    {
++        gl::Texture texture, paintTexture, matteTexture;
++        std::array<float, 4> means{}, paintMeans{}, matteMeans{};
++        Uniforms uniforms;
++        /// Share kept by the far zoom simplification (setFarKeep)
++        float farKeep = 1.f;
++    };
++    void releaseGl(bool /*contextCurrent*/);
++    State& state()
++    {
++        static State s;
++        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return s;
++    }
++    void releaseGl(bool /*contextCurrent*/)
++    {
++        State& s = state();
++        s.texture.reset();
++        s.paintTexture.reset();
++        s.matteTexture.reset();
++        s.uniforms = Uniforms{};
++    }
++
++    /// Texture of mipmap levels (level 0 of size x size first), repeating
++    gl::Texture createTexture(const std::vector<std::vector<uint8_t>>& levels, unsigned size)
++    {
++        gl::Texture texture;
++        texture.create();
++        GLint prev = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
++        glBindTexture(GL_TEXTURE_2D, texture.get());
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(levels.size() - 1));
++        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
++        for(unsigned l = 0; l < levels.size(); l++)
++        {
++            const auto n = static_cast<GLsizei>(std::max(size >> l, 1u));
++            glTexImage2D(GL_TEXTURE_2D, static_cast<GLint>(l), GL_RGBA8, n, n, 0, GL_RGBA, GL_UNSIGNED_BYTE,
++                         levels[l].data());
++        }
++        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev));
++        return texture;
++    }
++
++    GLuint getTexture()
++    {
++        State& s = state();
++        if(!s.texture.isValid())
++        {
++            const auto levels = makeTexture(DETAIL_TEXTURE_SIZE);
++            s.means = getChannelMeans(levels[0]);
++            s.texture = createTexture(levels, DETAIL_TEXTURE_SIZE);
++        }
++        return s.texture.get();
++    }
++
++    GLuint getPaintTexture()
++    {
++        State& s = state();
++        if(!s.paintTexture.isValid())
++        {
++            const auto levels = terrainPaint::makeTexture(terrainPaint::PAINT_TEXTURE_SIZE);
++            s.paintMeans = getChannelMeans(levels[0]);
++            s.paintTexture = createTexture(levels, terrainPaint::PAINT_TEXTURE_SIZE);
++        }
++        return s.paintTexture.get();
++    }
++
++    GLuint getMatteTexture()
++    {
++        State& s = state();
++        if(!s.matteTexture.isValid())
++        {
++            const auto levels = terrainMatte::makeTexture(terrainMatte::MATTE_TEXTURE_SIZE);
++            s.matteMeans = getChannelMeans(levels[0]);
++            s.matteTexture = createTexture(levels, terrainMatte::MATTE_TEXTURE_SIZE);
++        }
++        return s.matteTexture.get();
++    }
++
++    /// Binds a texture on a unit, the active unit stays
++    void bindOnUnit(GLuint texture, unsigned unit)
++    {
++        GLint active = GL_TEXTURE0;
++        glGetIntegerv(GL_ACTIVE_TEXTURE, &active);
++        glActiveTexture(GL_TEXTURE0 + unit);
++        glBindTexture(GL_TEXTURE_2D, texture);
++        glActiveTexture(static_cast<GLenum>(active));
++    }
++} // namespace
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::terrain_detail).maxValue);
++void setLevel(unsigned level)
++{
++    reg::set(reg::Key::terrain_detail, static_cast<int>(std::min(level, MAX_LEVEL)));
++}
++
++unsigned getLevel()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::terrain_detail));
++}
++
++static_assert(static_cast<int>(MAX_STYLE) == reg::entry(reg::Key::terrain_detail_style).maxValue);
++void setStyle(unsigned style)
++{
++    reg::set(reg::Key::terrain_detail_style, static_cast<int>(std::min(style, MAX_STYLE)));
++}
++
++unsigned getStyle()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::terrain_detail_style));
++}
++
++static_assert(static_cast<int>(MAX_ZOOM_SOFT) == reg::entry(reg::Key::terrain_zoom_soft).maxValue);
++void setZoomSoft(unsigned level)
++{
++    reg::set(reg::Key::terrain_zoom_soft, static_cast<int>(std::min(level, MAX_ZOOM_SOFT)));
++}
++
++unsigned getZoomSoft()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::terrain_zoom_soft));
++}
++
++float getZoomSoftStrength(unsigned level)
++{
++    return ZOOM_SOFT_STRENGTH[std::min(level, MAX_ZOOM_SOFT)];
++}
++
++float getZoomSoftWidening(unsigned level)
++{
++    return ZOOM_SOFT_WIDENING[std::min(level, MAX_ZOOM_SOFT)];
++}
++
++float getFineGain(unsigned style)
++{
++    return FINE_GAINS[std::min(style, MAX_STYLE)];
++}
++
++float getCoarseGain(unsigned style)
++{
++    return COARSE_GAINS[std::min(style, MAX_STYLE)];
++}
++
++float getCalmZone(unsigned style)
++{
++    return CALM_ZONES[std::min(style, MAX_STYLE)];
++}
++
++float getNodeCalm(bool occupied, unsigned occupiedNeighbours)
++{
++    if(occupied)
++        return 1.f;
++    return std::min(CALM_PER_NEIGHBOUR * static_cast<float>(occupiedNeighbours), CALM_NEIGHBOURS_MAX);
++}
++
++CalmScope::CalmScope(const float* data) : active_(data != nullptr)
++{
++    if(!active_)
++        return;
++    // (a client array: no buffer bound while the pointer is set, the pointer keeps that)
++    GLint prevBuffer = 0;
++    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &prevBuffer);
++    glBindBuffer(GL_ARRAY_BUFFER, 0);
++    glClientActiveTexture(GL_TEXTURE0 + CALM_UNIT);
++    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++    glTexCoordPointer(1, GL_FLOAT, 0, data);
++    glClientActiveTexture(GL_TEXTURE0);
++    glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(prevBuffer));
++}
++
++CalmScope::~CalmScope()
++{
++    if(!active_)
++        return;
++    glClientActiveTexture(GL_TEXTURE0 + CALM_UNIT);
++    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++    glClientActiveTexture(GL_TEXTURE0);
++}
++
++float getLevelGain(unsigned level)
++{
++    return LEVEL_GAINS[std::min(level, MAX_LEVEL)];
++}
++
++float getSmoothing(unsigned level)
++{
++    return SMOOTHING[std::min(level, MAX_LEVEL)];
++}
++
++void setFarKeep(float keep)
++{
++    state().farKeep = keep;
++}
++
++float getFarKeep()
++{
++    return state().farKeep;
++}
++
++bool isOn()
++{
++    return static_cast<unsigned>(reg::value(reg::Key::terrain_detail)) > 0;
++}
++
++Kind getKind(unsigned landscape, bool winter, uint8_t s2Id)
++{
++    switch(s2Id)
++    {
++        // Mountains (also in the winter world): none, they look like the original until the new look of the
++        // mountains (the rock detail reads as flat pebbles meters wide; Kind::Rock is kept)
++        case 0x01:
++        case 0x0B:
++        case 0x0C:
++        case 0x0D:
++        case 0x22: return Kind::None;
++        default: break;
++    }
++    // Winter: no detail
++    if(winter)
++        return Kind::None;
++    const bool wasteland = landscape == 1;
++    switch(s2Id)
++    {
++        // Meadows (with flowers) of the greenland, pastures of the wasteland (dry grass, Steppe); meadow on the
++        // mountains of the greenland, the cobbles at the lava of the wasteland (their own look, terrainLavaGround)
++        case 0x08:
++        case 0x09:
++        case 0x0A:
++        case 0x0F:
++        case 0x12: return wasteland ? Kind::Steppe : Kind::Meadow;
++        // Savannah and steppe, dark and light steppe of the wasteland
++        case 0x00:
++        case 0x0E: return wasteland ? Kind::Dry : Kind::Steppe;
++        // Desert, wasteland
++        case 0x04:
++        case 0x07: return wasteland ? Kind::Dry : Kind::Sand;
++        default: return Kind::None;
++    }
++}
++
++const Weights& getWeights(Kind kind)
++{
++    return WEIGHTS[std::min(static_cast<unsigned>(kind), NUM_KINDS - 1)];
++}
++
++float getZoomGain(float footprint)
++{
++    const float t = std::clamp((footprint - ZOOM_NEAR) / (ZOOM_FAR - ZOOM_NEAR), 0.f, 1.f);
++    return 1.f + (ZOOM_FAR_GAIN - 1.f) * t * t * (3.f - 2.f * t);
++}
++
++const std::array<Layer, NUM_LAYERS>& getLayers()
++{
++    return LAYERS;
++}
++
++std::array<float, 4> getUvMatrix(const Layer& layer, const std::array<float, 2>& periodPx)
++{
++    // uv = B * (p / period * cells): after one period of the map uv moves by B * cells, integers. A texel of the
++    // rotated lattice spans texel * sqrt(det) of p, so the number of cells per axis is the period over that times the
++    // size.
++    const auto& b = layer.lattice;
++    const float scale = std::sqrt(static_cast<float>(b[0] * b[3] - b[1] * b[2]));
++    std::array<float, 2> perPx;
++    for(unsigned i = 0; i < 2; i++)
++    {
++        const float cells =
++          std::max(1.f, std::round(periodPx[i] / (scale * layer.texelPx[i] * static_cast<float>(DETAIL_TEXTURE_SIZE))));
++        perPx[i] = periodPx[i] > 0.f ? cells / periodPx[i] : 0.f;
++    }
++    return {{b[0] * perPx[0], b[1] * perPx[1], b[2] * perPx[0], b[3] * perPx[1]}};
++}
++
++std::vector<std::vector<uint8_t>> makeTexture(unsigned size)
++{
++    // (channels g, b and a free)
++    const std::vector<float> free(size * size, 0.5f);
++    return makeMipmaps({{makeGrain(size), free, free, free}}, size);
++}
++
++std::array<float, 4> getChannelMeans(const std::vector<uint8_t>& level)
++{
++    std::array<double, 4> sum{};
++    const size_t n = level.size() / 4;
++    for(size_t i = 0; i < n; i++)
++        for(unsigned k = 0; k < 4; k++)
++            sum[k] += level[i * 4 + k];
++    std::array<float, 4> means;
++    for(unsigned k = 0; k < 4; k++)
++        means[k] = n ? static_cast<float>(sum[k] / static_cast<double>(n) / 255.) : 0.f;
++    return means;
++}
++
++const char* getGlsl()
++{
++    return DETAIL_GLSL;
++}
++
++bool apply(unsigned program, Kind kind, const std::array<float, 2>& periodPx, const std::array<float, 2>& textureExtent)
++{
++    State& s = state();
++    Uniforms& u = s.uniforms;
++    if(u.program != program)
++    {
++        u = Uniforms{};
++        u.program = program;
++        const auto loc = [&](const char* name) { return glGetUniformLocation(program, name); };
++        u.tex = loc("uDetailTex");
++        u.on = loc("uDetailOn");
++        u.uv0 = loc("uDetailUv0");
++        u.uv2 = loc("uDetailUv2");
++        u.mean = loc("uDetailMean");
++        u.patches = loc("uDetailPatches");
++        u.w2 = loc("uDetailW2");
++        u.smooth = loc("uDetailSmooth");
++        u.texel = loc("uDetailTexel");
++        u.texMax = loc("uDetailTexMax");
++        u.calm = loc("uDetailCalm");
++        u.paintTex = loc("uPaintTex");
++        u.paintOn = loc("uPaintOn");
++        u.paintUv0 = loc("uPaintUv0");
++        u.paintUv1 = loc("uPaintUv1");
++        u.paintRelief = loc("uPaintRelief");
++        u.paintMean = loc("uPaintMean");
++        u.paintW0 = loc("uPaintW0");
++        u.paintW1 = loc("uPaintW1");
++        u.zoomSoft = loc("uZoomSoft");
++        u.matteTex = loc("uMatteTex");
++        u.matteOn = loc("uMatteOn");
++        u.matteUv0 = loc("uMatteUv0");
++        u.matteUv1 = loc("uMatteUv1");
++        u.matteMean = loc("uMatteMean");
++        u.matteW0 = loc("uMatteW0");
++        u.matteW1 = loc("uMatteW1");
++        u.matteDry = loc("uMatteDry");
++    }
++    if(!isOn() || s.farKeep <= 0.f || kind == Kind::None || u.on < 0)
++    {
++        glUniform1f(u.on, 0.f);
++        glUniform1f(u.paintOn, 0.f);
++        glUniform1f(u.matteOn, 0.f);
++        return false;
++    }
++    bindOnUnit(getTexture(), TEXTURE_UNIT);
++    glUniform1i(u.tex, static_cast<GLint>(TEXTURE_UNIT));
++    glUniform1f(u.on, 1.f);
++    std::array<std::array<float, 4>, NUM_LAYERS> uv;
++    for(unsigned l = 0; l < NUM_LAYERS; l++)
++        uv[l] = getUvMatrix(LAYERS[l], periodPx);
++    glUniform4fv(u.uv0, 1, uv[0].data());
++    glUniform4fv(u.uv2, 1, uv[2].data());
++    glUniform4fv(u.mean, 1, s.means.data());
++    const Weights& w = getWeights(kind);
++    const float g = getLevelGain(getLevel()) * s.farKeep;
++    // Matte: its weights by kind (the sand stays clean: less grain, no matte terms)
++    const bool matte = getStyle() == static_cast<unsigned>(Style::Matte) && u.matteOn >= 0;
++    const terrainMatte::Weights& mw = terrainMatte::getWeights(kind);
++    const float grain = matte ? mw.grain : 1.f;
++    const float f = g * getFineGain(getStyle()) * grain, c = g * getCoarseGain(getStyle()) * grain;
++    glUniform1f(u.patches, w.patches * c);
++    glUniform4f(u.w2, w.lichen * f, ZOOM_FAR_GAIN, ZOOM_NEAR, ZOOM_FAR);
++    glUniform1f(u.calm, getCalmZone(getStyle()));
++    glUniform2f(u.zoomSoft, getZoomSoftStrength(getZoomSoft()) * (matte ? mw.zoomSoft : 1.f),
++                getZoomSoftWidening(getZoomSoft()));
++    const bool painted = getStyle() == static_cast<unsigned>(Style::Painted) && u.paintOn >= 0;
++    glUniform1f(u.paintOn, painted ? 1.f : 0.f);
++    if(painted)
++    {
++        bindOnUnit(getPaintTexture(), PAINT_TEXTURE_UNIT);
++        glUniform1i(u.paintTex, static_cast<GLint>(PAINT_TEXTURE_UNIT));
++        const auto& layers = terrainPaint::getLayers();
++        const auto p0 = getUvMatrix(layers[0], periodPx), p1 = getUvMatrix(layers[1], periodPx);
++        glUniform4fv(u.paintUv0, 1, p0.data());
++        glUniform4fv(u.paintUv1, 1, p1.data());
++        // Lit edge: one fine texel (square on the screen) away from the light, along the cast shadows of the objects
++        const std::array<float, 2> sun = frame::getSunOnScreen();
++        const float gx = -sun[0] * layers[0].texelPx[0], gy = -sun[1] * layers[0].texelPx[1];
++        glUniform4f(u.paintRelief, p0[0] * gx + p0[1] * gy, p0[2] * gx + p0[3] * gy, 0.f, 0.f);
++        glUniform4fv(u.paintMean, 1, s.paintMeans.data());
++        const terrainPaint::Weights& pw = terrainPaint::getWeights(kind);
++        glUniform4f(u.paintW0, pw.tone * g, pw.bevel * g, pw.grass * g, pw.pebbles * g);
++        glUniform4f(u.paintW1, pw.pebbleBevel * g, pw.patches * g, pw.toneCoarse * g,
++                    terrainPaint::getSoftening(getLevel()));
++    }
++    glUniform1f(u.matteOn, matte ? 1.f : 0.f);
++    if(matte)
++    {
++        bindOnUnit(getMatteTexture(), PAINT_TEXTURE_UNIT);
++        glUniform1i(u.matteTex, static_cast<GLint>(PAINT_TEXTURE_UNIT));
++        const auto& layers = terrainMatte::getLayers();
++        glUniform4fv(u.matteUv0, 1, getUvMatrix(layers[0], periodPx).data());
++        glUniform4fv(u.matteUv1, 1, getUvMatrix(layers[1], periodPx).data());
++        glUniform4fv(u.matteMean, 1, s.matteMeans.data());
++        glUniform4f(u.matteW0, mw.gaps * g, mw.gapsFine * g, mw.clumps * g, mw.sparse * g);
++        glUniform4f(u.matteW1, mw.tone * g, getCalmZone(getStyle()), 0.f, 0.f);
++        glUniform3fv(u.matteDry, 1, terrainMatte::getDryTint().data());
++    }
++    // Smooth magnification of the texture bound on unit 0 (only with its extent: terrain triangles, not the edges)
++    GLint texW = 0, texH = 0;
++    if(textureExtent[0] > 0.f && textureExtent[1] > 0.f)
++    {
++        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &texW);
++        glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &texH);
++    }
++    const bool smooth = texW > 0 && texH > 0;
++    glUniform1f(u.smooth, smooth ? getSmoothing(getLevel()) : 0.f);
++    glUniform2f(u.texel, smooth ? 1.f / static_cast<float>(texW) : 0.f, smooth ? 1.f / static_cast<float>(texH) : 0.f);
++    glUniform2f(u.texMax, smooth ? textureExtent[0] : 0.f, smooth ? textureExtent[1] : 0.f);
++    return true;
++}
++
++} // namespace graphicsMod::terrainDetail
+diff --git a/libs/s25main/graphicsMod/TerrainDetail.h b/libs/s25main/graphicsMod/TerrainDetail.h
+new file mode 100644
+index 000000000..23e8665ea
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainDetail.h
+@@ -0,0 +1,142 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "TerrainDetailBase.h"
++#include <array>
++#include <cstdint>
++#include <vector>
++
++/// Fine detail of the ground for the terrain surface shader of the graphics mod: a structure fixed to the world in
++/// screen resolution (patches of earth on meadows, steppe, dry land and the beach; none on the mountains for now)
++/// that only modulates the brightness of the terrain in the high
++/// frequency band. The colors of the original stay: the mean of the modulation is 0 on every scale. Next to the HD
++/// buildings (4 texels per world pixel) the original terrain looks coarser; this layer brings the
++/// ground towards the same density of detail. Zoomed in (zoom 3) it is finer and more visible, zoomed out (zoom 0.5)
++/// calm.
++///
++/// Display only, part of the terrain surface (terrainSurface::DrawScope draws it, own switch terrain_detail in the
++/// graphics mod settings). Game independent: the caller says which kind of ground a terrain is.
++///
++/// How: one tileable texture (DETAIL_TEXTURE_SIZE texels, R: grain; G, B and A free) with
++/// all mipmap levels, created on the CPU from an integer hash (the same on every platform). The shader samples it in
++/// three layers fixed to the world (fine, middle, coarse; each on a lattice whose number of repeats over the map is an
++/// integer, so it wraps with the map, the middle and coarse ones rotated so no layer lines up with another) and adds
++/// the channels with weights by the kind of ground. Mipmaps filter what is smaller than a screen pixel: no aliasing,
++/// no flicker when scrolling. The patches of the coarse layer and the lichen are what it shows.
++namespace graphicsMod::terrainDetail {
++
++/// Setting "terrain_detail": 0 off, 1 subtle, 2 default, 3 strong (MAX_LEVEL)
++constexpr unsigned DEFAULT_LEVEL = 2;
++void setLevel(unsigned level);
++unsigned getLevel();
++/// Far zoom simplification (FrameContext::farZoomKeep, set by the terrain hook per frame): share of the detail kept,
++/// 1 full, 0 none (drawn as with the detail off)
++void setFarKeep(float keep);
++float getFarKeep();
++/// Setting "terrain_detail_style": how busy the detail is next to the HD buildings (the realistic
++/// grain everywhere makes the picture restless next to the drawn buildings; the ground is calmer than objects)
++enum class Style : uint8_t
++{
++    Fine,    ///< grain in every layer as first introduced
++    Calm,    ///< fine grain and micro contrast halved, calm zone around objects on the ground (default)
++    Painted, ///< soft painted shapes instead of grain (terrainPaint), the dithering of the original smoothed
++    Matte    ///< full grain plus micro shadows and clumps of grass against the plastic sheen (terrainMatte), the
++             ///< dithering of the original not softened zoomed in
++};
++constexpr unsigned DEFAULT_STYLE = 1;
++constexpr unsigned MAX_STYLE = 3;
++void setStyle(unsigned style);
++unsigned getStyle();
++/// Setting "terrain_zoom_soft": softening of the dithering of the original texture zoomed in (up to a world pixel per
++/// screen pixel), independent of the style; 0 off (as before), 1 subtle, 2 default candidate (wider taps zoomed in), 3
++/// strong (the wasteland ground looks pixelated at a GUI scale of 300 % without it)
++constexpr unsigned MAX_ZOOM_SOFT = 3;
++void setZoomSoft(unsigned level);
++unsigned getZoomSoft();
++float getZoomSoftStrength(unsigned level);
++float getZoomSoftWidening(unsigned level);
++/// Factor of the fine terms (lichen) and of the coarse terms (patches) at a style
++float getFineGain(unsigned style);
++float getCoarseGain(unsigned style);
++/// Share of the detail taken away where the calm attribute is 1 (a node with a building, flag or road), 0: no calm zone
++float getCalmZone(unsigned style);
++/// Calm attribute per vertex: texture coordinate unit (x component) the terrain surface reads it from, 0 (full detail)
++/// where no array is bound
++constexpr unsigned CALM_UNIT = 6;
++/// Calm value of a node from whether the game shows something on it and on how many of its 6 neighbours
++float getNodeCalm(bool occupied, unsigned occupiedNeighbours);
++
++/// Factor of the weights at a level (0 at level 0)
++float getLevelGain(unsigned level);
++/// Share of the smoothly magnified terrain texture at a level (zoomed in; 0 at level 0)
++float getSmoothing(unsigned level);
++/// True if the detail is drawn with the terrain surface (level > 0; the terrain surface itself decides if it is shown)
++bool isOn();
++
++/// Kind of a terrain by its landscape (number in the original game: 0 greenland, 1 wasteland; winter: the winter
++/// world) and the number of the terrain in the original game (s2Id). Water, lava, swamp, snow, ice and the whole winter
++/// world get None, the pastures of the wasteland Steppe.
++Kind getKind(unsigned landscape, bool winter, uint8_t s2Id);
++
++/// Weights of the terms of the detail per kind (relative brightness change at +-1 of a term, before the level gain)
++struct Weights
++{
++    float patches; ///< patches of a few world pixels (coarse grain): earth, lichen
++    float lichen;  ///< lighter speckled patches (rock)
++};
++const Weights& getWeights(Kind kind);
++
++/// Brightness of the detail by the size of a screen pixel in world pixels (footprint): 1 zoomed in, calm zoomed out
++/// (zoom 1: 1 world pixel per screen pixel; zoom 3: 1/3; zoom 0.5: 2)
++float getZoomGain(float footprint);
++
++/// Size of the texture (texels per side) and its layers
++constexpr unsigned DETAIL_TEXTURE_SIZE = 256;
++constexpr unsigned NUM_LAYERS = 3;
++const std::array<Layer, NUM_LAYERS>& getLayers();
++/// Texture coordinates of a layer as a 2x2 matrix (row major) applied to the ground position: repeats of the texture
++/// over the map are integers (periodPx: size of the map in ground pixels), so the layer wraps with the map
++std::array<float, 4> getUvMatrix(const Layer& layer, const std::array<float, 2>& periodPx);
++
++/// Texture with all mipmap levels, level 0 first (RGBA, size >> level per side)
++std::vector<std::vector<uint8_t>> makeTexture(unsigned size = DETAIL_TEXTURE_SIZE);
++/// Mean of each channel of a level (0..1), subtracted by the shader so the mean of the detail is 0
++std::array<float, 4> getChannelMeans(const std::vector<uint8_t>& level);
++
++/// GLSL 1.20: uniforms and the functions float terrainDetail(vec2 ground, float footprint), the relative change of the
++/// brightness (with the style Painted from float terrainPaint(vec2 g)), vec3 terrainSmooth(...), the smoothly magnified
++/// texture, vec3 terrainSoft(...), the texture with the dithering of the original softened (style Painted), and vec3
++/// terrainMatte(vec3 color, vec2 ground, float footprint), the color with micro shadows, clumps and their tone (style
++/// Matte, uniform uMatteOn); placed in the fragment shader of the terrain surface before main
++const char* getGlsl();
++
++/// While drawing terrain: the calm attribute per vertex (one float per vertex, parallel to the vertex arrays drawn) on
++/// CALM_UNIT; nothing if data is nullptr
++class CalmScope
++{
++public:
++    explicit CalmScope(const float* data);
++    ~CalmScope();
++    CalmScope(const CalmScope&) = delete;
++    CalmScope& operator=(const CalmScope&) = delete;
++
++private:
++    bool active_;
++};
++
++/// Texture units of the detail texture and of the painted texture (style Painted) or the matte texture (style Matte,
++/// never both) while terrain is drawn
++constexpr unsigned TEXTURE_UNIT = 6;
++constexpr unsigned PAINT_TEXTURE_UNIT = 7;
++
++/// For terrainSurface::DrawScope: sets the uniforms of the detail of a kind in the current program (locations by
++/// name) and binds the texture on TEXTURE_UNIT. Returns false (uniform uDetailOn = 0) if off or kind None.
++/// textureExtent: largest texture coordinates of the terrain in the texture bound on unit 0 (its region in it); with
++/// it the texture is magnified smoothly zoomed in (terrainSmooth in the GLSL), {0, 0}: not (e.g. edge textures)
++bool apply(unsigned program, Kind kind, const std::array<float, 2>& periodPx,
++           const std::array<float, 2>& textureExtent = {{0.f, 0.f}});
++
++} // namespace graphicsMod::terrainDetail
+diff --git a/libs/s25main/graphicsMod/TerrainDetailBase.cpp b/libs/s25main/graphicsMod/TerrainDetailBase.cpp
+new file mode 100644
+index 000000000..c8ae178dc
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainDetailBase.cpp
+@@ -0,0 +1,43 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "TerrainDetailBase.h"
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++namespace graphicsMod::terrainDetail {
++
++std::vector<std::vector<uint8_t>> makeMipmaps(const std::array<std::vector<float>, 4>& channels, unsigned size)
++{
++    std::vector<std::vector<float>> level(4);
++    for(unsigned k = 0; k < 4; k++)
++        level[k] = channels[k];
++    std::vector<std::vector<uint8_t>> result;
++    for(unsigned n = size; n >= 1; n /= 2)
++    {
++        std::vector<uint8_t> data(static_cast<size_t>(n) * n * 4);
++        for(unsigned i = 0; i < n * n; i++)
++            for(unsigned k = 0; k < 4; k++)
++                data[i * 4 + k] = static_cast<uint8_t>(std::lround(std::clamp(level[k][i], 0.f, 1.f) * 255.f));
++        result.push_back(std::move(data));
++        if(n == 1)
++            break;
++        // Next level: mean of 2 x 2 (in float, so the mean stays the same on every level)
++        const unsigned h = n / 2;
++        for(unsigned k = 0; k < 4; k++)
++        {
++            std::vector<float> next(static_cast<size_t>(h) * h);
++            for(unsigned y = 0; y < h; y++)
++                for(unsigned x = 0; x < h; x++)
++                    next[y * h + x] = 0.25f
++                                      * (level[k][(2 * y) * n + 2 * x] + level[k][(2 * y) * n + 2 * x + 1]
++                                         + level[k][(2 * y + 1) * n + 2 * x] + level[k][(2 * y + 1) * n + 2 * x + 1]);
++            level[k] = std::move(next);
++        }
++    }
++    return result;
++}
++
++} // namespace graphicsMod::terrainDetail
+diff --git a/libs/s25main/graphicsMod/TerrainDetailBase.h b/libs/s25main/graphicsMod/TerrainDetailBase.h
+new file mode 100644
+index 000000000..cce38142d
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainDetailBase.h
+@@ -0,0 +1,42 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <array>
++#include <cstdint>
++#include <vector>
++
++/// What the fine detail of the ground (terrainDetail) shares with its styles (terrainPaint, terrainMatte): the kinds of
++/// ground, the highest level, a layer of a texture and its mipmaps. Kept apart so the styles need not include the
++/// detail that uses them.
++namespace graphicsMod::terrainDetail {
++
++/// Kind of ground: which structure the detail shows
++enum class Kind : uint8_t
++{
++    None,   ///< no detail (water, lava, swamp, ice, snow and the mountains)
++    Meadow, ///< meadows: patches of earth
++    Steppe, ///< steppe, savannah and the pastures of the wasteland: patches
++    Dry,    ///< wasteland: stronger patches of dried soil
++    Rock,   ///< rock: patches and lichen (not assigned for now: mountains get None)
++    Sand    ///< desert and beach: weak patches
++};
++constexpr unsigned NUM_KINDS = 6;
++
++/// Setting "terrain_detail": highest level
++constexpr unsigned MAX_LEVEL = 3;
++
++/// A layer of a texture of the detail: size of a texel and rotation of its lattice
++struct Layer
++{
++    std::array<float, 2> texelPx; ///< size of a texel in ground pixels (x, y)
++    std::array<int, 4> lattice;   ///< rotation as an integer matrix B = ((a, b), (c, d)), row major
++};
++
++/// Mipmap levels (RGBA8, level 0 first) of 4 channels of size x size values in 0..1; each level the mean of 2 x 2 of
++/// the one before (in float, so the mean stays the same on every level)
++std::vector<std::vector<uint8_t>> makeMipmaps(const std::array<std::vector<float>, 4>& channels, unsigned size);
++
++} // namespace graphicsMod::terrainDetail
+diff --git a/libs/s25main/graphicsMod/TerrainMatte.cpp b/libs/s25main/graphicsMod/TerrainMatte.cpp
+new file mode 100644
+index 000000000..fbc376ec9
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainMatte.cpp
+@@ -0,0 +1,224 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "TerrainMatte.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include <algorithm>
++#include <cmath>
++
++namespace graphicsMod::terrainMatte {
++
++namespace {
++    // BEGIN TERRAIN MATTE WEIGHTS (parsed by external benchmarks)
++    // {gaps, gapsFine, clumps, sparse, tone, grain, zoomSoft} per terrainDetail::Kind; the sand (beach, desert) keeps
++    // a clean look: no matte terms, a third of the grain, the dithering softened zoomed in as before
++    constexpr std::array<Weights, terrainDetail::NUM_KINDS> WEIGHTS = {{
++      {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f},         // None
++      {4.0f, 4.0f, 0.30f, 0.12f, 0.10f, 1.f, 0.f}, // Meadow
++      {3.4f, 3.4f, 0.10f, 0.25f, 0.10f, 1.f, 0.f}, // Steppe
++      {2.4f, 2.4f, 0.f, 0.12f, 0.06f, 1.f, 0.f},   // Dry
++      {0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f},         // Rock (not assigned for now)
++      {0.f, 0.f, 0.f, 0.f, 0.f, 0.3f, 1.f},        // Sand
++    }};
++    // END TERRAIN MATTE WEIGHTS
++
++    // BEGIN TERRAIN MATTE LAYERS (parsed by external benchmarks)
++    // Clumps: about half a world pixel per texel (one screen pixel at zoom 2; not exactly half, at zoom 3 two texels
++    // would span three screen pixels, a period of the texels of the original texture: steps measured), not rotated;
++    // fine: a third of a world pixel per texel (one screen pixel at zoom 3), rotated by 18.4 degrees, only the micro
++    // gaps. Both square on the screen (y in ground pixels is sqrt(3) times the screen): a texel isotropic on the ground
++    // would be filtered by the mipmaps along y, and the micro gaps lost their sharpness (first try)
++    constexpr std::array<terrainDetail::Layer, NUM_LAYERS> LAYERS = {{
++      {{{0.47f, 0.8141f}}, {{1, 0, 0, 1}}},
++      {{{0.34f, 0.5889f}}, {{3, 1, -1, 3}}},
++    }};
++    // END TERRAIN MATTE LAYERS
++    // Luminance neutral (0.299 r + 0.587 g + 0.114 b = 0): dry is warmer (more red, less blue), fresh the other way
++    constexpr std::array<float, 3> DRY_TINT = {{0.6f, -0.05f, -1.3f}};
++
++    // Micro gaps: share of the dark and the light side of the noise (dark gaps between blades four times stronger)
++    constexpr float GAP_DARK = 1.f;
++    constexpr float GAP_LIGHT = 0.25f;
++
++    constexpr math::GridHash gridHash(math::HASH_KEYS_A);
++
++    /// Micro gaps: white noise (a sum of three hashes, close to normal), normalized, then the dark side kept and the
++    /// light side weakened: dark gaps between blades and grains, light tips (0.5 .. 0.8125, mean about 0.70)
++    std::vector<float> makeGaps(unsigned n)
++    {
++        std::vector<float> w(n * n);
++        for(unsigned y = 0; y < n; y++)
++            for(unsigned x = 0; x < n; x++)
++                w[y * n + x] = gridHash.unit(x, y, 1) + gridHash.unit(x, y, 2) + gridHash.unit(x, y, 3) - 1.5f;
++        double sq = 0.;
++        for(const float v : w)
++            sq += static_cast<double>(v) * v;
++        const auto sd = static_cast<float>(std::sqrt(sq / static_cast<double>(w.size())));
++        for(float& v : w)
++        {
++            const float z = std::clamp(v / std::max(sd, 1e-6f), -2.5f, 2.5f) / 2.5f;
++            v = 0.75f + 0.25f * (z < 0.f ? GAP_DARK * z : GAP_LIGHT * z);
++        }
++        return w;
++    }
++
++    /// Parameters of a channel of clumps
++    struct ClumpSet
++    {
++        unsigned cell; ///< size of a cell of the jittered grid (texels), at most one clump per cell
++        float share;   ///< share of cells with a clump (more where the density field is high)
++        unsigned bladesMin, bladesMax;
++        float heightMin, heightMax; ///< height of a blade (texels)
++        float dry;                  ///< mean tone of the clumps (-1 fresh .. 1 dry)
++        unsigned salt;
++    };
++    constexpr ClumpSet DENSE = {9, 0.9f, 4, 9, 2.5f, 7.f, -0.1f, 100};
++    constexpr ClumpSet SPARSE = {20, 0.55f, 3, 6, 4.f, 10.f, 0.5f, 200};
++    // Brightness of the ground between the clumps, darkening at the foot of a shadow, of a blade at the root and the
++    // tip, brighter on blades leaning towards the light
++    constexpr float GROUND = 0.40f;
++    constexpr float SHADOW = 0.6f;
++    constexpr float BLADE_ROOT = 0.28f;
++    constexpr float BLADE_TIP = 0.72f;
++    constexpr float LEAN_LIGHT = 0.12f;
++
++    /// Smooth density field (value noise on a coarse grid with a whole number of cells per texture, 0..1): clumps
++    /// denser in some places, sparse in others
++    float density(float x, float y, unsigned n, unsigned salt)
++    {
++        constexpr unsigned CELLS = 8;
++        const float s = static_cast<float>(CELLS) / static_cast<float>(n);
++        const float gx = x * s, gy = y * s;
++        const int ix = static_cast<int>(std::floor(gx)), iy = static_cast<int>(std::floor(gy));
++        float fx = gx - static_cast<float>(ix), fy = gy - static_cast<float>(iy);
++        fx = fx * fx * (3.f - 2.f * fx);
++        fy = fy * fy * (3.f - 2.f * fy);
++        const auto at = [&](int cx, int cy) {
++            return gridHash.unit(math::wrapIndex(cx, CELLS), math::wrapIndex(cy, CELLS), salt);
++        };
++        const float a = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * fx;
++        const float b = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * fx;
++        return a + (b - a) * fy;
++    }
++
++    /// Clumps of grass: groups of blades fanning upwards from a common root (towards smaller y), dark at the root and
++    /// lighter to the tip, on a darker ground with the short shadows of the blades cast away from the sun; drawn from
++    /// back (small y) to front. Brightness into light, the tone of each clump (0.5 neutral) into tone where it covers.
++    void makeClumps(unsigned n, const ClumpSet& set, std::vector<float>& light, std::vector<float>& tone)
++    {
++        struct Clump
++        {
++            float x, y, tone;
++            unsigned id;
++        };
++        std::vector<Clump> clumps;
++        const unsigned cells = n / set.cell;
++        const auto cell = static_cast<float>(set.cell);
++        for(unsigned cy = 0; cy < cells; cy++)
++            for(unsigned cx = 0; cx < cells; cx++)
++            {
++                const float x = (static_cast<float>(cx) + gridHash.unit(cx, cy, set.salt + 1)) * cell;
++                const float y = (static_cast<float>(cy) + gridHash.unit(cx, cy, set.salt + 2)) * cell;
++                if(gridHash.unit(cx, cy, set.salt) > set.share * (0.45f + 1.1f * density(x, y, n, set.salt + 3)))
++                    continue;
++                const float t = std::clamp(set.dry + 1.2f * (gridHash.unit(cx, cy, set.salt + 4) - 0.5f), -1.f, 1.f);
++                clumps.push_back({x, y, t, cy * cells + cx});
++            }
++        std::sort(clumps.begin(), clumps.end(), [](const Clump& a, const Clump& b) { return a.y < b.y; });
++        struct Blade
++        {
++            float x, y, height, lean;
++        };
++        const auto bladesOf = [&](const Clump& c) {
++            std::vector<Blade> blades;
++            const unsigned k = set.bladesMin
++                               + static_cast<unsigned>(gridHash.unit(c.id, 0, set.salt + 5)
++                                                       * static_cast<float>(set.bladesMax - set.bladesMin + 1));
++            for(unsigned i = 0; i < k; i++)
++            {
++                const float fan = k > 1 ? static_cast<float>(i) / static_cast<float>(k - 1) - 0.5f : 0.f;
++                const float h =
++                  set.heightMin + (set.heightMax - set.heightMin) * gridHash.unit(c.id, 10 + i, set.salt + 6);
++                const float lean = 0.8f * fan + 0.25f * (gridHash.unit(c.id, 30 + i, set.salt + 7) - 0.5f);
++                const float dx = 2.5f * (gridHash.unit(c.id, 50 + i, set.salt + 8) - 0.5f);
++                blades.push_back({c.x + dx, c.y + 0.6f * (gridHash.unit(c.id, 70 + i, set.salt + 9) - 0.5f), h, lean});
++            }
++            return blades;
++        };
++        // Shadows on the ground: the point s texels up a blade casts to its foot plus (SUN_X, -SUN_Y) * s
++        std::vector<float> shadow(n * n, 0.f);
++        for(const Clump& c : clumps)
++            for(const Blade& b : bladesOf(c))
++            {
++                const int steps = static_cast<int>(std::ceil(b.height));
++                for(int s = 1; s <= steps; s++)
++                {
++                    const float fs = std::min(static_cast<float>(s), b.height);
++                    const float x = b.x + b.lean * fs + SUN_X * fs, y = b.y - SUN_Y * fs;
++                    const int x0 = static_cast<int>(std::floor(x)), y0 = static_cast<int>(std::floor(y));
++                    const float fx = x - static_cast<float>(x0), fy = y - static_cast<float>(y0);
++                    const float v = 1.f - 0.5f * fs / b.height;
++                    const auto put = [&](int px, int py, float wgt) {
++                        float& d = shadow[math::wrapIndex(py, n) * n + math::wrapIndex(px, n)];
++                        d = std::max(d, v * wgt);
++                    };
++                    put(x0, y0, (1.f - fx) * (1.f - fy));
++                    put(x0 + 1, y0, fx * (1.f - fy));
++                    put(x0, y0 + 1, (1.f - fx) * fy);
++                    put(x0 + 1, y0 + 1, fx * fy);
++                }
++            }
++        for(unsigned i = 0; i < n * n; i++)
++            light[i] = GROUND * (1.f - SHADOW * std::min(shadow[i], 1.f));
++        // Blades from back to front
++        for(const Clump& c : clumps)
++            for(const Blade& b : bladesOf(c))
++            {
++                const int steps = static_cast<int>(std::ceil(b.height));
++                for(int s = 0; s <= steps; s++)
++                {
++                    const float t = std::min(static_cast<float>(s) / b.height, 1.f);
++                    const float value =
++                      std::clamp(BLADE_ROOT + (BLADE_TIP - BLADE_ROOT) * t - LEAN_LIGHT * b.lean, 0.f, 1.f);
++                    const float cover = 1.f - 0.3f * t;
++                    const float x = b.x + b.lean * static_cast<float>(s);
++                    const int x0 = static_cast<int>(std::floor(x));
++                    const float fx = x - static_cast<float>(x0);
++                    const unsigned row = math::wrapIndex(static_cast<int>(std::floor(b.y)) - s, n);
++                    const float tv = 0.5f + 0.4f * c.tone;
++                    for(const auto& [col, wgt] : {std::pair<int, float>{x0, 1.f - fx}, {x0 + 1, fx}})
++                    {
++                        const unsigned i = row * n + math::wrapIndex(col, n);
++                        light[i] += (value - light[i]) * cover * wgt;
++                        tone[i] += (tv - tone[i]) * cover * wgt;
++                    }
++                }
++            }
++    }
++} // namespace
++
++const Weights& getWeights(terrainDetail::Kind kind)
++{
++    return WEIGHTS[std::min(static_cast<unsigned>(kind), terrainDetail::NUM_KINDS - 1)];
++}
++
++const std::array<terrainDetail::Layer, NUM_LAYERS>& getLayers()
++{
++    return LAYERS;
++}
++
++const std::array<float, 3>& getDryTint()
++{
++    return DRY_TINT;
++}
++
++std::vector<std::vector<uint8_t>> makeTexture(unsigned size)
++{
++    std::vector<float> dense(size * size), sparse(size * size), tone(size * size, 0.5f);
++    makeClumps(size, DENSE, dense, tone);
++    makeClumps(size, SPARSE, sparse, tone);
++    return terrainDetail::makeMipmaps({{makeGaps(size), dense, sparse, tone}}, size);
++}
++
++} // namespace graphicsMod::terrainMatte
+diff --git a/libs/s25main/graphicsMod/TerrainMatte.h b/libs/s25main/graphicsMod/TerrainMatte.h
+new file mode 100644
+index 000000000..94d05871d
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainMatte.h
+@@ -0,0 +1,61 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "TerrainDetailBase.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include <array>
++#include <cstdint>
++#include <vector>
++
++/// Matte ground for the fine detail of the terrain (terrainDetail, style Matte): against the plastic sheen of the
++/// ground. Zoomed in, the ground looks too smooth without it: what
++/// makes a rough, matte surface are the small shadows between blades and leaves. This style adds them, fixed to the
++/// world (grass first, then steppe and dry land; the beach and the desert stay clean: the grain
++/// belongs on the grass): dark gaps stronger than light tips (a skewed distribution),
++/// clumps of grass of 4 to 16 screen pixels at zoom 2 with a lit side towards the sun and a short shadow away from it
++/// (front left, like the cast shadows), and a slight change of the tone per clump (fresh or dry), mean 0. Zoomed in the
++/// dithering of the original texture is no longer softened (its grain is detail as well), the bilinear magnification
++/// keeps the steps of its texels away.
++///
++/// How: one tileable texture (MATTE_TEXTURE_SIZE texels, RGBA: micro gaps, dense clumps, sparse clumps, tone) with all
++/// mipmap levels, created on the CPU from an integer hash (the same on every platform), sampled by the GLSL of
++/// terrainDetail in two layers fixed to the world. The light of the clumps (lit side, cast shadow) is baked into the
++/// texture: their layer is square on the screen and not rotated, so the direction of the sun stays. Display only.
++namespace graphicsMod::terrainMatte {
++
++constexpr unsigned MATTE_TEXTURE_SIZE = 512;
++
++/// Direction of the sun (graphicsMod::frame::SUN_X, SUN_Y): a point h texels above the ground casts its shadow to
++/// (SUN_X * h, -SUN_Y * h) on the screen, right and backwards; the light comes from the front left
++constexpr float SUN_X = graphicsMod::frame::SUN_X;
++constexpr float SUN_Y = graphicsMod::frame::SUN_Y;
++
++/// Weights of the terms per kind of ground (relative brightness change at +-1 of a term, before the level gain)
++struct Weights
++{
++    float gaps;     ///< micro gaps in the layer of the clumps (one screen pixel at zoom 2; dark gaps between blades
++                    ///< and grains, light tips weaker)
++    float gapsFine; ///< the same in the fine layer (one screen pixel at zoom 3)
++    float clumps;   ///< dense clumps of grass with their light and shadow
++    float sparse;   ///< sparse clumps (steppe, dry tufts in the meadow)
++    float tone;     ///< tone of the clumps (fresh or dry, at the same luminance)
++    float grain;    ///< factor of the grain terms of the detail (terrainDetail) with this style
++    float zoomSoft; ///< share of the softening of the dithering zoomed in (setting terrain_zoom_soft) kept
++};
++const Weights& getWeights(terrainDetail::Kind kind);
++
++/// Layers: clumps (micro gaps, clumps and tone; not rotated, so the clumps stand upright and their light stays) and
++/// fine (micro gaps, rotated); both square on the screen
++constexpr unsigned NUM_LAYERS = 2;
++const std::array<terrainDetail::Layer, NUM_LAYERS>& getLayers();
++
++/// Change of the color (at the same luminance) towards dry for +1 of the tone term
++const std::array<float, 3>& getDryTint();
++
++/// Texture with all mipmap levels, level 0 first (RGBA, size >> level per side)
++std::vector<std::vector<uint8_t>> makeTexture(unsigned size = MATTE_TEXTURE_SIZE);
++
++} // namespace graphicsMod::terrainMatte
+diff --git a/libs/s25main/graphicsMod/TerrainPaint.cpp b/libs/s25main/graphicsMod/TerrainPaint.cpp
+new file mode 100644
+index 000000000..e5678de07
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainPaint.cpp
+@@ -0,0 +1,211 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "TerrainPaint.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include <algorithm>
++#include <cmath>
++
++namespace graphicsMod::terrainPaint {
++
++namespace {
++    // BEGIN TERRAIN PAINT WEIGHTS (parsed by external benchmarks)
++    // {tone, bevel, grass, pebbles, pebbleBevel, patches, toneCoarse} per terrainDetail::Kind
++    constexpr std::array<Weights, terrainDetail::NUM_KINDS> WEIGHTS = {{
++      {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},             // None
++      {0.32f, 0.6f, 0.30f, 0.f, 0.f, 0.10f, 0.12f},    // Meadow
++      {0.30f, 0.6f, 0.18f, 0.15f, 0.6f, 0.14f, 0.12f}, // Steppe
++      {0.32f, 0.6f, 0.f, 0.30f, 0.8f, 0.18f, 0.15f},   // Dry
++      {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f},             // Rock (not assigned for now)
++      {0.18f, 0.5f, 0.f, 0.08f, 0.4f, 0.08f, 0.08f},   // Sand
++    }};
++    // END TERRAIN PAINT WEIGHTS
++    constexpr std::array<float, terrainDetail::MAX_LEVEL + 1> SOFTENING = {{0.f, 0.6f, 0.85f, 1.f}};
++
++    // BEGIN TERRAIN PAINT LAYERS (parsed by external benchmarks)
++    // Fine: half a world pixel per texel, square on the screen (y in ground pixels is sqrt(3) times the screen),
++    // dabs of 1.5 to 6 world pixels; coarse: 1.5 world pixels per texel, rotated by -26.6 degrees
++    constexpr std::array<terrainDetail::Layer, NUM_LAYERS> LAYERS = {{
++      {{{0.5f, 0.866f}}, {{1, 0, 0, 1}}},
++      {{{1.5f, 1.5f}}, {{2, -1, 1, 2}}},
++    }};
++    // END TERRAIN PAINT LAYERS
++
++    constexpr math::GridHash gridHash(math::HASH_KEYS_C);
++
++    /// Dabs of paint: soft ellipses (mostly wider than high) in random tones painted over each other, so the channel
++    /// shows flat areas of one tone with soft edges between them
++    std::vector<float> makeDabs(unsigned n)
++    {
++        std::vector<float> c(n * n, 0.5f);
++        const unsigned count = n * n / 40;
++        for(unsigned i = 0; i < count; i++)
++        {
++            const float px = gridHash.unit(i, 0, 11) * n, py = gridHash.unit(i, 1, 11) * n;
++            const float rx = 3.f + 9.f * std::pow(gridHash.unit(i, 2, 11), 1.5f);
++            const float ry = rx * (0.5f + 0.3f * gridHash.unit(i, 3, 11));
++            const float angle = (gridHash.unit(i, 4, 11) - 0.5f) * 0.7f;
++            const float tone = 0.5f + (gridHash.unit(i, 5, 11) - 0.5f) * 0.8f;
++            const float ca = std::cos(angle), sa = std::sin(angle);
++            const int r = static_cast<int>(std::ceil(rx)) + 1;
++            for(int y = static_cast<int>(py) - r; y <= static_cast<int>(py) + r; y++)
++            {
++                for(int x = static_cast<int>(px) - r; x <= static_cast<int>(px) + r; x++)
++                {
++                    const float dx = static_cast<float>(x) + 0.5f - px, dy = static_cast<float>(y) + 0.5f - py;
++                    const float u = (ca * dx + sa * dy) / rx, v = (-sa * dx + ca * dy) / ry;
++                    const float q = 1.f - u * u - v * v;
++                    if(q <= 0.f)
++                        continue;
++                    float& value = c[math::wrapIndex(y, n) * n + math::wrapIndex(x, n)];
++                    value += (tone - value) * 0.85f * math::smoothstep(0.f, 0.35f, q);
++                }
++            }
++        }
++        return c;
++    }
++
++    /// Clumps of grass: groups of 4 to 9 soft brush strokes fanning out upwards (towards smaller y) from a root,
++    /// dark at the root and light at the tip, drawn from back to front
++    std::vector<float> makeGrass(unsigned n)
++    {
++        std::vector<float> c(n * n, 0.4f);
++        struct Clump
++        {
++            float x, y;
++            unsigned id;
++        };
++        std::vector<Clump> clumps;
++        const unsigned cell = 12, cells = n / cell;
++        for(unsigned cy = 0; cy < cells; cy++)
++            for(unsigned cx = 0; cx < cells; cx++)
++                if(gridHash.unit(cx, cy, 20) < 0.7f)
++                    clumps.push_back({(static_cast<float>(cx) + gridHash.unit(cx, cy, 21)) * cell,
++                                      (static_cast<float>(cy) + gridHash.unit(cx, cy, 22)) * cell, cy * cells + cx});
++        std::sort(clumps.begin(), clumps.end(), [](const Clump& a, const Clump& b) { return a.y < b.y; });
++        for(const Clump& clump : clumps)
++        {
++            const unsigned strokes = 4 + static_cast<unsigned>(gridHash.unit(clump.id, 0, 23) * 6.f);
++            for(unsigned s = 0; s < strokes; s++)
++            {
++                const unsigned k = clump.id * 16 + s;
++                const float angle = (gridHash.unit(k, 0, 24) - 0.5f) * 1.2f;
++                const float length = 4.f + 5.f * gridHash.unit(k, 1, 24);
++                const float width = 1.2f + 0.8f * gridHash.unit(k, 2, 24);
++                const float rootX = clump.x + (gridHash.unit(k, 3, 24) - 0.5f) * 3.f;
++                const float rootY = clump.y + (gridHash.unit(k, 4, 24) - 0.5f) * 1.5f;
++                const float tipX = rootX + std::sin(angle) * length, tipY = rootY - std::cos(angle) * length;
++                const int x0 = static_cast<int>(std::floor(std::min(rootX, tipX) - width)) - 1;
++                const int x1 = static_cast<int>(std::ceil(std::max(rootX, tipX) + width)) + 1;
++                const int y0 = static_cast<int>(std::floor(tipY - width)) - 1;
++                const int y1 = static_cast<int>(std::ceil(rootY + width)) + 1;
++                const float ex = tipX - rootX, ey = tipY - rootY, len2 = ex * ex + ey * ey;
++                for(int y = y0; y <= y1; y++)
++                {
++                    for(int x = x0; x <= x1; x++)
++                    {
++                        const float px = static_cast<float>(x) + 0.5f - rootX;
++                        const float py = static_cast<float>(y) + 0.5f - rootY;
++                        const float t = std::clamp((px * ex + py * ey) / len2, 0.f, 1.f);
++                        const float dx = px - t * ex, dy = py - t * ey;
++                        const float half = 0.5f * width * (1.f - 0.6f * t);
++                        const float cover = math::smoothstep(half + 0.6f, half - 0.4f, std::sqrt(dx * dx + dy * dy));
++                        if(cover <= 0.f)
++                            continue;
++                        float& value = c[math::wrapIndex(y, n) * n + math::wrapIndex(x, n)];
++                        value += (0.12f + 0.83f * t - value) * cover;
++                    }
++                }
++            }
++        }
++        return c;
++    }
++
++    /// Fields of pebbles: in some cells a cluster of 5 to 14 small domes (heights 0..1)
++    std::vector<float> makePebbles(unsigned n)
++    {
++        std::vector<float> c(n * n, 0.f);
++        const unsigned cell = 32, cells = n / cell;
++        for(unsigned cy = 0; cy < cells; cy++)
++        {
++            for(unsigned cx = 0; cx < cells; cx++)
++            {
++                const unsigned id = cy * cells + cx;
++                if(gridHash.unit(id, 0, 30) > 0.6f)
++                    continue;
++                const float mx = (static_cast<float>(cx) + 0.25f + 0.5f * gridHash.unit(id, 1, 30)) * cell;
++                const float my = (static_cast<float>(cy) + 0.25f + 0.5f * gridHash.unit(id, 2, 30)) * cell;
++                const float spread = 6.f + 8.f * gridHash.unit(id, 3, 30);
++                const unsigned count = 5 + static_cast<unsigned>(gridHash.unit(id, 4, 30) * 10.f);
++                for(unsigned p = 0; p < count; p++)
++                {
++                    const unsigned k = id * 32 + p;
++                    // (the sum of two uniforms: denser in the middle of the field)
++                    const float px = mx + (gridHash.unit(k, 0, 31) + gridHash.unit(k, 1, 31) - 1.f) * spread;
++                    const float py = my + (gridHash.unit(k, 2, 31) + gridHash.unit(k, 3, 31) - 1.f) * spread * 0.7f;
++                    const float rx = 1.2f + 2.f * gridHash.unit(k, 4, 31), ry = rx * 0.7f;
++                    const float height = 0.6f + 0.4f * gridHash.unit(k, 5, 31);
++                    for(int y = static_cast<int>(py - ry) - 1; y <= static_cast<int>(py + ry) + 1; y++)
++                    {
++                        for(int x = static_cast<int>(px - rx) - 1; x <= static_cast<int>(px + rx) + 1; x++)
++                        {
++                            const float dx = (static_cast<float>(x) + 0.5f - px) / rx;
++                            const float dy = (static_cast<float>(y) + 0.5f - py) / ry;
++                            const float q = 1.f - dx * dx - dy * dy;
++                            if(q <= 0.f)
++                                continue;
++                            float& value = c[math::wrapIndex(y, n) * n + math::wrapIndex(x, n)];
++                            value = std::max(value, height * std::sqrt(q));
++                        }
++                    }
++                }
++            }
++        }
++        return c;
++    }
++
++    /// Large soft patches: value noise on 4 and 8 cells per side (wraps around), a soft threshold
++    std::vector<float> makePatches(unsigned n)
++    {
++        std::vector<float> c(n * n);
++        const auto noise = [&](float x, float y, unsigned cells, unsigned salt) {
++            const float fx = x * cells / n, fy = y * cells / n;
++            const auto ix = static_cast<unsigned>(fx), iy = static_cast<unsigned>(fy);
++            const float tx = fx - ix, ty = fy - iy;
++            const float sx = tx * tx * (3.f - 2.f * tx), sy = ty * ty * (3.f - 2.f * ty);
++            const auto h = [&](unsigned a, unsigned b) { return gridHash.unit(a % cells, b % cells, salt); };
++            return (h(ix, iy) * (1.f - sx) + h(ix + 1, iy) * sx) * (1.f - sy)
++                   + (h(ix, iy + 1) * (1.f - sx) + h(ix + 1, iy + 1) * sx) * sy;
++        };
++        for(unsigned y = 0; y < n; y++)
++            for(unsigned x = 0; x < n; x++)
++            {
++                const float v = 0.65f * noise(float(x), float(y), 4, 40) + 0.35f * noise(float(x), float(y), 8, 41);
++                c[y * n + x] = math::smoothstep(0.4f, 0.65f, v);
++            }
++        return c;
++    }
++} // namespace
++
++const Weights& getWeights(terrainDetail::Kind kind)
++{
++    return WEIGHTS[std::min(static_cast<unsigned>(kind), terrainDetail::NUM_KINDS - 1)];
++}
++
++const std::array<terrainDetail::Layer, NUM_LAYERS>& getLayers()
++{
++    return LAYERS;
++}
++
++float getSoftening(unsigned level)
++{
++    return SOFTENING[std::min(level, terrainDetail::MAX_LEVEL)];
++}
++
++std::vector<std::vector<uint8_t>> makeTexture(unsigned size)
++{
++    return terrainDetail::makeMipmaps({{makeDabs(size), makeGrass(size), makePebbles(size), makePatches(size)}}, size);
++}
++
++} // namespace graphicsMod::terrainPaint
+diff --git a/libs/s25main/graphicsMod/TerrainPaint.h b/libs/s25main/graphicsMod/TerrainPaint.h
+new file mode 100644
+index 000000000..a5421cf3d
+--- /dev/null
++++ b/libs/s25main/graphicsMod/TerrainPaint.h
+@@ -0,0 +1,50 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "TerrainDetailBase.h"
++#include <array>
++#include <cstdint>
++#include <vector>
++
++/// Painted ground for the fine detail of the terrain (terrainDetail, style Painted): instead of grain in screen
++/// resolution soft, connected shapes in the size of the details of the HD buildings (a few world pixels, like roof
++/// tiles and windows at the same zoom): dabs of paint in slightly different tones with a soft lit edge, clumps of
++/// grass as groups of brush strokes, fields of pebbles, large soft patches of earth (a
++/// painted ground goes better with the drawn buildings than a realistic one). Brightness only, the colors of
++/// the original stay (the shader also softens the dithering of the original texture).
++///
++/// How: one tileable texture (PAINT_TEXTURE_SIZE texels, RGBA: tone dabs, grass clumps, pebble heights, patches) with
++/// all mipmap levels, created on the CPU from an integer hash (the same on every platform), sampled by the GLSL of
++/// terrainDetail in two layers fixed to the world. Display only.
++namespace graphicsMod::terrainPaint {
++
++constexpr unsigned PAINT_TEXTURE_SIZE = 256;
++
++/// Weights of the terms per kind of ground (relative brightness change at +-1 of a term, before the level gain)
++struct Weights
++{
++    float tone;        ///< tone of the dabs of paint
++    float bevel;       ///< lit and shaded edge of the dabs (their height one texel away from the light minus here)
++    float grass;       ///< clumps of grass strokes, dark at the root, light at the tip
++    float pebbles;     ///< fields of pebbles
++    float pebbleBevel; ///< lit and shaded edge of the pebbles
++    float patches;     ///< large soft patches (coarse layer)
++    float toneCoarse;  ///< tone of the dabs in the coarse layer (larger dabs)
++};
++const Weights& getWeights(terrainDetail::Kind kind);
++
++/// Layers: fine (dabs, grass, pebbles; square on the screen, not rotated so the grass stands upright) and coarse
++/// (rotated, isotropic on the ground)
++constexpr unsigned NUM_LAYERS = 2;
++const std::array<terrainDetail::Layer, NUM_LAYERS>& getLayers();
++
++/// Share of the softened original texture (its dithering smoothed) per level of the detail
++float getSoftening(unsigned level);
++
++/// Texture with all mipmap levels, level 0 first (RGBA, size >> level per side)
++std::vector<std::vector<uint8_t>> makeTexture(unsigned size = PAINT_TEXTURE_SIZE);
++
++} // namespace graphicsMod::terrainPaint
+diff --git a/libs/s25main/graphicsMod/terrain/TerrainDetail.glsl b/libs/s25main/graphicsMod/terrain/TerrainDetail.glsl
+new file mode 100644
+index 000000000..e487d5840
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/TerrainDetail.glsl
+@@ -0,0 +1,136 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++
++// Fine detail of the ground (terrainDetail): one tileable texture sampled in three layers fixed to the world
++uniform sampler2D uDetailTex;
++uniform float uDetailOn;
++// Texture coordinates of the fine and the coarse layer as 2x2 matrices applied to the ground position
++uniform vec4 uDetailUv0;
++uniform vec4 uDetailUv2;
++// Mean of the channels: subtracted, so the detail keeps the mean brightness on every scale
++uniform vec4 uDetailMean;
++// Calm zone: share of the detail taken away where the calm attribute of the vertices (vCalm, 1 on a node with a
++// building, flag or road, less next to it, linear over the triangles) is 1
++uniform float uDetailCalm;
++varying float vCalm;
++// Weights (kind of ground, level): patches; lichen, zoom gain (x: at the finest, y: zoomed out, z, w: footprint of
++// both ends)
++uniform float uDetailPatches;
++uniform vec4 uDetailW2;
++// Smooth magnification of the terrain texture (zoomed in its texels showed as blocks next to the HD graphics):
++// strength, size of a texel of the texture, largest texture coordinate of the terrain (clamped there, no bleeding
++// from outside the region of the terrain in its texture)
++uniform float uDetailSmooth;
++uniform vec2 uDetailTexel;
++uniform vec2 uDetailTexMax;
++// Painted ground (style Painted, terrainPaint): its texture (tone dabs, grass clumps, pebble heights, patches), on/off,
++// texture coordinates of the fine and the coarse layer, one texel away from the light in the fine layer (xy), mean
++// of the channels, weights: tone, bevel, grass, pebbles; pebble bevel, patches, tone coarse, softening of the dither
++uniform sampler2D uPaintTex;
++uniform float uPaintOn;
++uniform vec4 uPaintUv0;
++uniform vec4 uPaintUv1;
++uniform vec4 uPaintRelief;
++uniform vec4 uPaintMean;
++uniform vec4 uPaintW0;
++uniform vec4 uPaintW1;
++// Softening of the dithering zoomed in, independent of the style (setting terrain_zoom_soft): strength, widening of
++// the taps at the closest zoom
++uniform vec2 uZoomSoft;
++// Matte ground (style Matte, terrainMatte): its texture (micro gaps, dense clumps, sparse clumps, tone), on/off, texture
++// coordinates of the layer of the clumps and of the fine layer, mean of the channels, weights: gaps, gaps fine, dense
++// clumps, sparse clumps; tone, share taken away in the calm zone, unused, unused; change of the color towards dry
++uniform sampler2D uMatteTex;
++uniform float uMatteOn;
++uniform vec4 uMatteUv0;
++uniform vec4 uMatteUv1;
++uniform vec4 uMatteMean;
++uniform vec4 uMatteW0;
++uniform vec4 uMatteW1;
++uniform vec3 uMatteDry;
++vec2 detailUv(vec4 m, vec2 g)
++{
++    return vec2(dot(m.xy, g), dot(m.zw, g));
++}
++// Terrain texture at uv interpolated between its texels where a texel covers more than a screen pixel (footprint:
++// size of a screen pixel in world pixels, the texture has one texel per world pixel); nearest: what the game samples
++vec3 terrainSmooth(sampler2D tex, vec2 uv, vec3 nearest, float footprint)
++{
++    float s = uDetailSmooth * (1.0 - smoothstep(0.45, 0.95, footprint));
++    if(s <= 0.0 || uDetailTexMax.x <= 0.0)
++        return nearest;
++    vec2 p = uv / uDetailTexel - 0.5;
++    vec2 i = floor(p);
++    vec2 f = p - i;
++    vec2 lo = 0.5 * uDetailTexel;
++    vec2 hi = uDetailTexMax - 0.5 * uDetailTexel;
++    vec3 t00 = texture2D(tex, clamp((i + vec2(0.5, 0.5)) * uDetailTexel, lo, hi)).rgb;
++    vec3 t10 = texture2D(tex, clamp((i + vec2(1.5, 0.5)) * uDetailTexel, lo, hi)).rgb;
++    vec3 t01 = texture2D(tex, clamp((i + vec2(0.5, 1.5)) * uDetailTexel, lo, hi)).rgb;
++    vec3 t11 = texture2D(tex, clamp((i + vec2(1.5, 1.5)) * uDetailTexel, lo, hi)).rgb;
++    return mix(nearest, mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y), s);
++}
++// Painted: the texture of the terrain softened where the painted ground is on, the mean of 4 taps around uv (rotated,
++// so the pixel dithering of the original averages out) mixed in up to a footprint of about 2 world pixels
++vec3 terrainSoft(sampler2D tex, vec2 uv, vec3 color, float footprint)
++{
++    // Painted: up to a footprint of about 2; zoomed in softening (zoom soft): up to about 1 and wider taps the closer
++    float sp = uPaintOn * uPaintW1.w * (1.0 - smoothstep(1.5, 2.5, footprint));
++    float sz = uZoomSoft.x * (1.0 - smoothstep(0.55, 1.0, footprint));
++    float s = max(sp, sz);
++    if(s <= 0.0 || uDetailTexMax.x <= 0.0)
++        return color;
++    float wide = 1.0 + (uZoomSoft.y - 1.0) * (1.0 - smoothstep(0.3, 0.7, footprint)) * step(sp, sz);
++    vec2 lo = 0.5 * uDetailTexel;
++    vec2 hi = uDetailTexMax - 0.5 * uDetailTexel;
++    vec2 a = vec2(0.75, 0.3) * uDetailTexel * wide;
++    vec2 b = vec2(-0.3, 0.75) * uDetailTexel * wide;
++    vec3 sum = texture2D(tex, clamp(uv + a, lo, hi)).rgb + texture2D(tex, clamp(uv - a, lo, hi)).rgb
++               + texture2D(tex, clamp(uv + b, lo, hi)).rgb + texture2D(tex, clamp(uv - b, lo, hi)).rgb;
++    return mix(color, (color + sum) * 0.2, s);
++}
++// Painted ground: soft dabs of paint with a lit edge, clumps of grass strokes, pebbles (fine layer), large patches and
++// dabs (coarse layer)
++float terrainPaint(vec2 g)
++{
++    vec2 u0 = detailUv(uPaintUv0, g);
++    vec4 f = texture2D(uPaintTex, u0) - uPaintMean;
++    vec4 l = texture2D(uPaintTex, u0 + uPaintRelief.xy) - uPaintMean;
++    vec4 c = texture2D(uPaintTex, detailUv(uPaintUv1, g)) - uPaintMean;
++    return dot(uPaintW0, vec4(f.r, l.r - f.r, f.g, f.b)) + dot(uPaintW1.xyz, vec3(l.b - f.b, c.a, c.r));
++}
++// Relative change of the brightness at ground position g; footprint: size of a screen pixel in world pixels
++float terrainDetail(vec2 g, float footprint)
++{
++    if(uPaintOn > 0.5)
++    {
++        float p = terrainPaint(g) * (1.0 - uDetailCalm * clamp(vCalm, 0.0, 1.0));
++        return clamp(p * mix(1.0, uDetailW2.y, smoothstep(uDetailW2.z, uDetailW2.w, footprint)), -0.4, 0.4);
++    }
++    vec4 f = texture2D(uDetailTex, detailUv(uDetailUv0, g)) - uDetailMean;
++    vec4 c = texture2D(uDetailTex, detailUv(uDetailUv2, g)) - uDetailMean;
++    // Patches of a few world pixels: the grain in the coarse layer
++    float d = uDetailPatches * c.r;
++    // Lichen: fine speckles stronger in the patches of the coarse layer (a product of independent parts: mean 0)
++    d += uDetailW2.x * (c.r + 0.25) * f.r * 4.0;
++    d *= 1.0 - uDetailCalm * clamp(vCalm, 0.0, 1.0);
++    return clamp(d * mix(1.0, uDetailW2.y, smoothstep(uDetailW2.z, uDetailW2.w, footprint)), -0.4, 0.4);
++}
++// Matte ground: micro gaps (dark stronger than light) in two layers, clumps of grass with their light and shadow baked
++// in for the direction of the sun, their tone at the same luminance; calmer around objects and zoomed out. The gaps
++// change the luminance by the same amount in every channel (a share of it): the opponent colors stay, a multiplicative
++// change made the small scale color spread larger than in the target picture
++vec3 terrainMatte(vec3 color, vec2 g, float footprint)
++{
++    vec4 f = texture2D(uMatteTex, detailUv(uMatteUv0, g)) - uMatteMean;
++    float m = texture2D(uMatteTex, detailUv(uMatteUv1, g)).r - uMatteMean.r;
++    float k = (1.0 - uMatteW1.y * clamp(vCalm, 0.0, 1.0))
++              * mix(1.0, uDetailW2.y, smoothstep(uDetailW2.z, uDetailW2.w, footprint));
++    float gaps = clamp(dot(uMatteW0.xy, vec2(f.r, m)) * k, -0.5, 0.4);
++    float clumps = clamp(dot(uMatteW0.zw, f.gb) * k, -0.4, 0.4);
++    vec3 tint = clamp(uMatteW1.x * f.a * k, -0.2, 0.2) * uMatteDry;
++    vec3 c = color * (1.0 + clumps) * (1.0 + tint);
++    return clamp(c + gaps * dot(c, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
++}
+diff --git a/libs/s25main/graphicsMod/terrain/switches.inc b/libs/s25main/graphicsMod/terrain/switches.inc
+new file mode 100644
+index 000000000..5966ddc92
+--- /dev/null
++++ b/libs/s25main/graphicsMod/terrain/switches.inc
+@@ -0,0 +1,18 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++// Rows of the register of the graphics mod (graphicsMod/Register.h) for this family, one per switch, the texts
++// in English (the translations are in graphicsMod/languages):
++// GM_SWITCH(key, tab, onOff, saved, min, max, menuStages, default, onValue, art, status, date, group, subgroup,
++//           menuItem, dependsOn, text)
++
++GM_SWITCH(terrain_detail, Terrain, false, true, 0, 3, 0, 2, 2, Switch, Accepted, "2026-10-24",
++          gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Ground detail"), "terrain",
++          gettext_noop("Ground detail"))
++GM_SWITCH(terrain_detail_style, Terrain, false, false, 0, 3, 0, 1, 1, Fixed, Accepted, "2026-10-24",
++          gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Ground detail: style"), "terrain",
++          gettext_noop("Style of the detail"))
++GM_SWITCH(terrain_zoom_soft, Terrain, false, true, 0, 3, 0, 2, 2, Switch, Accepted, "2026-10-24",
++          gettext_noop("Terrain"), gettext_noop("Common"), gettext_noop("Ground shader"), "terrain",
++          gettext_noop("Soft when zoomed in"))

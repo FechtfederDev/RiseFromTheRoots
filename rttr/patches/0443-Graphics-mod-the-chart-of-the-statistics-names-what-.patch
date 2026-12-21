@@ -1,0 +1,760 @@
+From 38a6726ee0ffaf7410958d23f4a8ed1de0c75554 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 443/677] Graphics mod: the chart of the statistics names what
+ its axes measure with the unit, marks a shared scale in round steps of 1, 2
+ or 5 and the time axis at round game times, and shows the values of the
+ curves at the step under the mouse
+
+---
+ .../graphicsMod/farview/FarViewPanels.cpp     |  18 +-
+ .../graphicsMod/farview/FarViewPanels.h       |   2 +
+ .../graphicsMod/farview/FarViewStatistics.cpp | 334 ++++++++++++++++--
+ .../graphicsMod/farview/FarViewStatistics.h   |  30 ++
+ .../graphicsMod/languages/graphicsMod.pot     |  44 +++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  44 +++
+ .../s25Main/simple/testFarViewStatistics.cpp  |  77 ++++
+ 7 files changed, 505 insertions(+), 44 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewPanels.cpp b/libs/s25main/graphicsMod/farview/FarViewPanels.cpp
+index 0a9d5a818..e0198c0fd 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewPanels.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewPanels.cpp
+@@ -49,15 +49,15 @@ namespace {
+             return std::nullopt;
+         return std::max({layout.previous.bottom, layout.label.bottom, layout.next.bottom});
+     }
+-
+-    int getTextWidth(const std::string& text)
+-    {
+-        if(const auto width = uiTheme::getLabelWidth(uiFont::Face::Text, TOOLTIP_TEXT_SIZE, text))
+-            return static_cast<int>(std::ceil(*width));
+-        return static_cast<int>(SmallFont->getWidth(text));
+-    }
+ } // namespace
+ 
++int getTextWidth(const std::string& text, const float size)
++{
++    if(const auto width = uiTheme::getLabelWidth(uiFont::Face::Text, size, text))
++        return static_cast<int>(std::ceil(*width));
++    return static_cast<int>(SmallFont->getWidth(text));
++}
++
+ Rect getFrame(const Extent& screenSize, const Extent& size)
+ {
+     // (where the screen is too low for the margins it keeps to the middle, short of both margins alike rather than
+@@ -106,7 +106,7 @@ std::vector<std::string> getTooltipLines(const std::string& text, const int maxW
+         if(word.empty())
+             continue;
+         const std::string longer = line.empty() ? word : line + " " + word;
+-        if(!line.empty() && getTextWidth(longer) > maxWidth)
++        if(!line.empty() && getTextWidth(longer, TOOLTIP_TEXT_SIZE) > maxWidth)
+         {
+             lines.push_back(line);
+             line = word;
+@@ -125,7 +125,7 @@ void drawTooltip(const std::string& text, const std::optional<int> maxWidth)
+     const std::vector<std::string> lines = maxWidth ? getTooltipLines(text, *maxWidth) : std::vector{text};
+     int width = 0;
+     for(const std::string& line : lines)
+-        width = std::max(width, getTextWidth(line));
++        width = std::max(width, getTextWidth(line, TOOLTIP_TEXT_SIZE));
+     const Position mouse = VIDEODRIVER.getMousePos();
+     const auto numLines = static_cast<int>(lines.size());
+     const auto textHeight = static_cast<int>(TOOLTIP_TEXT_SIZE);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewPanels.h b/libs/s25main/graphicsMod/farview/FarViewPanels.h
+index e917296a1..fa93b02a2 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewPanels.h
++++ b/libs/s25main/graphicsMod/farview/FarViewPanels.h
+@@ -34,6 +34,8 @@ Rect getFrameBeside(const Extent& screenSize, const Rect& frame, const Extent& s
+ /// windows of the distribution and of the statistics stand beside it
+ std::optional<int> getLeftWindowRight(const Extent& screenSize);
+ 
++/// The width of a text of the face for texts of the windows in this size, in pixels of the interface
++int getTextWidth(const std::string& text, float size);
+ /// The text of a control drawn as a picture in a small window beside the mouse, as the tooltips of the game; a text
+ /// wider than maxWidth pixels of the interface breaks into lines between its words
+ void drawTooltip(const std::string& text, std::optional<int> maxWidth = std::nullopt);
+diff --git a/libs/s25main/graphicsMod/farview/FarViewStatistics.cpp b/libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
+index c690c1a7a..fe751d10b 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "graphicsMod/farview/FarViewStatistics.h"
+ #include "CollisionDetection.h"
++#include "EventManager.h"
+ #include "GamePlayer.h"
+ #include "GlobalGameSettings.h"
+ #include "Loader.h"
+@@ -16,14 +17,20 @@
+ #include "graphicsMod/farview/FarViewPanels.h"
+ #include "graphicsMod/farview/FarViewSidePanel.h"
+ #include "graphicsMod/farview/FarViewSwitcher.h"
++#include "graphicsMod/ui/UiFont.h"
+ #include "graphicsMod/ui/UiPainter.h"
+ #include "graphicsMod/ui/UiTokens.h"
++#include "helpers/format.hpp"
+ #include "mygettext/mygettext.h"
+ #include "network/GameClient.h"
+ #include "ogl/FontStyle.h"
+ #include "world/GameWorld.h"
++#include "gameData/GameConsts.h"
+ #include "gameData/GoodConsts.h"
+ #include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <limits>
+ #include <string>
+ 
+ namespace graphicsMod::farView::statistics {
+@@ -67,6 +74,27 @@ namespace {
+     constexpr int SCALE_TEXT_INSET = 3;
+     constexpr int SCALE_WIDTH = 44;
+     constexpr int CURVE_INSET = 5;
++    /// The row at the top of the sheet with what the axes measure, and the row at its bottom with the times
++    constexpr int CAPTION_HEIGHT = 14;
++    constexpr int TIME_ROW_HEIGHT = 14;
++    /// The marks of the values at least this far apart, so the lines stay quiet on a large sheet, but at least so
++    /// many steps on a small one; those of the time far enough for their texts ("10:30")
++    constexpr int VALUE_MARK_DISTANCE = 32;
++    constexpr int MIN_VALUE_STEPS = 4;
++    constexpr int TIME_MARK_DISTANCE = 56;
++    /// The box of the values under the mouse: its margin, the height of its rows and the space beside the mouse
++    constexpr int READOUT_PAD = 6;
++    constexpr int READOUT_ROW_HEIGHT = 16;
++    constexpr int READOUT_MOUSE_GAP = 16;
++    /// The game takes a step of the statistics every 30 seconds (Game::runGF); each longer time of the statistics
++    /// every fourth step of the next shorter one (GamePlayer::statisticStep)
++    constexpr unsigned FIRST_STEP_SECONDS = 30;
++    constexpr unsigned STEPS_PER_LONGER_STEP = 4;
++    /// The round steps of the marks of the time in seconds, from 30 seconds to 16 hours
++    constexpr std::array<int, 13> TIME_MARK_STEPS = {30,   60,   120,   300,   600,   900,  1800,
++                                                     3600, 7200, 14400, 28800, 43200, 57600};
++    constexpr int SECONDS_PER_MINUTE = 60;
++    constexpr int SECONDS_PER_HOUR = 3600;
+     /// The curve: as wide as the curves of the statistics window in the theme, the area under a single curve filled
+     /// faintly from the curve down to nothing at the bottom of the sheet
+     constexpr float CURVE_WIDTH = tok::CHART_CURVE_WIDTH;
+@@ -237,41 +265,168 @@ namespace {
+                              FontStyle::CENTER | FontStyle::VCENTER, isChosen ? tok::TEXT_SELECTED : tok::TEXT);
+     }
+ 
+-    /// The area of the curves in the sheet: right of the values of the scale, a little off the top and the bottom
++    /// The area of the curves in the sheet: right of the values of the scale, under the row of what the axes measure,
++    /// over the row of the times, a little off them
+     Rect getCurveArea(const Rect& sheet)
+     {
+-        return Rect(Position(sheet.left + SCALE_WIDTH, sheet.top + CURVE_INSET),
+-                    Extent(sheet.getSize().x - SCALE_WIDTH - CURVE_INSET, sheet.getSize().y - 2 * CURVE_INSET));
++        const int height = static_cast<int>(sheet.getSize().y) - CAPTION_HEIGHT - TIME_ROW_HEIGHT - 2 * CURVE_INSET;
++        return Rect(Position(sheet.left + SCALE_WIDTH, sheet.top + CAPTION_HEIGHT + CURVE_INSET),
++                    Extent(sheet.getSize().x - SCALE_WIDTH - CURVE_INSET, std::max(1, height)));
+     }
+ 
+-    /// The sheet with its grid at the top, the middle and the bottom of the scale and the marks of the time a quarter
+-    /// apart, as the statistics window marks its time axis, and the values of a shared scale at its left
+-    void drawSheet(const Rect& sheet, const std::optional<Scale>& scale)
++    /// What the values of a category count
++    std::string getCategoryCaption(const StatisticType category)
++    {
++        switch(category)
++        {
++            case StatisticType::Country: return _("Size of country (fields)");
++            case StatisticType::Buildings: return _("Buildings (number)");
++            case StatisticType::Inhabitants: return _("Inhabitants (settlers)");
++            case StatisticType::Merchandise: return _("Merchandise (goods in stock)");
++            case StatisticType::Military: return _("Military strength (points by rank)");
++            case StatisticType::Gold: return _("Gold (coins)");
++            case StatisticType::Productivity: return _("Productivity (%)");
++            case StatisticType::Vanquished: return _("Vanquished enemies (soldiers)");
++            case StatisticType::Tournament: return {};
++        }
++        return {};
++    }
++    /// A duration of whole minutes or seconds, as the buttons of the time write it
++    std::string getDurationText(const unsigned seconds)
++    {
++        if(seconds % SECONDS_PER_MINUTE != 0)
++            return std::to_string(seconds) + " s";
++        return std::to_string(seconds / SECONDS_PER_MINUTE) + " min";
++    }
++    /// What the vertical axis of the chart measures: the category of a scale shared, the goods produced in each step,
++    /// or that each curve has its own range
++    std::string getAxisCaption(const Chart& chart)
++    {
++        if(!chart.isShared || chart.curves.empty())
++            return _("Each curve over its own range, values in the legend");
++        if(const std::optional<StatisticType> category = chart.curves.front().category)
++            return getCategoryCaption(*category);
++        return helpers::format(_("Goods produced per %1%"), getDurationText(getStepSeconds(time_)));
++    }
++
++    /// The x of a game time on the time axis of the area
++    float getTimeX(const Rect& area, const TimeSpan& span, const int seconds)
++    {
++        const auto width = static_cast<float>(area.getSize().x);
++        return static_cast<float>(area.left)
++               + width * static_cast<float>(seconds - span.oldest) / static_cast<float>(span.newest - span.oldest);
++    }
++
++    /// The sheet: at its top what the axes measure, a line at each round mark of a shared scale with its value at the
++    /// left (else at the top, the middle and the bottom), a line at each round mark of the game time with the time
++    /// under the curves
++    void drawSheet(const Rect& sheet, const std::string& caption, const std::optional<Axis>& axis, const TimeSpan& span)
+     {
+         const uiPainter::RectF r = toRect(sheet);
+-        const uiPainter::RectF area = toRect(getCurveArea(sheet));
++        const Rect areaRect = getCurveArea(sheet);
++        const uiPainter::RectF area = toRect(areaRect);
+         const float pixel = uiPainter::getScale();
+         uiPainter::fillRoundRect(r, tok::RADIUS_SMALL, tok::CHART_SHEET);
+         const float hairline = 1.f / pixel;
+-        for(const float y : {area.top, (area.top + area.bottom) / 2.f, area.bottom})
++        const int textRight = sheet.left + SCALE_WIDTH - SCALE_TEXT_INSET - 1;
++        const int captionY = sheet.top + CAPTION_HEIGHT / 2 + SCALE_TEXT_INSET / 2;
++        goodsPanel::drawText(uiFont::Face::Text, SCALE_TEXT_SIZE, DrawPoint(sheet.left + SCALE_TEXT_INSET, captionY),
++                             caption, FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT_QUIET);
++        // What the horizontal axis measures where the caption leaves room for it
++        const std::string timeCaption = _("Game time (h:mm)");
++        const int captionRoom = static_cast<int>(sheet.getSize().x) - 3 * SCALE_TEXT_INSET;
++        if(panels::getTextWidth(caption, SCALE_TEXT_SIZE) + panels::getTextWidth(timeCaption, SCALE_TEXT_SIZE)
++             + SCALE_WIDTH
++           <= captionRoom)
++        {
++            goodsPanel::drawText(uiFont::Face::Text, SCALE_TEXT_SIZE,
++                                 DrawPoint(sheet.right - SCALE_TEXT_INSET, captionY), timeCaption,
++                                 FontStyle::RIGHT | FontStyle::VCENTER, tok::TEXT_QUIET);
++        }
++        if(axis)
++        {
++            const uint64_t range = axis->scale.high - axis->scale.low;
++            for(uint64_t value = axis->scale.low; value <= axis->scale.high; value += axis->step)
++            {
++                const float y = uiPainter::snap(
++                  area.bottom - (area.bottom - area.top) * static_cast<float>(value - axis->scale.low) / range, pixel);
++                uiPainter::line(area.left, y, area.right, y, hairline, tok::CHART_GRID);
++                goodsPanel::drawText(uiFont::Face::Text, SCALE_TEXT_SIZE,
++                                     DrawPoint(textRight, static_cast<int>(std::lround(y))), std::to_string(value),
++                                     FontStyle::RIGHT | FontStyle::VCENTER, tok::TEXT_QUIET);
++            }
++        } else
+         {
+-            const float snapped = uiPainter::snap(y, pixel);
+-            uiPainter::line(area.left, snapped, area.right, snapped, hairline, tok::CHART_GRID);
++            for(const float y : {area.top, (area.top + area.bottom) / 2.f, area.bottom})
++            {
++                const float snapped = uiPainter::snap(y, pixel);
++                uiPainter::line(area.left, snapped, area.right, snapped, hairline, tok::CHART_GRID);
++            }
+         }
+-        for(int quarter = 0; quarter <= 4; ++quarter)
++        const int timeY = areaRect.bottom + CURVE_INSET + TIME_ROW_HEIGHT / 2;
++        for(const int seconds : getTimeMarks(span, static_cast<int>(areaRect.getSize().x), TIME_MARK_DISTANCE))
+         {
+-            const float x =
+-              uiPainter::snap(area.left + (area.right - area.left) * static_cast<float>(quarter) / 4.f, pixel);
+-            uiPainter::line(x, r.top, x, r.bottom, hairline, tok::CHART_GRID);
++            const float x = uiPainter::snap(getTimeX(areaRect, span, seconds), pixel);
++            uiPainter::line(x, area.top, x, area.bottom, hairline, tok::CHART_GRID);
++            goodsPanel::drawText(uiFont::Face::Text, SCALE_TEXT_SIZE,
++                                 DrawPoint(static_cast<int>(std::lround(x)), timeY), getTimeText(seconds),
++                                 FontStyle::CENTER | FontStyle::VCENTER, tok::TEXT_QUIET);
++        }
++        uiPainter::line(area.left, area.bottom, area.right, area.bottom, tok::LINE_WIDTH, tok::CHART_AXIS);
++    }
++
++    /// The step of the series under the mouse, if it is over the area of the curves
++    std::optional<size_t> getStepAtMouse(const Rect& area, const size_t numSteps)
++    {
++        const Position mouse = VIDEODRIVER.getMousePos();
++        if(numSteps < 2u || !isPointInRect(mouse, area))
++            return std::nullopt;
++        const auto width = static_cast<int>(area.getSize().x);
++        const auto lastStep = static_cast<int>(numSteps - 1u);
++        return static_cast<size_t>(std::clamp((mouse.x - area.left) * lastStep * 2 / width + 1, 0, 2 * lastStep) / 2);
++    }
++
++    /// A row of the box of the values under the mouse: the stroke in the colour of the curve and the text
++    struct ReadoutRow
++    {
++        std::optional<tok::Rgba> color;
++        std::string text;
++    };
++    /// The box with the game time and the values of the curves at the step under the mouse, beside the mouse inside
++    /// the sheet
++    void drawReadout(const Rect& sheet, const std::vector<ReadoutRow>& rows)
++    {
++        int width = 0;
++        for(const ReadoutRow& row : rows)
++        {
++            width = std::max(width, panels::getTextWidth(row.text, SCALE_TEXT_SIZE)
++                                      + (row.color ? LEGEND_STROKE_LENGTH + LEGEND_SPACE : 0));
++        }
++        const Extent size(static_cast<unsigned>(width + 2 * READOUT_PAD),
++                          static_cast<unsigned>(static_cast<int>(rows.size()) * READOUT_ROW_HEIGHT + 2 * READOUT_PAD));
++        const Position mouse = VIDEODRIVER.getMousePos();
++        Position pos(mouse.x + READOUT_MOUSE_GAP, mouse.y - static_cast<int>(size.y) / 2);
++        // (at the left of the mouse where it would leave the sheet at the right)
++        if(pos.x + static_cast<int>(size.x) > sheet.right)
++            pos.x = mouse.x - READOUT_MOUSE_GAP - static_cast<int>(size.x);
++        pos.y = std::clamp(pos.y, sheet.top, std::max(sheet.top, sheet.bottom - static_cast<int>(size.y)));
++        const Rect box(pos, size);
++        goodsPanel::drawFrame(box);
++        int y = box.top + READOUT_PAD + READOUT_ROW_HEIGHT / 2;
++        for(const ReadoutRow& row : rows)
++        {
++            int textLeft = box.left + READOUT_PAD;
++            if(row.color)
++            {
++                const auto left = static_cast<float>(textLeft);
++                uiPainter::line(left, static_cast<float>(y), left + LEGEND_STROKE_LENGTH, static_cast<float>(y),
++                                CURVE_WIDTH, *row.color);
++                textLeft += LEGEND_STROKE_LENGTH + LEGEND_SPACE;
++            }
++            goodsPanel::drawText(uiFont::Face::Text, SCALE_TEXT_SIZE, DrawPoint(textLeft, y), row.text,
++                                 FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT);
++            y += READOUT_ROW_HEIGHT;
+         }
+-        uiPainter::line(r.left, r.bottom, r.right, r.bottom, tok::LINE_WIDTH, tok::CHART_AXIS);
+-        if(!scale)
+-            return;
+-        const int textRight = sheet.left + SCALE_WIDTH - SCALE_TEXT_INSET - 1;
+-        goodsPanel::drawText(uiFont::Face::Text, SCALE_TEXT_SIZE, DrawPoint(textRight, sheet.top + SCALE_TEXT_INSET),
+-                             std::to_string(scale->high), FontStyle::RIGHT | FontStyle::TOP, tok::TEXT_QUIET);
+-        goodsPanel::drawText(uiFont::Face::Text, SCALE_TEXT_SIZE, DrawPoint(textRight, sheet.bottom - SCALE_TEXT_INSET),
+-                             std::to_string(scale->low), FontStyle::RIGHT | FontStyle::BOTTOM, tok::TEXT_QUIET);
+     }
+ 
+     /// The area under the curve from its colour at the curve to nothing at the bottom of the sheet
+@@ -340,6 +495,22 @@ namespace {
+                              FontStyle::RIGHT | FontStyle::VCENTER, tok::TEXT);
+     }
+ 
++    /// The time span of the series of the time the window shows
++    TimeSpan getTimeSpanOf(const GamePlayer& player)
++    {
++        std::array<unsigned, TIMES.size()> counters{};
++        for(size_t i = 0; i < TIMES.size(); ++i)
++            counters[i] = player.getStatistic(TIMES[i]).counter;
++        return getTimeSpan(time_, player.getGameWorld().getEvMgr().getCurrentGF(), counters);
++    }
++
++    std::string getCurveName(const GameWorldBase& world, const Curve& curve, const bool isComparison)
++    {
++        if(isComparison)
++            return world.getPlayer(curve.player).name;
++        return curve.category ? getCategoryName(*curve.category) : getGroupName(curve.group);
++    }
++
+     void drawChart(const Layout& layout, const GamePlayer& player)
+     {
+         const Chart& chart = layout.chart;
+@@ -348,22 +519,29 @@ namespace {
+         std::vector<std::vector<unsigned>> series;
+         for(const Curve& curve : chart.curves)
+             series.push_back(getSeries(world, curve));
+-        const std::optional<Scale> shared = chart.isShared ? std::optional<Scale>(getScale(series)) : std::nullopt;
+-        drawSheet(layout.sheet, shared);
+         const Rect area = getCurveArea(layout.sheet);
++        std::optional<Axis> axis;
++        if(chart.isShared)
++        {
++            const int maxSteps = std::max(MIN_VALUE_STEPS, static_cast<int>(area.getSize().y) / VALUE_MARK_DISTANCE);
++            axis = getAxis(getScale(series), static_cast<unsigned>(maxSteps));
++        }
++        const TimeSpan span = getTimeSpanOf(player);
++        drawSheet(layout.sheet, getAxisCaption(chart), axis, span);
+         const float pixel = uiPainter::getScale();
+         const bool isComparison = comparesPlayers(chart, own);
++        std::vector<std::vector<DrawPoint>> curves(series.size());
+         // The own curve last, so it lies over those of the other players
+         for(size_t n = series.size(); n-- > 0;)
+         {
+             const size_t i = isComparison ? (n + 1) % series.size() : n;
+-            const std::vector<DrawPoint> curve = getCurve(series[i], area, shared ? *shared : getScale({series[i]}));
++            curves[i] = getCurve(series[i], area, axis ? axis->scale : getScale({series[i]}));
+             if(series.size() == 1u)
+-                drawArea(curve, area);
++                drawArea(curves[i], area);
+             const tok::Rgba color = getColor(world, chart, i, own);
+-            uiPainter::polyline(curve, CURVE_WIDTH, color, pixel);
+-            if(!curve.empty())
+-                uiPainter::glow(PointF(curve.back()), DOT_RADIUS, color);
++            uiPainter::polyline(curves[i], CURVE_WIDTH, color, pixel);
++            if(!curves[i].empty())
++                uiPainter::glow(PointF(curves[i].back()), DOT_RADIUS, color);
+         }
+         for(size_t i = 0; i < layout.legend.size() && i < chart.curves.size(); ++i)
+         {
+@@ -371,12 +549,8 @@ namespace {
+             const bool isOwnNow = curve.player == own && curve.category;
+             const unsigned value =
+               isOwnNow ? player.getStatisticCurrentValue(*curve.category) : (series[i].empty() ? 0u : series[i].back());
+-            std::string name;
+-            if(isComparison)
+-                name = world.getPlayer(curve.player).name;
+-            else
+-                name = curve.category ? getCategoryName(*curve.category) : getGroupName(curve.group);
+-            drawLegendRow(layout.legend[i], curve, getColor(world, chart, i, own), name, value, !isComparison);
++            drawLegendRow(layout.legend[i], curve, getColor(world, chart, i, own),
++                          getCurveName(world, curve, isComparison), value, !isComparison);
+         }
+         if(layout.note)
+         {
+@@ -385,6 +559,23 @@ namespace {
+                                  _("Some goods chosen are counted by no statistics"),
+                                  FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT_QUIET);
+         }
++        // The values under the mouse: a line at its step, a dot on each curve and a box with the time and the values
++        const std::optional<size_t> step = getStepAtMouse(area, series.empty() ? 0u : series.front().size());
++        if(!step)
++            return;
++        const auto x = static_cast<float>(curves.front()[*step].x);
++        uiPainter::line(x, static_cast<float>(area.top), x, static_cast<float>(area.bottom), tok::LINE_WIDTH,
++                        tok::CHART_AXIS);
++        const int seconds = span.oldest + static_cast<int>(*step * getStepSeconds(time_));
++        std::vector<ReadoutRow> rows{{std::nullopt, seconds < 0 ? std::string("-") : getTimeText(seconds)}};
++        for(size_t i = 0; i < series.size(); ++i)
++        {
++            const tok::Rgba color = getColor(world, chart, i, own);
++            uiPainter::glow(PointF(curves[i][*step]), DOT_RADIUS, color);
++            rows.push_back({color, getCurveName(world, chart.curves[i], isComparison) + ": "
++                                     + getValueText(chart.curves[i], series[i][*step])});
++        }
++        drawReadout(layout.sheet, rows);
+     }
+ } // namespace
+ 
+@@ -591,6 +782,79 @@ std::vector<DrawPoint> getCurve(const std::vector<unsigned>& values, const Rect&
+     return curve;
+ }
+ 
++Axis getAxis(const Scale& scale, const unsigned maxSteps)
++{
++    RTTR_Assert(scale.high > scale.low);
++    RTTR_Assert(maxSteps > 0u);
++    for(uint64_t power = 1;; power *= 10)
++    {
++        for(const uint64_t factor : {1u, 2u, 5u})
++        {
++            const uint64_t step = factor * power;
++            const uint64_t low = scale.low / step * step;
++            const uint64_t high = (scale.high + step - 1) / step * step;
++            if((high - low) / step <= maxSteps)
++            {
++                return Axis{Scale{static_cast<unsigned>(low), static_cast<unsigned>(std::min<uint64_t>(
++                                                                high, std::numeric_limits<unsigned>::max()))},
++                            static_cast<unsigned>(step)};
++            }
++        }
++    }
++}
++
++unsigned getStepSeconds(const StatisticTime time)
++{
++    unsigned seconds = FIRST_STEP_SECONDS;
++    for(auto t = static_cast<unsigned>(time); t > 0; --t)
++        seconds *= STEPS_PER_LONGER_STEP;
++    return seconds;
++}
++
++TimeSpan getTimeSpan(const StatisticTime time, const unsigned currentGF,
++                     const std::array<unsigned, TIMES.size()>& counters)
++{
++    constexpr auto gfsPerStep = static_cast<unsigned>(durationToGfs(std::chrono::seconds(FIRST_STEP_SECONDS)));
++    // The newest value of a longer time is as many steps of the next shorter time older as that has taken since
++    auto newest = static_cast<int>(currentGF / gfsPerStep * FIRST_STEP_SECONDS);
++    for(size_t i = 0; i < TIMES.size() && TIMES[i] != time; ++i)
++        newest -= static_cast<int>(counters[i] * getStepSeconds(TIMES[i]));
++    const auto oldest = newest - static_cast<int>((NUM_STAT_STEPS - 1u) * getStepSeconds(time));
++    return TimeSpan{oldest, newest};
++}
++
++std::vector<int> getTimeMarks(const TimeSpan& span, const int width, const int minDistance)
++{
++    RTTR_Assert(span.newest > span.oldest);
++    const int range = span.newest - span.oldest;
++    int step = TIME_MARK_STEPS.back();
++    for(const int candidate : TIME_MARK_STEPS)
++    {
++        if(static_cast<int64_t>(candidate) * width >= static_cast<int64_t>(minDistance) * range)
++        {
++            step = candidate;
++            break;
++        }
++    }
++    std::vector<int> marks;
++    const int first = (std::max(0, span.oldest) + step - 1) / step * step;
++    for(int seconds = first; seconds <= span.newest; seconds += step)
++        marks.push_back(seconds);
++    return marks;
++}
++
++std::string getTimeText(const int seconds)
++{
++    RTTR_Assert(seconds >= 0);
++    const int hours = seconds / SECONDS_PER_HOUR;
++    const int minutes = seconds % SECONDS_PER_HOUR / SECONDS_PER_MINUTE;
++    const int rest = seconds % SECONDS_PER_MINUTE;
++    std::string text = std::to_string(hours) + (minutes < 10 ? ":0" : ":") + std::to_string(minutes);
++    if(rest != 0)
++        text += (rest < 10 ? ":0" : ":") + std::to_string(rest);
++    return text;
++}
++
+ Layout getLayout(const Extent& screenSize, const std::vector<StatisticType>& categories, const Chart& chart,
+                  const std::optional<int> leftWindowRight, const WindowPlace& place)
+ {
+diff --git a/libs/s25main/graphicsMod/farview/FarViewStatistics.h b/libs/s25main/graphicsMod/farview/FarViewStatistics.h
+index c57331b4d..22cb4265e 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewStatistics.h
++++ b/libs/s25main/graphicsMod/farview/FarViewStatistics.h
+@@ -14,6 +14,7 @@
+ #include <array>
+ #include <cstdint>
+ #include <optional>
++#include <string>
+ #include <vector>
+ 
+ class GamePlayer;
+@@ -118,6 +119,35 @@ std::vector<DrawPoint> getCurve(const std::vector<unsigned>& values, const Rect&
+ constexpr std::array<StatisticTime, 4> TIMES = {StatisticTime::T15Minutes, StatisticTime::T1Hour,
+                                                 StatisticTime::T4Hours, StatisticTime::T16Hours};
+ 
++/// A scale with round marks: from its low to its high in steps of 1, 2 or 5 times a power of ten
++struct Axis
++{
++    Scale scale;
++    unsigned step;
++    bool operator==(const Axis&) const = default;
++};
++/// The scale widened to whole steps, the smallest round step that leaves at most maxSteps steps
++Axis getAxis(const Scale& scale, unsigned maxSteps);
++
++/// The game time of a step of each time of the statistics in seconds: the game takes a step every 30 seconds
++/// (Game::runGF), each longer time every fourth step of the next shorter one
++unsigned getStepSeconds(StatisticTime time);
++/// The game time of the oldest and of the newest value of a series in seconds since the start of the game (the oldest
++/// before the start in a young game)
++struct TimeSpan
++{
++    int oldest, newest;
++    bool operator==(const TimeSpan&) const = default;
++};
++/// The time span of a series of the time at the game frame currentGF; counters are those of the statistics of each
++/// time (the steps since its last value went to the next longer time)
++TimeSpan getTimeSpan(StatisticTime time, unsigned currentGF, const std::array<unsigned, TIMES.size()>& counters);
++/// The game times of the marks of the time axis in seconds: the whole multiples of the smallest round step (30 seconds
++/// to 16 hours) that keeps them at least minDistance apart on an axis width long, none before the start of the game
++std::vector<int> getTimeMarks(const TimeSpan& span, int width, int minDistance);
++/// A game time as hours and minutes, with seconds if it has any: 1:05, 0:12:30
++std::string getTimeText(int seconds);
++
+ /// Where the parts of the window stand on the screen, in pixels of the interface
+ struct Layout
+ {
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index ae7311a9e..39557aad3 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -3027,6 +3027,50 @@ msgstr ""
+ msgid "Some goods chosen are counted by no statistics"
+ msgstr ""
+ 
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Size of country (fields)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Buildings (number)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Inhabitants (settlers)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Merchandise (goods in stock)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Military strength (points by rank)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Gold (coins)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Productivity (%)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Vanquished enemies (soldiers)"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Each curve over its own range, values in the legend"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Goods produced per %1%"
++msgstr ""
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Game time (h:mm)"
++msgstr ""
++
+ #: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+ msgid "Goods distribution"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 6f701019d..c7327ce52 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -3027,6 +3027,50 @@ msgstr "alle Spieler"
+ msgid "Some goods chosen are counted by no statistics"
+ msgstr "Für einige gewählte Waren führt das Spiel keine Statistik"
+ 
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Size of country (fields)"
++msgstr "Landesgröße (Felder)"
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Buildings (number)"
++msgstr "Gebäude (Anzahl)"
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Inhabitants (settlers)"
++msgstr "Einwohner (Siedler)"
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Merchandise (goods in stock)"
++msgstr "Waren (Bestand)"
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Military strength (points by rank)"
++msgstr "Militärstärke (Punkte nach Rang)"
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Gold (coins)"
++msgstr "Gold (Münzen)"
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Productivity (%)"
++msgstr "Produktivität (%)"
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Vanquished enemies (soldiers)"
++msgstr "Besiegte Gegner (Soldaten)"
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Each curve over its own range, values in the legend"
++msgstr "Jede Kurve über ihre eigene Spanne, Werte in der Legende"
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Goods produced per %1%"
++msgstr "Erzeugte Waren je %1%"
++
++#: libs/s25main/graphicsMod/farview/FarViewStatistics.cpp
++msgid "Game time (h:mm)"
++msgstr "Spielzeit (h:mm)"
++
+ #: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+ msgid "Goods distribution"
+ msgstr "Rohstoffverteilung"
+diff --git a/tests/s25Main/simple/testFarViewStatistics.cpp b/tests/s25Main/simple/testFarViewStatistics.cpp
+index 83a9ffee1..42865a5e9 100644
+--- a/tests/s25Main/simple/testFarViewStatistics.cpp
++++ b/tests/s25Main/simple/testFarViewStatistics.cpp
+@@ -15,6 +15,7 @@
+ #include "graphicsMod/farview/FarViewStatistics.h"
+ #include "gameTypes/BuildingType.h"
+ #include "gameTypes/SettingsTypes.h"
++#include "gameTypes/StatisticTypes.h"
+ #include <boost/test/unit_test.hpp>
+ #include <array>
+ #include <optional>
+@@ -176,6 +177,82 @@ BOOST_AUTO_TEST_CASE(ACurveRunsFromTheOldestValueAtTheLeftToTheNewestAtTheRight)
+     BOOST_TEST(flat.front().y == area.bottom - 30);
+ }
+ 
++BOOST_AUTO_TEST_CASE(TheScaleHasRoundMarksOfOneTwoOrFiveTimesAPowerOfTenAsManyAsTheSheetHasRoomFor)
++{
++    using statistics::Axis;
++    using statistics::Scale;
++    // The goods in stock of a large economy: 7148 to 7390 in steps of 50 with room for 5 marks
++    BOOST_TEST((statistics::getAxis(Scale{7148, 7390}, 5) == Axis{Scale{7100, 7400}, 100}));
++    BOOST_TEST((statistics::getAxis(Scale{7148, 7390}, 8) == Axis{Scale{7100, 7400}, 50}));
++    BOOST_TEST((statistics::getAxis(Scale{7148, 7390}, 20) == Axis{Scale{7140, 7400}, 20}));
++    // Small counts in steps of 1 and 2, nothing to one
++    BOOST_TEST((statistics::getAxis(Scale{0, 1}, 4) == Axis{Scale{0, 1}, 1}));
++    BOOST_TEST((statistics::getAxis(Scale{3, 9}, 4) == Axis{Scale{2, 10}, 2}));
++    BOOST_TEST((statistics::getAxis(Scale{0, 100}, 4) == Axis{Scale{0, 100}, 50}));
++    BOOST_TEST((statistics::getAxis(Scale{0, 100}, 5) == Axis{Scale{0, 100}, 20}));
++    // The widened scale holds the values, the step is round and the marks are at most as many as asked for
++    for(const Scale scale : {Scale{1, 2}, Scale{17, 1234}, Scale{999, 1001}, Scale{0, 4000000}})
++    {
++        for(unsigned maxSteps = 1; maxSteps <= 12; ++maxSteps)
++        {
++            const Axis axis = statistics::getAxis(scale, maxSteps);
++            BOOST_TEST(axis.scale.low <= scale.low);
++            BOOST_TEST(axis.scale.high >= scale.high);
++            BOOST_TEST(axis.scale.low % axis.step == 0u);
++            BOOST_TEST(axis.scale.high % axis.step == 0u);
++            BOOST_TEST((axis.scale.high - axis.scale.low) / axis.step <= maxSteps);
++            unsigned mantissa = axis.step;
++            while(mantissa % 10u == 0u)
++                mantissa /= 10u;
++            BOOST_TEST((mantissa == 1u || mantissa == 2u || mantissa == 5u));
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(TheTimeAxisMarksRoundGameTimesOfTheSpanTheSeriesCovers)
++{
++    using statistics::TimeSpan;
++    BOOST_TEST(statistics::getStepSeconds(StatisticTime::T15Minutes) == 30u);
++    BOOST_TEST(statistics::getStepSeconds(StatisticTime::T1Hour) == 120u);
++    BOOST_TEST(statistics::getStepSeconds(StatisticTime::T4Hours) == 480u);
++    BOOST_TEST(statistics::getStepSeconds(StatisticTime::T16Hours) == 1920u);
++    // One hour and 10 seconds into the game (the game frames of 50 ms at the reference speed): the newest step was at
++    // one hour; one step of the 15 minutes later the hour took its newest value, two steps of it later the 4 hours
++    const unsigned gf = (3600u + 10u) * 20u;
++    const std::array<unsigned, 4> counters = {1, 2, 3, 0};
++    BOOST_TEST((statistics::getTimeSpan(StatisticTime::T15Minutes, gf, counters) == TimeSpan{3600 - 29 * 30, 3600}));
++    BOOST_TEST((statistics::getTimeSpan(StatisticTime::T1Hour, gf, counters) == TimeSpan{3570 - 29 * 120, 3570}));
++    BOOST_TEST((statistics::getTimeSpan(StatisticTime::T4Hours, gf, counters) == TimeSpan{3330 - 29 * 480, 3330}));
++    BOOST_TEST((statistics::getTimeSpan(StatisticTime::T16Hours, gf, counters) == TimeSpan{1890 - 29 * 1920, 1890}));
++
++    // The marks: whole multiples of a round step, apart by at least the distance asked for, none before the start
++    const TimeSpan quarter{3600 - 29 * 30, 3600};
++    BOOST_TEST(statistics::getTimeMarks(quarter, 240, 56) == (std::vector<int>{3000, 3300, 3600}));
++    BOOST_TEST(statistics::getTimeMarks(quarter, 500, 56)
++               == (std::vector<int>{2760, 2880, 3000, 3120, 3240, 3360, 3480, 3600}));
++    BOOST_TEST(statistics::getTimeMarks(TimeSpan{-600, 330}, 240, 56) == (std::vector<int>{0, 300}));
++    for(const StatisticTime time : statistics::TIMES)
++    {
++        const TimeSpan span = statistics::getTimeSpan(time, 20u * 3600u * 20u, {0, 0, 0, 0});
++        for(const int width : {200, 600, 1700})
++        {
++            const std::vector<int> marks = statistics::getTimeMarks(span, width, 56);
++            BOOST_TEST_REQUIRE(marks.size() >= 2u);
++            for(size_t i = 0; i < marks.size(); ++i)
++            {
++                BOOST_TEST(marks[i] >= span.oldest);
++                BOOST_TEST(marks[i] <= span.newest);
++                if(i > 0)
++                    BOOST_TEST((marks[i] - marks[i - 1]) * width >= 56 * (span.newest - span.oldest));
++            }
++        }
++    }
++    BOOST_TEST(statistics::getTimeText(0) == "0:00");
++    BOOST_TEST(statistics::getTimeText(3480) == "0:58");
++    BOOST_TEST(statistics::getTimeText(3600 + 5 * 60 + 30) == "1:05:30");
++    BOOST_TEST(statistics::getTimeText(16 * 3600) == "16:00");
++}
++
+ BOOST_AUTO_TEST_CASE(TheWindowFitsBesideTheWindowOfEachViewOnEveryScreen)
+ {
+     const std::vector<GoodType> metals = farView::goods::getGoodsOf(farView::goods::Category::Metal);

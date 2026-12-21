@@ -1,0 +1,384 @@
+From 93f31c208c6e8f02b7ce5014226369f0ff3c3d15 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 168/677] Graphics mod: the ground pictures of the preview of
+ the graphics page are read in the background, so that the page opens at once
+ (prototype)
+
+---
+ libs/s25main/desktops/dskModSettings.cpp      |  15 ++-
+ libs/s25main/desktops/dskModSettings.h        |   2 +
+ libs/s25main/desktops/dskReturnToFuture.cpp   |   3 +
+ .../graphicsMod/assetViewer/AssetPictures.cpp |  19 +++-
+ .../graphicsMod/assetViewer/AssetPictures.h   |  14 ++-
+ .../graphicsMod/assetViewer/SetPreview.cpp    | 104 +++++++++++++++++-
+ .../graphicsMod/assetViewer/SetPreview.h      |  12 ++
+ tests/s25Main/UI/testTexturePackViewer.cpp    |   9 ++
+ 8 files changed, 166 insertions(+), 12 deletions(-)
+
+diff --git a/libs/s25main/desktops/dskModSettings.cpp b/libs/s25main/desktops/dskModSettings.cpp
+index daef50f94..e1dcdd0bf 100644
+--- a/libs/s25main/desktops/dskModSettings.cpp
++++ b/libs/s25main/desktops/dskModSettings.cpp
+@@ -108,6 +108,12 @@ bool isNewLookOn()
+     return SETTINGS.getGraphicsMod().get(reg::Key::new_look) != 0;
+ }
+ 
++/// The ground package of the preview: its HD textures show the ground of the new look
++const hdAssets::PackageInfo* getPreviewGround()
++{
++    return isNewLookOn() ? hdAssets::getGroundPackage() : nullptr;
++}
++
+ /// Index of the saved choice of the landscape in its list: the original files, the packs
+ unsigned getLandscapeIndex(const std::string& name, const std::vector<std::string>& packs)
+ {
+@@ -139,6 +145,12 @@ bool dskModSettings::isOffered()
+     return graphicsMod::uiTheme::isActive();
+ }
+ 
++void dskModSettings::prefetchPreview()
++{
++    if(const hdAssets::PackageInfo* ground = getPreviewGround())
++        av::SetPreview::prefetchGround(ground->dir);
++}
++
+ void dskModSettings::addGraphicsTabs()
+ {
+     const menu::Item* newLook = menu::findItem(reg::Key::new_look);
+@@ -266,8 +278,7 @@ void dskModSettings::updatePreview()
+     std::array<std::string, texturePacks::NUM_LANDSCAPES> names;
+     for(unsigned landscape = 0; landscape < names.size(); landscape++)
+         names[landscape] = choice::getChoice(SETTINGS.getGraphicsMod(), landscape);
+-    // The new look draws the ground with the textures of the ground package
+-    const hdAssets::PackageInfo* ground = isNewLookOn() ? hdAssets::getGroundPackage() : nullptr;
++    const hdAssets::PackageInfo* ground = getPreviewGround();
+     if(world_)
+         preview_->showLandscapes(*world_, names, ground ? ground->dir : std::string());
+ }
+diff --git a/libs/s25main/desktops/dskModSettings.h b/libs/s25main/desktops/dskModSettings.h
+index 2088e1066..d6ee45321 100644
+--- a/libs/s25main/desktops/dskModSettings.h
++++ b/libs/s25main/desktops/dskModSettings.h
+@@ -44,6 +44,8 @@ public:
+ 
+     /// The page is offered: the theme of the interface is active
+     static bool isOffered();
++    /// Start reading the pictures of the preview of the graphics page in the background, so that it opens at once
++    static void prefetchPreview();
+ 
+ private:
+     struct Tab
+diff --git a/libs/s25main/desktops/dskReturnToFuture.cpp b/libs/s25main/desktops/dskReturnToFuture.cpp
+index c10c6a55c..c72fcc886 100644
+--- a/libs/s25main/desktops/dskReturnToFuture.cpp
++++ b/libs/s25main/desktops/dskReturnToFuture.cpp
+@@ -67,6 +67,9 @@ dskReturnToFuture::dskReturnToFuture()
+     SetButtonColumn(ID_btBack, ID_btFirstEntry + ENTRIES.size() - 1);
+ 
+     addImage(ID_logo, DrawPoint(20, 20), LOADER.getImageN("logo", 0));
++    // The graphics page opens at once: the pictures of its preview are read while this menu is shown
++    if(dskModSettings::isOffered())
++        dskModSettings::prefetchPreview();
+ }
+ 
+ bool dskReturnToFuture::isOffered()
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetPictures.cpp b/libs/s25main/graphicsMod/assetViewer/AssetPictures.cpp
+index 57362b381..ee5d8609e 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetPictures.cpp
++++ b/libs/s25main/graphicsMod/assetViewer/AssetPictures.cpp
+@@ -179,9 +179,9 @@ HdPicture loadHdPicture(const PackageImage& image)
+     return result;
+ }
+ 
+-HdPicture loadGroundPicture(const std::string& file, const float pxPerNode)
++GroundPixels loadGroundPixels(const std::string& file, const float pxPerNode)
+ {
+-    HdPicture result;
++    GroundPixels result;
+     if(!hdAssets::isPngSupported())
+         return result;
+     try
+@@ -192,15 +192,24 @@ HdPicture loadGroundPicture(const std::string& file, const float pxPerNode)
+         const unsigned edge = std::min(largest, wanted);
+         if(edge == 0u)
+             throw std::runtime_error("empty image");
+-        result.image = toBitmap(shrink(texture, edge, std::min(edge, GROUND_PICTURE_SIZE)));
++        result.pixels = shrink(texture, edge, std::min(edge, GROUND_PICTURE_SIZE));
+     } catch(const std::exception& e)
+     {
+-        LOG.write("Asset viewer: %1% not shown: %2%\n") % file % e.what();
+-        return HdPicture{};
++        result.error = e.what();
+     }
+     return result;
+ }
+ 
++HdPicture toGroundPicture(const GroundPixels& ground, const std::string& file)
++{
++    HdPicture result;
++    if(!ground.error.empty())
++        LOG.write("Asset viewer: %1% not shown: %2%\n") % file % ground.error;
++    else if(ground.pixels.getWidth() > 0u)
++        result.image = toBitmap(ground.pixels);
++    return result;
++}
++
+ void drawOriginal(glArchivItem_BitmapBase& original, const Rect& bounds, unsigned playerColor)
+ {
+     // The bitmaps draw themselves less their origin
+diff --git a/libs/s25main/graphicsMod/assetViewer/AssetPictures.h b/libs/s25main/graphicsMod/assetViewer/AssetPictures.h
+index 6a8ce233e..9e0160413 100644
+--- a/libs/s25main/graphicsMod/assetViewer/AssetPictures.h
++++ b/libs/s25main/graphicsMod/assetViewer/AssetPictures.h
+@@ -6,6 +6,7 @@
+ 
+ #include "Rect.h"
+ #include "graphicsMod/assetViewer/AssetIndex.h"
++#include "libsiedler2/PixelBufferBGRA.h"
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -62,10 +63,19 @@ HdPicture loadHdPicture(const PackageImage& image);
+ constexpr unsigned GROUND_PICTURE_SIZE = 64;
+ /// Node distances of the ground such a picture shows
+ constexpr float GROUND_PICTURE_NODES = 2.f;
++/// Pixels of the picture of an HD ground texture, read without the interface (also in a thread): empty and the reason
++/// if the file cannot be read
++struct GroundPixels
++{
++    libsiedler2::PixelBufferBGRA pixels;
++    std::string error;
++};
+ /// The part of an HD ground texture (graphicsMod::hdGround) over GROUND_PICTURE_NODES node distances from its top left
+ /// corner, at pxPerNode texture pixels per node distance, shrunk to at most GROUND_PICTURE_SIZE pixels by the mean
+-/// of its pixels; nothing (and a log line) if the file cannot be read
+-HdPicture loadGroundPicture(const std::string& file, float pxPerNode);
++/// of its pixels
++GroundPixels loadGroundPixels(const std::string& file, float pxPerNode);
++/// The picture of such pixels of the file; nothing (and a log line with the reason) if they could not be read
++HdPicture toGroundPicture(const GroundPixels& ground, const std::string& file);
+ 
+ /// Draw the original into the bounds (scaled up without filtering, centred, aspect kept), its player color in the
+ /// given one
+diff --git a/libs/s25main/graphicsMod/assetViewer/SetPreview.cpp b/libs/s25main/graphicsMod/assetViewer/SetPreview.cpp
+index a476b2279..57b056b56 100644
+--- a/libs/s25main/graphicsMod/assetViewer/SetPreview.cpp
++++ b/libs/s25main/graphicsMod/assetViewer/SetPreview.cpp
+@@ -11,17 +11,78 @@
+ #include "gameData/WorldDescription.h"
+ #include "s25util/Log.h"
+ #include "s25util/colors.h"
++#include <boost/filesystem/operations.hpp>
+ #include <boost/filesystem/path.hpp>
+ #include <boost/property_tree/json_parser.hpp>
+ #include <boost/property_tree/ptree.hpp>
+ #include <algorithm>
++#include <chrono>
++#include <ctime>
+ #include <exception>
++#include <map>
++#include <tuple>
+ 
+ namespace bfs = boost::filesystem;
+ 
+ namespace graphicsMod::assetViewer {
+ 
+ namespace {
++    /// The pictures of HD ground textures, read once for all previews in the background (decoding a large texture
++    /// takes long, a page would wait for all of them), by the file, its pixels per node and its time of change
++    using GroundKey = std::tuple<std::string, float, std::time_t>;
++    struct GroundReads
++    {
++        std::map<GroundKey, std::shared_future<GroundPixels>> pictures;
++        /// The threads reading them: they end with the program at the latest
++        std::vector<std::future<void>> readers;
++    };
++    GroundReads& getGroundReads()
++    {
++        static GroundReads reads;
++        return reads;
++    }
++
++    std::time_t getChangeTime(const std::string& file)
++    {
++        boost::system::error_code ec;
++        const std::time_t time = bfs::last_write_time(file, ec);
++        return ec ? 0 : time;
++    }
++
++    /// The pixels of each file at its pixels per node, read in one thread in this order unless they are read already
++    std::vector<std::shared_future<GroundPixels>>
++    readGroundPixels(const std::vector<std::pair<std::string, float>>& files)
++    {
++        GroundReads& reads = getGroundReads();
++        std::vector<std::pair<std::pair<std::string, float>, std::promise<GroundPixels>>> toRead;
++        std::vector<std::shared_future<GroundPixels>> result;
++        for(const auto& file : files)
++        {
++            const GroundKey key(file.first, file.second, getChangeTime(file.first));
++            auto it = reads.pictures.find(key);
++            if(it == reads.pictures.end())
++            {
++                toRead.emplace_back(file, std::promise<GroundPixels>());
++                it = reads.pictures.emplace(key, toRead.back().second.get_future().share()).first;
++            }
++            result.push_back(it->second);
++        }
++        auto& readers = reads.readers;
++        readers.erase(std::remove_if(readers.begin(), readers.end(),
++                                     [](const std::future<void>& reader) {
++                                         return reader.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
++                                     }),
++                      readers.end());
++        if(!toRead.empty())
++        {
++            readers.push_back(std::async(std::launch::async, [toRead = std::move(toRead)]() mutable {
++                for(auto& [file, pixels] : toRead)
++                    pixels.set_value(loadGroundPixels(file.first, file.second));
++            }));
++        }
++        return result;
++    }
++
+     /// The HD ground textures of the package in the folder, none for an empty folder or (with a log line) a
+     /// description that cannot be read
+     std::vector<hdGround::Spec> readGround(const std::string& dir)
+@@ -88,6 +149,9 @@ void SetPreview::showLandscapes(const WorldDescription& world,
+     shownLandscapes_.emplace(packNames, groundDir);
+     std::vector<texturePacks::Pack> packs = texturePacks::findPacks(texturePacks::getDefaultRoots());
+     const std::vector<hdGround::Spec> ground = readGround(groundDir);
++    // The HD textures are read in one go after the list, by landscape and terrain
++    std::vector<std::pair<std::string, float>> hdFiles;
++    std::vector<std::pair<unsigned, size_t>> waiting;
+     for(unsigned landscape = 0; landscape < texturePacks::NUM_LANDSCAPES; ++landscape)
+     {
+         const std::string& name = packNames[landscape];
+@@ -96,14 +160,47 @@ void SetPreview::showLandscapes(const WorldDescription& world,
+         terrain_[landscape].clear();
+         for(PackEntry& entry : listTerrain(pack == packs.end() ? texturePacks::Pack{} : *pack, world, landscape))
+         {
+-            Terrain terrain{std::move(entry.images.front()), HdPicture{}};
++            Terrain terrain{std::move(entry.images.front()), HdPicture{}, std::string(), {}};
+             const auto spec =
+               helpers::findIf(ground, [&entry](const hdGround::Spec& s) { return s.terrain == entry.name; });
+             if(name.empty() && spec != ground.end())
+-                terrain.hd = loadGroundPicture((bfs::path(groundDir) / spec->file).string(), spec->pxPerNode);
++            {
++                terrain.hdFile = (bfs::path(groundDir) / spec->file).string();
++                hdFiles.emplace_back(terrain.hdFile, spec->pxPerNode);
++                waiting.emplace_back(landscape, terrain_[landscape].size());
++            }
+             terrain_[landscape].push_back(std::move(terrain));
+         }
+     }
++    const std::vector<std::shared_future<GroundPixels>> reading = readGroundPixels(hdFiles);
++    for(unsigned i = 0; i < waiting.size(); ++i)
++        terrain_[waiting[i].first][waiting[i].second].reading = reading[i];
++}
++
++void SetPreview::prefetchGround(const std::string& groundDir)
++{
++    std::vector<std::pair<std::string, float>> files;
++    for(const hdGround::Spec& spec : readGround(groundDir))
++        files.emplace_back((bfs::path(groundDir) / spec.file).string(), spec.pxPerNode);
++    readGroundPixels(files);
++}
++
++void SetPreview::finishLoading()
++{
++    for(auto& terrains : terrain_)
++    {
++        for(Terrain& terrain : terrains)
++            takeGround(terrain, true);
++    }
++}
++
++void SetPreview::takeGround(Terrain& terrain, const bool wait)
++{
++    if(!terrain.reading.valid()
++       || (!wait && terrain.reading.wait_for(std::chrono::seconds(0)) != std::future_status::ready))
++        return;
++    terrain.hd = toGroundPicture(terrain.reading.get(), terrain.hdFile);
++    terrain.reading = {};
+ }
+ 
+ bool SetPreview::isMissing(const unsigned slot) const
+@@ -149,10 +246,11 @@ void SetPreview::drawTerrain(const unsigned landscape, const Rect& bounds)
+     RTTR_Assert(landscape < terrain_.size());
+     const unsigned size = bounds.getSize().y;
+     Position pos = bounds.getOrigin();
+-    for(const Terrain& terrain : terrain_[landscape])
++    for(Terrain& terrain : terrain_[landscape])
+     {
+         if(pos.x + static_cast<int>(size) > bounds.right)
+             break;
++        takeGround(terrain, false);
+         const Rect square(pos, Extent::all(size));
+         if(terrain.hd.image)
+             drawHdPicture(terrain.hd, square, PLAYER_COLORS[0]);
+diff --git a/libs/s25main/graphicsMod/assetViewer/SetPreview.h b/libs/s25main/graphicsMod/assetViewer/SetPreview.h
+index 072590d5a..ec488e036 100644
+--- a/libs/s25main/graphicsMod/assetViewer/SetPreview.h
++++ b/libs/s25main/graphicsMod/assetViewer/SetPreview.h
+@@ -10,6 +10,7 @@
+ #include "graphicsMod/assetViewer/PackContents.h"
+ #include "texturePacks/TexturePacks.h"
+ #include <array>
++#include <future>
+ #include <optional>
+ #include <string>
+ #include <utility>
+@@ -54,6 +55,12 @@ public:
+     void showLandscapes(const WorldDescription& world,
+                         const std::array<std::string, texturePacks::NUM_LANDSCAPES>& packNames,
+                         const std::string& groundDir);
++    /// Start reading the HD ground textures of the package in the folder groundDir for showLandscapes, in the
++    /// background: a preview shows them at once if they are read when it is made
++    static void prefetchGround(const std::string& groundDir);
++    /// Wait until the HD ground textures of showLandscapes are read. Without it the preview draws the original texture
++    /// of a terrain until its HD texture is read in the background.
++    void finishLoading();
+     /// Id of the package shown (empty for the originals), nothing before showSet
+     const std::optional<std::string>& getShownSet() const { return shownSet_; }
+ 
+@@ -82,7 +89,12 @@ private:
+     {
+         PackImage atlas;
+         HdPicture hd;
++        /// File of the HD texture and its pixels while they are read
++        std::string hdFile;
++        std::shared_future<GroundPixels> reading;
+     };
++    /// Take the HD texture of the terrain once it is read, wait for it if wanted
++    static void takeGround(Terrain& terrain, bool wait);
+ 
+     Pictures pictures_;
+     std::optional<Catalog> catalog_;
+diff --git a/tests/s25Main/UI/testTexturePackViewer.cpp b/tests/s25Main/UI/testTexturePackViewer.cpp
+index 529b3d19b..1d3854283 100644
+--- a/tests/s25Main/UI/testTexturePackViewer.cpp
++++ b/tests/s25Main/UI/testTexturePackViewer.cpp
+@@ -324,6 +324,8 @@ BOOST_AUTO_TEST_CASE(PreviewShowsTheHdGroundForTheNewLookAndElseThePackOrTheOrig
+     // The new look in greenland, the original files in the wasteland, a pack in winter
+     preview.showLandscapes(world, {{"", texturePacks::ORIGINAL_NAME, "green_by_someone"}}, ground.string());
+     BOOST_TEST(preview.getNumTextures(0) == av::listTerrain(texturePacks::Pack{}, world, 0).size());
++    // The HD textures are read in the background, the preview has them when they are read
++    preview.finishLoading();
+     BOOST_TEST(preview.getNumHdTextures(0) == 1u);
+     BOOST_TEST(preview.getNumHdTextures(1) == 0u);
+     BOOST_TEST(preview.getNumHdTextures(2) == 0u);
+@@ -332,6 +334,13 @@ BOOST_AUTO_TEST_CASE(PreviewShowsTheHdGroundForTheNewLookAndElseThePackOrTheOrig
+     BOOST_TEST(preview.getNumHdTextures(0) == 0u);
+     preview.showLandscapes(world, {{"", "", ""}}, "");
+     BOOST_TEST(preview.getNumHdTextures(0) == 0u);
++
++    // Read before the page is made (the menu before it): the next preview shows the same
++    av::SetPreview::prefetchGround(ground.string());
++    av::SetPreview next("");
++    next.showLandscapes(world, {{"", "", ""}}, ground.string());
++    next.finishLoading();
++    BOOST_TEST(next.getNumHdTextures(0) == 1u);
+     logAcc.clearLog();
+ }
+ 

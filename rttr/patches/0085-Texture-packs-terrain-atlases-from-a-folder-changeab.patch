@@ -1,0 +1,793 @@
+From c961a6b263cdca42cbf71e9a7723af5cf18fff76 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 085/677] Texture packs: terrain atlases from a folder,
+ changeable in the running game
+
+A pack is a folder textures/<name> below the game or user data folder with
+files in the format of the original game. While a pack is active the terrain
+renderer cuts terrains, edges and roads from its atlas. The palette animations
+stay those of the original file, so packs without colour ranges keep moving
+water. A pack that cannot be read never becomes active.
+
+Nothing activates a pack yet: without one the renderer gets the original image.
+Display only, game state, savegames, replays and network are not touched.
+---
+ libs/rttrConfig/src/files.h                |   2 +
+ libs/s25main/CMakeLists.txt                |   1 +
+ libs/s25main/TerrainRenderer.cpp           |   4 +
+ libs/s25main/texturePacks/TexturePacks.cpp | 272 ++++++++++++++++
+ libs/s25main/texturePacks/TexturePacks.h   |  73 +++++
+ tests/s25Main/UI/testTexturePacks.cpp      | 343 +++++++++++++++++++++
+ 6 files changed, 695 insertions(+)
+ create mode 100644 libs/s25main/texturePacks/TexturePacks.cpp
+ create mode 100644 libs/s25main/texturePacks/TexturePacks.h
+ create mode 100644 tests/s25Main/UI/testTexturePacks.cpp
+
+diff --git a/libs/rttrConfig/src/files.h b/libs/rttrConfig/src/files.h
+index c251e008f..2593399e5 100644
+--- a/libs/rttrConfig/src/files.h
++++ b/libs/rttrConfig/src/files.h
+@@ -48,6 +48,8 @@ namespace folders {
+     constexpr auto screenshots = "<RTTR_USERDATA>/screenshots";
+     constexpr auto sng = "<RTTR_RTTR>/MUSIC/SNG"; // downloaded background music files
+     constexpr auto texte = "<RTTR_RTTR>/texte";
++    constexpr auto texturePacks = "<RTTR_GAME>/textures";         // texture packs, one folder each
++    constexpr auto texturePacksUser = "<RTTR_USERDATA>/textures"; // texture packs of the user, one folder each
+     constexpr auto textures = "<RTTR_GAME>/GFX/TEXTURES"; // Terrain textures
+ } // namespace folders
+ namespace files {
+diff --git a/libs/s25main/CMakeLists.txt b/libs/s25main/CMakeLists.txt
+index 9f1aa19b8..33d58a05d 100644
+--- a/libs/s25main/CMakeLists.txt
++++ b/libs/s25main/CMakeLists.txt
+@@ -89,6 +89,7 @@ AddDirectory(pathfinding)
+ AddDirectory(postSystem)
+ AddDirectory(random)
+ AddDirectory(resources)
++AddDirectory(texturePacks)
+ AddDirectory(world)
+ file(GLOB SOURCES_OTHER CONFIGURE_DEPENDS *.cpp *.h)
+ if(RTTR_CAPTURE_MODE)
+diff --git a/libs/s25main/TerrainRenderer.cpp b/libs/s25main/TerrainRenderer.cpp
+index 337aedc49..b2080986d 100644
+--- a/libs/s25main/TerrainRenderer.cpp
++++ b/libs/s25main/TerrainRenderer.cpp
+@@ -13,6 +13,7 @@
+ #include "helpers/containerUtils.h"
+ #include "network/GameClient.h"
+ #include "ogl/glArchivItem_Bitmap.h"
++#include "texturePacks/TexturePacks.h"
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldViewer.h"
+ #include "world/MapGeometry.h"
+@@ -128,6 +129,7 @@ void TerrainRenderer::loadTextures(const WorldDescription& desc)
+         glArchivItem_Bitmap* texBmp = LOADER.getImageN(textureName, 0);
+         if(!texBmp)
+             throw std::runtime_error("Invalid texture '" + cur.texturePath + "' for terrain '" + cur.name + "'");
++        texBmp = &texturePacks::getAtlas(textureName, *texBmp);
+         if(cur.palAnimIdx >= 0)
+         {
+             libsiedler2::ArchivItem* animItem = LOADER.getArchive(textureName)[cur.palAnimIdx];
+@@ -181,6 +183,7 @@ void TerrainRenderer::loadTextures(const WorldDescription& desc)
+         glArchivItem_Bitmap* texBmp = LOADER.getImageN(textureName, 0);
+         if(!texBmp)
+             throw std::runtime_error("Invalid texture '" + cur.texturePath + "' for edge '" + cur.name + "'");
++        texBmp = &texturePacks::getAtlas(textureName, *texBmp);
+         edgeTextures[curIdx] = LOADER.extractTexture(*texBmp, cur.posInTexture);
+         edgeTextures[curIdx]->getTexture(); // Init texture
+     }
+@@ -194,6 +197,7 @@ void TerrainRenderer::loadTextures(const WorldDescription& desc)
+             if(!texBmp)
+                 throw std::runtime_error("Invalid texture '" + cur.roadTexDesc[i].texturePath
+                                          + "' for road in landscape '" + cur.name + "'");
++            texBmp = &texturePacks::getAtlas(textureName, *texBmp);
+             roadTextures[getFlatIndex(curIdx, i)] = LOADER.extractTexture(*texBmp, cur.roadTexDesc[i].posInTexture);
+             roadTextures[getFlatIndex(curIdx, i)]->getTexture(); // Init texture
+         }
+diff --git a/libs/s25main/texturePacks/TexturePacks.cpp b/libs/s25main/texturePacks/TexturePacks.cpp
+new file mode 100644
+index 000000000..833a0d1a3
+--- /dev/null
++++ b/libs/s25main/texturePacks/TexturePacks.cpp
+@@ -0,0 +1,272 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "TexturePacks.h"
++#include "RttrConfig.h"
++#include "files.h"
++#include "helpers/containerUtils.h"
++#include "ogl/glArchivItem_Bitmap.h"
++#include "resources/ResourceId.h"
++#include "libsiedler2/Archiv.h"
++#include "libsiedler2/ErrorCodes.h"
++#include "libsiedler2/libsiedler2.h"
++#include "s25util/Log.h"
++#include <boost/filesystem/directory.hpp>
++#include <boost/filesystem/operations.hpp>
++#include <boost/nowide/fstream.hpp>
++#include <boost/pointer_cast.hpp>
++#include <cstdint>
++#include <cstring>
++#include <exception>
++#include <iterator>
++#include <map>
++#include <memory>
++#include <regex>
++#include <set>
++#include <stdexcept>
++#include <utility>
++
++namespace bfs = boost::filesystem;
++
++namespace texturePacks {
++namespace {
++    /// Description file of an HD package
++    constexpr const char* HD_DESCRIPTION = "hd.json";
++    /// The positions in the landscape descriptions (gamedata/world) address images of this size
++    constexpr unsigned ATLAS_SIZE = 256;
++    /// Compression field of the header of an LBM file: run-length encoded body
++    constexpr uint8_t LBM_RUN_LENGTH = 1;
++    /// Offset of the compression field in the header of an LBM file
++    constexpr size_t LBM_COMPRESSION_OFFSET = 10;
++    /// Bytes of the chunk id and its length in front of each chunk of an LBM file
++    constexpr size_t LBM_CHUNK_HEADER = 8;
++    /// Bytes of "FORM", the length and the type in front of the first chunk of an LBM file
++    constexpr size_t LBM_FILE_HEADER = 12;
++
++    std::optional<Pack> activePack;
++    std::array<std::unique_ptr<glArchivItem_Bitmap>, NUM_LANDSCAPES> activeAtlases;
++
++    Pack readFolder(const bfs::path& dir)
++    {
++        Pack pack;
++        pack.name = dir.filename().string();
++        pack.dir = dir;
++        std::set<bfs::path> files;
++        boost::system::error_code ec;
++        for(bfs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
++            files.insert(it->path());
++        for(const bfs::path& file : files)
++        {
++            const std::string fileName = file.filename().string();
++            pack.isHd = pack.isHd || fileName == HD_DESCRIPTION;
++            if(const auto packFile = parseFileName(fileName))
++            {
++                bfs::path& slot =
++                  (packFile->kind == FileKind::Atlas ? pack.atlases : pack.objects)[packFile->landscape];
++                if(slot.empty())
++                    slot = file;
++            }
++        }
++        return pack;
++    }
++
++    uint16_t readU16(const std::vector<uint8_t>& data, const size_t pos)
++    {
++        return static_cast<uint16_t>(data[pos] << 8 | data[pos + 1]);
++    }
++
++    uint32_t readU32(const std::vector<uint8_t>& data, const size_t pos)
++    {
++        return static_cast<uint32_t>(readU16(data, pos)) << 16 | readU16(data, pos + 2);
++    }
++
++    bool isChunk(const std::vector<uint8_t>& data, const size_t pos, const char* id)
++    {
++        return std::memcmp(&data[pos], id, 4) == 0;
++    }
++
++    /// Pixels a run-length encoded body starting at pos decodes to. Counts like the loader of libsiedler2: it also goes
++    /// on to the end of the file if a run is longer than what is left of the chunk.
++    size_t countRunLengthPixels(const std::vector<uint8_t>& data, size_t pos, uint32_t chunkLength)
++    {
++        size_t pixels = 0;
++        while(chunkLength > 0 && pos < data.size())
++        {
++            const auto runType = static_cast<int8_t>(data[pos++]);
++            --chunkLength;
++            if(chunkLength == 0)
++                continue;
++            if(runType > 0)
++            {
++                const unsigned count = 1 + runType;
++                pixels += count;
++                pos += count;
++                chunkLength -= count;
++            } else
++            {
++                pixels += 1 - runType;
++                ++pos;
++                --chunkLength;
++            }
++        }
++        return pixels;
++    }
++
++    /// Checks size and body of an LBM file before it is loaded: the loader of libsiedler2 trusts the run lengths of the
++    /// body and writes past the image if they are too long. It also takes a cut off body without an error.
++    void checkLbmFile(const bfs::path& file)
++    {
++        boost::nowide::ifstream stream(file, std::ios::binary);
++        if(!stream)
++            throw std::runtime_error("cannot be opened");
++        const std::vector<uint8_t> data((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
++        if(data.size() < LBM_FILE_HEADER)
++            throw std::runtime_error("too short");
++        bool isCompressed = false;
++        for(size_t pos = LBM_FILE_HEADER; pos + LBM_CHUNK_HEADER <= data.size();)
++        {
++            const uint32_t chunkLength = readU32(data, pos + 4);
++            const size_t body = pos + LBM_CHUNK_HEADER;
++            if(isChunk(data, pos, "BODY") && body + chunkLength > data.size())
++                throw std::runtime_error("the image data is cut off");
++            if(isChunk(data, pos, "BMHD") && body + LBM_COMPRESSION_OFFSET < data.size())
++            {
++                if(readU16(data, body) != ATLAS_SIZE || readU16(data, body + 2) != ATLAS_SIZE)
++                    throw std::runtime_error("the image does not have the size of the original");
++                isCompressed = data[body + LBM_COMPRESSION_OFFSET] == LBM_RUN_LENGTH;
++            } else if(isChunk(data, pos, "BODY") && isCompressed
++                      && countRunLengthPixels(data, body, chunkLength + (chunkLength & 1u)) > ATLAS_SIZE * ATLAS_SIZE)
++            {
++                throw std::runtime_error("the image data is longer than the image");
++            }
++            pos = body + chunkLength + (chunkLength & 1u);
++        }
++    }
++
++    std::unique_ptr<glArchivItem_Bitmap> readAtlas(const bfs::path& file)
++    {
++        checkLbmFile(file);
++        libsiedler2::Archiv archive;
++        if(const int ec = libsiedler2::load(file, archive))
++            throw std::runtime_error(libsiedler2::getErrorString(ec));
++        auto image = boost::dynamic_pointer_cast<glArchivItem_Bitmap>(archive.release(0));
++        if(!image || !image->getPalette())
++            throw std::runtime_error("no image with a palette");
++        if(image->getWidth() != ATLAS_SIZE || image->getHeight() != ATLAS_SIZE)
++            throw std::runtime_error("the image does not have the size of the original");
++        return image;
++    }
++
++    void checkReadable(const bfs::path& file)
++    {
++        boost::nowide::ifstream stream(file, std::ios::binary);
++        if(!stream || stream.peek() == boost::nowide::ifstream::traits_type::eof())
++            throw std::runtime_error("cannot be read");
++    }
++
++    std::array<std::unique_ptr<glArchivItem_Bitmap>, NUM_LANDSCAPES> readFiles(const Pack& pack)
++    {
++        if(pack.isHd)
++            throw std::runtime_error("this is an HD package");
++        const auto isSet = [](const bfs::path& file) { return !file.empty(); };
++        if(!helpers::containsIf(pack.atlases, isSet) && !helpers::containsIf(pack.objects, isSet))
++            throw std::runtime_error("no files of a texture pack");
++        std::array<std::unique_ptr<glArchivItem_Bitmap>, NUM_LANDSCAPES> atlases;
++        const bfs::path* file = nullptr;
++        try
++        {
++            for(unsigned i = 0; i < NUM_LANDSCAPES; i++)
++            {
++                file = &pack.atlases[i];
++                if(!file->empty())
++                    atlases[i] = readAtlas(*file);
++                file = &pack.objects[i];
++                if(!file->empty())
++                    checkReadable(*file);
++            }
++        } catch(const std::exception& e)
++        {
++            throw std::runtime_error(file->filename().string() + ": " + e.what());
++        }
++        return atlases;
++    }
++} // namespace
++
++std::optional<PackFile> parseFileName(const std::string& fileName)
++{
++    static const std::regex pattern(R"(^(?:TEX([567])(?:\(.*\))?\.LBM|MAP_([012])_Z(?:\(.*\))?\.LST)$)",
++                                    std::regex::ECMAScript | std::regex::icase);
++    std::smatch match;
++    if(!std::regex_match(fileName, match, pattern))
++        return std::nullopt;
++    PackFile file;
++    file.kind = match[1].matched ? FileKind::Atlas : FileKind::Objects;
++    file.landscape = static_cast<unsigned>(match[1].matched ? match[1].str()[0] - '5' : match[2].str()[0] - '0');
++    return file;
++}
++
++std::vector<bfs::path> getDefaultRoots()
++{
++    return {RTTRCONFIG.expandPath(s25::folders::texturePacksUser), RTTRCONFIG.expandPath(s25::folders::texturePacks)};
++}
++
++std::vector<Pack> findPacks(const std::vector<bfs::path>& roots)
++{
++    std::map<std::string, Pack> packs;
++    for(const bfs::path& root : roots)
++    {
++        boost::system::error_code ec;
++        for(bfs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
++        {
++            boost::system::error_code statusError;
++            if(bfs::is_directory(it->path(), statusError))
++                packs.emplace(it->path().filename().string(), readFolder(it->path()));
++        }
++    }
++    std::vector<Pack> result;
++    result.reserve(packs.size());
++    for(auto& entry : packs)
++        result.push_back(std::move(entry.second));
++    return result;
++}
++
++bool activate(const Pack& pack)
++{
++    try
++    {
++        activeAtlases = readFiles(pack);
++        activePack = pack;
++        return true;
++    } catch(const std::exception& e)
++    {
++        LOG.write("Texture pack %1%: %2%\n") % pack.name % e.what();
++        return false;
++    }
++}
++
++void deactivate()
++{
++    activePack.reset();
++    for(auto& atlas : activeAtlases)
++        atlas.reset();
++}
++
++const Pack* getActive()
++{
++    return activePack ? &*activePack : nullptr;
++}
++
++glArchivItem_Bitmap& getAtlas(const ResourceId& atlas, glArchivItem_Bitmap& original)
++{
++    static const std::array<ResourceId, NUM_LANDSCAPES> ATLAS_IDS{ResourceId("tex5"), ResourceId("tex6"),
++                                                                  ResourceId("tex7")};
++    for(unsigned i = 0; i < NUM_LANDSCAPES; i++)
++    {
++        if(atlas == ATLAS_IDS[i] && activeAtlases[i])
++            return *activeAtlases[i];
++    }
++    return original;
++}
++
++} // namespace texturePacks
+diff --git a/libs/s25main/texturePacks/TexturePacks.h b/libs/s25main/texturePacks/TexturePacks.h
+new file mode 100644
+index 000000000..7ac835d7b
+--- /dev/null
++++ b/libs/s25main/texturePacks/TexturePacks.h
+@@ -0,0 +1,73 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <boost/filesystem/path.hpp>
++#include <array>
++#include <optional>
++#include <string>
++#include <vector>
++
++class glArchivItem_Bitmap;
++class ResourceId;
++
++/// Texture packs: a folder textures/<name> with files in the format of the original game for some of the landscapes.
++/// While a pack is active the terrain is cut from its atlases. The palette animations of water and lava stay those of
++/// the original file and run over the colors of the pack. A landscape the pack has no file for stays original. A pack
++/// that cannot be read never becomes active. Display only: nothing here touches game state, savegames, replays or
++/// network.
++namespace texturePacks {
++
++/// Landscapes a pack can have files for: greenland, wasteland, winter
++constexpr unsigned NUM_LANDSCAPES = 3;
++
++enum class FileKind
++{
++    /// Image with the terrain, its edges and the roads (TEX5, TEX6, TEX7)
++    Atlas,
++    /// Archive with the objects of the map (MAP_0_Z, MAP_1_Z, MAP_2_Z)
++    Objects
++};
++
++struct PackFile
++{
++    FileKind kind;
++    unsigned landscape;
++};
++
++struct Pack
++{
++    /// Name of the folder
++    std::string name;
++    boost::filesystem::path dir;
++    /// The folder has the description of an HD package: not a pack of this kind, it cannot be activated
++    bool isHd = false;
++    /// Files by landscape, empty: the pack has none for it
++    std::array<boost::filesystem::path, NUM_LANDSCAPES> atlases;
++    std::array<boost::filesystem::path, NUM_LANDSCAPES> objects;
++};
++
++/// Meaning of a file in a pack, nullopt for a file to ignore. Case does not matter, a name in brackets may precede the
++/// extension: TEX5(Tropical).LBM, tex7.lbm, MAP_2_Z(x).lst
++std::optional<PackFile> parseFileName(const std::string& fileName);
++
++/// Folders with the packs, the ones of the user first
++std::vector<boost::filesystem::path> getDefaultRoots();
++/// Packs in the folders sorted by name. Of packs with the same name the one in the first folder counts. A missing
++/// folder has no packs. The files are not read.
++std::vector<Pack> findPacks(const std::vector<boost::filesystem::path>& roots);
++
++/// Read the files of the pack and make it the active one. Returns false (with a log line) and changes nothing if a
++/// file cannot be read or an atlas does not have the format of the original.
++bool activate(const Pack& pack);
++/// Back to the original files
++void deactivate();
++/// The active pack, nullptr: the original files
++const Pack* getActive();
++
++/// Image to cut the textures of this atlas from: the one of the active pack if it has one, else the original
++glArchivItem_Bitmap& getAtlas(const ResourceId& atlas, glArchivItem_Bitmap& original);
++
++} // namespace texturePacks
+diff --git a/tests/s25Main/UI/testTexturePacks.cpp b/tests/s25Main/UI/testTexturePacks.cpp
+new file mode 100644
+index 000000000..0a1cb66fb
+--- /dev/null
++++ b/tests/s25Main/UI/testTexturePacks.cpp
+@@ -0,0 +1,343 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Loader.h"
++#include "RttrConfig.h"
++#include "ogl/glArchivItem_Bitmap.h"
++#include "ogl/glArchivItem_Bitmap_Raw.h"
++#include "resources/ResourceId.h"
++#include "texturePacks/TexturePacks.h"
++#include "uiHelper/uiHelpers.hpp"
++#include "libsiedler2/Archiv.h"
++#include "libsiedler2/ArchivItem_Palette.h"
++#include "libsiedler2/PixelBufferPaletted.h"
++#include "rttr/test/LogAccessor.hpp"
++#include "rttr/test/TmpFolder.hpp"
++#include <boost/filesystem/operations.hpp>
++#include <boost/nowide/fstream.hpp>
++#include <boost/test/unit_test.hpp>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace bfs = boost::filesystem;
++using texturePacks::FileKind;
++
++namespace {
++constexpr unsigned ATLAS_SIZE = 256;
++/// Run type of an LBM body: this many pixels (128) of the next byte
++constexpr uint8_t RUN_OF_128 = 0x81;
++constexpr unsigned NUM_RUNS_OF_ATLAS = ATLAS_SIZE * ATLAS_SIZE / 128;
++
++using Bytes = std::vector<uint8_t>;
++
++void appendU16(Bytes& data, const unsigned value)
++{
++    data.push_back(static_cast<uint8_t>(value >> 8));
++    data.push_back(static_cast<uint8_t>(value));
++}
++
++void appendChunk(Bytes& data, const std::string& id, const Bytes& content)
++{
++    data.insert(data.end(), id.begin(), id.end());
++    appendU16(data, static_cast<unsigned>(content.size()) >> 16);
++    appendU16(data, static_cast<unsigned>(content.size()));
++    data.insert(data.end(), content.begin(), content.end());
++    if(content.size() % 2u)
++        data.push_back(0);
++}
++
++/// LBM file of the format of the original game. All colors of the palette have this red value.
++Bytes makeLbm(const Bytes& body, const unsigned size = ATLAS_SIZE, const uint8_t compression = 0, const uint8_t red = 1)
++{
++    Bytes header;
++    appendU16(header, size);
++    appendU16(header, size);
++    appendU16(header, 0);
++    appendU16(header, 0);
++    header.push_back(8); // Planes
++    header.push_back(0); // Mask
++    header.push_back(compression);
++    header.resize(20, 0);
++    Bytes palette(3u * 256u, 0);
++    for(unsigned i = 0; i < 256; i++)
++    {
++        palette[3 * i] = red;
++        palette[3 * i + 1] = static_cast<uint8_t>(i);
++    }
++    Bytes data{'F', 'O', 'R', 'M', 0, 0, 0, 0, 'P', 'B', 'M', ' '};
++    appendChunk(data, "BMHD", header);
++    appendChunk(data, "CMAP", palette);
++    appendChunk(data, "BODY", body);
++    return data;
++}
++
++Bytes makeAtlas(const uint8_t red = 1)
++{
++    return makeLbm(Bytes(ATLAS_SIZE * ATLAS_SIZE, 240), ATLAS_SIZE, 0, red);
++}
++
++/// Body of runs of 128 pixels
++Bytes makeRuns(const unsigned numRuns)
++{
++    Bytes body;
++    for(unsigned i = 0; i < numRuns; i++)
++    {
++        body.push_back(RUN_OF_128);
++        body.push_back(240);
++    }
++    return body;
++}
++
++std::unique_ptr<glArchivItem_Bitmap_Raw> makeOriginal()
++{
++    auto palette = std::make_unique<libsiedler2::ArchivItem_Palette>();
++    libsiedler2::PixelBufferPaletted buffer(ATLAS_SIZE, ATLAS_SIZE, 240);
++    auto image = std::make_unique<glArchivItem_Bitmap_Raw>();
++    BOOST_TEST_REQUIRE(image->create(buffer, palette.get()) == 0);
++    image->setPalette(std::move(palette));
++    return image;
++}
++
++struct PacksFixture : uiHelper::Fixture
++{
++    rttr::test::TmpFolder dir;
++    rttr::test::LogAccessor logAcc;
++    const std::unique_ptr<glArchivItem_Bitmap_Raw> original = makeOriginal();
++    const ResourceId tex5 = "tex5", tex6 = "tex6", other = "other";
++
++    ~PacksFixture() { texturePacks::deactivate(); }
++
++    void writeFile(const bfs::path& file, const Bytes& data) const
++    {
++        bfs::create_directories(file.parent_path());
++        boost::nowide::ofstream stream(file, std::ios::binary);
++        stream.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
++    }
++    /// The only pack in the folder of the fixture with a file of this name and content
++    texturePacks::Pack makePack(const std::string& fileName, const Bytes& data) const
++    {
++        writeFile(dir / "packs/pack" / fileName, data);
++        const auto packs = texturePacks::findPacks({dir / "packs"});
++        BOOST_TEST_REQUIRE(packs.size() == 1u);
++        return packs[0];
++    }
++    bool isOriginalShown(const ResourceId& atlas = "tex5") const
++    {
++        return &texturePacks::getAtlas(atlas, *original) == original.get();
++    }
++    /// Red value of the colors of the atlas shown
++    unsigned getShownRed() const { return texturePacks::getAtlas(tex5, *original).getPalette()->get(0).getRed(); }
++};
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(TexturePacks, PacksFixture)
++
++BOOST_AUTO_TEST_CASE(FileNamesAreReadTolerantly)
++{
++    const auto check = [](const std::string& name, const FileKind kind, const unsigned landscape) {
++        BOOST_TEST_INFO(name);
++        const auto file = texturePacks::parseFileName(name);
++        BOOST_TEST_REQUIRE(file.has_value());
++        BOOST_TEST((file->kind == kind));
++        BOOST_TEST(file->landscape == landscape);
++    };
++    check("TEX5.LBM", FileKind::Atlas, 0u);
++    check("TEX5(Tropical).LBM", FileKind::Atlas, 0u);
++    check("tex6.lbm", FileKind::Atlas, 1u);
++    check("Tex7(a (b) c).Lbm", FileKind::Atlas, 2u);
++    check("MAP_0_Z.LST", FileKind::Objects, 0u);
++    check("map_1_z(Name).lst", FileKind::Objects, 1u);
++    check("MAP_2_Z(x).lst", FileKind::Objects, 2u);
++    for(const std::string name : {"", "TEX4.LBM", "TEX8.LBM", "TEX55.LBM", "TEX5", "TEX5 (x).LBM", "TEX5(x.LBM",
++                                  "TEX5.BMP", "aTEX5.LBM", "TEX5.LBM.bak", "MAP_3_Z.LST", "MAP_0.LST", "readme.txt",
++                                  // An atlas is an image, the objects are an archive
++                                  "TEX5.LST", "MAP_0_Z.LBM"})
++    {
++        BOOST_TEST_INFO(name);
++        BOOST_TEST(!texturePacks::parseFileName(name).has_value());
++    }
++}
++
++BOOST_AUTO_TEST_CASE(PacksAreFoundWithTheirFilesByLandscape)
++{
++    writeFile(dir / "packs/b/TEX7(x).LBM", {1});
++    writeFile(dir / "packs/b/MAP_2_Z(x).LST", {1});
++    writeFile(dir / "packs/b/readme.txt", {1});
++    writeFile(dir / "packs/a/tex5.lbm", {1});
++    writeFile(dir / "packs/file.lbm", {1});
++    const auto packs = texturePacks::findPacks({dir / "packs", dir / "missing"});
++    BOOST_TEST_REQUIRE(packs.size() == 2u);
++    BOOST_TEST(packs[0].name == "a");
++    BOOST_TEST(packs[0].atlases[0].filename() == "tex5.lbm");
++    BOOST_TEST(packs[0].atlases[2].empty());
++    BOOST_TEST(packs[0].objects[0].empty());
++    BOOST_TEST(packs[1].name == "b");
++    BOOST_TEST(packs[1].dir == dir / "packs/b");
++    BOOST_TEST(packs[1].atlases[2].filename() == "TEX7(x).LBM");
++    BOOST_TEST(packs[1].objects[2].filename() == "MAP_2_Z(x).LST");
++    BOOST_TEST(!packs[1].isHd);
++}
++
++BOOST_AUTO_TEST_CASE(PacksOfTheUserComeFirst)
++{
++    const bfs::path oldUser = RTTRCONFIG.expandPath("<RTTR_USERDATA>");
++    const bfs::path oldGame = RTTRCONFIG.expandPath("<RTTR_GAME>");
++    RTTRCONFIG.overridePathMapping("USERDATA", dir / "user");
++    RTTRCONFIG.overridePathMapping("GAME", dir / "game");
++    const std::vector<bfs::path> roots = texturePacks::getDefaultRoots();
++    RTTRCONFIG.overridePathMapping("USERDATA", oldUser);
++    RTTRCONFIG.overridePathMapping("GAME", oldGame);
++    BOOST_TEST_REQUIRE(roots.size() == 2u);
++    BOOST_TEST(roots[0] == dir / "user/textures");
++    BOOST_TEST(roots[1] == dir / "game/textures");
++
++    writeFile(dir / "user/textures/same/TEX5.LBM", {1});
++    writeFile(dir / "game/textures/same/TEX6.LBM", {1});
++    writeFile(dir / "game/textures/onlyGame/TEX7.LBM", {1});
++    const auto packs = texturePacks::findPacks(roots);
++    BOOST_TEST_REQUIRE(packs.size() == 2u);
++    BOOST_TEST(packs[0].name == "onlyGame");
++    BOOST_TEST(packs[1].name == "same");
++    BOOST_TEST(packs[1].dir == dir / "user/textures/same");
++    BOOST_TEST(!packs[1].atlases[0].empty());
++    BOOST_TEST(packs[1].atlases[1].empty());
++}
++
++BOOST_AUTO_TEST_CASE(FolderWithHdDescriptionIsNoPackToActivate)
++{
++    writeFile(dir / "packs/hd/hd.json", {'{', '}'});
++    writeFile(dir / "packs/hd/TEX5.LBM", makeAtlas());
++    const auto packs = texturePacks::findPacks({dir / "packs"});
++    BOOST_TEST_REQUIRE(packs.size() == 1u);
++    BOOST_TEST(packs[0].isHd);
++    BOOST_TEST(!texturePacks::activate(packs[0]));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("HD package", false);
++    BOOST_TEST(!texturePacks::getActive());
++    BOOST_TEST(isOriginalShown());
++}
++
++BOOST_AUTO_TEST_CASE(AtlasIsSwappedAndSwappedBack)
++{
++    BOOST_TEST(!texturePacks::getActive());
++    BOOST_TEST(isOriginalShown());
++
++    const auto pack = makePack("TEX5(Test).LBM", makeAtlas(7));
++    BOOST_TEST_REQUIRE(texturePacks::activate(pack));
++    BOOST_TEST_REQUIRE(texturePacks::getActive());
++    BOOST_TEST(texturePacks::getActive()->name == "pack");
++    BOOST_TEST(!isOriginalShown());
++    BOOST_TEST(getShownRed() == 7u);
++    // A landscape the pack has no file for and any other image stay original
++    BOOST_TEST(isOriginalShown(tex6));
++    BOOST_TEST(isOriginalShown(other));
++
++    texturePacks::deactivate();
++    BOOST_TEST(!texturePacks::getActive());
++    BOOST_TEST(isOriginalShown());
++
++    // The next pack replaces the active one without going through the original
++    BOOST_TEST_REQUIRE(texturePacks::activate(pack));
++    writeFile(dir / "other/second/TEX5.LBM", makeAtlas(9));
++    BOOST_TEST_REQUIRE(texturePacks::activate(texturePacks::findPacks({dir / "other"})[0]));
++    BOOST_TEST(getShownRed() == 9u);
++    BOOST_TEST(texturePacks::getActive()->name == "second");
++}
++
++BOOST_AUTO_TEST_CASE(CompressedAtlasIsRead)
++{
++    BOOST_TEST_REQUIRE(
++      texturePacks::activate(makePack("TEX5.LBM", makeLbm(makeRuns(NUM_RUNS_OF_ATLAS), ATLAS_SIZE, 1))));
++    BOOST_TEST(!isOriginalShown());
++    BOOST_TEST(texturePacks::getAtlas(tex5, *original).getPixelClrIdx(ATLAS_SIZE - 1, ATLAS_SIZE - 1) == 240u);
++}
++
++// The textures of water and lava are made with the palette animation of the original file: its colors rotate over the
++// colors of the pack, a pack without animations still has moving water
++BOOST_AUTO_TEST_CASE(AnimationRunsOverTheColorsOfThePack)
++{
++    BOOST_TEST_REQUIRE(texturePacks::activate(makePack("TEX5.LBM", makeAtlas(7))));
++    const unsigned numColors = 8;
++    const auto frames =
++      LOADER.extractAnimatedTexture(texturePacks::getAtlas(tex5, *original), Rect(0, 0, 16, 16), 240, numColors);
++    BOOST_TEST_REQUIRE(frames->size() == numColors);
++    std::vector<unsigned> greens;
++    for(unsigned i = 0; i < numColors; i++)
++    {
++        const auto* frame = dynamic_cast<const glArchivItem_Bitmap*>(frames->get(i));
++        BOOST_TEST_REQUIRE(frame);
++        const libsiedler2::ColorRGB color = frame->getPalette()->get(240);
++        BOOST_TEST(color.getRed() == 7u);
++        greens.push_back(color.getGreen());
++    }
++    BOOST_TEST(greens[0] == 240u);
++    BOOST_TEST(greens[1] != greens[0]);
++}
++
++BOOST_AUTO_TEST_CASE(DamagedPackIsNotActivated)
++{
++    const Bytes atlas = makeAtlas();
++    const std::vector<std::pair<std::string, Bytes>> damaged = {
++      {"empty", {}},
++      {"garbage", Bytes(5000, 0x5a)},
++      {"other format", {'F', 'O', 'R', 'M', 0, 0, 0, 0, 'I', 'L', 'B', 'M'}},
++      {"cut in the header", Bytes(atlas.begin(), atlas.begin() + 30)},
++      {"cut in the palette", Bytes(atlas.begin(), atlas.begin() + 100)},
++      {"cut in the image", Bytes(atlas.begin(), atlas.end() - 1000)},
++      {"too small", makeLbm(Bytes(128 * 128, 240), 128)},
++      {"too large", makeLbm(Bytes(512 * 512, 240), 512)},
++      {"run longer than the image", makeLbm(makeRuns(NUM_RUNS_OF_ATLAS + 1), ATLAS_SIZE, 1)},
++    };
++    for(const auto& [name, data] : damaged)
++    {
++        BOOST_TEST_CONTEXT(name)
++        {
++            const auto pack = makePack("TEX5.LBM", data);
++            BOOST_TEST(!texturePacks::activate(pack));
++            RTTR_REQUIRE_LOG_CONTAINS_SOME("Texture pack pack: TEX5.LBM", false);
++            BOOST_TEST(!texturePacks::getActive());
++            BOOST_TEST(isOriginalShown());
++        }
++    }
++}
++
++BOOST_AUTO_TEST_CASE(MissingFilesAreDamaged)
++{
++    // Removed after the pack was found, as the folder can change any time
++    const auto pack = makePack("TEX5.LBM", makeAtlas());
++    bfs::remove(pack.atlases[0]);
++    BOOST_TEST(!texturePacks::activate(pack));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("cannot be opened", false);
++
++    // A folder without any file of a pack
++    bfs::create_directories(dir / "empty/pack");
++    const auto empty = texturePacks::findPacks({dir / "empty"});
++    BOOST_TEST_REQUIRE(empty.size() == 1u);
++    BOOST_TEST(!texturePacks::activate(empty[0]));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("no files", false);
++
++    // An archive of objects that cannot be read
++    writeFile(dir / "objects/pack/TEX5.LBM", makeAtlas());
++    writeFile(dir / "objects/pack/MAP_0_Z.LST", {});
++    BOOST_TEST(!texturePacks::activate(texturePacks::findPacks({dir / "objects"})[0]));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("MAP_0_Z.LST", false);
++    BOOST_TEST(!texturePacks::getActive());
++    BOOST_TEST(isOriginalShown());
++}
++
++BOOST_AUTO_TEST_CASE(DamagedPackKeepsTheActiveOne)
++{
++    BOOST_TEST_REQUIRE(texturePacks::activate(makePack("TEX5.LBM", makeAtlas(7))));
++    // One good and one damaged atlas: the pack counts as a whole
++    writeFile(dir / "damaged/pack/TEX5.LBM", makeAtlas(9));
++    writeFile(dir / "damaged/pack/TEX6.LBM", {1, 2, 3});
++    BOOST_TEST(!texturePacks::activate(texturePacks::findPacks({dir / "damaged"})[0]));
++    RTTR_REQUIRE_LOG_CONTAINS_SOME("TEX6.LBM", false);
++    BOOST_TEST(getShownRed() == 7u);
++    BOOST_TEST(isOriginalShown(tex6));
++}
++
++BOOST_AUTO_TEST_SUITE_END()

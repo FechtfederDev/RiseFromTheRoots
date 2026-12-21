@@ -1,0 +1,525 @@
+From c50a35b6e8becfa764a3fab95b064e870d4c14ed Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 115/677] Graphics mod: changed GLSL files are read again while
+ the game runs (development)
+
+---
+ libs/s25main/GameManager.cpp                  |  3 +
+ libs/s25main/graphicsMod/GlslWatch.cpp        | 54 ++++++++++++++++++
+ libs/s25main/graphicsMod/GlslWatch.h          | 27 +++++++++
+ libs/s25main/graphicsMod/core/GlContext.cpp   | 25 +++++++--
+ libs/s25main/graphicsMod/core/GlContext.h     | 13 ++++-
+ libs/s25main/graphicsMod/core/Glsl.cpp        | 55 +++++++++++++++++++
+ libs/s25main/graphicsMod/core/Glsl.h          | 10 ++++
+ .../graphicsMod/languages/graphicsMod.pot     |  8 +++
+ libs/s25main/graphicsMod/languages/rttr-de.po |  8 +++
+ libs/s25main/graphicsMod/main/switches.inc    |  2 +-
+ libs/s25main/graphicsMod/terrain/HdGround.cpp |  3 +-
+ libs/s25main/hd/HdAssets.cpp                  |  3 +-
+ tests/s25Main/simple/testGlContext.cpp        | 27 +++++++++
+ tests/s25Main/simple/testGlsl.cpp             | 50 +++++++++++++++++
+ .../simple/testGraphicsModSettings.cpp        |  3 +-
+ 15 files changed, 281 insertions(+), 10 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/GlslWatch.cpp
+ create mode 100644 libs/s25main/graphicsMod/GlslWatch.h
+
+diff --git a/libs/s25main/GameManager.cpp b/libs/s25main/GameManager.cpp
+index af234b26e..e9d766c6c 100644
+--- a/libs/s25main/GameManager.cpp
++++ b/libs/s25main/GameManager.cpp
+@@ -17,6 +17,7 @@
+ #include "drivers/AudioDriverWrapper.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "files.h"
++#include "graphicsMod/GlslWatch.h"
+ #include "graphicsMod/core/FrameProfile.h"
+ #include "network/GameClient.h"
+ #include "network/GameServer.h"
+@@ -148,6 +149,8 @@ bool GameManager::run()
+         }
+     } else if(!capture::skipDraw())
+     {
++        // Development: changed GLSL files of the graphics mod are read again before the frame (switch glsl_reload)
++        graphicsMod::glslWatch::poll();
+         graphicsMod::frameProfile::beginFrame();
+         {
+             const graphicsMod::frameProfile::Scope profileClear(graphicsMod::frameProfile::Clear);
+diff --git a/libs/s25main/graphicsMod/GlslWatch.cpp b/libs/s25main/graphicsMod/GlslWatch.cpp
+new file mode 100644
+index 000000000..5ffc2559b
+--- /dev/null
++++ b/libs/s25main/graphicsMod/GlslWatch.cpp
+@@ -0,0 +1,54 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/GlslWatch.h"
++#include "graphicsMod/SwitchNotice.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "helpers/format.hpp"
++#include "mygettext/mygettext.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <boost/algorithm/string/predicate.hpp>
++
++namespace graphicsMod::glslWatch {
++
++void poll()
++{
++    if(!glsl::isFromFiles())
++        return;
++    static std::chrono::steady_clock::time_point nextCheck;
++    const auto now = std::chrono::steady_clock::now();
++    if(now < nextCheck)
++        return;
++    nextCheck = now + CHECK_INTERVAL;
++    if(!glsl::haveFilesChanged())
++        return;
++    const std::string error = glsl::reloadChecked(checkCompiles);
++    if(!error.empty())
++    {
++        LOG.write("GLSL files not taken, the shaders of before stay: %1%\n") % error;
++        // (the first line of the log of the driver names the file and the line)
++        switchNotice::show(helpers::format(_("GLSL files not taken: %1%"), error.substr(0, error.find('\n'))));
++        return;
++    }
++    glContext::rebuildShaders();
++    LOG.write("GLSL files read again from %1%\n") % glsl::getFolder();
++    switchNotice::show(_("Shaders read again from the GLSL files"));
++}
++
++void checkCompiles(const std::string& path, const std::string& text)
++{
++    GLenum type = 0;
++    if(boost::algorithm::ends_with(path, ".frag.glsl"))
++        type = GL_FRAGMENT_SHADER;
++    else if(boost::algorithm::ends_with(path, ".vert.glsl"))
++        type = GL_VERTEX_SHADER;
++    if(type == 0 || !glCreateShader)
++        return;
++    glProgram::compile(type, text.c_str(), "graphicsMod/" + path);
++}
++
++} // namespace graphicsMod::glslWatch
+diff --git a/libs/s25main/graphicsMod/GlslWatch.h b/libs/s25main/graphicsMod/GlslWatch.h
+new file mode 100644
+index 000000000..c8f497215
+--- /dev/null
++++ b/libs/s25main/graphicsMod/GlslWatch.h
+@@ -0,0 +1,27 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <chrono>
++#include <string>
++
++/// Development (switch glsl_reload): the game watches the GLSL files of the mod while it runs. A saved change of a
++/// shader shows within a second, without a new build and without leaving the game: the files are read again and the
++/// shaders built anew (graphicsMod::glContext::rebuildShaders, the HD textures stay). A changed shader that does not
++/// compile is not taken: the shaders of before stay, the log and a notice tell why. With the switch off no file is
++/// looked at.
++namespace graphicsMod::glslWatch {
++
++/// Shortest time between two looks at the files
++constexpr std::chrono::milliseconds CHECK_INTERVAL{500};
++
++/// Once per frame before anything is drawn, in the GL context of the game
++void poll();
++/// The check of the files read again (glsl::reloadChecked): compiles the text of a vertex or fragment shader (by the
++/// end of its path) in the current GL context, throws std::runtime_error with the log of the driver if it does not
++/// compile. Other files pass.
++void checkCompiles(const std::string& path, const std::string& text);
++
++} // namespace graphicsMod::glslWatch
+diff --git a/libs/s25main/graphicsMod/core/GlContext.cpp b/libs/s25main/graphicsMod/core/GlContext.cpp
+index ad9592109..612eee2bf 100644
+--- a/libs/s25main/graphicsMod/core/GlContext.cpp
++++ b/libs/s25main/graphicsMod/core/GlContext.cpp
+@@ -22,17 +22,23 @@ namespace {
+     {
+         std::function<void*(const std::string&)> loader;
+         std::vector<std::function<void(bool)>> releasers;
++        /// What the objects of each releaser are made from
++        std::vector<Objects> objects;
+     };
+     /// Constructed before main, so it outlives the modules created later, which may register while objects of the
+     /// game are destroyed during exit
+     Modules modules;
+ 
+-    void releaseAll(bool contextCurrent)
++    void releaseAll(bool contextCurrent, bool keepData = false)
+     {
+-        // (a copy: a release function may register another module)
++        // (copies: a release function may register another module)
+         const std::vector<std::function<void(bool)>> releasers = modules.releasers;
+-        for(const auto& release : releasers)
+-            release(contextCurrent);
++        const std::vector<Objects> objects = modules.objects;
++        for(size_t i = 0; i < releasers.size(); i++)
++        {
++            if(!keepData || objects[i] != Objects::FromData)
++                releasers[i](contextCurrent);
++        }
+     }
+ } // namespace
+ 
+@@ -90,9 +96,18 @@ bool hasExtension(const std::string& name)
+     return all.find(" " + name + " ") != std::string::npos;
+ }
+ 
+-void addReleaser(std::function<void(bool contextCurrent)> release)
++void rebuildShaders()
++{
++    if(!holding)
++        return;
++    fallback::reset();
++    releaseAll(true, true);
++}
++
++void addReleaser(std::function<void(bool contextCurrent)> release, const Objects objects)
+ {
+     modules.releasers.push_back(std::move(release));
++    modules.objects.push_back(objects);
+ }
+ 
+ } // namespace graphicsMod::glContext
+diff --git a/libs/s25main/graphicsMod/core/GlContext.h b/libs/s25main/graphicsMod/core/GlContext.h
+index 61b4fb930..146a104c3 100644
+--- a/libs/s25main/graphicsMod/core/GlContext.h
++++ b/libs/s25main/graphicsMod/core/GlContext.h
+@@ -25,15 +25,26 @@ void destroying();
+ /// the context stays current and creates them again on the next use; failed features try again (fallback::reset, a
+ /// new context alone does not). The context gets a new number. Does nothing without a context.
+ void rebuild();
++/// Development (the GLSL files changed while the game runs, glslWatch): as rebuild, but the modules whose objects come
++/// from data alone (Objects::FromData) keep them, and the context keeps its number
++void rebuildShaders();
+ /// Number of the current context: 0 before the first, changes with every new one
+ unsigned getId();
+ /// The current context has the extension with exactly this name (e.g. GL_ARB_timer_query), false without a context
+ bool hasExtension(const std::string& name);
+ 
++/// What the GL objects of a module are made from
++enum class Objects
++{
++    /// Shaders among them: released on every rebuild
++    FromShaders,
++    /// Data alone (textures of images): kept by rebuildShaders
++    FromData
++};
+ /// Registers the release function of a module (once per module, e.g. when it creates its first GL object).
+ /// contextCurrent: true delete the objects (the context is still current), false only forget them. Owners of type
+ /// gl::Handle (GlHandle.h) tell this apart themselves: the module resets them in both cases.
+ /// Afterwards the module creates its objects again when it needs them.
+-void addReleaser(std::function<void(bool contextCurrent)> release);
++void addReleaser(std::function<void(bool contextCurrent)> release, Objects objects = Objects::FromShaders);
+ 
+ } // namespace graphicsMod::glContext
+diff --git a/libs/s25main/graphicsMod/core/Glsl.cpp b/libs/s25main/graphicsMod/core/Glsl.cpp
+index 8ac8cc9b7..0a28a602f 100644
+--- a/libs/s25main/graphicsMod/core/Glsl.cpp
++++ b/libs/s25main/graphicsMod/core/Glsl.cpp
+@@ -87,6 +87,8 @@ namespace {
+         bool on = false;
+         unsigned generation = 1;
+         std::map<std::string, std::string> texts;
++        /// Hash of the text of each embedded file in the folder when the texts were read (0: none there)
++        std::vector<std::size_t> fingerprints;
+     };
+     /// Constructed before main, so it outlives the features, which may still build shaders while the objects of the
+     /// game are destroyed during exit
+@@ -113,6 +115,33 @@ namespace {
+         }
+         return text.substr(line1 + 1 + std::strlen(tail));
+     }
++    std::vector<std::size_t> readFingerprints()
++    {
++        std::vector<std::size_t> fingerprints(detail::NUM_EMBEDDED_FILES, 0u);
++        for(std::size_t i = 0; i < detail::NUM_EMBEDDED_FILES; i++)
++        {
++            std::ifstream in(getFolder() + "/" + detail::EMBEDDED_FILES[i].path, std::ios::binary);
++            if(in)
++            {
++                fingerprints[i] = std::hash<std::string>()(
++                  std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
++            }
++        }
++        return fingerprints;
++    }
++
++    /// check accepts the text
++    bool passes(const Check& check, const std::string& path, const std::string& text)
++    {
++        try
++        {
++            check(path, text);
++            return true;
++        } catch(const std::runtime_error&)
++        {
++            return false;
++        }
++    }
+ } // namespace
+ 
+ namespace detail {
+@@ -180,6 +209,7 @@ std::size_t reload()
+     Files& f = files();
+     f.texts.clear();
+     f.generation++;
++    f.fingerprints = f.on ? readFingerprints() : std::vector<std::size_t>();
+     std::size_t found = 0;
+     for(std::size_t i = 0; i < detail::NUM_EMBEDDED_FILES && f.on; i++)
+     {
+@@ -194,6 +224,31 @@ unsigned getGeneration()
+     return files().generation;
+ }
+ 
++bool haveFilesChanged()
++{
++    return files().on && readFingerprints() != files().fingerprints;
++}
++
++std::string reloadChecked(const Check& check)
++{
++    Files& f = files();
++    try
++    {
++        for(const auto& [path, text] : f.texts)
++        {
++            const std::string changed = detail::resolveIncludes(path, fileText);
++            if(changed != text && passes(check, path, text))
++                check(path, changed);
++        }
++    } catch(const std::runtime_error& e)
++    {
++        f.fingerprints = readFingerprints();
++        return e.what();
++    }
++    reload();
++    return "";
++}
++
+ const char* Joined::text()
+ {
+     if(generation_ != getGeneration())
+diff --git a/libs/s25main/graphicsMod/core/Glsl.h b/libs/s25main/graphicsMod/core/Glsl.h
+index 559adee61..54e35675c 100644
+--- a/libs/s25main/graphicsMod/core/Glsl.h
++++ b/libs/s25main/graphicsMod/core/Glsl.h
+@@ -51,6 +51,16 @@ bool hasFolder();
+ std::size_t reload();
+ /// Changes with every reload and setFromFiles: texts joined from these files are stale then (Joined)
+ unsigned getGeneration();
++/// While the texts come from the files: a file in getFolder() changed since they were read (its text: the time of the
++/// last change has only seconds)
++bool haveFilesChanged();
++/// Checks the text of a shader (its path below graphicsMod/): throws std::runtime_error if it is not usable
++using Check = std::function<void(const std::string& path, const std::string& text)>;
++/// Reads the files again like reload, unless a shader read since the last reload whose text changes fails check with
++/// its new text and passes it with the text of now (a shader that fails either way, e.g. one that is joined with
++/// others, is not judged). Then the texts of now stay until a file changes again, and the error is returned; empty
++/// if the files were read again.
++std::string reloadChecked(const Check& check);
+ 
+ /// Text joined from GLSL files (e.g. a snippet inserted after the version line), built on first use and again after a
+ /// reload of the files. Stands in for a static std::string of the text.
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index a8354931e..21fef369e 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -954,3 +954,11 @@ msgstr ""
+ #: libs/s25main/graphicsMod/ui/UiMenus.cpp
+ msgid "Return to the Future – mod for Return to the Roots"
+ msgstr ""
++
++#: libs/s25main/graphicsMod/GlslWatch.cpp
++msgid "GLSL files not taken: %1%"
++msgstr ""
++
++#: libs/s25main/graphicsMod/GlslWatch.cpp
++msgid "Shaders read again from the GLSL files"
++msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index 0ffbbf36a..096b21720 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -954,3 +954,11 @@ msgstr "Return to the Roots – inoffizielle Erweiterung zu Die Siedler II"
+ #: libs/s25main/graphicsMod/ui/UiMenus.cpp
+ msgid "Return to the Future – mod for Return to the Roots"
+ msgstr "Return to the Future – Mod für Return to the Roots"
++
++#: libs/s25main/graphicsMod/GlslWatch.cpp
++msgid "GLSL files not taken: %1%"
++msgstr "GLSL-Dateien nicht übernommen: %1%"
++
++#: libs/s25main/graphicsMod/GlslWatch.cpp
++msgid "Shaders read again from the GLSL files"
++msgstr "Shader aus den GLSL-Dateien neu gelesen"
+diff --git a/libs/s25main/graphicsMod/main/switches.inc b/libs/s25main/graphicsMod/main/switches.inc
+index f8e7bb977..bc47ba4b5 100644
+--- a/libs/s25main/graphicsMod/main/switches.inc
++++ b/libs/s25main/graphicsMod/main/switches.inc
+@@ -42,7 +42,7 @@ GM_SWITCH(shaders, Diagnosis, true, true, 0, 1, 0x03, 0, 0, Diagnosis, Diagnosis
+ GM_SWITCH(look_passes, Diagnosis, true, false, 0, 1, 0x03, 1, 1, Diagnosis, Diagnosis, "2026-10-24",
+           gettext_noop("Developer/diagnosis"), gettext_noop("Light"), gettext_noop("Look passes"), "look",
+           gettext_noop("Look passes (light and color)"))
+-GM_SWITCH(glsl_reload, Diagnosis, true, false, 0, 1, 0x03, 0, 1, Diagnosis, Diagnosis, "2026-10-25",
++GM_SWITCH(glsl_reload, Diagnosis, true, true, 0, 1, 0x03, 0, 1, Diagnosis, Diagnosis, "2026-10-25",
+           gettext_noop("Developer/diagnosis"), gettext_noop("Common"), gettext_noop("GLSL from the source folder"), "",
+           gettext_noop("GLSL from the source folder (reload)"))
+ GM_SWITCH(far_zoom_lod, Main, false, true, 0, 2, 0x07, 0, 1, Stages, Prototype, "2026-10-26",
+diff --git a/libs/s25main/graphicsMod/terrain/HdGround.cpp b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+index 5b1565278..9b8dfd05e 100644
+--- a/libs/s25main/graphicsMod/terrain/HdGround.cpp
++++ b/libs/s25main/graphicsMod/terrain/HdGround.cpp
+@@ -70,7 +70,8 @@ namespace {
+     State& state()
+     {
+         static State s;
+-        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
++        static const bool registered =
++          (graphicsMod::glContext::addReleaser(releaseGl, graphicsMod::glContext::Objects::FromData), true);
+         (void)registered;
+         return s;
+     }
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 22378cbbd..7a1decd9e 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -195,7 +195,8 @@ namespace {
+     State hdState;
+     State& state()
+     {
+-        static const bool registered = (graphicsMod::glContext::addReleaser(releaseGl), true);
++        static const bool registered =
++          (graphicsMod::glContext::addReleaser(releaseGl, graphicsMod::glContext::Objects::FromData), true);
+         (void)registered;
+         return hdState;
+     }
+diff --git a/tests/s25Main/simple/testGlContext.cpp b/tests/s25Main/simple/testGlContext.cpp
+index 6cfc91b86..f4aaee4bd 100644
+--- a/tests/s25Main/simple/testGlContext.cpp
++++ b/tests/s25Main/simple/testGlContext.cpp
+@@ -84,6 +84,33 @@ BOOST_AUTO_TEST_CASE(RebuildReleasesWhileCurrent)
+     BOOST_TEST(calls[1].first);
+ }
+ 
++BOOST_AUTO_TEST_CASE(RebuildOfTheShadersKeepsTheDataAndTheContext)
++{
++    // (static: the release functions stay registered for the rest of the process)
++    static unsigned shaderCalls = 0, dataCalls = 0;
++    glContext::addReleaser([](bool /*contextCurrent*/) { shaderCalls++; });
++    glContext::addReleaser([](bool /*contextCurrent*/) { dataCalls++; }, glContext::Objects::FromData);
++
++    glContext::created();
++    const unsigned id = glContext::getId();
++    graphicsMod::fallback::fail("rebuild_shaders_test", "error");
++    glContext::rebuildShaders();
++    // The shaders go and the features try again, the textures of images stay in the same context
++    BOOST_TEST(shaderCalls == 1u);
++    BOOST_TEST(dataCalls == 0u);
++    BOOST_TEST(!graphicsMod::fallback::isFailed("rebuild_shaders_test"));
++    BOOST_TEST(glContext::getId() == id);
++    // A full rebuild and the end of the context release both
++    glContext::rebuild();
++    BOOST_TEST(shaderCalls == 2u);
++    BOOST_TEST(dataCalls == 1u);
++    glContext::destroying();
++    BOOST_TEST(dataCalls == 2u);
++    // Without a context there is nothing to rebuild
++    glContext::rebuildShaders();
++    BOOST_TEST(shaderCalls == 3u);
++}
++
+ BOOST_AUTO_TEST_CASE(FramebufferFunctionsLoadCoreOrExt)
+ {
+     static int dummy = 0;
+diff --git a/tests/s25Main/simple/testGlsl.cpp b/tests/s25Main/simple/testGlsl.cpp
+index 99e257d1a..c10d72e92 100644
+--- a/tests/s25Main/simple/testGlsl.cpp
++++ b/tests/s25Main/simple/testGlsl.cpp
+@@ -8,6 +8,7 @@
+ #include "hd/HdAssets.h"
+ #include "rttr/test/TmpFolder.hpp"
+ #include "s25util/System.h"
++#include <boost/algorithm/string/predicate.hpp>
+ #include <boost/filesystem/fstream.hpp>
+ #include <boost/filesystem/operations.hpp>
+ #include <boost/test/unit_test.hpp>
+@@ -159,6 +160,55 @@ BOOST_AUTO_TEST_CASE(ReadFromFiles)
+     BOOST_TEST(System::removeEnvVar("RTTR_GLSL_DIR"));
+ }
+ 
++BOOST_AUTO_TEST_CASE(ChangedFilesAreTakenOnlyIfTheirShadersPass)
++{
++    // Development (glsl_reload while the game runs): a changed shader that fails the check keeps the text of before
++    const rttr::test::TmpFolder folder;
++    const std::string header = "// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)\n//\n"
++                               "// SPDX-License-Identifier: GPL-2.0-or-later\n\n";
++    const auto write = [&folder, &header](const std::string& text) {
++        boost::filesystem::create_directories(folder / "light");
++        boost::filesystem::ofstream(folder / "light/Smoke.frag.glsl", std::ios::binary) << header << text;
++    };
++    const glsl::Check check = [](const std::string& /*path*/, const std::string& text) {
++        if(boost::algorithm::ends_with(text, "broken\n"))
++            throw std::runtime_error("does not compile");
++    };
++    const auto smoke = [] { return std::string(glsl::Source("light/Smoke.frag.glsl").text()); };
++    write("first\n");
++    BOOST_TEST_REQUIRE(System::setEnvVar("RTTR_GLSL_DIR", folder.get().string()));
++    BOOST_TEST(!glsl::haveFilesChanged());
++    glsl::setFromFiles(true);
++    BOOST_TEST(smoke() == "first\n");
++    BOOST_TEST(!glsl::haveFilesChanged());
++
++    // A broken change: the text of before stays, and it is not tried again until the file changes again
++    write("broken\n");
++    BOOST_TEST(glsl::haveFilesChanged());
++    const unsigned generation = glsl::getGeneration();
++    BOOST_TEST(glsl::reloadChecked(check) == "does not compile");
++    BOOST_TEST(smoke() == "first\n");
++    BOOST_TEST(glsl::getGeneration() == generation);
++    BOOST_TEST(!glsl::haveFilesChanged());
++
++    // A good change is taken
++    write("second\n");
++    BOOST_TEST(glsl::haveFilesChanged());
++    BOOST_TEST(glsl::reloadChecked(check).empty());
++    BOOST_TEST(glsl::getGeneration() != generation);
++    BOOST_TEST(smoke() == "second\n");
++    BOOST_TEST(!glsl::haveFilesChanged());
++
++    // A file without the licence header is not taken either
++    boost::filesystem::ofstream(folder / "light/Smoke.frag.glsl", std::ios::binary) << "third\n";
++    BOOST_TEST(!glsl::reloadChecked(check).empty());
++    BOOST_TEST(smoke() == "second\n");
++
++    glsl::setFromFiles(false);
++    BOOST_TEST(!glsl::haveFilesChanged());
++    BOOST_TEST(System::removeEnvVar("RTTR_GLSL_DIR"));
++}
++
+ BOOST_AUTO_TEST_CASE(SunOfTheFrame)
+ {
+     // The light of the GLSL library is (-SUN_X, SUN_Y) of the frame, the direction of the cast shadows
+diff --git a/tests/s25Main/simple/testGraphicsModSettings.cpp b/tests/s25Main/simple/testGraphicsModSettings.cpp
+index 3edc9d6d1..d4b0f320f 100644
+--- a/tests/s25Main/simple/testGraphicsModSettings.cpp
++++ b/tests/s25Main/simple/testGraphicsModSettings.cpp
+@@ -343,7 +343,8 @@ BOOST_AUTO_TEST_CASE(OldSettingsOfTheUserLoadTheSameValues)
+                                                                                  {"map_look_roads", 3, 3},
+                                                                                  {"cloud_shadow", 1, 1},
+                                                                                  {"cloud_shadow_still", 0, 0},
+-                                                                                 {"ground_apron", 1, 1}};
++                                                                                 {"ground_apron", 1, 1},
++                                                                                 {"glsl_reload", 0, 0}};
+ 
+     libsiedler2::ArchivItem_Ini section(GraphicsModSettings::SECTION_NAME);
+     for(const auto& it : USER_SECTION_20261023)

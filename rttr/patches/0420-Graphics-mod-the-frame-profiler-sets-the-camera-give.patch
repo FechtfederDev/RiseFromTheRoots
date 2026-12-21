@@ -1,0 +1,365 @@
+From 7cba4b4b45419401fd5ab1969f9790a7c9db545d Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 420/677] Graphics mod: the frame profiler sets the camera,
+ gives input and keeps a picture of what it measures
+
+PROFILE_CAMERA moves the world view at the first world frame, PROFILE_INPUT clicks points of the screen and presses
+keys (escape, space, characters) one after another from 1 s on, so that states behind input can be measured: the
+building sites shown, a view chosen, a building chosen, a window open. PROFILE_SHOT writes the frame drawn after the
+last input as a PNG. Without the variables nothing changes.
+---
+ libs/s25main/CaptureControl.cpp               | 38 ++++++++++
+ libs/s25main/graphicsMod/core/DevConfig.cpp   | 39 +++++++++++
+ libs/s25main/graphicsMod/core/DevConfig.h     | 30 +++++++-
+ .../s25main/graphicsMod/core/FrameProfile.cpp | 70 ++++++++++++++++++-
+ libs/s25main/graphicsMod/core/FrameProfile.h  | 26 +++++++
+ tests/s25Main/simple/testDevConfig.cpp        | 21 ++++++
+ 6 files changed, 220 insertions(+), 4 deletions(-)
+
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index 13a124d5e..c76bfbc56 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -171,6 +171,31 @@ namespace {
+         return *view;
+     }
+ 
++    /// Input of the frame profiler as the driver sends it, points in the space of the GUI
++    void applyProfilerInput(const graphicsMod::frameProfile::InputWish& input)
++    {
++        using Kind = graphicsMod::frameProfile::InputWish::Kind;
++        MouseCoords mc(VIDEODRIVER.getGuiScale().screenToView(Position(input.x, input.y)));
++        switch(input.kind)
++        {
++            case Kind::Move:
++                // The world view takes the point under the mouse of the driver when it draws (the point of a click)
++                VIDEODRIVER.setMouseWarping(true);
++                VIDEODRIVER.setMousePos(mc.pos);
++                VIDEODRIVER.setMouseWarping(SETTINGS.global.smartCursor);
++                WINDOWMANAGER.msgMouseMove(mc);
++                break;
++            case Kind::Click:
++                mc.ldown = true;
++                WINDOWMANAGER.msgLeftDown(mc);
++                mc.ldown = false;
++                WINDOWMANAGER.msgLeftUp(mc);
++                break;
++            case Kind::Escape: WINDOWMANAGER.msgKeyDown(KeyEvent(KeyType::Escape)); break;
++            case Kind::Key: WINDOWMANAGER.msgKeyDown(KeyEvent(input.key)); break;
++        }
++    }
++
+     /// The frame profiler holds the zoom level, scrolls the world view and presses the all key of the mod for its
+     /// measurement, also without the control socket (nothing without its environment, graphicsMod::devConfig)
+     void applyProfilerCamera()
+@@ -189,6 +214,10 @@ namespace {
+             view->moveBy(DrawPoint(pan->dx, pan->dy));
+         if(frameProfile::takeAllKeyWish())
+             WINDOWMANAGER.msgKeyDown(KeyEvent(SETTINGS.getGraphicsMod().allKey));
++        if(const auto offset = frameProfile::takeCameraWish())
++            view->moveTo(DrawPoint(offset->first, offset->second));
++        if(const auto input = frameProfile::takeInputWish())
++            applyProfilerInput(*input);
+     }
+ 
+     json::array toArray(int x, int y) { return json::array{x, y}; }
+@@ -1566,6 +1595,15 @@ bool skipDraw()
+ 
+ void afterDraw()
+ {
++    if(const auto shot = graphicsMod::frameProfile::takeShotWish())
++    {
++        // The frame the profiler measures, to see it (PROFILE_SHOT)
++        const auto size = VIDEODRIVER.getWindowSize();
++        std::vector<uint8_t> rgba(static_cast<size_t>(size.width) * size.height * 4);
++        glPixelStorei(GL_PACK_ALIGNMENT, 1);
++        glReadPixels(0, 0, size.width, size.height, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
++        writePng(*shot, size.width, size.height, rgba);
++    }
+     if(!server || !server->pending)
+         return;
+     Pending& pending = *server->pending;
+diff --git a/libs/s25main/graphicsMod/core/DevConfig.cpp b/libs/s25main/graphicsMod/core/DevConfig.cpp
+index deab73837..07c5fcc38 100644
+--- a/libs/s25main/graphicsMod/core/DevConfig.cpp
++++ b/libs/s25main/graphicsMod/core/DevConfig.cpp
+@@ -87,6 +87,40 @@ namespace {
+         }
+     }
+ 
++    /// Two integers "x,y", none if the text is not that
++    std::optional<std::pair<int, int>> readPoint(const char* v)
++    {
++        char* end = nullptr;
++        const long x = std::strtol(v, &end, 10);
++        if(end == v || *end != ',')
++            return std::nullopt;
++        const char* rest = end + 1;
++        const long y = std::strtol(rest, &end, 10);
++        if(end == rest)
++            return std::nullopt;
++        return std::pair<int, int>(static_cast<int>(x), static_cast<int>(y));
++    }
++
++    void readInput(const std::string& v, Profile& profile)
++    {
++        size_t start = 0;
++        while(start <= v.size())
++        {
++            const size_t stop = std::min(v.find(';', start), v.size());
++            const std::string item = v.substr(start, stop - start);
++            using Kind = Profile::Input::Kind;
++            if(item == "esc")
++                profile.input.push_back(Profile::Input{Kind::Escape, 0, 0, 0});
++            else if(item == "space")
++                profile.input.push_back(Profile::Input{Kind::Key, U' ', 0, 0});
++            else if(const auto pt = readPoint(item.c_str()))
++                profile.input.push_back(Profile::Input{Kind::Click, 0, pt->first, pt->second});
++            else if(item.size() == 1)
++                profile.input.push_back(Profile::Input{Kind::Key, static_cast<char32_t>(item[0]), 0, 0});
++            start = stop + 1;
++        }
++    }
++
+     Profile readProfile(const Reader& env)
+     {
+         Profile profile;
+@@ -101,6 +135,11 @@ namespace {
+             readPan(pan, profile);
+         if(const char* zoom = env.raw("PROFILE_ZOOM"))
+             readZoom(zoom, profile);
++        if(const char* camera = env.raw("PROFILE_CAMERA"))
++            profile.camera = readPoint(camera);
++        if(const char* input = env.raw("PROFILE_INPUT"))
++            readInput(input, profile);
++        profile.shotFile = env.text("PROFILE_SHOT");
+         profile.framesFile = env.text("PROFILE_FRAMES");
+         profile.glCountFile = env.text("PROFILE_GLCOUNT");
+         profile.glTime = env.isSet("PROFILE_GLTIME");
+diff --git a/libs/s25main/graphicsMod/core/DevConfig.h b/libs/s25main/graphicsMod/core/DevConfig.h
+index da46e8a8b..a3af5e041 100644
+--- a/libs/s25main/graphicsMod/core/DevConfig.h
++++ b/libs/s25main/graphicsMod/core/DevConfig.h
+@@ -7,6 +7,7 @@
+ #include <functional>
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ /// Settings of the development tools of the graphics mod: the frame profiler, the diagnosis fallbacks of single
+@@ -31,6 +32,14 @@
+ ///                          "sweep" (every 4 s the next level, up and down, smooth like the mouse wheel)
+ ///   PROFILE_ALL_KEY=<s>    Press the all key of the mod every this many seconds from the first world frame, to measure
+ ///                          its fade (graphicsMod::lookFade)
++///   PROFILE_CAMERA=<x>,<y> Move the world view to this offset in pixels of the world at the first world frame
++///   PROFILE_INPUT=<list>   Input from 1 s after the first world frame, one item every 0.3 s, ";" between them:
++///                          "<x>,<y>" a left click at this point of the screen (pixels of the window, as without a
++///                          GUI scale),
++///                          "esc" the escape key, "space" the space key, one other character that key; to measure a
++///                          state that needs input, such as the building sites shown or a chosen building
++///   PROFILE_SHOT=<file>    The frame drawn 0.5 s after the last input (or 1 s after the first world frame) as a PNG,
++///                          to see what was measured
+ ///   PROFILE_FRAMES=<file>  One CSV line per recorded frame (frame, CPU and GPU time, CPU and GPU time of every
+ ///                          section, zoom level and time since the last zoom change), for percentiles and spikes
+ ///   PROFILE_GLCOUNT=<file> GL calls per section and zoom level (core/GlCallCount), written at the end of the recording
+@@ -65,8 +74,25 @@ struct Profile
+     std::string file; ///< empty: profiler off
+     bool gpu = true;
+     double intervalS = 3., skipS = 5., recordS = 0., holdS = 8.;
+-    double panX = 0., panY = 0.; ///< screen pixels per second
+-    double allKeyS = 0.;         ///< seconds between presses of the all key, 0: none
++    double panX = 0., panY = 0.;               ///< screen pixels per second
++    double allKeyS = 0.;                       ///< seconds between presses of the all key, 0: none
++    std::optional<std::pair<int, int>> camera; ///< offset of the world view at the first world frame
++    /// Input after the first world frame: a left click at a point of the screen, the escape key or the key of a
++    /// character
++    struct Input
++    {
++        enum class Kind
++        {
++            Click,
++            Escape,
++            Key
++        };
++        Kind kind = Kind::Click;
++        char32_t key = 0;
++        int x = 0, y = 0;
++    };
++    std::vector<Input> input;
++    std::string shotFile;
+     bool zoomSweep = false;
+     std::vector<int> zoomLevels; ///< indices into ZOOM_FACTORS (clamped to 0..6), empty: the zoom is not held
+     std::string framesFile, glCountFile;
+diff --git a/libs/s25main/graphicsMod/core/FrameProfile.cpp b/libs/s25main/graphicsMod/core/FrameProfile.cpp
+index cfc69a861..7641006d6 100644
+--- a/libs/s25main/graphicsMod/core/FrameProfile.cpp
++++ b/libs/s25main/graphicsMod/core/FrameProfile.cpp
+@@ -126,8 +126,13 @@ namespace {
+         double lastPan = -1.;
+         double panRestX = 0., panRestY = 0.;
+         unsigned long panFrame = 0;
+-        double allKey = 0.;      ///< ms between presses of the all key, 0: none
+-        double lastAllKey = -1.; ///< time of the last press
++        double allKey = 0.;                        ///< ms between presses of the all key, 0: none
++        double lastAllKey = -1.;                   ///< time of the last press
++        std::optional<std::pair<int, int>> camera; ///< offset of the view still to be set
++        std::vector<devConfig::Profile::Input> input;
++        size_t nextInput = 0;
++        bool inputMoved = false; ///< the mouse is at the point of the next click
++        std::string shotFile;    ///< empty: no shot (anymore)
+         double zoom = 1.;        ///< zoom factor of the view in this frame
+ 
+         std::FILE* frames = nullptr;
+@@ -241,6 +246,9 @@ namespace {
+             s.panY = config.panY;
+             s.hold = config.holdS * 1000.;
+             s.allKey = config.allKeyS * 1000.;
++            s.camera = config.camera;
++            s.input = config.input;
++            s.shotFile = config.shotFile;
+             s.maskSprites = config.maskSprites;
+             s.layers = config.layers;
+             s.zoomSweep = config.zoomSweep;
+@@ -639,6 +647,64 @@ bool takeAllKeyWish()
+     return true;
+ }
+ 
++namespace {
++    /// The first input waits until the wishes of camera and zoom are applied and drawn
++    constexpr double INPUT_START_MS = 1000.;
++    /// Time between two inputs: a window opened by one is there for the next
++    constexpr double INPUT_STEP_MS = 300.;
++    /// Time from the move of the mouse to the click: the world view has drawn the point under the mouse by then
++    constexpr double INPUT_MOVE_MS = 150.;
++    /// The shot waits until the state the last input caused is drawn
++    constexpr double SHOT_DELAY_MS = 500.;
++
++    /// Time of the input with this index from the first world frame
++    double getInputTime(size_t index) { return INPUT_START_MS + INPUT_STEP_MS * static_cast<double>(index); }
++} // namespace
++
++std::optional<std::pair<int, int>> takeCameraWish()
++{
++    State& s = st();
++    if(!s.on || !s.worldSeen)
++        return std::nullopt;
++    return std::exchange(s.camera, std::nullopt);
++}
++
++std::optional<InputWish> takeInputWish()
++{
++    State& s = st();
++    if(!s.on || !s.worldSeen || s.nextInput >= s.input.size() || nowMs() - s.firstWorld < getInputTime(s.nextInput))
++        return std::nullopt;
++    const devConfig::Profile::Input& item = s.input[s.nextInput];
++    using Kind = devConfig::Profile::Input::Kind;
++    if(item.kind == Kind::Click && !s.inputMoved)
++    {
++        s.inputMoved = true;
++        return InputWish{InputWish::Kind::Move, 0, item.x, item.y};
++    }
++    if(item.kind == Kind::Click && nowMs() - s.firstWorld < getInputTime(s.nextInput) + INPUT_MOVE_MS)
++        return std::nullopt;
++    s.inputMoved = false;
++    ++s.nextInput;
++    switch(item.kind)
++    {
++        case Kind::Click: return InputWish{InputWish::Kind::Click, 0, item.x, item.y};
++        case Kind::Escape: return InputWish{InputWish::Kind::Escape, 0, 0, 0};
++        case Kind::Key: return InputWish{InputWish::Kind::Key, item.key, 0, 0};
++    }
++    return std::nullopt;
++}
++
++std::optional<std::string> takeShotWish()
++{
++    State& s = st();
++    if(!s.on || !s.worldSeen || s.shotFile.empty())
++        return std::nullopt;
++    const double due = s.input.empty() ? getInputTime(0) : getInputTime(s.input.size() - 1) + SHOT_DELAY_MS;
++    if(nowMs() - s.firstWorld < due)
++        return std::nullopt;
++    return std::exchange(s.shotFile, std::string());
++}
++
+ std::optional<PanWish> getPanWish(float zoom)
+ {
+     State& s = st();
+diff --git a/libs/s25main/graphicsMod/core/FrameProfile.h b/libs/s25main/graphicsMod/core/FrameProfile.h
+index 93dd091fd..885fddf2f 100644
+--- a/libs/s25main/graphicsMod/core/FrameProfile.h
++++ b/libs/s25main/graphicsMod/core/FrameProfile.h
+@@ -6,6 +6,7 @@
+ 
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ /// Frame profiler of the graphics mod (Steam Deck performance). Measures where the time of a frame goes, on the
+@@ -118,6 +119,31 @@ std::optional<PanWish> getPanWish(float zoom);
+ /// then (to measure its fade)
+ bool takeAllKeyWish();
+ 
++/// Offset of the world view in pixels of the world the profiler wants (PROFILE_CAMERA): once, at the first world frame
++std::optional<std::pair<int, int>> takeCameraWish();
++
++/// Input the profiler wants now (PROFILE_INPUT), from 1 s after the first world frame one item every 0.3 s, at most one
++/// per call: a click is a move of the mouse to the point (pixels of the window) and a left click there in a later
++/// frame, after the world view has drawn the point under the mouse
++struct InputWish
++{
++    enum class Kind
++    {
++        Move,
++        Click,
++        Escape,
++        Key
++    };
++    Kind kind;
++    char32_t key;
++    int x, y;
++};
++std::optional<InputWish> takeInputWish();
++
++/// File for the frame just drawn (PROFILE_SHOT): once, 0.5 s after the last input (1 s after the first world frame
++/// without input), so that a run shows what it measured
++std::optional<std::string> takeShotWish();
++
+ /// Sections reported together under one name (the passes of the frame, graphicsMod::frame::getPasses). Per group the
+ /// GPU times of its sections are summed (exclusive) and their CPU times without the sections nested in them
+ /// (exclusive, so nested sections of the same group are not counted twice): columns p_<name>_cpu and p_<name>_gpu of
+diff --git a/tests/s25Main/simple/testDevConfig.cpp b/tests/s25Main/simple/testDevConfig.cpp
+index a2a898eea..0911360fe 100644
+--- a/tests/s25Main/simple/testDevConfig.cpp
++++ b/tests/s25Main/simple/testDevConfig.cpp
+@@ -92,6 +92,27 @@ BOOST_FIXTURE_TEST_CASE(PanTakesOneOrTwoSpeeds, Environment)
+     BOOST_TEST(read().profile.panY == 40.5);
+ }
+ 
++BOOST_FIXTURE_TEST_CASE(CameraIsAPointAndInputAListOfClicksAndEscape, Environment)
++{
++    BOOST_TEST(!read().profile.camera);
++    BOOST_TEST(read().profile.input.empty());
++    set("PROFILE_CAMERA", "7206,394");
++    BOOST_TEST((read().profile.camera == std::pair<int, int>(7206, 394)));
++    set("PROFILE_CAMERA", "7206");
++    BOOST_TEST(!read().profile.camera);
++    set("PROFILE_INPUT", "space;1920,1080;esc;xy;a;-3,40");
++    const auto input = read().profile.input;
++    BOOST_TEST_REQUIRE(input.size() == 5u);
++    using Kind = graphicsMod::devConfig::Profile::Input::Kind;
++    BOOST_TEST((input[0].kind == Kind::Key && input[0].key == U' '));
++    BOOST_TEST((input[1].kind == Kind::Click && input[1].x == 1920 && input[1].y == 1080));
++    BOOST_TEST((input[2].kind == Kind::Escape));
++    BOOST_TEST((input[3].kind == Kind::Key && input[3].key == U'a'));
++    BOOST_TEST((input[4].kind == Kind::Click && input[4].x == -3 && input[4].y == 40));
++    set("PROFILE_SHOT", "/tmp/shot.png");
++    BOOST_TEST(read().profile.shotFile == "/tmp/shot.png");
++}
++
+ BOOST_FIXTURE_TEST_CASE(ZoomIsAListOfClampedLevelsOrSweep, Environment)
+ {
+     set("PROFILE_ZOOM", "0,2,9,-1");

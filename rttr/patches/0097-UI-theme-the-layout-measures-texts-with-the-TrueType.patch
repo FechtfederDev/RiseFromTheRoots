@@ -1,0 +1,382 @@
+From b4feac2e01c2bf8ebfc92c50761b20b8eec147a1 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 097/677] UI theme: the layout measures texts with the TrueType
+ font that draws them
+
+Display only. While the theme draws a text with its TrueType font, glFont
+reports the width of that font: getWidth (whole text and the start that fits
+into a width, in bytes as before), CharWidth and with it the line breaks of
+GetWrapInfo. The cursor of an edit, wrapped and shortened texts then match the
+drawn text. glFont::Draw keeps the widths of the bitmap font for the texts it
+draws itself (zoomed game world, missing glyphs). Without the theme, or hidden
+by the all key, every width is that of the bitmap font as before.
+---
+ libs/s25main/graphicsMod/ui/UiTheme.cpp | 121 ++++++++++++++++++++++--
+ libs/s25main/graphicsMod/ui/UiTheme.h   |  17 ++++
+ libs/s25main/ogl/glFont.cpp             |  24 ++++-
+ libs/s25main/ogl/glFont.h               |   2 +-
+ tests/s25Main/UI/testUiThemeText.cpp    |  94 ++++++++++++++++++
+ 5 files changed, 246 insertions(+), 12 deletions(-)
+ create mode 100644 tests/s25Main/UI/testUiThemeText.cpp
+
+diff --git a/libs/s25main/graphicsMod/ui/UiTheme.cpp b/libs/s25main/graphicsMod/ui/UiTheme.cpp
+index 7787c7da2..9d3951251 100644
+--- a/libs/s25main/graphicsMod/ui/UiTheme.cpp
++++ b/libs/s25main/graphicsMod/ui/UiTheme.cpp
+@@ -123,18 +123,28 @@ namespace {
+         return isDisabled ? tok::withAlpha(color, tok::DISABLED_ALPHA) : color;
+     }
+ 
++    /// Size of the face in screen pixels for a size in units of the interface
++    unsigned getPixels(float sizeView, float scale)
++    {
++        return std::max(MIN_FONT_PIXELS, static_cast<unsigned>(std::lround(sizeView * scale)));
++    }
++    /// Letter spacing of the face: the inscription capitals of titles are spaced
++    float getSpacing(uiFont::Face face) { return face == uiFont::Face::Title ? tok::TITLE_TRACKING : 0.f; }
++    /// Code points of the text as the face draws it: titles in capitals
++    std::u32string prepareText(uiFont::Face face, const std::string& text)
++    {
++        return face == uiFont::Face::Title ? uiFont::toUpper(uiFont::decode(text)) : uiFont::decode(text);
++    }
++
+     /// Text with the TrueType face in a box of the given height (the line height of the bitmap font), aligned and
+     /// shortened like glFont::Draw
+     bool drawFaceText(uiFont::Face face, unsigned boxHeight, float sizeView, DrawPoint pos, const std::string& text,
+                       FontStyle format, unsigned color, unsigned short maxWidth, const std::string& end)
+     {
+         const float scale = uiPainter::getScale();
+-        const unsigned pixels = std::max(MIN_FONT_PIXELS, static_cast<unsigned>(std::lround(sizeView * scale)));
+-        const bool isTitle = face == uiFont::Face::Title;
+-        const float spacing = isTitle ? tok::TITLE_TRACKING : 0.f;
+-        const auto prepare = [isTitle](const std::string& s) {
+-            return isTitle ? uiFont::toUpper(uiFont::decode(s)) : uiFont::decode(s);
+-        };
++        const unsigned pixels = getPixels(sizeView, scale);
++        const float spacing = getSpacing(face);
++        const auto prepare = [face](const std::string& s) { return prepareText(face, s); };
+         std::u32string glyphs = prepare(text);
+         const auto width = uiFont::getWidth(face, pixels, glyphs, spacing);
+         if(!width)
+@@ -392,4 +402,103 @@ bool drawText(const glFont& font, DrawPoint pos, const std::string& text, FontSt
+                         getTextSize(lineHeight, isTitle), pos, text, format, color, maxWidth, end);
+ }
+ 
++namespace {
++    /// The TrueType face that draws the texts of a bitmap font, with its size
++    struct FontMeasure
++    {
++        FontMeasure(uiFont::Face fontFace, unsigned fontPixels, float uiScale)
++            : face(fontFace), pixels(fontPixels), scale(uiScale)
++        {}
++        uiFont::Face face;
++        unsigned pixels;
++        float scale;
++
++        /// Width of the code points in units of the interface
++        std::optional<float> getWidth(const std::u32string& glyphs) const
++        {
++            const auto width = uiFont::getWidth(face, pixels, glyphs, getSpacing(face));
++            return width ? std::optional<float>(*width / scale) : std::nullopt;
++        }
++    };
++
++    std::optional<FontMeasure> getMeasure(const glFont& font)
++    {
++        if(!isActive() || !ensureFonts())
++            return std::nullopt;
++        const bool isTitle = &font == LOADER.getFont(FontSize::Large);
++        const float scale = uiPainter::getScale();
++        return FontMeasure(isTitle ? uiFont::Face::Title : uiFont::Face::Text,
++                           getPixels(getTextSize(font.getHeight() - 1, isTitle), scale), scale);
++    }
++
++    unsigned toUnits(float width) { return static_cast<unsigned>(std::lround(width)); }
++
++    /// Bytes of the code point in UTF-8
++    unsigned getUtf8Length(char32_t c)
++    {
++        if(c < 0x80)
++            return 1;
++        if(c < 0x800)
++            return 2;
++        return c < 0x10000 ? 3 : 4;
++    }
++} // namespace
++
++std::optional<unsigned> getTextWidth(const glFont& font, const std::string& text)
++{
++    const auto measure = getMeasure(font);
++    if(!measure)
++        return std::nullopt;
++    const auto width = measure->getWidth(prepareText(measure->face, text));
++    return width ? std::optional<unsigned>(toUnits(*width)) : std::nullopt;
++}
++
++std::optional<unsigned> getCharWidth(const glFont& font, char32_t c)
++{
++    const auto measure = getMeasure(font);
++    if(!measure)
++        return std::nullopt;
++    const auto width = measure->getWidth(prepareText(measure->face, uiFont::encode(std::u32string(1, c))));
++    return width ? std::optional<unsigned>(toUnits(*width)) : std::nullopt;
++}
++
++std::optional<TextFit> fitText(const glFont& font, const std::string& text, unsigned maxWidth)
++{
++    const auto measure = getMeasure(font);
++    if(!measure)
++        return std::nullopt;
++    const std::u32string glyphs = prepareText(measure->face, text);
++    const auto fullWidth = measure->getWidth(glyphs);
++    if(!fullWidth)
++        return std::nullopt;
++    size_t numFitting = glyphs.size();
++    float width = *fullWidth;
++    if(width > static_cast<float>(maxWidth) && glyphs.size() > 1)
++    {
++        // The width grows with every letter: search the longest start that fits, the first letter always counts
++        size_t lo = 1, hi = glyphs.size() - 1;
++        numFitting = 1;
++        while(lo <= hi)
++        {
++            const size_t mid = (lo + hi) / 2;
++            const float midWidth = measure->getWidth(glyphs.substr(0, mid)).value_or(0.f);
++            if(midWidth <= static_cast<float>(maxWidth))
++            {
++                numFitting = mid;
++                lo = mid + 1;
++            } else
++            {
++                hi = mid - 1;
++            }
++        }
++        width = measure->getWidth(glyphs.substr(0, numFitting)).value_or(0.f);
++    }
++    // Bytes of the text as given (the capitals of titles may have other code points)
++    const std::u32string codePoints = uiFont::decode(text);
++    unsigned numBytes = 0;
++    for(size_t i = 0; i < numFitting; ++i)
++        numBytes += getUtf8Length(codePoints[i]);
++    return TextFit(toUnits(width), numBytes);
++}
++
+ } // namespace graphicsMod::uiTheme
+diff --git a/libs/s25main/graphicsMod/ui/UiTheme.h b/libs/s25main/graphicsMod/ui/UiTheme.h
+index 7db599405..f361423d4 100644
+--- a/libs/s25main/graphicsMod/ui/UiTheme.h
++++ b/libs/s25main/graphicsMod/ui/UiTheme.h
+@@ -7,6 +7,7 @@
+ #include "DrawPoint.h"
+ #include "Rect.h"
+ #include "ogl/FontStyle.h"
++#include <optional>
+ #include <string>
+ 
+ enum class TextureColor;
+@@ -105,6 +106,22 @@ bool drawWindowFrame(const WindowFrame& frame);
+ bool drawText(const glFont& font, DrawPoint pos, const std::string& text, FontStyle format, unsigned color,
+               unsigned short maxWidth, const std::string& end);
+ 
++/// Measures of a text as drawText draws it, in units of the interface, for the layout with glFont (cursor of an
++/// edit, line breaks, shortened texts). Nothing if the bitmap font draws it: theme off, no TrueType font, a glyph
++/// missing.
++std::optional<unsigned> getTextWidth(const glFont& font, const std::string& text);
++/// Width of a single character
++std::optional<unsigned> getCharWidth(const glFont& font, char32_t c);
++struct TextFit
++{
++    TextFit(unsigned fitWidth, unsigned fitChars) : width(fitWidth), numChars(fitChars) {}
++    unsigned width;
++    /// Bytes of the UTF-8 text that fit
++    unsigned numChars;
++};
++/// The longest start of the text not wider than maxWidth, at least its first character (as glFont::getWidth)
++std::optional<TextFit> fitText(const glFont& font, const std::string& text, unsigned maxWidth);
++
+ /// Colour of a text in the theme: the colours of the original texts (yellow, green, red ...) become those of the
+ /// tokens, any other colour (players, statistics) stays
+ unsigned mapTextColor(unsigned color);
+diff --git a/libs/s25main/ogl/glFont.cpp b/libs/s25main/ogl/glFont.cpp
+index e4e28c337..51bb80a80 100644
+--- a/libs/s25main/ogl/glFont.cpp
++++ b/libs/s25main/ogl/glFont.cpp
+@@ -185,22 +185,22 @@ void glFont::draw(DrawPoint pos, const std::string& text, FontStyle format, unsi
+     if(maxWidth == 0xFFFF)
+     {
+         maxNumChars = text.size();
+-        textWidth = getWidth(text);
++        textWidth = getWidthInternal<false>(text.begin(), text.end(), 0, nullptr);
+         drawEnd = false;
+     } else
+     {
+         RTTR_Assert(s25util::isValidUTF8(end));
+-        textWidth = getWidth(text, maxWidth, &maxNumChars);
++        textWidth = getWidthInternal<true>(text.begin(), text.end(), maxWidth, &maxNumChars);
+         if(!end.empty() && maxNumChars < text.size())
+         {
+-            unsigned short endWidth = getWidth(end);
++            unsigned short endWidth = getWidthInternal<false>(end.begin(), end.end(), 0, nullptr);
+ 
+             // If "end" does not fit, draw nothing
+             if(textWidth < endWidth)
+                 return;
+ 
+             // Wieviele Buchstaben gehen in den "Rest" (ohne "end")
+-            textWidth = getWidth(text, textWidth - endWidth, &maxNumChars) + endWidth;
++            textWidth = getWidthInternal<true>(text.begin(), text.end(), textWidth - endWidth, &maxNumChars) + endWidth;
+             drawEnd = true;
+         } else
+             drawEnd = false;
+@@ -273,7 +273,7 @@ unsigned glFont::getWidthInternal(const std::string::const_iterator& begin, cons
+     {
+         const auto itCurChar = it;
+         const utf::code_point curChar = utf8::decode(it, end);
+-        const unsigned cw = charWidth(curChar);
++        const unsigned cw = getCharInfo(curChar).width;
+         // If we limit the width and the text will be longer, stop before it
+         // Do not stop if this is the first char
+         if(T_limitWidth && curLen != 0 && curLen + cw > maxWidth)
+@@ -291,14 +291,28 @@ unsigned glFont::getWidthInternal(const std::string::const_iterator& begin, cons
+ 
+ unsigned glFont::getWidth(const std::string& text) const
+ {
++    if(const auto width = graphicsMod::uiTheme::getTextWidth(*this, text))
++        return *width;
+     return getWidthInternal<false>(text.begin(), text.end(), 0, nullptr);
+ }
+ 
+ unsigned glFont::getWidth(const std::string& text, unsigned maxWidth, unsigned* maxNumChars) const
+ {
++    if(const auto fit = graphicsMod::uiTheme::fitText(*this, text, maxWidth))
++    {
++        *maxNumChars = fit->numChars;
++        return fit->width;
++    }
+     return getWidthInternal<true>(text.begin(), text.end(), maxWidth, maxNumChars);
+ }
+ 
++unsigned glFont::charWidth(char32_t c) const
++{
++    if(const auto width = graphicsMod::uiTheme::getCharWidth(*this, c))
++        return *width;
++    return getCharInfo(c).width;
++}
++
+ Rect glFont::getBounds(DrawPoint pos, const std::string& text, FontStyle format) const
+ {
+     if(text.empty())
+diff --git a/libs/s25main/ogl/glFont.h b/libs/s25main/ogl/glFont.h
+index f81cf9f70..1b5844519 100644
+--- a/libs/s25main/ogl/glFont.h
++++ b/libs/s25main/ogl/glFont.h
+@@ -65,7 +65,7 @@ public:
+     /// prüft ob ein Buchstabe existiert.
+     bool charExist(char32_t c) const;
+     /// liefert die Breite eines Zeichens
+-    unsigned charWidth(char32_t c) const { return getCharInfo(c).width; }
++    unsigned charWidth(char32_t c) const;
+ 
+ private:
+     struct CharInfo
+diff --git a/tests/s25Main/UI/testUiThemeText.cpp b/tests/s25Main/UI/testUiThemeText.cpp
+new file mode 100644
+index 000000000..b1341a54c
+--- /dev/null
++++ b/tests/s25Main/UI/testUiThemeText.cpp
+@@ -0,0 +1,94 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Loader.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/ui/UiTheme.h"
++#include "ogl/glFont.h"
++#include "uiHelper/uiHelpers.hpp"
++#include <boost/test/unit_test.hpp>
++#include <string>
++
++namespace uiTheme = graphicsMod::uiTheme;
++
++namespace {
++/// The theme of the interface chosen and shown for one test
++struct ThemeFixture : uiHelper::Fixture
++{
++    const graphicsMod::reg::Entry* entry = graphicsMod::reg::find("ui_theme");
++    ThemeFixture() { uiTheme::setShown(true); }
++    ~ThemeFixture()
++    {
++        if(entry)
++            graphicsMod::reg::set(graphicsMod::reg::keyOf(*entry), entry->defaultValue);
++        uiTheme::setShown(true);
++    }
++    bool choose() const
++    {
++        if(!entry)
++            return false;
++        graphicsMod::reg::set(graphicsMod::reg::keyOf(*entry), 1);
++        return uiTheme::isActive();
++    }
++};
++const std::string TEXT = "Return to the Roots";
++} // namespace
++
++BOOST_FIXTURE_TEST_SUITE(UiThemeText, ThemeFixture)
++
++BOOST_AUTO_TEST_CASE(WithoutTheThemeTheBitmapFontMeasures)
++{
++    BOOST_TEST(!uiTheme::getTextWidth(*NormalFont, TEXT));
++    BOOST_TEST(!uiTheme::fitText(*NormalFont, TEXT, 10));
++    BOOST_TEST(!uiTheme::getCharWidth(*NormalFont, U'R'));
++}
++
++BOOST_AUTO_TEST_CASE(TheThemeMeasuresWithTheFontThatDrawsTheText)
++{
++    const unsigned bitmapWidth = NormalFont->getWidth(TEXT);
++    const unsigned bitmapCharWidth = NormalFont->charWidth(U'W');
++    if(!choose())
++        return; // Register without the theme
++    const auto themeWidth = uiTheme::getTextWidth(*NormalFont, TEXT);
++    BOOST_TEST_REQUIRE(themeWidth.has_value());
++    BOOST_TEST(NormalFont->getWidth(TEXT) == *themeWidth);
++    BOOST_TEST(*themeWidth != bitmapWidth);
++    // A narrow and a wide letter of the TrueType font
++    BOOST_TEST(NormalFont->charWidth(U'W') == *uiTheme::getCharWidth(*NormalFont, U'W'));
++    BOOST_TEST(NormalFont->charWidth(U'i') < NormalFont->charWidth(U'W'));
++
++    // Hidden by the all key: the bitmap font again
++    uiTheme::setShown(false);
++    BOOST_TEST(NormalFont->getWidth(TEXT) == bitmapWidth);
++    BOOST_TEST(NormalFont->charWidth(U'W') == bitmapCharWidth);
++}
++
++BOOST_AUTO_TEST_CASE(FittingTextKeepsTheRulesOfTheBitmapFont)
++{
++    if(!choose())
++        return;
++    const unsigned width = NormalFont->getWidth(TEXT);
++    unsigned numChars = 0;
++    // The whole text fits into its width
++    BOOST_TEST(NormalFont->getWidth(TEXT, width, &numChars) == width);
++    BOOST_TEST(numChars == TEXT.size());
++    // Into half of it only a start, not wider than the limit
++    const unsigned halfWidth = NormalFont->getWidth(TEXT, width / 2, &numChars);
++    BOOST_TEST(numChars > 0u);
++    BOOST_TEST(numChars < TEXT.size());
++    BOOST_TEST(halfWidth <= width / 2);
++    BOOST_TEST(NormalFont->getWidth(TEXT.substr(0, numChars)) == halfWidth);
++    // The first letter always counts
++    NormalFont->getWidth(TEXT, 0, &numChars);
++    BOOST_TEST(numChars == 1u);
++    // Bytes, not letters: a two byte letter at the start
++    const std::string umlaut = "\xC3\x9C"
++                               "ber";
++    NormalFont->getWidth(umlaut, 0, &numChars);
++    BOOST_TEST(numChars == 2u);
++    NormalFont->getWidth("", 10, &numChars);
++    BOOST_TEST(numChars == 0u);
++}
++
++BOOST_AUTO_TEST_SUITE_END()

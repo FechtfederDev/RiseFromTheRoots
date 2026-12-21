@@ -1,0 +1,597 @@
+From 8921253409f5b9b50f879d59b15d64daea8eb12d Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 538/677] Graphics mod: trees in a gust keep still edges under
+ the cast shadows: a soft edge above the alpha test, the shadow on the ground
+ behind it, the light only on the tree (prototype)
+
+---
+ libs/s25main/graphicsMod/CastShadow.cpp       | 73 +++++++++++++++++
+ libs/s25main/graphicsMod/CastShadow.h         |  4 +
+ libs/s25main/graphicsMod/SpriteBatch.cpp      | 81 +++++++++++++++++--
+ libs/s25main/graphicsMod/SpriteBatch.h        | 18 +++--
+ libs/s25main/graphicsMod/SpriteHook.cpp       | 12 ++-
+ .../light/CastShadow.composite.frag.glsl      | 21 +++--
+ .../graphicsMod/sprites/SoftEdge.frag.glsl    | 17 ++++
+ .../graphicsMod/sprites/SoftEdge.vert.glsl    | 12 +++
+ libs/s25main/graphicsMod/wind/ForestWind.cpp  | 12 +--
+ tests/s25Main/simple/testForestWind.cpp       | 21 +++--
+ tests/s25Main/simple/testSpriteBatch.cpp      | 35 ++++++++
+ 11 files changed, 270 insertions(+), 36 deletions(-)
+ create mode 100644 libs/s25main/graphicsMod/sprites/SoftEdge.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/sprites/SoftEdge.vert.glsl
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index 297f0e9bd..43089c70f 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -8,6 +8,7 @@
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/EffectBatch.h"
+ #include "graphicsMod/Register.h"
++#include "graphicsMod/SpriteBatch.h"
+ #include "graphicsMod/core/Fallback.h"
+ #include "graphicsMod/core/FrameProfile.h"
+ #include "graphicsMod/core/GlContext.h"
+@@ -219,6 +220,11 @@ namespace {
+         std::vector<ReceiverDraw> receivers;
+         std::vector<GLfloat> receiverPos, receiverTexCoords;
+         std::vector<GLubyte> receiverColors;
++        /// The bodies of the trees leaning in the wind (addCover): their cover into the alpha of the snapshot of the
++        /// ground
++        std::vector<ReceiverDraw> covers;
++        std::vector<GLfloat> coverPos, coverTexCoords;
++        std::vector<GLubyte> coverColors;
+         std::vector<Quad> quads;
+         std::vector<Vertex> vertices;
+         std::vector<unsigned> order, sorted;
+@@ -266,6 +272,10 @@ namespace {
+         s.receiverTexCoords.clear();
+         s.receiverColors.clear();
+         s.seen.clear();
++        s.covers.clear();
++        s.coverPos.clear();
++        s.coverTexCoords.clear();
++        s.coverColors.clear();
+     }
+ 
+     void deleteTargets(Gl& gl)
+@@ -860,6 +870,48 @@ namespace {
+         VIDEODRIVER.bindTexture(0);
+     }
+ 
++    /// The cover of the bodies of the trees leaning in the wind (addCover) into the alpha of the snapshot of the
++    /// ground, over that of the effects: the composite lays the shadow on the ground behind their soft edges as behind
++    /// the effects. Leaves the alpha test and blending as they were.
++    void drawCover(State& s)
++    {
++        if(s.covers.empty())
++            return;
++        Gl& gl = s.gl;
++        GLint prevFbo = 0;
++        glGetIntegerv(glFramebuffer::FRAMEBUFFER_BINDING, &prevFbo);
++        const bool blend = glIsEnabled(GL_BLEND) == GL_TRUE;
++        const bool alphaTest = glIsEnabled(GL_ALPHA_TEST) == GL_TRUE;
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.groundFbo.get());
++        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
++        glEnable(GL_BLEND);
++        glEnable(GL_ALPHA_TEST);
++        blendCover();
++        glEnableClientState(GL_COLOR_ARRAY);
++        glVertexPointer(2, GL_FLOAT, 0, s.coverPos.data());
++        glTexCoordPointer(2, GL_FLOAT, 0, s.coverTexCoords.data());
++        glColorPointer(4, GL_UNSIGNED_BYTE, 0, s.coverColors.data());
++        // (with the soft edge they are drawn with, spriteBatch::bindSoftEdge)
++        for(const ReceiverDraw& d : s.covers)
++        {
++            glBindTexture(GL_TEXTURE_2D, d.texture);
++            glAlphaFunc(GL_GREATER, spriteBatch::bindSoftEdge(d.alphaMin) ? 0.f : d.alphaMin);
++            glDrawArrays(GL_QUADS, d.first, d.count);
++        }
++        spriteBatch::unbindSoftEdge();
++        glDisableClientState(GL_COLOR_ARRAY);
++        glAlphaFunc(GL_GREATER, 0.f);
++        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++        if(!blend)
++            glDisable(GL_BLEND);
++        if(!alphaTest)
++            glDisable(GL_ALPHA_TEST);
++        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        VIDEODRIVER.bindTexture(0);
++        gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
++    }
++
+     /// Alpha of the vertex colour of a silhouette: the length of its shadow (world pixels) in the height buffer
+     GLubyte lengthByte(float length)
+     {
+@@ -1467,6 +1519,8 @@ namespace {
+         step.reset();
+         step.emplace(frameProfile::ShadowComposite);
+ 
++        // (after the received shadow: the objects keep it under the cover of the leaning trees)
++        drawCover(s);
+         // 3. The frame as it is now, 4. the shadows onto the pixels that are still ground
+         gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, static_cast<GLuint>(prevFbo));
+         glBindTexture(GL_TEXTURE_2D, gl.frame.get());
+@@ -1930,6 +1984,25 @@ SpriteUse onSprite(const frame::SpriteTexture& texture, GLsizei numVertices, boo
+     return SpriteUse::Draw;
+ }
+ 
++void addCover(const unsigned texture, const GLsizei numVertices, const frame::SpriteArrays& arrays,
++              const GLfloat minAlpha)
++{
++    State& s = state();
++    if(!s.active || s.silent || !s.hasCover || numVertices <= 0 || !arrays.vertices || !arrays.texCoords)
++        return;
++    const auto n = static_cast<size_t>(numVertices);
++    s.covers.push_back(ReceiverDraw{texture, minAlpha, static_cast<GLint>(s.coverPos.size() / 2), numVertices});
++    s.coverPos.insert(s.coverPos.end(), arrays.vertices, arrays.vertices + 2 * n);
++    s.coverTexCoords.insert(s.coverTexCoords.end(), arrays.texCoords, arrays.texCoords + 2 * n);
++    if(arrays.colors)
++        s.coverColors.insert(s.coverColors.end(), arrays.colors, arrays.colors + 4 * n);
++    else
++    {
++        for(size_t i = 0; i < n; ++i)
++            s.coverColors.insert(s.coverColors.end(), arrays.color.begin(), arrays.color.end());
++    }
++}
++
+ Stats getStats()
+ {
+     return state().stats;
+diff --git a/libs/s25main/graphicsMod/CastShadow.h b/libs/s25main/graphicsMod/CastShadow.h
+index fbe7ea6d8..d3116ed66 100644
+--- a/libs/s25main/graphicsMod/CastShadow.h
++++ b/libs/s25main/graphicsMod/CastShadow.h
+@@ -327,6 +327,10 @@ SpriteUse onSprite(const frame::SpriteTexture& texture, GLsizei numVertices, boo
+                    const frame::SpriteArrays* arrays = nullptr);
+ /// Alpha of the pixels of a body: the shadow baked into a glSmartBitmap has alpha 0x40 (at most, in HD)
+ constexpr GLfloat BODY_MIN_ALPHA = 0x40 / 255.f + 0.02f;
++/// The body of a tree leaning in the wind drawn now as given (DrawBody, minAlpha its alpha test): its soft edges take
++/// the shadow on the ground behind them in their share, as behind the effects. Without them an edge pixel that the
++/// alpha test lets through in one frame and not in the next would switch between the bright and the shaded ground.
++void addCover(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha);
+ 
+ /// Statistics of the last frame with cast shadows (control channel)
+ struct Stats
+diff --git a/libs/s25main/graphicsMod/SpriteBatch.cpp b/libs/s25main/graphicsMod/SpriteBatch.cpp
+index d624c08f3..17fc9f038 100644
+--- a/libs/s25main/graphicsMod/SpriteBatch.cpp
++++ b/libs/s25main/graphicsMod/SpriteBatch.cpp
+@@ -4,12 +4,17 @@
+ 
+ #include "graphicsMod/SpriteBatch.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/core/Fallback.h"
+ #include "graphicsMod/core/GlContext.h"
+ #include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
+ #include "graphicsMod/core/StreamArrays.h"
++#include "s25util/Log.h"
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstring>
++#include <stdexcept>
+ 
+ namespace graphicsMod::spriteBatch {
+ 
+@@ -20,7 +25,8 @@ void Batch::clear()
+     hasColor_ = false;
+ }
+ 
+-void Batch::add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha, Blend blend)
++void Batch::add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha, Blend blend,
++                bool softEdge)
+ {
+     const auto first = static_cast<GLint>(vertices_.size());
+     for(GLsizei i = 0; i < numVertices; i++)
+@@ -38,7 +44,7 @@ void Batch::add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays
+         std::copy(arrays.color.begin(), arrays.color.end(), color_);
+         hasColor_ = true;
+     }
+-    draws_.push_back(Draw{texture, minAlpha, first, numVertices, blend});
++    draws_.push_back(Draw{texture, minAlpha, first, numVertices, blend, softEdge});
+ }
+ 
+ size_t Batch::runEnd(size_t begin) const
+@@ -46,7 +52,7 @@ size_t Batch::runEnd(size_t begin) const
+     size_t end = begin + 1;
+     while(end < draws_.size() && draws_[end].texture == draws_[begin].texture
+           && draws_[end].minAlpha == draws_[begin].minAlpha //-V550
+-          && draws_[end].blend == draws_[begin].blend)
++          && draws_[end].blend == draws_[begin].blend && draws_[end].softEdge == draws_[begin].softEdge)
+         end++;
+     return end;
+ }
+@@ -63,8 +69,17 @@ namespace {
+         std::vector<GLint> firsts;
+         std::vector<GLsizei> counts;
+         Stats stats;
++        /// Program of the soft edge (bindSoftEdge), built once per context
++        bool softEdgeTried = false;
++        gl::Program softEdge;
++        GLint softEdgeMinAlpha = -1;
+     };
+ 
++    const graphicsMod::glsl::Source SOFT_EDGE_VERTEX_SHADER("sprites/SoftEdge.vert.glsl");
++    const graphicsMod::glsl::Source SOFT_EDGE_SHADER("sprites/SoftEdge.frag.glsl");
++    /// Name of the soft edge in the fallback report
++    constexpr char SOFT_EDGE_NAME[] = "sprite soft edge";
++
+     void release(bool /*contextCurrent*/);
+ 
+     State& state()
+@@ -82,6 +97,32 @@ namespace {
+         s.tried = s.failed = false;
+         s.collecting = false;
+         s.batch.clear();
++        s.softEdge.reset();
++        s.softEdgeTried = false;
++        s.softEdgeMinAlpha = -1;
++    }
++
++    bool ensureSoftEdge(State& s)
++    {
++        if(s.softEdgeTried)
++            return s.softEdge.isValid();
++        s.softEdgeTried = true;
++        try
++        {
++            s.softEdge = glProgram::build(SOFT_EDGE_VERTEX_SHADER, SOFT_EDGE_SHADER, "soft edge shader (vertex)",
++                                          "soft edge shader (fragment)", "soft edge shader (link)");
++            glUseProgram(s.softEdge.get());
++            glUniform1i(glGetUniformLocation(s.softEdge.get(), "uTex"), 0);
++            s.softEdgeMinAlpha = glGetUniformLocation(s.softEdge.get(), "uMinAlpha");
++            glUseProgram(0);
++        } catch(const std::exception& e)
++        {
++            glUseProgram(0);
++            s.softEdge.reset();
++            fallback::fail(SOFT_EDGE_NAME, e.what());
++            LOG.write("Soft edges of sprites are not available, they draw with the alpha test: %1%\n") % e.what();
++        }
++        return s.softEdge.isValid();
+     }
+ 
+     bool isAvailable(State& s)
+@@ -131,11 +172,27 @@ bool isCollecting()
+     return state().collecting;
+ }
+ 
+-void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha, Blend blend)
++void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha, Blend blend,
++         bool softEdge)
+ {
+     State& s = state();
+     if(s.collecting && numVertices > 0)
+-        s.batch.add(texture, numVertices, arrays, minAlpha, blend);
++        s.batch.add(texture, numVertices, arrays, minAlpha, blend, softEdge);
++}
++
++bool bindSoftEdge(GLfloat minAlpha)
++{
++    State& s = state();
++    if(!ensureSoftEdge(s))
++        return false;
++    glUseProgram(s.softEdge.get());
++    glUniform1f(s.softEdgeMinAlpha, minAlpha);
++    return true;
++}
++
++void unbindSoftEdge()
++{
++    glUseProgram(0);
+ }
+ 
+ bool canShade()
+@@ -162,16 +219,22 @@ void flush()
+     glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(Vertex), offset(offsetof(Vertex, color)));
+     GLfloat minAlpha = 0.f;
+     Blend blend = Blend::Normal;
++    bool soft = false;
+     unsigned numDraws = 0;
+     for(size_t begin = 0; begin < draws.size();)
+     {
+         const size_t end = s.batch.runEnd(begin);
+         const Draw& d = draws[begin];
+         VIDEODRIVER.bindTexture(d.texture);
+-        if(d.minAlpha != minAlpha) //-V550
++        // (the soft edge does the alpha test in its program)
++        const bool softNow = d.softEdge && bindSoftEdge(d.minAlpha);
++        if(soft && !softNow)
++            unbindSoftEdge();
++        soft = softNow;
++        if(const GLfloat test = soft ? 0.f : d.minAlpha; test != minAlpha) //-V550
+         {
+-            glAlphaFunc(GL_GREATER, d.minAlpha);
+-            minAlpha = d.minAlpha;
++            glAlphaFunc(GL_GREATER, test);
++            minAlpha = test;
+         }
+         if(d.blend != blend)
+         {
+@@ -194,6 +257,8 @@ void flush()
+         numDraws++;
+         begin = end;
+     }
++    if(soft)
++        unbindSoftEdge();
+     if(minAlpha != 0.f) //-V550
+         glAlphaFunc(GL_GREATER, 0.f);
+     if(blend != Blend::Normal)
+diff --git a/libs/s25main/graphicsMod/SpriteBatch.h b/libs/s25main/graphicsMod/SpriteBatch.h
+index 2c9a500fd..29e3ed5bd 100644
+--- a/libs/s25main/graphicsMod/SpriteBatch.h
++++ b/libs/s25main/graphicsMod/SpriteBatch.h
+@@ -51,6 +51,8 @@ struct Draw
+     GLint first = 0;
+     GLsizei count = 0;
+     Blend blend = Blend::Normal;
++    /// The alpha above the alpha test rises from 0 (bindSoftEdge), the edge of a moving sprite fades in
++    bool softEdge = false;
+ };
+ 
+ /// The data of a batch, without GL
+@@ -62,11 +64,11 @@ public:
+     /// Copies a sprite (numVertices vertices from arrays: 2 floats each, colors 4 bytes each or arrays.color). A draw
+     /// that shades leaves the current color after the batch as it is.
+     void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha,
+-             Blend blend = Blend::Normal);
++             Blend blend = Blend::Normal, bool softEdge = false);
+     const std::vector<Vertex>& getVertices() const { return vertices_; }
+     const std::vector<Draw>& getDraws() const { return draws_; }
+-    /// Index of the draw a run of consecutive draws of the same texture, alpha test and blending ends before, from
+-    /// begin
++    /// Index of the draw a run of consecutive draws of the same texture, alpha test, blending and edge ends before,
++    /// from begin
+     size_t runEnd(size_t begin) const;
+     /// The current color after drawing the batch: the constant color of its last sprite with one (hasColor)
+     bool hasColor() const { return hasColor_; }
+@@ -85,9 +87,15 @@ void begin();
+ void end();
+ /// True between begin and end if the batch works in this context
+ bool isCollecting();
+-/// Collects a sprite instead of drawing it (spriteHook::collect); only while collecting
++/// Collects a sprite instead of drawing it (spriteHook::collect); only while collecting. softEdge: see Draw.
+ void add(unsigned texture, GLsizei numVertices, const frame::SpriteArrays& arrays, GLfloat minAlpha,
+-         Blend blend = Blend::Normal);
++         Blend blend = Blend::Normal, bool softEdge = false);
++/// Binds the program of the soft edge (Draw::softEdge) with the alpha test minAlpha, which it does itself: the
++/// alpha test of the fixed function is to be off (GL_GREATER 0). False if there is no such program in this context:
++/// then nothing is bound and the sprite draws with the alpha test.
++bool bindSoftEdge(GLfloat minAlpha);
++/// Unbinds it (glUseProgram(0): the sprites draw with the fixed function)
++void unbindSoftEdge();
+ /// True if the batch can draw with Blend::Shade in this context (separate blending of the alpha)
+ bool canShade();
+ /// Draws what is collected (before anything else draws in the objects)
+diff --git a/libs/s25main/graphicsMod/SpriteHook.cpp b/libs/s25main/graphicsMod/SpriteHook.cpp
+index 9dd1264f7..1d6c9337a 100644
+--- a/libs/s25main/graphicsMod/SpriteHook.cpp
++++ b/libs/s25main/graphicsMod/SpriteHook.cpp
+@@ -65,12 +65,18 @@ namespace {
+                 // (a constant color stays one, the batch leaves it as the current color)
+                 if(arrays.colors)
+                     leaning.colors = strips.colors.data();
+-                spriteBatch::add(texture, static_cast<GLsizei>(strips.numVertices), leaning, minAlpha);
++                // Under the alpha test (cast shadows) with a soft edge, its cover into the shadows: an edge that
++                // moves by a part of a pixel does not switch a pixel between leaf and the bright or shaded ground
++                const bool soft = minAlpha > 0.f;
++                spriteBatch::add(texture, static_cast<GLsizei>(strips.numVertices), leaning, minAlpha,
++                                 spriteBatch::Blend::Normal, soft);
++                if(soft)
++                    castShadow::addCover(texture, static_cast<GLsizei>(strips.numVertices), leaning, minAlpha);
+                 if(!strips.lightColors.empty() && spriteBatch::canShade())
+                 {
+                     leaning.colors = strips.lightColors.data();
+-                    spriteBatch::add(texture, static_cast<GLsizei>(strips.numVertices), leaning, 0.f,
+-                                     spriteBatch::Blend::add);
++                    spriteBatch::add(texture, static_cast<GLsizei>(strips.numVertices), leaning, minAlpha,
++                                     spriteBatch::Blend::add, soft);
+                 }
+                 return;
+             }
+diff --git a/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl b/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
+index dd43b368f..3e2d82646 100644
+--- a/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
++++ b/libs/s25main/graphicsMod/light/CastShadow.composite.frag.glsl
+@@ -58,7 +58,8 @@ void main()
+     vec3 d = abs(frame.rgb - groundTexel.rgb);
+     float ground = 1.0 - step(0.5 / 255.0, max(d.r, max(d.g, d.b)));
+     float cover = groundTexel.a;
+-    if(cover > 0.0 && ground < 0.5)
++    bool object = ground < 0.5;
++    if(cover > 0.0 && object)
+         ground = isGroundUnderEffects(frame.rgb, groundTexel.rgb, cover);
+     vec3 sharp = texture2D(uSharp, vUv).rgb;
+     vec3 soft = texture2D(uSoft, vUv).rgb;
+@@ -73,14 +74,18 @@ void main()
+         edge = n > 0.5 ? uPadEdge : 0.0;
+     }
+     float dark = shadow * max(ground, edge);
+-    if(uReceivedOn > 0.5 && ground < 0.5)
++    float received = 0.0;
++    if(uReceivedOn > 0.5 && object)
+     {
+-        vec4 received = texture2D(uReceived, vUv);
+-        dark = max(dark, received.r * (1.0 - received.a));
++        vec4 receivedTexel = texture2D(uReceived, vUv);
++        received = receivedTexel.r * (1.0 - receivedTexel.a);
+     }
+-    // Under the effects only the ground behind them takes the shadow
++    // Under the effects and the soft edges of the leaning trees only the ground behind them takes the shadow, the
++    // objects in the cover the shadow of the others on them
+     if(cover > 0.0 && ground > 0.5)
+-        gl_FragColor = vec4(frame.rgb - dark * (1.0 - cover) * groundTexel.rgb, frame.a);
+-    else
+-        gl_FragColor = vec4(frame.rgb * (1.0 - dark), frame.a);
++    {
++        vec3 behind = (1.0 - cover) * groundTexel.rgb;
++        gl_FragColor = vec4(frame.rgb - dark * behind - received * (frame.rgb - behind), frame.a);
++    } else
++        gl_FragColor = vec4(frame.rgb * (1.0 - max(dark, received)), frame.a);
+ }
+diff --git a/libs/s25main/graphicsMod/sprites/SoftEdge.frag.glsl b/libs/s25main/graphicsMod/sprites/SoftEdge.frag.glsl
+new file mode 100644
+index 000000000..2d72945e0
+--- /dev/null
++++ b/libs/s25main/graphicsMod/sprites/SoftEdge.frag.glsl
+@@ -0,0 +1,17 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++uniform sampler2D uTex;
++// Alpha test of the sprite: what lies at or below it is left out
++uniform float uMinAlpha;
++// The texture times the colour as with the fixed function; above the alpha test the alpha rises from 0, so a pixel the
++// edge of a moving sprite crosses fades in instead of appearing with the alpha of the test
++void main()
++{
++    vec4 color = texture2D(uTex, gl_TexCoord[0].st) * gl_Color;
++    if(color.a <= uMinAlpha)
++        discard;
++    gl_FragColor = vec4(color.rgb, min((color.a - uMinAlpha) / (1.0 - uMinAlpha), 1.0));
++}
+diff --git a/libs/s25main/graphicsMod/sprites/SoftEdge.vert.glsl b/libs/s25main/graphicsMod/sprites/SoftEdge.vert.glsl
+new file mode 100644
+index 000000000..3f11f46e8
+--- /dev/null
++++ b/libs/s25main/graphicsMod/sprites/SoftEdge.vert.glsl
+@@ -0,0 +1,12 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++// A sprite of the batch as the fixed function draws it (SpriteBatch.cpp, soft edge)
++void main()
++{
++    gl_Position = ftransform();
++    gl_TexCoord[0] = gl_MultiTexCoord0;
++    gl_FrontColor = gl_Color;
++}
+diff --git a/libs/s25main/graphicsMod/wind/ForestWind.cpp b/libs/s25main/graphicsMod/wind/ForestWind.cpp
+index d25ea641b..589b363ca 100644
+--- a/libs/s25main/graphicsMod/wind/ForestWind.cpp
++++ b/libs/s25main/graphicsMod/wind/ForestWind.cpp
+@@ -236,11 +236,13 @@ bool makeStrips(const frame::SpriteArrays& in, const Sway& sway, const Params& p
+             out.colors.push_back(static_cast<GLubyte>(std::lround(lerp(colorAt(from, comp), colorAt(to, comp), t))));
+         if(light)
+         {
+-            // (a sprite drawn translucent, e.g. the frame the smooth sway blends in, lets its light fade in with it)
+-            const float bodyAlpha = lerp(colorAt(from, 3), colorAt(to, 3), t) / 255.f;
+-            out.lightColors.insert(out.lightColors.end(), {TINT[0], TINT[1], TINT[2]});
+-            out.lightColors.push_back(static_cast<GLubyte>(std::lround(
+-              255.f * std::clamp(params.brighten * sway.gust * getCrownShare(h, trunk), 0.f, 1.f) * bodyAlpha)));
++            // The brightening in the colour, the alpha that of the body: the light covers the pixels of the body and
++            // no others, also under the alpha test of the cast shadows (a sprite drawn translucent, e.g. the frame the
++            // smooth sway blends in, lets its light fade in with it)
++            const float brightening = std::clamp(params.brighten * sway.gust * getCrownShare(h, trunk), 0.f, 1.f);
++            for(const GLubyte tint : TINT)
++                out.lightColors.push_back(static_cast<GLubyte>(std::lround(static_cast<float>(tint) * brightening)));
++            out.lightColors.push_back(out.colors.back());
+         }
+     };
+     // The boundaries of the strips from the foot up: the trunk in one, the crown in equal strips
+diff --git a/tests/s25Main/simple/testForestWind.cpp b/tests/s25Main/simple/testForestWind.cpp
+index ea1710233..9bbbfa1d9 100644
+--- a/tests/s25Main/simple/testForestWind.cpp
++++ b/tests/s25Main/simple/testForestWind.cpp
+@@ -234,15 +234,20 @@ BOOST_AUTO_TEST_CASE(TrunkStaysAndCrownLeansWithTheWind)
+     // The crown (60 px) leans by the lean: 60 * tan(lean) px to the left
+     BOOST_TEST(topX == 50.f - 60.f * std::tan(params.tiltDeg * 3.14159265f / 180.f),
+                boost::test_tools::tolerance(1e-3));
+-    // The tint of the light grows with the height in the crown: none on the trunk, the brightening at the top
++    // The tint of the light grows with the height in the crown: none on the trunk, the brightening at the top; its
++    // alpha is that of the sprite
+     for(unsigned i = 0; i < strips.numVertices; i++)
+     {
+         const float y = strips.vertices[i * 2 + 1];
+-        const auto alpha = static_cast<float>(strips.lightColors[i * 4 + 3]);
+         const float crown = std::max(0.f, (trunkTopY - y) / (trunkTopY - 20.f));
+-        BOOST_TEST(alpha == std::lround(255.f * params.brighten * crown), boost::test_tools::tolerance(0.01));
+-        if(y >= trunkTopY)
+-            BOOST_TEST(alpha == 0.f);
++        for(unsigned c = 0; c < 3; c++)
++        {
++            const auto tint = static_cast<float>(strips.lightColors[i * 4 + c]);
++            BOOST_TEST(tint == std::lround(fw::TINT[c] * params.brighten * crown), boost::test_tools::tolerance(0.01));
++            if(y >= trunkTopY)
++                BOOST_TEST(tint == 0.f);
++        }
++        BOOST_TEST(strips.lightColors[i * 4 + 3] == 255);
+     }
+     // Same texture area: the strips cover 0..1
+     BOOST_TEST(*std::min_element(strips.texCoords.begin(), strips.texCoords.end()) == 0.f);
+@@ -374,9 +379,11 @@ BOOST_AUTO_TEST_CASE(LightFadesWithTheSprite)
+     BOOST_REQUIRE(faded.lightColors.size() == opaque.lightColors.size());
+     for(unsigned i = 0; i < opaque.numVertices; i++)
+     {
++        // The light is as opaque as the sprite: the same tint, the alpha of the sprite
+         BOOST_TEST(faded.colors[i * 4 + 3] == 64);
+-        const long expected = std::lround(opaque.lightColors[i * 4 + 3] * 64.f / 255.f);
+-        BOOST_TEST(std::abs(faded.lightColors[i * 4 + 3] - expected) <= 1);
++        BOOST_TEST(faded.lightColors[i * 4 + 3] == 64);
++        for(unsigned c = 0; c < 3; c++)
++            BOOST_TEST(faded.lightColors[i * 4 + c] == opaque.lightColors[i * 4 + c]);
+     }
+     // A sprite that is not drawn adds no light
+     arrays.color = {255, 255, 255, 0};
+diff --git a/tests/s25Main/simple/testSpriteBatch.cpp b/tests/s25Main/simple/testSpriteBatch.cpp
+index d6eab7443..891d49d19 100644
+--- a/tests/s25Main/simple/testSpriteBatch.cpp
++++ b/tests/s25Main/simple/testSpriteBatch.cpp
+@@ -2,9 +2,13 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "GlslInterface.h"
+ #include "graphicsMod/SpriteBatch.h"
++#include "graphicsMod/core/Glsl.h"
+ #include <boost/test/unit_test.hpp>
+ #include <array>
++#include <set>
++#include <string>
+ #include <vector>
+ 
+ namespace sb = graphicsMod::spriteBatch;
+@@ -102,4 +106,35 @@ BOOST_AUTO_TEST_CASE(ShadingDrawsKeepTheColorAndRunApart)
+     BOOST_TEST(!batch.hasColor());
+ }
+ 
++BOOST_AUTO_TEST_CASE(SoftEdgesRunApart)
++{
++    sb::Batch batch;
++    const std::array<float, 8> v = {};
++    graphicsMod::frame::SpriteArrays a;
++    a.vertices = v.data();
++    a.texCoords = v.data();
++    // A body with the alpha test, the same leaning with a soft edge (a tree in a gust), its light with it
++    batch.add(1, 4, a, 0.3f);
++    batch.add(1, 4, a, 0.3f, sb::Blend::Normal, true);
++    batch.add(1, 4, a, 0.3f, sb::Blend::Normal, true);
++    batch.add(1, 4, a, 0.3f, sb::Blend::add, true);
++    BOOST_TEST(!batch.getDraws()[0].softEdge);
++    BOOST_TEST(batch.getDraws()[1].softEdge);
++    BOOST_TEST(batch.runEnd(0) == 1u);
++    BOOST_TEST(batch.runEnd(1) == 3u);
++    BOOST_TEST(batch.runEnd(3) == 4u);
++}
++
++BOOST_AUTO_TEST_CASE(SoftEdgeProgramTakesTheTextureAndTheAlphaTest)
++{
++    namespace glsl = graphicsMod::glsl;
++    const glslTest::Interface vertex = glslTest::parse(glsl::Source("sprites/SoftEdge.vert.glsl").text());
++    const glslTest::Interface fragment = glslTest::parse(glsl::Source("sprites/SoftEdge.frag.glsl").text());
++    BOOST_TEST(fragment.getUniformNames() == (std::set<std::string>{"uMinAlpha", "uTex"}),
++               boost::test_tools::per_element());
++    BOOST_TEST(fragment.uniforms.at("uTex").type == "sampler2D");
++    BOOST_TEST(fragment.uniforms.at("uMinAlpha").type == "float");
++    BOOST_TEST(glslTest::getLinkErrors(vertex, fragment).empty(), boost::test_tools::per_element());
++}
++
+ BOOST_AUTO_TEST_SUITE_END()

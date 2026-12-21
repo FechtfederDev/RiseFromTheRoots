@@ -1,0 +1,1579 @@
+From 79beefc21aa6d59fb923ddffd3e7bf81440b6ad7 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 391/677] Graphics mod: the distribution of the goods as one
+ large window of the far view with all its groups at once, opened by a button
+ with the picture of the distribution beside the switch of the views in every
+ view, each bar with its value in percent as the distribution window, a button
+ for the default and a cross in the top left corner; the window of the
+ transport keeps only the transport (prototype)
+
+The way to a value of the distribution was long: the switch of the views to the goods and roads, the window of the
+transport and the distribution, its tab, the group, the bar. Now it is the button and the bar. The window sends the
+same game command as the distribution window of the game (ChangeDistribution), so the game, the network and the replay
+see nothing else. The window of the transport and the window of the distribution stand at the same place beside the
+window of the goods, so opening one closes the other.
+---
+ .../farview/FarViewDistribution.cpp           | 367 ++++++++++++------
+ .../graphicsMod/farview/FarViewDistribution.h |  84 ++--
+ .../graphicsMod/farview/FarViewGoodsPanel.cpp |   2 +-
+ .../graphicsMod/farview/FarViewPanels.cpp     |  43 +-
+ .../graphicsMod/farview/FarViewPanels.h       |  15 +-
+ .../graphicsMod/farview/FarViewSidePanel.cpp  | 195 ++--------
+ .../graphicsMod/farview/FarViewSidePanel.h    |  54 +--
+ .../graphicsMod/farview/FarViewSwitcher.cpp   |  40 +-
+ .../graphicsMod/farview/FarViewSwitcher.h     |  11 +-
+ .../farview/FarViewTransportOrder.cpp         |   8 +-
+ .../farview/FarViewTransportOrder.h           |   2 +-
+ .../graphicsMod/languages/graphicsMod.pot     |   8 -
+ libs/s25main/graphicsMod/languages/rttr-de.po |   8 -
+ tests/s25Main/simple/testFarView.cpp          | 168 +++++---
+ 14 files changed, 565 insertions(+), 440 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/farview/FarViewDistribution.cpp b/libs/s25main/graphicsMod/farview/FarViewDistribution.cpp
+index fd6ceed4a..e887cadcf 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewDistribution.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewDistribution.cpp
+@@ -8,10 +8,15 @@
+ #include "GamePlayer.h"
+ #include "LeatherLoader.h"
+ #include "Loader.h"
++#include "RTTR_Assert.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "factories/GameCommandFactory.h"
++#include "graphicsMod/farview/FarViewEconomyPanel.h"
+ #include "graphicsMod/farview/FarViewGoodsPanel.h"
++#include "graphicsMod/farview/FarViewMilitaryPanel.h"
++#include "graphicsMod/farview/FarViewPanels.h"
+ #include "graphicsMod/farview/FarViewSidePanel.h"
++#include "graphicsMod/farview/FarViewSwitcher.h"
+ #include "graphicsMod/ui/UiPainter.h"
+ #include "graphicsMod/ui/UiTokens.h"
+ #include "mygettext/mygettext.h"
+@@ -21,6 +26,9 @@
+ #include "gameData/BuildingConsts.h"
+ #include "gameData/GoodConsts.h"
+ #include <algorithm>
++#include <array>
++#include <limits>
++#include <numeric>
+ #include <string>
+ 
+ namespace graphicsMod::farView::distribution {
+@@ -28,12 +36,20 @@ namespace graphicsMod::farView::distribution {
+ namespace {
+     namespace tok = uiTokens;
+ 
+-    /// A field of a group: its picture as large as in the window of the goods and a little air around it
+-    constexpr int GROUP_BOX_SIZE = 30;
++    constexpr int PAD = 10;
++    /// Space under the name of the window and above the button of the standard distribution
++    constexpr int HEADING_GAP = 6;
++    constexpr int BUTTON_GAP = 8;
++    /// A column of groups: room for the longest name of a building in German, its value in percent and its bar
++    constexpr int COLUMN_WIDTH = 240;
++    constexpr int COLUMN_GAP = 16;
++    /// The picture and the name over a group: the picture as large as in the window of the goods
++    constexpr int GROUP_HEADING_HEIGHT = 30;
+     constexpr int PICTURE_SIZE = 26;
+-    constexpr int HEADING_HEIGHT = 22;
+-    /// Space between the fields of the groups and the name of the chosen one, and under that name
+-    constexpr int GAP = 4;
++    /// The name of a group stands right of its picture: the widest picture (the boards, 32 pixels) and a little air
++    constexpr int HEADING_INDENT = 36;
++    /// Free space under a group, above the next one in its column
++    constexpr int GROUP_GAP = 10;
+     constexpr int ROW_HEIGHT = 24;
+     /// The bar at the right of a row: room for the longest name of a building in German and the value in percent at
+     /// its left
+@@ -45,31 +61,46 @@ namespace {
+     constexpr int PERCENT_WIDTH = 36;
+     constexpr int PERCENT_GAP = 4;
+ 
+-    /// The chosen group and the bar dragged now with its value: shown state of the interface, nothing of the game
+-    unsigned chosenGroup_ = 0;
++    /// The window is open and the bar dragged now with its value: shown state of the interface, nothing of the game
++    bool isOpen_ = false;
+     std::optional<unsigned> dragEntry_;
+     uint8_t dragValue_ = 0;
+ 
+-    std::vector<Group> getGroupsFor(const GamePlayer& player)
++    int getGroupHeight(const Group& group)
+     {
+-        return getGroups(makeIsUnusedBuilding(player.getGameWorld().getGGS()));
++        return GROUP_HEADING_HEIGHT + static_cast<int>(group.entries.size()) * ROW_HEIGHT;
+     }
+ 
+-    unsigned getChosenGroup(const std::vector<Group>& groups)
++    /// The right edge of the window of the view shown at the left, if any
++    std::optional<int> getLeftWindowRight(const Extent& screenSize)
+     {
+-        return groups.empty() ? 0 : std::min(chosenGroup_, static_cast<unsigned>(groups.size() - 1));
++        // (the widths of these windows do not depend on what they show)
++        if(goodsPanel::isShown())
++            return goodsPanel::getLayout(screenSize).frame.right;
++        if(militaryPanel::isShown())
++        {
++            std::array<bool, militaryPanel::NUM_SETTINGS> isSettingShown{};
++            isSettingShown.fill(true);
++            return militaryPanel::getLayout(screenSize, isSettingShown).frame.right;
++        }
++        if(economyPanel::isShown())
++            return economyPanel::getLayout(screenSize, {}).frame.right;
++        return std::nullopt;
+     }
+ 
+-    unsigned getNumEntries(const std::vector<Group>& groups)
++    std::vector<Group> getGroupsFor(const GamePlayer& player)
+     {
+-        return groups.empty() ? 0 : static_cast<unsigned>(groups[getChosenGroup(groups)].entries.size());
++        return getGroups(makeIsUnusedBuilding(player.getGameWorld().getGGS()));
+     }
+ 
+-    Layout getLayoutFor(const std::vector<Group>& groups, const Rect& content)
++    Layout getLayoutFor(const std::vector<Group>& groups)
+     {
+-        return getLayout(content, static_cast<unsigned>(groups.size()), getNumEntries(groups));
++        const Extent screenSize = VIDEODRIVER.getRenderSize();
++        return getLayout(screenSize, groups, getLeftWindowRight(screenSize));
+     }
+ 
++    void cancelDrag() { dragEntry_.reset(); }
++
+     /// The picture of a group, as the distribution window shows it
+     ITexture* getPicture(const GoodType good)
+     {
+@@ -103,22 +134,6 @@ namespace {
+     using goodsPanel::getCentreY;
+     using goodsPanel::ROW_TEXT_SIZE;
+ 
+-    void drawGroupBox(const Rect& box, const GoodType good, const bool isChosen)
+-    {
+-        const uiPainter::RectF r = uiPainter::toRectF(box).grown(-1.f);
+-        if(isChosen)
+-        {
+-            uiPainter::fillRoundRect(r, tok::RADIUS, tok::ACCENT_SOFT);
+-            uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, tok::ORNAMENT);
+-        }
+-        if(ITexture* texture = getPicture(good))
+-        {
+-            const Position centre(box.left + GROUP_BOX_SIZE / 2, getCentreY(box));
+-            goodsPanel::drawPicture(*texture, Rect(centre - Position(PICTURE_SIZE / 2, PICTURE_SIZE / 2),
+-                                                   Extent(PICTURE_SIZE, PICTURE_SIZE)));
+-        }
+-    }
+-
+     /// A bar filled up to the value, in the colour of the choice while it is dragged or under the mouse
+     void drawBar(const Rect& bar, const uint8_t value, const bool isActive)
+     {
+@@ -132,6 +147,43 @@ namespace {
+         }
+         uiPainter::strokeRoundRect(r, tok::RADIUS_SMALL, tok::LINE_WIDTH, isActive ? tok::ACCENT : tok::LINE);
+     }
++
++    void drawBlock(const Block& block, const Distributions& current, const std::optional<BarHit>& hovered)
++    {
++        if(ITexture* texture = getPicture(block.good))
++            goodsPanel::drawPicture(*texture, block.picture);
++        goodsPanel::drawHeadingLine(block.heading, getGroupName(block.good), false);
++        for(unsigned i = 0; i < block.rows.size(); ++i)
++        {
++            const unsigned index = block.entries[i];
++            const bool isDragged = dragEntry_ == index;
++            const Rect& row = block.rows[i];
++            goodsPanel::drawText(uiFont::Face::Text, ROW_TEXT_SIZE, DrawPoint(row.left, getCentreY(row)),
++                                 getEntryName(index), FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT);
++            // (held to the full bar as the bars of the distribution window, ctrlProgress)
++            const uint8_t value = std::min(isDragged ? dragValue_ : current[index], MAX_VALUE);
++            const bool isActive = isDragged || (!dragEntry_ && hovered && hovered->entry == index);
++            const Rect& percent = block.percents[i];
++            goodsPanel::drawText(uiFont::Face::Text, ROW_TEXT_SIZE, DrawPoint(percent.right, getCentreY(percent)),
++                                 std::to_string(getPercent(value)) + "%", FontStyle::RIGHT | FontStyle::VCENTER,
++                                 isActive ? tok::TEXT_SELECTED : tok::TEXT_QUIET);
++            drawBar(block.bars[i], value, isActive);
++        }
++    }
++
++    /// The bar of the building dragged now, if the window still shows it
++    std::optional<Rect> getDraggedBar(const Layout& layout)
++    {
++        if(!dragEntry_)
++            return std::nullopt;
++        for(const Block& block : layout.blocks)
++        {
++            const auto it = std::ranges::find(block.entries, *dragEntry_);
++            if(it != block.entries.end())
++                return block.bars[static_cast<size_t>(it - block.entries.begin())];
++        }
++        return std::nullopt;
++    }
+ } // namespace
+ 
+ std::vector<Group> getGroups(const std::function<bool(BuildingType)>& isUnused)
+@@ -149,54 +201,130 @@ std::vector<Group> getGroups(const std::function<bool(BuildingType)>& isUnused)
+     return groups;
+ }
+ 
+-unsigned getHeight(const unsigned mostEntries)
++std::vector<unsigned> getColumnStarts(const std::vector<int>& heights, const unsigned numColumns)
+ {
+-    return GROUP_BOX_SIZE + GAP + HEADING_HEIGHT + GAP + mostEntries * ROW_HEIGHT;
++    const auto numGroups = static_cast<unsigned>(heights.size());
++    const unsigned columns = std::min(numColumns, numGroups);
++    if(columns == 0)
++        return {};
++    // (lowest highest column of the first i groups in c columns, and where its last column starts)
++    constexpr int NONE = std::numeric_limits<int>::max();
++    std::vector<std::vector<int>> best(columns + 1, std::vector<int>(numGroups + 1, NONE));
++    std::vector<std::vector<unsigned>> start(columns + 1, std::vector<unsigned>(numGroups + 1, 0));
++    std::vector<int> sums(numGroups + 1, 0);
++    std::partial_sum(heights.begin(), heights.end(), sums.begin() + 1);
++    best[0][0] = 0;
++    for(unsigned c = 1; c <= columns; ++c)
++    {
++        for(unsigned i = c; i <= numGroups; ++i)
++        {
++            for(unsigned first = c - 1; first < i; ++first)
++            {
++                if(best[c - 1][first] == NONE)
++                    continue;
++                const int highest = std::max(best[c - 1][first], sums[i] - sums[first]);
++                if(highest < best[c][i])
++                {
++                    best[c][i] = highest;
++                    start[c][i] = first;
++                }
++            }
++        }
++    }
++    std::vector<unsigned> starts(columns);
++    unsigned end = numGroups;
++    for(unsigned c = columns; c > 0; --c)
++    {
++        starts[c - 1] = start[c][end];
++        end = starts[c - 1];
++    }
++    return starts;
+ }
+ 
+-Layout getLayout(const Rect& content, const unsigned numGroups, const unsigned numEntries)
++Layout getLayout(const Extent& screenSize, const std::vector<Group>& groups, const std::optional<int> leftWindowRight)
+ {
+-    Layout layout;
+-    const int width = static_cast<int>(content.getSize().x);
+-    const int boxWidth =
+-      numGroups == 0 ? GROUP_BOX_SIZE : std::min(GROUP_BOX_SIZE, width / static_cast<int>(numGroups));
+-    for(unsigned i = 0; i < numGroups; ++i)
++    std::vector<int> heights;
++    for(const Group& group : groups)
++        heights.push_back(getGroupHeight(group) + GROUP_GAP);
++    const std::vector<unsigned> starts = getColumnStarts(heights, MAX_COLUMNS);
++    const auto numColumns = static_cast<int>(std::max<size_t>(starts.size(), 1u));
++    int columnsHeight = 0;
++    for(size_t c = 0; c < starts.size(); ++c)
+     {
+-        layout.groupBoxes.push_back(
+-          Rect(Position(content.left + static_cast<int>(i) * boxWidth, content.top), Extent(boxWidth, GROUP_BOX_SIZE)));
++        const unsigned end = c + 1 < starts.size() ? starts[c + 1] : static_cast<unsigned>(groups.size());
++        int height = -GROUP_GAP;
++        for(unsigned i = starts[c]; i < end; ++i)
++            height += heights[i];
++        columnsHeight = std::max(columnsHeight, height);
+     }
+-    int y = content.top + GROUP_BOX_SIZE + GAP;
+-    layout.heading = Rect(Position(content.left, y), Extent(width, HEADING_HEIGHT));
+-    y += HEADING_HEIGHT + GAP;
+-    for(unsigned i = 0; i < numEntries; ++i, y += ROW_HEIGHT)
++    const int width = 2 * PAD + numColumns * COLUMN_WIDTH + (numColumns - 1) * COLUMN_GAP;
++    const int height = PAD + panels::CLOSE_SIZE + HEADING_GAP + columnsHeight + BUTTON_GAP
++                       + static_cast<int>(panels::STANDARD_BUTTON_SIZE.y) + PAD;
++    const Extent size(width, height);
++    Layout layout;
++    layout.frame = panels::getFrame(screenSize, size);
++    if(leftWindowRight)
+     {
+-        layout.rows.push_back(Rect(Position(content.left, y), Extent(width, ROW_HEIGHT)));
+-        const Rect& bar =
+-          layout.bars.emplace_back(Position(content.right - BAR_GRIP - BAR_WIDTH, y + (ROW_HEIGHT - BAR_HEIGHT) / 2),
+-                                   Extent(BAR_WIDTH, BAR_HEIGHT));
+-        layout.percents.push_back(
+-          Rect(Position(bar.left - PERCENT_GAP - PERCENT_WIDTH, y), Extent(PERCENT_WIDTH, ROW_HEIGHT)));
++        // (a frame of no size at the right edge of the window at the left, in the height of this one)
++        layout.frame =
++          panels::getFrameBeside(screenSize, Rect(Position(*leftWindowRight, layout.frame.top), Extent(0, 0)), size);
+     }
+-    return layout;
+-}
++    // (where the screen is narrow it covers the window at the left rather than leave the screen)
++    const int rightmost = static_cast<int>(screenSize.x) - panels::SCREEN_MARGIN;
++    if(layout.frame.right > rightmost)
++        layout.frame.move(Position(std::max(panels::SCREEN_MARGIN, rightmost - width) - layout.frame.left, 0));
+ 
+-std::optional<unsigned> getGroupAt(const Layout& layout, const Position& pos)
+-{
+-    for(unsigned i = 0; i < layout.groupBoxes.size(); ++i)
++    const int left = layout.frame.left;
++    const int top = layout.frame.top;
++    layout.closeButton = Rect(Position(left + PAD, top + PAD), Extent(panels::CLOSE_SIZE, panels::CLOSE_SIZE));
++    layout.heading = Rect(Position(layout.closeButton.right, top + PAD),
++                          Extent(width - 2 * PAD - panels::CLOSE_SIZE, panels::CLOSE_SIZE));
++    const int columnsTop = top + PAD + panels::CLOSE_SIZE + HEADING_GAP;
++    for(size_t c = 0; c < starts.size(); ++c)
+     {
+-        if(isPointInRect(pos, layout.groupBoxes[i]))
+-            return i;
++        const unsigned end = c + 1 < starts.size() ? starts[c + 1] : static_cast<unsigned>(groups.size());
++        const int columnLeft = left + PAD + static_cast<int>(c) * (COLUMN_WIDTH + COLUMN_GAP);
++        const int columnRight = columnLeft + COLUMN_WIDTH;
++        int y = columnsTop;
++        for(unsigned i = starts[c]; i < end; ++i)
++        {
++            Block& block = layout.blocks.emplace_back();
++            block.good = groups[i].good;
++            block.entries = groups[i].entries;
++            const int headingCentre = y + GROUP_HEADING_HEIGHT / 2;
++            block.picture =
++              Rect(Position(columnLeft, headingCentre - PICTURE_SIZE / 2), Extent(PICTURE_SIZE, PICTURE_SIZE));
++            block.heading = Rect(Position(columnLeft + HEADING_INDENT, y),
++                                 Extent(COLUMN_WIDTH - HEADING_INDENT, GROUP_HEADING_HEIGHT));
++            y += GROUP_HEADING_HEIGHT;
++            for(size_t e = 0; e < block.entries.size(); ++e, y += ROW_HEIGHT)
++            {
++                block.rows.push_back(Rect(Position(columnLeft, y), Extent(COLUMN_WIDTH, ROW_HEIGHT)));
++                const Rect bar(Position(columnRight - BAR_GRIP - BAR_WIDTH, y + (ROW_HEIGHT - BAR_HEIGHT) / 2),
++                               Extent(BAR_WIDTH, BAR_HEIGHT));
++                block.bars.push_back(bar);
++                block.percents.push_back(
++                  Rect(Position(bar.left - PERCENT_GAP - PERCENT_WIDTH, y), Extent(PERCENT_WIDTH, ROW_HEIGHT)));
++            }
++            y += GROUP_GAP;
++        }
+     }
+-    return std::nullopt;
++    layout.standardButton = Rect(Position(left + (width - static_cast<int>(panels::STANDARD_BUTTON_SIZE.x)) / 2,
++                                          columnsTop + columnsHeight + BUTTON_GAP),
++                                 panels::STANDARD_BUTTON_SIZE);
++    return layout;
+ }
+ 
+-std::optional<unsigned> getBarAt(const Layout& layout, const Position& pos)
++std::optional<BarHit> getBarAt(const Layout& layout, const Position& pos)
+ {
+-    for(unsigned i = 0; i < layout.rows.size(); ++i)
++    for(const Block& block : layout.blocks)
+     {
+-        const Rect& bar = layout.bars[i];
+-        if(isPointInRect(pos, layout.rows[i]) && pos.x >= bar.left - BAR_GRIP && pos.x < bar.right + BAR_GRIP)
+-            return i;
++        for(size_t i = 0; i < block.rows.size(); ++i)
++        {
++            const Rect& bar = block.bars[i];
++            if(isPointInRect(pos, block.rows[i]) && pos.x >= bar.left - BAR_GRIP && pos.x < bar.right + BAR_GRIP)
++                return BarHit{block.entries[i], bar};
++        }
+     }
+     return std::nullopt;
+ }
+@@ -235,91 +363,88 @@ bool setStandard(GameCommandFactory& factory, Distributions& current, const Dist
+     return true;
+ }
+ 
+-unsigned getHeight(const GamePlayer& player)
++bool isOpen()
+ {
+-    unsigned mostEntries = 0;
+-    for(const Group& group : getGroupsFor(player))
+-        mostEntries = std::max(mostEntries, static_cast<unsigned>(group.entries.size()));
+-    return getHeight(mostEntries);
++    return isOpen_;
+ }
+ 
+-void cancelDrag()
++void setOpen(const bool open)
+ {
+-    dragEntry_.reset();
++    isOpen_ = open;
++    cancelDrag();
++    if(open)
++        sidePanel::setOpen(false);
+ }
+ 
+-void draw(const GamePlayer& player, const Rect& content)
++bool isShown()
+ {
++    return isOpen_ && switcher::isShown();
++}
++
++void draw(const GamePlayer& player)
++{
++    if(!isShown())
++        return;
+     // The release may have gone to another window
+     if(dragEntry_ && !VIDEODRIVER.isLeftDown())
+         cancelDrag();
+-    const std::vector<Group> groups = getGroupsFor(player);
+-    if(groups.empty())
+-        return;
+-    const unsigned chosen = getChosenGroup(groups);
+-    const Layout layout = getLayoutFor(groups, content);
+-    for(unsigned i = 0; i < groups.size(); ++i)
+-        drawGroupBox(layout.groupBoxes[i], groups[i].good, i == chosen);
+-    goodsPanel::drawHeadingLine(layout.heading, getGroupName(groups[chosen].good), false);
+-    const std::optional<unsigned> hovered =
+-      sidePanel::canChange(player) ? getBarAt(layout, VIDEODRIVER.getMousePos()) : std::nullopt;
+-    const Distributions& current = GAMECLIENT.visual_settings.distribution;
+-    for(unsigned i = 0; i < layout.rows.size(); ++i)
+-    {
+-        const unsigned index = groups[chosen].entries[i];
+-        const bool isDragged = dragEntry_ == index;
+-        const Rect& row = layout.rows[i];
+-        goodsPanel::drawText(uiFont::Face::Text, ROW_TEXT_SIZE, DrawPoint(row.left, getCentreY(row)),
+-                             getEntryName(index), FontStyle::LEFT | FontStyle::VCENTER, tok::TEXT);
+-        const uint8_t value = isDragged ? dragValue_ : current[index];
+-        const bool isActive = isDragged || (!dragEntry_ && hovered == i);
+-        const Rect& percent = layout.percents[i];
+-        goodsPanel::drawText(uiFont::Face::Text, ROW_TEXT_SIZE, DrawPoint(percent.right, getCentreY(percent)),
+-                             std::to_string(getPercent(value)) + "%", FontStyle::RIGHT | FontStyle::VCENTER,
+-                             isActive ? tok::TEXT_SELECTED : tok::TEXT_QUIET);
+-        drawBar(layout.bars[i], value, isActive);
+-    }
++    // In a replay the settings are those of the player watched, as the distribution window reads them
++    if(GAMECLIENT.isReplayModeOn())
++        player.fillVisualSettings(GAMECLIENT.visual_settings);
++    const Layout layout = getLayoutFor(getGroupsFor(player));
++    const bool canChange = panels::canChangeSettings(player);
++    goodsPanel::drawFrame(layout.frame);
++    goodsPanel::drawHeadingLine(layout.heading, _("Distribution of goods"), true);
++    panels::drawCloseButton(layout.closeButton);
++    const std::optional<BarHit> hovered = canChange ? getBarAt(layout, VIDEODRIVER.getMousePos()) : std::nullopt;
++    for(const Block& block : layout.blocks)
++        drawBlock(block, GAMECLIENT.visual_settings.distribution, hovered);
++    panels::drawStandardButton(layout.standardButton, canChange);
+ }
+ 
+-bool onLeftDown(const Position& pos, const GamePlayer& player, const Rect& content)
++bool onLeftDown(const Position& pos, const GamePlayer& player)
+ {
+-    const std::vector<Group> groups = getGroupsFor(player);
+-    const Layout layout = getLayoutFor(groups, content);
+-    if(const std::optional<unsigned> group = getGroupAt(layout, pos))
++    if(!isShown())
++        return false;
++    const Layout layout = getLayoutFor(getGroupsFor(player));
++    if(!isPointInRect(pos, layout.frame))
++        return false;
++    if(isPointInRect(pos, layout.closeButton))
+     {
+-        chosenGroup_ = *group;
+-        cancelDrag();
++        setOpen(false);
+         return true;
+     }
+-    const std::optional<unsigned> bar = getBarAt(layout, pos);
+-    if(!bar || !sidePanel::canChange(player))
+-        return false;
+-    dragEntry_ = groups[getChosenGroup(groups)].entries[*bar];
+-    dragValue_ = getValueAt(layout.bars[*bar], pos.x);
++    if(!panels::canChangeSettings(player))
++        return true;
++    if(isPointInRect(pos, layout.standardButton))
++    {
++        cancelDrag();
++        setStandard(GAMECLIENT, GAMECLIENT.visual_settings.distribution, GAMECLIENT.default_settings.distribution);
++    } else if(const std::optional<BarHit> hit = getBarAt(layout, pos))
++    {
++        dragEntry_ = hit->entry;
++        dragValue_ = getValueAt(hit->bar, pos.x);
++    }
+     return true;
+ }
+ 
+-bool onMouseMove(const Position& pos, const GamePlayer& player, const Rect& content)
++bool onMouseMove(const Position& pos, const GamePlayer& player)
+ {
+-    if(!dragEntry_)
++    if(!isShown() || !dragEntry_)
+         return false;
+-    const std::vector<Group> groups = getGroupsFor(player);
+-    const Layout layout = getLayoutFor(groups, content);
+-    const std::vector<unsigned>& entries = groups[getChosenGroup(groups)].entries;
+-    const auto it = std::find(entries.begin(), entries.end(), *dragEntry_);
+-    if(it != entries.end())
+-        dragValue_ = getValueAt(layout.bars[static_cast<size_t>(it - entries.begin())], pos.x);
++    if(const std::optional<Rect> bar = getDraggedBar(getLayoutFor(getGroupsFor(player))))
++        dragValue_ = getValueAt(*bar, pos.x);
+     return true;
+ }
+ 
+-bool onLeftUp(const Position& pos, const GamePlayer& player, const Rect& content)
++bool onLeftUp(const Position& pos, const GamePlayer& player)
+ {
+-    if(!dragEntry_)
++    if(!isShown() || !dragEntry_)
+         return false;
+-    onMouseMove(pos, player, content);
++    onMouseMove(pos, player);
+     const unsigned index = *dragEntry_;
+     cancelDrag();
+-    if(sidePanel::canChange(player))
++    if(panels::canChangeSettings(player))
+         change(GAMECLIENT, GAMECLIENT.visual_settings.distribution, index, dragValue_);
+     return true;
+ }
+diff --git a/libs/s25main/graphicsMod/farview/FarViewDistribution.h b/libs/s25main/graphicsMod/farview/FarViewDistribution.h
+index f928baf48..2b391c457 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewDistribution.h
++++ b/libs/s25main/graphicsMod/farview/FarViewDistribution.h
+@@ -17,14 +17,18 @@
+ class GameCommandFactory;
+ class GamePlayer;
+ 
+-/// The distribution of the goods as a tab of the window at the right (FarViewSidePanel): the groups of goods of the
+-/// distribution window (iwDistribution) as pictures, and for the chosen group a bar per building that takes the good.
+-/// A bar is set with the mouse; its release sends the new distribution with the same game command as the distribution
+-/// window (GameCommandFactory::ChangeDistribution), so the game, the network and the replay see nothing else.
++/// The distribution of the goods as one large window of the far view, opened by a button at the switch of the views
++/// (FarViewSwitcher) in every view: all groups of the distribution window of the game (iwDistribution) at once, each
++/// with its picture and name over a bar per building that takes the good, the value of each bar in percent before it as
++/// the distribution window writes it on its bars. A bar is set with the mouse; its release sends the new distribution
++/// with the same game command as the distribution window (GameCommandFactory::ChangeDistribution), so the game, the
++/// network and the replay see nothing else.
+ namespace graphicsMod::farView::distribution {
+ 
+ /// The highest value of a bar, as in the distribution window
+ constexpr uint8_t MAX_VALUE = 10;
++/// Most columns of groups side by side
++constexpr unsigned MAX_COLUMNS = 3;
+ 
+ /// A group of the distribution window: a good and the places of its buildings in distributionMap
+ struct Group
+@@ -36,27 +40,47 @@ struct Group
+ /// not used in the game and without groups left with a single building
+ std::vector<Group> getGroups(const std::function<bool(BuildingType)>& isUnused);
+ 
+-/// Where the parts of the tab stand on the screen, in pixels of the interface
+-struct Layout
++/// The first group of each column for groups of these heights in at most numColumns columns: the groups keep their
++/// order down the columns and the highest column is as low as it can be
++std::vector<unsigned> getColumnStarts(const std::vector<int>& heights, unsigned numColumns);
++
++/// A group in the window: its picture and name, under them a row per building with its bar at the right and its value
++/// in percent before the bar
++struct Block
+ {
+-    /// One field per group with its picture, side by side
+-    std::vector<Rect> groupBoxes;
+-    /// The name of the chosen group
++    GoodType good;
++    Rect picture;
+     Rect heading;
+-    /// One row per building of the chosen group, from the top down, each with its bar at the right and its value in
+-    /// percent before the bar
++    /// The places of the buildings in distributionMap, one per row
++    std::vector<unsigned> entries;
+     std::vector<Rect> rows;
+     std::vector<Rect> bars;
+     std::vector<Rect> percents;
+ };
+-/// The height of the tab for groups of at most mostEntries buildings
+-unsigned getHeight(unsigned mostEntries);
+-/// The tab with numGroups groups and numEntries buildings in the chosen group in the room for the content of the window
+-Layout getLayout(const Rect& content, unsigned numGroups, unsigned numEntries);
+-/// The group whose field is at pos, if any
+-std::optional<unsigned> getGroupAt(const Layout& layout, const Position& pos);
++/// Where the parts of the window stand on the screen, in pixels of the interface
++struct Layout
++{
++    Rect frame;
++    /// The cross in the top left corner that closes the window, as in the windows of the game
++    Rect closeButton;
++    /// The name of the window, right of the cross
++    Rect heading;
++    std::vector<Block> blocks;
++    /// The button under the groups that sets the standard distribution, as in the distribution window
++    Rect standardButton;
++};
++/// The window for the groups on a screen of this size, right of a window of the views whose right edge is at
++/// leftWindowRight (none: at the left edge of the screen), in the middle of the height
++Layout getLayout(const Extent& screenSize, const std::vector<Group>& groups, std::optional<int> leftWindowRight);
++
++/// The bar at a place of the window: the building in distributionMap and the bar as drawn
++struct BarHit
++{
++    unsigned entry;
++    Rect bar;
++};
+ /// The bar at pos (a little wider than it is drawn, so it is easy to hit), if any
+-std::optional<unsigned> getBarAt(const Layout& layout, const Position& pos);
++std::optional<BarHit> getBarAt(const Layout& layout, const Position& pos);
+ /// The value the bar gets for the mouse at x: 0 at its left end, MAX_VALUE at its right end
+ uint8_t getValueAt(const Rect& bar, int x);
+ /// The value of a bar in percent of the full bar, as the distribution window writes it on its bars
+@@ -70,17 +94,21 @@ bool change(GameCommandFactory& factory, Distributions& current, unsigned index,
+ /// it in current when the command is taken. True if a command was sent: only if the distribution changes.
+ bool setStandard(GameCommandFactory& factory, Distributions& current, const Distributions& standard);
+ 
+-/// The height of the tab for player
+-unsigned getHeight(const GamePlayer& player);
+-/// Lets go of the dragged bar without sending anything
+-void cancelDrag();
+-/// Draws the tab in the room for the content of the window at the right
+-void draw(const GamePlayer& player, const Rect& content);
+-/// Chooses the group or begins to drag the bar the press hits; true if it hits one of them
+-bool onLeftDown(const Position& pos, const GamePlayer& player, const Rect& content);
++/// The window is open: shown state of the interface for the session, nothing of the game; closed at first
++bool isOpen();
++/// Opens or closes the window and lets go of the dragged bar; opening it closes the window of the transport, which
++/// stands at the same place
++void setOpen(bool open);
++/// True while the window is shown: while it is open, together with the switch of the views
++bool isShown();
++/// Draws the window for player, if it is shown
++void draw(const GamePlayer& player);
++/// Closes the window (its cross), sets the standard distribution (the button under the groups) or begins to drag the
++/// bar the press hits; true if it is inside the window (the press is used up)
++bool onLeftDown(const Position& pos, const GamePlayer& player);
+ /// Moves the dragged bar; true while one is dragged
+-bool onMouseMove(const Position& pos, const GamePlayer& player, const Rect& content);
++bool onMouseMove(const Position& pos, const GamePlayer& player);
+ /// Sets the dragged bar and sends the new distribution for the own player (not in a replay); true if one was dragged
+-bool onLeftUp(const Position& pos, const GamePlayer& player, const Rect& content);
++bool onLeftUp(const Position& pos, const GamePlayer& player);
+ 
+ } // namespace graphicsMod::farView::distribution
+diff --git a/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp b/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+index 70c5522e8..e733686b7 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+@@ -125,7 +125,7 @@ namespace {
+         uiPainter::fillRoundRect(r, tok::RADIUS,
+                                  isOpen ? tok::ACCENT_SOFT : (isHovered ? tok::SURFACE_HOVER : tok::SURFACE_RAISED));
+         uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, isOpen || isHovered ? tok::ORNAMENT : tok::LINE);
+-        drawText(uiFont::Face::Text, BUTTON_TEXT_SIZE, getCentre(button), _("Transport and distribution"),
++        drawText(uiFont::Face::Text, BUTTON_TEXT_SIZE, getCentre(button), _("Transport"),
+                  FontStyle::CENTER | FontStyle::VCENTER, isOpen ? tok::TEXT_SELECTED : tok::TEXT);
+         const float tip = r.right - CHEVRON_INSET + (isOpen ? -CHEVRON_HALF : CHEVRON_HALF) / 2.f;
+         const float back = r.right - CHEVRON_INSET - (isOpen ? -CHEVRON_HALF : CHEVRON_HALF) / 2.f;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewPanels.cpp b/libs/s25main/graphicsMod/farview/FarViewPanels.cpp
+index 75118eacf..3134d93bb 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewPanels.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewPanels.cpp
+@@ -3,11 +3,17 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "graphicsMod/farview/FarViewPanels.h"
++#include "CollisionDetection.h"
++#include "GamePlayer.h"
+ #include "Loader.h"
+ #include "drivers/VideoDriverWrapper.h"
+ #include "graphicsMod/farview/FarViewGoodsPanel.h"
+ #include "graphicsMod/farview/FarViewSwitcher.h"
++#include "graphicsMod/ui/UiPainter.h"
+ #include "graphicsMod/ui/UiTheme.h"
++#include "graphicsMod/ui/UiTokens.h"
++#include "mygettext/mygettext.h"
++#include "network/GameClient.h"
+ #include "ogl/glFont.h"
+ #include <algorithm>
+ #include <cmath>
+@@ -21,14 +27,17 @@ namespace {
+     constexpr int TOOLTIP_PAD = 6;
+     /// The tooltip stands this far right of the tip of the mouse, as those of the game clear the cursor
+     constexpr int TOOLTIP_MOUSE_GAP = 24;
++    /// Half the length of a stroke of the cross, from its centre
++    constexpr float CROSS_HALF = 5.f;
++    constexpr float CROSS_WIDTH = 2.f;
+ 
+     /// The lowest point of the switch of the views at the top, where the frame reaches under it
+     std::optional<int> getSwitchBottom(const Extent& screenSize, const Rect& frame)
+     {
+         const switcher::Layout layout = switcher::getLayout(screenSize.x);
+-        if(frame.right <= layout.previous.left || frame.left >= layout.next.right)
++        if(frame.right <= layout.previous.left || frame.left >= layout.distribution.right)
+             return std::nullopt;
+-        return std::max({layout.previous.bottom, layout.label.bottom, layout.next.bottom});
++        return std::max({layout.previous.bottom, layout.label.bottom, layout.next.bottom, layout.distribution.bottom});
+     }
+ 
+     int getTextWidth(const std::string& text)
+@@ -74,4 +83,34 @@ void drawTooltip(const std::string& text)
+                          FontStyle::LEFT | FontStyle::VCENTER, uiTokens::TEXT);
+ }
+ 
++void drawCloseButton(const Rect& button)
++{
++    namespace tok = uiTokens;
++    const uiPainter::RectF r = uiPainter::toRectF(button);
++    const bool isHovered = isPointInRect(VIDEODRIVER.getMousePos(), button);
++    if(isHovered)
++        uiPainter::fillRoundRect(r, tok::RADIUS, tok::SURFACE_HOVER);
++    const float cx = (r.left + r.right) / 2.f, cy = (r.top + r.bottom) / 2.f;
++    const tok::Rgba color = isHovered ? tok::TEXT : tok::ORNAMENT;
++    uiPainter::line(cx - CROSS_HALF, cy - CROSS_HALF, cx + CROSS_HALF, cy + CROSS_HALF, CROSS_WIDTH, color);
++    uiPainter::line(cx - CROSS_HALF, cy + CROSS_HALF, cx + CROSS_HALF, cy - CROSS_HALF, CROSS_WIDTH, color);
++}
++
++void drawStandardButton(const Rect& button, const bool isEnabled)
++{
++    namespace tok = uiTokens;
++    const uiPainter::RectF r = uiPainter::toRectF(button);
++    const bool isHovered = isEnabled && isPointInRect(VIDEODRIVER.getMousePos(), button);
++    uiPainter::fillRoundRect(r, tok::RADIUS, isHovered ? tok::SURFACE_HOVER : tok::SURFACE_RAISED);
++    uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, isHovered ? tok::ORNAMENT : tok::LINE);
++    const DrawPoint centre(button.left + static_cast<int>(button.getSize().x) / 2, goodsPanel::getCentreY(button));
++    goodsPanel::drawText(uiFont::Face::Text, goodsPanel::BUTTON_TEXT_SIZE, centre, _("Default"),
++                         FontStyle::CENTER | FontStyle::VCENTER, isEnabled ? tok::TEXT : tok::TEXT_QUIET);
++}
++
++bool canChangeSettings(const GamePlayer& player)
++{
++    return !GAMECLIENT.isReplayModeOn() && player.getPlayerId() == GAMECLIENT.getPlayerId();
++}
++
+ } // namespace graphicsMod::farView::panels
+diff --git a/libs/s25main/graphicsMod/farview/FarViewPanels.h b/libs/s25main/graphicsMod/farview/FarViewPanels.h
+index e723d406c..b7bcfbf8c 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewPanels.h
++++ b/libs/s25main/graphicsMod/farview/FarViewPanels.h
+@@ -7,7 +7,9 @@
+ #include "Rect.h"
+ #include <string>
+ 
+-/// The place of the windows of the views of the far view (goods, transport and distribution, military, workshops):
++class GamePlayer;
++
++/// The place of the windows of the views of the far view (goods, transport, distribution, military, workshops):
+ /// all of them float at the left edge of the game screen, the first in the middle of the height, a second one beside
+ /// it at its right with the tops in one line. They keep clear of the switch of the views at the top and of the edges
+ /// of the screen, so the bar of the game at the bottom in the middle and the windows of the game keep their places.
+@@ -29,4 +31,15 @@ Rect getFrameBeside(const Extent& screenSize, const Rect& frame, const Extent& s
+ /// The text of a control drawn as a picture in a small window beside the mouse, as the tooltips of the game
+ void drawTooltip(const std::string& text);
+ 
++/// The cross that closes a window: in its top left corner as in the windows of the game, as high as a heading
++constexpr int CLOSE_SIZE = 22;
++/// The button that sets the standard values of a window, under its content as in the windows of the game
++constexpr Extent STANDARD_BUTTON_SIZE(120, 24);
++/// Draws the cross, lighter under the mouse
++void drawCloseButton(const Rect& button);
++/// Draws the button of the standard values, lighter under the mouse; quiet where the settings cannot change
++void drawStandardButton(const Rect& button, bool isEnabled);
++/// The settings of the economy can change for the own player outside a replay, as in the windows of the game
++bool canChangeSettings(const GamePlayer& player);
++
+ } // namespace graphicsMod::farView::panels
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp b/libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp
+index 72312dbeb..aea7cb014 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp
+@@ -11,14 +11,9 @@
+ #include "graphicsMod/farview/FarViewGoodsPanel.h"
+ #include "graphicsMod/farview/FarViewPanels.h"
+ #include "graphicsMod/farview/FarViewTransportOrder.h"
+-#include "graphicsMod/ui/UiPainter.h"
+-#include "graphicsMod/ui/UiTokens.h"
+ #include "mygettext/mygettext.h"
+ #include "network/GameClient.h"
+-#include "ogl/FontStyle.h"
+ #include "world/GameWorld.h"
+-#include <algorithm>
+-#include <string>
+ 
+ namespace graphicsMod::farView::sidePanel {
+ 
+@@ -26,139 +21,39 @@ namespace {
+     /// Width of the window: the longest name of a group of the transport order in German fits
+     constexpr int WIDTH = 260;
+     constexpr int PAD = 10;
+-    constexpr int TAB_HEIGHT = 22;
+-    /// Space under the names of the tabs, so the content stands free of their line
+-    constexpr int TAB_GAP = 4;
+-    /// The button of the standard values: space above it and its size
++    /// Space under the heading, so the content stands free of its line
++    constexpr int HEADING_GAP = 4;
++    /// Space above the button of the standard values
+     constexpr int BUTTON_GAP = 8;
+-    constexpr Extent BUTTON_SIZE(120, 24);
+-    /// The cross that closes the window: as high as the names of the tabs, before them in the top left corner as the
+-    /// windows of the game have it
+-    constexpr int CLOSE_SIZE = TAB_HEIGHT;
+-    /// Half the length of a stroke of the cross, from its centre
+-    constexpr float CROSS_HALF = 5.f;
+-    constexpr float CROSS_WIDTH = 2.f;
+ 
+-    Tab tab_ = Tab::Transport;
+     bool isOpen_ = false;
+ 
+-    std::string getTabName(const Tab tab)
+-    {
+-        switch(tab)
+-        {
+-            case Tab::Transport: return _("Transport");
+-            case Tab::Distribution: return _("Distribution");
+-        }
+-        return {};
+-    }
+-
+-    unsigned getContentHeight(const GamePlayer& player)
+-    {
+-        // (as high as the highest tab, so the window keeps its place when the tab changes)
+-        return std::max(transportOrder::getHeight(transportOrder::getNumEntries(player)),
+-                        distribution::getHeight(player));
+-    }
+-
+     Layout getLayoutFor(const GamePlayer& player)
+     {
+-        return getLayout(VIDEODRIVER.getRenderSize(), getContentHeight(player));
+-    }
+-
+-    /// The button of the standard values, lighter under the mouse; quiet where the settings cannot change
+-    void drawStandardButton(const Rect& button, const bool isEnabled)
+-    {
+-        namespace tok = uiTokens;
+-        const uiPainter::RectF r = uiPainter::toRectF(button);
+-        const bool isHovered = isEnabled && isPointInRect(VIDEODRIVER.getMousePos(), button);
+-        uiPainter::fillRoundRect(r, tok::RADIUS, isHovered ? tok::SURFACE_HOVER : tok::SURFACE_RAISED);
+-        uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, isHovered ? tok::ORNAMENT : tok::LINE);
+-        const DrawPoint centre(button.left + static_cast<int>(button.getSize().x) / 2,
+-                               button.top + static_cast<int>(button.getSize().y) / 2);
+-        goodsPanel::drawText(uiFont::Face::Text, goodsPanel::BUTTON_TEXT_SIZE, centre, _("Default"),
+-                             FontStyle::CENTER | FontStyle::VCENTER, isEnabled ? tok::TEXT : tok::TEXT_QUIET);
+-    }
+-
+-    /// The cross, lighter under the mouse
+-    void drawCloseButton(const Rect& button)
+-    {
+-        namespace tok = uiTokens;
+-        const uiPainter::RectF r = uiPainter::toRectF(button);
+-        const bool isHovered = isPointInRect(VIDEODRIVER.getMousePos(), button);
+-        if(isHovered)
+-            uiPainter::fillRoundRect(r, tok::RADIUS, tok::SURFACE_HOVER);
+-        const float cx = (r.left + r.right) / 2.f, cy = (r.top + r.bottom) / 2.f;
+-        const tok::Rgba color = isHovered ? tok::TEXT : tok::ORNAMENT;
+-        uiPainter::line(cx - CROSS_HALF, cy - CROSS_HALF, cx + CROSS_HALF, cy + CROSS_HALF, CROSS_WIDTH, color);
+-        uiPainter::line(cx - CROSS_HALF, cy + CROSS_HALF, cx + CROSS_HALF, cy - CROSS_HALF, CROSS_WIDTH, color);
+-    }
+-
+-    /// Sends the standard values of the chosen tab, as the button "Default" of its window of the game does
+-    void setStandard(const GamePlayer& player)
+-    {
+-        switch(tab_)
+-        {
+-            case Tab::Transport:
+-                transportOrder::cancelDrag();
+-                transportOrder::setStandard(GAMECLIENT, GAMECLIENT.visual_settings.transport_order,
+-                                            GAMECLIENT.default_settings.transport_order,
+-                                            leatheraddon::isAddonActive(player.getGameWorld()));
+-                break;
+-            case Tab::Distribution:
+-                distribution::cancelDrag();
+-                distribution::setStandard(GAMECLIENT, GAMECLIENT.visual_settings.distribution,
+-                                          GAMECLIENT.default_settings.distribution);
+-                break;
+-        }
++        return getLayout(VIDEODRIVER.getRenderSize(), transportOrder::getHeight(transportOrder::getNumEntries(player)));
+     }
+ } // namespace
+ 
+ Layout getLayout(const Extent& screenSize, const unsigned contentHeight)
+ {
+     Layout layout;
+-    const int height =
+-      PAD + TAB_HEIGHT + TAB_GAP + static_cast<int>(contentHeight) + BUTTON_GAP + static_cast<int>(BUTTON_SIZE.y) + PAD;
++    const int height = PAD + panels::CLOSE_SIZE + HEADING_GAP + static_cast<int>(contentHeight) + BUTTON_GAP
++                       + static_cast<int>(panels::STANDARD_BUTTON_SIZE.y) + PAD;
+     layout.frame = panels::getFrameBeside(screenSize, goodsPanel::getLayout(screenSize).frame, Extent(WIDTH, height));
+     const int left = layout.frame.left;
+     const int top = layout.frame.top;
+     const int innerWidth = WIDTH - 2 * PAD;
+-    // (the tabs leave the corner at the left to the cross)
+-    layout.closeButton = Rect(Position(left + PAD, top + PAD), Extent(CLOSE_SIZE, CLOSE_SIZE));
+-    const int tabsLeft = layout.closeButton.right;
+-    const int tabWidth = (innerWidth - CLOSE_SIZE) / static_cast<int>(NUM_TABS);
+-    for(unsigned i = 0; i < NUM_TABS; ++i)
+-    {
+-        layout.tabs.push_back(
+-          TabBox{Rect(Position(tabsLeft + static_cast<int>(i) * tabWidth, top + PAD), Extent(tabWidth, TAB_HEIGHT)),
+-                 static_cast<Tab>(i)});
+-    }
+-    layout.content = Rect(Position(left + PAD, top + PAD + TAB_HEIGHT + TAB_GAP), Extent(innerWidth, contentHeight));
+-    layout.standardButton = Rect(
+-      Position(left + (WIDTH - static_cast<int>(BUTTON_SIZE.x)) / 2, layout.content.bottom + BUTTON_GAP), BUTTON_SIZE);
++    layout.closeButton = Rect(Position(left + PAD, top + PAD), Extent(panels::CLOSE_SIZE, panels::CLOSE_SIZE));
++    layout.heading =
++      Rect(Position(layout.closeButton.right, top + PAD), Extent(innerWidth - panels::CLOSE_SIZE, panels::CLOSE_SIZE));
++    layout.content =
++      Rect(Position(left + PAD, top + PAD + panels::CLOSE_SIZE + HEADING_GAP), Extent(innerWidth, contentHeight));
++    layout.standardButton = Rect(Position(left + (WIDTH - static_cast<int>(panels::STANDARD_BUTTON_SIZE.x)) / 2,
++                                          layout.content.bottom + BUTTON_GAP),
++                                 panels::STANDARD_BUTTON_SIZE);
+     return layout;
+ }
+ 
+-std::optional<Tab> getTabAt(const Layout& layout, const Position& pos)
+-{
+-    for(const TabBox& box : layout.tabs)
+-    {
+-        if(isPointInRect(pos, box.rect))
+-            return box.tab;
+-    }
+-    return std::nullopt;
+-}
+-
+-Tab getTab()
+-{
+-    return tab_;
+-}
+-
+-void setTab(const Tab tab)
+-{
+-    tab_ = tab;
+-    transportOrder::cancelDrag();
+-    distribution::cancelDrag();
+-}
+-
+ bool isOpen()
+ {
+     return isOpen_;
+@@ -168,7 +63,8 @@ void setOpen(const bool open)
+ {
+     isOpen_ = open;
+     transportOrder::cancelDrag();
+-    distribution::cancelDrag();
++    if(open)
++        distribution::setOpen(false);
+ }
+ 
+ bool isShown()
+@@ -176,26 +72,16 @@ bool isShown()
+     return isOpen_ && goodsPanel::isShown();
+ }
+ 
+-bool canChange(const GamePlayer& player)
+-{
+-    return !GAMECLIENT.isReplayModeOn() && player.getPlayerId() == GAMECLIENT.getPlayerId();
+-}
+-
+ void draw(const GamePlayer& player)
+ {
+     if(!isShown())
+         return;
+     const Layout layout = getLayoutFor(player);
+     goodsPanel::drawFrame(layout.frame);
+-    for(const TabBox& box : layout.tabs)
+-        goodsPanel::drawHeadingLine(box.rect, getTabName(box.tab), box.tab == tab_);
+-    drawCloseButton(layout.closeButton);
+-    drawStandardButton(layout.standardButton, canChange(player));
+-    switch(tab_)
+-    {
+-        case Tab::Transport: transportOrder::draw(player, layout.content); break;
+-        case Tab::Distribution: distribution::draw(player, layout.content); break;
+-    }
++    goodsPanel::drawHeadingLine(layout.heading, _("Transport"), true);
++    panels::drawCloseButton(layout.closeButton);
++    panels::drawStandardButton(layout.standardButton, panels::canChangeSettings(player));
++    transportOrder::draw(player, layout.content);
+ }
+ 
+ bool onLeftDown(const Position& pos, const GamePlayer& player)
+@@ -210,49 +96,30 @@ bool onLeftDown(const Position& pos, const GamePlayer& player)
+         setOpen(false);
+         return true;
+     }
+-    if(const std::optional<Tab> tab = getTabAt(layout, pos))
+-    {
+-        setTab(*tab);
+-        return true;
+-    }
+     if(isPointInRect(pos, layout.standardButton))
+     {
+-        if(canChange(player))
+-            setStandard(player);
++        if(panels::canChangeSettings(player))
++        {
++            // (as the button "Default" of the window of the game)
++            transportOrder::cancelDrag();
++            transportOrder::setStandard(GAMECLIENT, GAMECLIENT.visual_settings.transport_order,
++                                        GAMECLIENT.default_settings.transport_order,
++                                        leatheraddon::isAddonActive(player.getGameWorld()));
++        }
+         return true;
+     }
+-    switch(tab_)
+-    {
+-        case Tab::Transport: transportOrder::onLeftDown(pos, player, layout.content); break;
+-        case Tab::Distribution: distribution::onLeftDown(pos, player, layout.content); break;
+-    }
++    transportOrder::onLeftDown(pos, player, layout.content);
+     return true;
+ }
+ 
+ bool onMouseMove(const Position& pos, const GamePlayer& player)
+ {
+-    if(!isShown())
+-        return false;
+-    const Layout layout = getLayoutFor(player);
+-    switch(tab_)
+-    {
+-        case Tab::Transport: return transportOrder::onMouseMove(pos, player, layout.content);
+-        case Tab::Distribution: return distribution::onMouseMove(pos, player, layout.content);
+-    }
+-    return false;
++    return isShown() && transportOrder::onMouseMove(pos, player, getLayoutFor(player).content);
+ }
+ 
+ bool onLeftUp(const Position& pos, const GamePlayer& player)
+ {
+-    if(!isShown())
+-        return false;
+-    const Layout layout = getLayoutFor(player);
+-    switch(tab_)
+-    {
+-        case Tab::Transport: return transportOrder::onLeftUp(pos, player, layout.content);
+-        case Tab::Distribution: return distribution::onLeftUp(pos, player, layout.content);
+-    }
+-    return false;
++    return isShown() && transportOrder::onLeftUp(pos, player, getLayoutFor(player).content);
+ }
+ 
+ } // namespace graphicsMod::farView::sidePanel
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSidePanel.h b/libs/s25main/graphicsMod/farview/FarViewSidePanel.h
+index 1829a9036..aaef8fee8 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSidePanel.h
++++ b/libs/s25main/graphicsMod/farview/FarViewSidePanel.h
+@@ -6,72 +6,46 @@
+ 
+ #include "Point.h"
+ #include "Rect.h"
+-#include <cstdint>
+-#include <optional>
+-#include <vector>
+ 
+ class GamePlayer;
+ 
+ /// The second window of the goods and roads view as a plan, floating at the right of the window of the goods
+-/// (FarViewGoodsPanel, both placed by FarViewPanels). Its tabs show the settings of the economy that go
+-/// with the view: the transport order (FarViewTransportOrder) and the distribution of the goods (FarViewDistribution).
+-/// It folds: a button of the window of the goods opens it, the cross in its corner closes it. Other views may add
+-/// their own tabs to it.
++/// (FarViewGoodsPanel, both placed by FarViewPanels): the transport order (FarViewTransportOrder) under its heading.
++/// It folds: a button of the window of the goods opens it, the cross in its corner closes it. The distribution has its
++/// own window (FarViewDistribution).
+ namespace graphicsMod::farView::sidePanel {
+ 
+-/// The tabs of the window
+-enum class Tab : uint8_t
+-{
+-    Transport,
+-    Distribution
+-};
+-constexpr unsigned NUM_TABS = 2;
+-
+-/// A tab with its name at the top of the window
+-struct TabBox
+-{
+-    Rect rect;
+-    Tab tab;
+-};
+ /// Where the parts of the window stand on the screen, in pixels of the interface
+ struct Layout
+ {
+     Rect frame;
+-    std::vector<TabBox> tabs;
+-    /// The room for the content of the chosen tab
++    /// The heading at the top, right of the cross
++    Rect heading;
++    /// The room for the transport order
+     Rect content;
+-    /// The button under the content that sets the standard values of the chosen tab, as in the windows of the game
++    /// The button under the content that sets the standard values, as in the window of the game
+     Rect standardButton;
+     /// The cross in the top left corner that closes the window, as in the windows of the game
+     Rect closeButton;
+ };
+-/// The window with room for content of this height for a screen of this size, floating a little off its right edge
+-/// and centred in its height
++/// The window with room for content of this height for a screen of this size, beside the window of the goods
+ Layout getLayout(const Extent& screenSize, unsigned contentHeight);
+-/// The tab whose name is at pos, if any
+-std::optional<Tab> getTabAt(const Layout& layout, const Position& pos);
+-
+-/// The tab shown now: shown state of the interface, nothing of the game
+-Tab getTab();
+-/// Shows the tab and lets go of what the tab shown before dragged
+-void setTab(Tab tab);
+ 
+ /// The window is open: shown state of the interface for the session, nothing of the game; closed at first
+ bool isOpen();
+-/// Opens or closes the window and lets go of what its tabs dragged
++/// Opens or closes the window and lets go of what it dragged; opening it closes the window of the distribution, which
++/// stands at the same place
+ void setOpen(bool open);
+ /// True while the window is shown: while it is open, together with the window of the goods
+ bool isShown();
+-/// The settings can change for the own player outside a replay, as in the windows of the game
+-bool canChange(const GamePlayer& player);
+ /// Draws the window for player, if it is shown
+ void draw(const GamePlayer& player);
+-/// Closes the window (its cross), chooses the tab, sets the standard values of the chosen tab (the button under it) or
+-/// hands the press to the chosen tab; true if it is inside the window (the press is used up)
++/// Closes the window (its cross), sets the standard values (the button under the content) or hands the press to the
++/// transport order; true if it is inside the window (the press is used up)
+ bool onLeftDown(const Position& pos, const GamePlayer& player);
+-/// Hands the move to the chosen tab; true while it drags something
++/// Hands the move to the transport order; true while it drags something
+ bool onMouseMove(const Position& pos, const GamePlayer& player);
+-/// Hands the release to the chosen tab; true if it dragged something
++/// Hands the release to the transport order; true if it dragged something
+ bool onLeftUp(const Position& pos, const GamePlayer& player);
+ 
+ } // namespace graphicsMod::farView::sidePanel
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+index 1db95ce15..b06e0e058 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.cpp
+@@ -6,12 +6,14 @@
+ #include "CollisionDetection.h"
+ #include "Loader.h"
+ #include "drivers/VideoDriverWrapper.h"
++#include "graphicsMod/farview/FarViewDistribution.h"
+ #include "graphicsMod/farview/FarViewEconomy.h"
+ #include "graphicsMod/farview/FarViewEconomyPanel.h"
+ #include "graphicsMod/farview/FarViewGoods.h"
+ #include "graphicsMod/farview/FarViewGoodsPanel.h"
+ #include "graphicsMod/farview/FarViewMilitaryPanel.h"
+ #include "graphicsMod/farview/FarViewMode.h"
++#include "graphicsMod/farview/FarViewPanels.h"
+ #include "graphicsMod/farview/FarViewSidePanel.h"
+ #include "graphicsMod/ui/UiFont.h"
+ #include "graphicsMod/ui/UiPainter.h"
+@@ -34,6 +36,9 @@ namespace {
+     constexpr float TEXT_SIZE = 24.f;
+     /// Free space between the longest name and each arrow
+     constexpr float TEXT_PAD = 10.f;
++    /// Free space between the arrow at the right and the button of the distribution, and the size of its picture
++    constexpr int BUTTON_GAP = 8;
++    constexpr int BUTTON_PICTURE_SIZE = 26;
+ 
+     /// Name of a view for the player (translated)
+     std::string getViewName(const View view)
+@@ -109,6 +114,23 @@ namespace {
+         } else
+             NormalFont->draw(centre, caption, style, tok::toArgb(tok::TEXT));
+     }
++    /// The button of the window of the distribution: the picture of the distribution in the menu of the game in a frame
++    /// like the buttons of the windows, marked while the window is open
++    void drawDistributionButton(const Rect& button)
++    {
++        const bool isOpen = distribution::isOpen();
++        const bool isHovered = isPointInRect(VIDEODRIVER.getMousePos(), button);
++        const uiPainter::RectF r = toRect(button);
++        uiPainter::fillRoundRect(r, tok::RADIUS,
++                                 isOpen ? tok::ACCENT_SOFT : (isHovered ? tok::SURFACE_HOVER : tok::SURFACE_RAISED));
++        uiPainter::strokeRoundRect(r, tok::RADIUS, tok::LINE_WIDTH, isOpen || isHovered ? tok::ORNAMENT : tok::LINE);
++        if(ITexture* picture = LOADER.getTextureN("io", 134))
++        {
++            const Position centre = button.getOrigin() + Position(button.getSize() / 2u);
++            goodsPanel::drawPicture(*picture, Rect(centre - Position(BUTTON_PICTURE_SIZE / 2, BUTTON_PICTURE_SIZE / 2),
++                                                   Extent(BUTTON_PICTURE_SIZE, BUTTON_PICTURE_SIZE)));
++        }
++    }
+ } // namespace
+ 
+ Layout getLayout(const unsigned screenWidth)
+@@ -117,9 +139,10 @@ Layout getLayout(const unsigned screenWidth)
+     const int left = (static_cast<int>(screenWidth) - (2 * ARROW_SIZE + labelWidth)) / 2;
+     const int top = static_cast<int>(zoomLens::BAND_Y) - ARROW_SIZE / 2;
+     const Extent arrow(ARROW_SIZE, ARROW_SIZE);
++    const int nextLeft = left + ARROW_SIZE + labelWidth;
+     return Layout{Rect(Position(left, top), arrow),
+                   Rect(Position(left + ARROW_SIZE, top), Extent(labelWidth, ARROW_SIZE)),
+-                  Rect(Position(left + ARROW_SIZE + labelWidth, top), arrow)};
++                  Rect(Position(nextLeft, top), arrow), Rect(Position(nextLeft + ARROW_SIZE + BUTTON_GAP, top), arrow)};
+ }
+ 
+ Hit getHit(const Layout& layout, const Position& pos)
+@@ -128,6 +151,8 @@ Hit getHit(const Layout& layout, const Position& pos)
+         return Hit::Previous;
+     if(isPointInRect(pos, layout.next))
+         return Hit::Next;
++    if(isPointInRect(pos, layout.distribution))
++        return Hit::Distribution;
+     return Hit::None;
+ }
+ 
+@@ -150,23 +175,30 @@ void draw(const GamePlayer& player)
+     drawCaption(layout.label, getCaption(current()), TEXT_SIZE, getCaptionWidth(current()));
+     drawArrow(layout.previous, -1);
+     drawArrow(layout.next, 1);
++    drawDistributionButton(layout.distribution);
+     goodsPanel::draw(player);
+     sidePanel::draw(player);
+     militaryPanel::draw(player);
+     economyPanel::draw(player);
++    distribution::draw(player);
++    if(isPointInRect(VIDEODRIVER.getMousePos(), layout.distribution))
++        panels::drawTooltip(_("Distribution of goods"));
+ }
+ 
+ bool onClick(const Position& pos, GameWorldViewer& viewer)
+ {
+     if(!isShown())
+         return false;
+-    if(sidePanel::onLeftDown(pos, viewer.getPlayer()) || goodsPanel::onClick(pos) || militaryPanel::onClick(pos, viewer)
++    // (the window of the distribution lies over the others)
++    if(distribution::onLeftDown(pos, viewer.getPlayer()) || sidePanel::onLeftDown(pos, viewer.getPlayer())
++       || goodsPanel::onClick(pos) || militaryPanel::onClick(pos, viewer)
+        || economyPanel::onClick(pos, viewer.getPlayer()))
+         return true;
+     switch(getHit(getLayout(VIDEODRIVER.getRenderSize().x), pos))
+     {
+         case Hit::Previous: previous(); return true;
+         case Hit::Next: next(); return true;
++        case Hit::Distribution: distribution::setOpen(!distribution::isOpen()); return true;
+         case Hit::None: break;
+     }
+     return false;
+@@ -174,12 +206,12 @@ bool onClick(const Position& pos, GameWorldViewer& viewer)
+ 
+ bool onMouseMove(const Position& pos, const GamePlayer& player)
+ {
+-    return isShown() && sidePanel::onMouseMove(pos, player);
++    return isShown() && (distribution::onMouseMove(pos, player) || sidePanel::onMouseMove(pos, player));
+ }
+ 
+ bool onLeftUp(const Position& pos, const GamePlayer& player)
+ {
+-    return isShown() && sidePanel::onLeftUp(pos, player);
++    return isShown() && (distribution::onLeftUp(pos, player) || sidePanel::onLeftUp(pos, player));
+ }
+ 
+ bool onKeyDown(const KeyEvent& ke, const bool isScreenActive)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewSwitcher.h b/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+index d60950314..3568252c8 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
++++ b/libs/s25main/graphicsMod/farview/FarViewSwitcher.h
+@@ -24,17 +24,19 @@ constexpr char32_t KEY = 'a';
+ /// of the goods (FarViewGoodsPanel) chooses them with the mouse
+ constexpr char32_t GOODS_KEY = 'w';
+ 
+-/// Where the parts stand on the screen, in pixels of the interface
++/// Where the parts stand on the screen, in pixels of the interface: the arrows round the name and the button of the
++/// window of the distribution (FarViewDistribution) at their right, so it is one click away in every view
+ struct Layout
+ {
+-    Rect previous, label, next;
++    Rect previous, label, next, distribution;
+ };
+ 
+ enum class Hit
+ {
+     None,
+     Previous,
+-    Next
++    Next,
++    Distribution
+ };
+ 
+ /// The parts for a screen of this width, centred at the top
+@@ -50,7 +52,8 @@ bool isShown();
+ 
+ /// dskGameInterface::msgPaintAfter: draws the switcher if it is shown, for the player of the view
+ void draw(const GamePlayer& player);
+-/// dskGameInterface::msgLeftDown: switches if the click hits an arrow (true if so, the click is used up); viewer is
++/// dskGameInterface::msgLeftDown: switches if the click hits an arrow, opens or closes the window of the distribution
++/// if it hits its button (true if so, the click is used up); viewer is
+ /// the view of the own player, whose settings a window of a view may change
+ bool onClick(const Position& pos, GameWorldViewer& viewer);
+ /// dskGameInterface::msgMouseMove: true if a part of the switcher uses the move (then the map does not scroll)
+diff --git a/libs/s25main/graphicsMod/farview/FarViewTransportOrder.cpp b/libs/s25main/graphicsMod/farview/FarViewTransportOrder.cpp
+index 71ff28473..0f8e4358a 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewTransportOrder.cpp
++++ b/libs/s25main/graphicsMod/farview/FarViewTransportOrder.cpp
+@@ -10,7 +10,7 @@
+ #include "drivers/VideoDriverWrapper.h"
+ #include "factories/GameCommandFactory.h"
+ #include "graphicsMod/farview/FarViewGoodsPanel.h"
+-#include "graphicsMod/farview/FarViewSidePanel.h"
++#include "graphicsMod/farview/FarViewPanels.h"
+ #include "graphicsMod/ui/UiPainter.h"
+ #include "graphicsMod/ui/UiTokens.h"
+ #include "helpers/containerUtils.h"
+@@ -277,7 +277,7 @@ void draw(const GamePlayer& player, const Rect& content)
+     if(!drag.isActive())
+     {
+         const std::optional<unsigned> hovered =
+-          sidePanel::canChange(player) ? getRowAt(layout, VIDEODRIVER.getMousePos()) : std::nullopt;
++          panels::canChangeSettings(player) ? getRowAt(layout, VIDEODRIVER.getMousePos()) : std::nullopt;
+         for(unsigned i = 0; i < order.size(); ++i)
+         {
+             if(hovered == i)
+@@ -304,7 +304,7 @@ bool onLeftDown(const Position& pos, const GamePlayer& player, const Rect& conte
+ {
+     const Layout layout = getLayoutFor(player, content);
+     const std::optional<unsigned> row = getRowAt(layout, pos);
+-    if(!row || !sidePanel::canChange(player))
++    if(!row || !panels::canChangeSettings(player))
+         return false;
+     drag_.begin(*row, getSlotAt(layout, pos));
+     return true;
+@@ -324,7 +324,7 @@ bool onLeftUp(const Position& pos, const GamePlayer& player, const Rect& content
+     Drag& drag = drag_;
+     if(!drag.isActive())
+         return false;
+-    if(!sidePanel::canChange(player))
++    if(!panels::canChangeSettings(player))
+     {
+         drag.cancel();
+         return true;
+diff --git a/libs/s25main/graphicsMod/farview/FarViewTransportOrder.h b/libs/s25main/graphicsMod/farview/FarViewTransportOrder.h
+index 5a61d2e0a..bcf32edb1 100644
+--- a/libs/s25main/graphicsMod/farview/FarViewTransportOrder.h
++++ b/libs/s25main/graphicsMod/farview/FarViewTransportOrder.h
+@@ -14,7 +14,7 @@
+ class GameCommandFactory;
+ class GamePlayer;
+ 
+-/// The transport order as a list in a tab of the window at the right (FarViewSidePanel): the groups of goods with their
++/// The transport order as a list in the window at the right (FarViewSidePanel): the groups of goods with their
+ /// pictures in the order the carriers take them, as the transport window shows them. An entry is dragged with the
+ /// mouse to its new place; dropping it sends the new order with the same game command as the transport window
+ /// (GameCommandFactory::ChangeTransport), so the game, the network and the replay see nothing else.
+diff --git a/libs/s25main/graphicsMod/languages/graphicsMod.pot b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+index 2acd747b3..7ca66ef84 100644
+--- a/libs/s25main/graphicsMod/languages/graphicsMod.pot
++++ b/libs/s25main/graphicsMod/languages/graphicsMod.pot
+@@ -2719,14 +2719,6 @@ msgstr ""
+ msgid "Width of the plate (px)"
+ msgstr ""
+ 
+-#: libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp
+-msgid "Distribution"
+-msgstr ""
+-
+-#: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+-msgid "Transport and distribution"
+-msgstr ""
+-
+ #: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+ msgid "Map settings"
+ msgstr ""
+diff --git a/libs/s25main/graphicsMod/languages/rttr-de.po b/libs/s25main/graphicsMod/languages/rttr-de.po
+index d1ad9fe4b..fb78c3408 100644
+--- a/libs/s25main/graphicsMod/languages/rttr-de.po
++++ b/libs/s25main/graphicsMod/languages/rttr-de.po
+@@ -2719,14 +2719,6 @@ msgstr "Ornament der Platte (0 Zahnräder, 1 Ähren)"
+ msgid "Width of the plate (px)"
+ msgstr "Breite der Platte (px)"
+ 
+-#: libs/s25main/graphicsMod/farview/FarViewSidePanel.cpp
+-msgid "Distribution"
+-msgstr "Verteilung"
+-
+-#: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+-msgid "Transport and distribution"
+-msgstr "Transport und Verteilung"
+-
+ #: libs/s25main/graphicsMod/farview/FarViewGoodsPanel.cpp
+ msgid "Map settings"
+ msgstr "Karteneinstellungen"
+diff --git a/tests/s25Main/simple/testFarView.cpp b/tests/s25Main/simple/testFarView.cpp
+index 044052475..01865a1af 100644
+--- a/tests/s25Main/simple/testFarView.cpp
++++ b/tests/s25Main/simple/testFarView.cpp
+@@ -784,12 +784,9 @@ BOOST_AUTO_TEST_CASE(TheWindowOfTheTransportAndTheDistributionFoldsOutOfTheWindo
+         BOOST_TEST(cross.left < side.content.left + static_cast<int>(cross.getSize().x));
+         BOOST_TEST(cross.top >= side.frame.top);
+         BOOST_TEST(cross.bottom <= side.content.top);
+-        for(const sidePanel::TabBox& box : side.tabs)
+-        {
+-            BOOST_TEST(box.rect.left >= cross.right);
+-            BOOST_TEST(box.rect.right <= side.frame.right);
+-        }
+-        BOOST_TEST(!sidePanel::getTabAt(side, cross.getOrigin() + Position(cross.getSize() / 2u)));
++        BOOST_TEST(side.heading.left >= cross.right);
++        BOOST_TEST(side.heading.right <= side.frame.right);
++        BOOST_TEST(side.heading.bottom <= side.content.top);
+     }
+     sidePanel::setOpen(false);
+     BOOST_TEST(!sidePanel::isShown());
+@@ -920,14 +917,9 @@ BOOST_AUTO_TEST_CASE(TheListOfTheTransportOrderStandsInTheWindowBesideTheWindowO
+             BOOST_TEST(side.frame.top >= panel.frame.top);
+             BOOST_TEST(side.frame.top > switchLayout.label.bottom);
+             BOOST_TEST(side.frame.bottom <= static_cast<int>(screen.y) - panels::SCREEN_MARGIN);
+-            BOOST_TEST_REQUIRE(side.tabs.size() == sidePanel::NUM_TABS);
+-            for(const sidePanel::TabBox& box : side.tabs)
+-            {
+-                const Position centre = box.rect.getOrigin() + Position(box.rect.getSize() / 2u);
+-                BOOST_TEST((sidePanel::getTabAt(side, centre) == box.tab));
+-                BOOST_TEST(box.rect.bottom <= side.content.top);
+-            }
+-            BOOST_TEST(!sidePanel::getTabAt(side, side.content.getOrigin()));
++            BOOST_TEST(side.heading.bottom <= side.content.top);
++            BOOST_TEST(side.standardButton.top >= side.content.bottom);
++            BOOST_TEST(side.standardButton.bottom < side.frame.bottom);
+ 
+             const transportOrder::Layout layout = transportOrder::getLayout(side.content, numEntries);
+             BOOST_TEST_REQUIRE(layout.rows.size() == numEntries);
+@@ -1317,53 +1309,121 @@ BOOST_AUTO_TEST_CASE(TheGroupsOfTheDistributionAreThoseOfTheDistributionWindow)
+     }
+ }
+ 
+-BOOST_AUTO_TEST_CASE(TheBarsOfTheDistributionStandInTheWindowAtTheRight)
++BOOST_AUTO_TEST_CASE(TheColumnsOfTheDistributionKeepTheOrderAndAreAsLowAsTheyCanBe)
+ {
+-    for(const Extent screen : {Extent(1280, 800), Extent(1024, 600), Extent(1828, 1028)})
++    BOOST_TEST(distribution::getColumnStarts({}, 3).empty());
++    BOOST_TEST((distribution::getColumnStarts({5, 5}, 3) == std::vector<unsigned>{0, 1}));
++    BOOST_TEST((distribution::getColumnStarts({1, 1, 1, 1, 1, 1}, 3) == std::vector<unsigned>{0, 2, 4}));
++    // A high group stands alone, the low ones share the other columns
++    BOOST_TEST((distribution::getColumnStarts({9, 2, 2, 2, 2}, 2) == std::vector<unsigned>{0, 1}));
++    BOOST_TEST((distribution::getColumnStarts({2, 2, 9, 2, 2}, 3) == std::vector<unsigned>{0, 2, 3}));
++}
++
++BOOST_AUTO_TEST_CASE(TheWindowOfTheDistributionShowsAllGroupsAtOnce)
++{
++    const std::vector<distribution::Group> all = distribution::getGroups([](BuildingType) { return false; });
++    size_t numEntries = 0;
++    for(const distribution::Group& group : all)
++        numEntries += group.entries.size();
++    // From the small screen to 4K with the interface at 210 percent, with and without a window of a view at the left
++    for(const Extent screen : {Extent(1280, 800), Extent(1828, 1028)})
+     {
+-        const unsigned mostEntries = 6;
+-        const sidePanel::Layout side =
+-          sidePanel::getLayout(screen, std::max(distribution::getHeight(mostEntries), transportOrder::getHeight(15)));
+-        BOOST_TEST(side.frame.bottom < static_cast<int>(screen.y));
+-        BOOST_TEST(side.standardButton.top >= side.content.bottom);
+-        BOOST_TEST(side.standardButton.bottom < side.frame.bottom);
+-        const distribution::Layout layout = distribution::getLayout(side.content, 8, mostEntries);
+-        BOOST_TEST_REQUIRE(layout.groupBoxes.size() == 8u);
+-        for(unsigned i = 0; i < layout.groupBoxes.size(); i++)
+-        {
+-            const Rect& box = layout.groupBoxes[i];
+-            BOOST_TEST(box.right <= side.content.right);
+-            BOOST_TEST((distribution::getGroupAt(layout, box.getOrigin() + Position(box.getSize() / 2u)) == i));
+-        }
+-        BOOST_TEST_REQUIRE(layout.bars.size() == mostEntries);
+-        for(unsigned i = 0; i < mostEntries; i++)
+-        {
+-            const Rect& bar = layout.bars[i];
+-            BOOST_TEST(bar.bottom <= side.content.bottom);
+-            BOOST_TEST(bar.right <= side.content.right);
+-            const Position centre = bar.getOrigin() + Position(bar.getSize() / 2u);
+-            BOOST_TEST((distribution::getBarAt(layout, centre) == i));
+-            BOOST_TEST(distribution::getValueAt(bar, bar.left) == 0u);
+-            BOOST_TEST(distribution::getValueAt(bar, bar.right) == distribution::MAX_VALUE);
+-            BOOST_TEST(distribution::getValueAt(bar, centre.x) == distribution::MAX_VALUE / 2u);
+-            BOOST_TEST(distribution::getValueAt(bar, bar.left - 100) == 0u);
+-            BOOST_TEST(distribution::getValueAt(bar, bar.right + 100) == distribution::MAX_VALUE);
+-        }
+-        // The name at the left of a bar does not set it
+-        BOOST_TEST(!distribution::getBarAt(layout, layout.rows.front().getOrigin()));
+-        // The value in percent stands in its row between the name and the bar
+-        BOOST_TEST_REQUIRE(layout.percents.size() == mostEntries);
+-        for(unsigned i = 0; i < mostEntries; i++)
++        const int goodsRight = goodsPanel::getLayout(screen).frame.right;
++        const farView::switcher::Layout switchLayout = farView::switcher::getLayout(screen.x);
++        for(const std::optional<int> leftRight : {std::optional<int>(), std::optional<int>(goodsRight)})
+         {
+-            const Rect& percent = layout.percents[i];
+-            BOOST_TEST(percent.left > layout.rows[i].left);
+-            BOOST_TEST(percent.right < layout.bars[i].left);
+-            BOOST_TEST(percent.top >= layout.rows[i].top);
+-            BOOST_TEST(percent.bottom <= layout.rows[i].bottom);
++            const distribution::Layout layout = distribution::getLayout(screen, all, leftRight);
++            const Rect& frame = layout.frame;
++            BOOST_TEST(frame.left >= panels::SCREEN_MARGIN);
++            BOOST_TEST(frame.right <= static_cast<int>(screen.x) - panels::SCREEN_MARGIN);
++            BOOST_TEST(frame.top > switchLayout.label.bottom);
++            BOOST_TEST(frame.bottom <= static_cast<int>(screen.y) - panels::SCREEN_MARGIN);
++            if(leftRight)
++                BOOST_TEST(frame.left == *leftRight + panels::GAP);
++            // The cross in the top left corner, the name at its right, the button under the groups
++            BOOST_TEST(layout.closeButton.left < frame.left + panels::CLOSE_SIZE);
++            BOOST_TEST(layout.closeButton.top >= frame.top);
++            BOOST_TEST(layout.heading.left >= layout.closeButton.right);
++            BOOST_TEST(layout.heading.right <= frame.right);
++            BOOST_TEST(layout.standardButton.bottom < frame.bottom);
++            BOOST_TEST_REQUIRE(layout.blocks.size() == all.size());
++            size_t numBars = 0;
++            for(size_t g = 0; g < all.size(); g++)
++            {
++                const distribution::Block& block = layout.blocks[g];
++                BOOST_TEST((block.good == all[g].good));
++                BOOST_TEST((block.entries == all[g].entries));
++                BOOST_TEST(block.heading.top > layout.heading.bottom);
++                BOOST_TEST_REQUIRE(block.bars.size() == block.entries.size());
++                BOOST_TEST_REQUIRE(block.percents.size() == block.entries.size());
++                for(size_t i = 0; i < block.bars.size(); i++)
++                {
++                    const Rect& bar = block.bars[i];
++                    BOOST_TEST(bar.right <= frame.right);
++                    BOOST_TEST(bar.bottom <= layout.standardButton.top);
++                    const Position centre = bar.getOrigin() + Position(bar.getSize() / 2u);
++                    const std::optional<distribution::BarHit> hit = distribution::getBarAt(layout, centre);
++                    BOOST_TEST_REQUIRE(hit.has_value());
++                    BOOST_TEST(hit->entry == block.entries[i]);
++                    BOOST_TEST(distribution::getValueAt(hit->bar, bar.left) == 0u);
++                    BOOST_TEST(distribution::getValueAt(hit->bar, bar.right) == distribution::MAX_VALUE);
++                    BOOST_TEST(distribution::getValueAt(hit->bar, centre.x) == distribution::MAX_VALUE / 2u);
++                    BOOST_TEST(distribution::getValueAt(bar, bar.left - 100) == 0u);
++                    BOOST_TEST(distribution::getValueAt(bar, bar.right + 100) == distribution::MAX_VALUE);
++                    // The value in percent between the name and the bar
++                    const Rect& percent = block.percents[i];
++                    BOOST_TEST(percent.left > block.rows[i].left);
++                    BOOST_TEST(percent.right < bar.left);
++                    // The name at the left of a bar does not set it
++                    BOOST_TEST(!distribution::getBarAt(layout, block.rows[i].getOrigin()));
++                    numBars++;
++                }
++                // No two groups overlap
++                for(size_t o = 0; o < g; o++)
++                {
++                    const distribution::Block& other = layout.blocks[o];
++                    const bool isApart = other.rows.back().bottom <= block.heading.top
++                                         || other.rows.back().right <= block.heading.left
++                                         || block.rows.back().right <= other.heading.left;
++                    BOOST_TEST(isApart);
++                }
++            }
++            BOOST_TEST(numBars == numEntries);
+         }
+     }
+ }
+ 
++BOOST_AUTO_TEST_CASE(TheButtonOfTheDistributionAtTheSwitchOpensItsWindowInsteadOfTheTransport)
++{
++    const farView::switcher::Layout layout = farView::switcher::getLayout(1280);
++    const Rect& button = layout.distribution;
++    BOOST_TEST(button.left > layout.next.right);
++    BOOST_TEST(button.top == layout.next.top);
++    BOOST_TEST((farView::switcher::getHit(layout, button.getOrigin() + Position(button.getSize() / 2u))
++                == farView::switcher::Hit::Distribution));
++    BOOST_TEST(!distribution::isOpen());
++    sidePanel::setOpen(true);
++    distribution::setOpen(true);
++    BOOST_TEST(!sidePanel::isOpen());
++    sidePanel::setOpen(true);
++    BOOST_TEST(!distribution::isOpen());
++    sidePanel::setOpen(false);
++    // Shown with the switch of the views, in every view
++    distribution::setOpen(true);
++    reg::set(reg::Key::far_view, 1);
++    for(const farView::View view : farView::ALL_VIEWS)
++    {
++        choose(view);
++        BOOST_TEST(farView::switcher::isShown());
++        BOOST_TEST(distribution::isShown());
++    }
++    reg::set(reg::Key::far_view_sites, 0);
++    BOOST_TEST(!distribution::isShown());
++    distribution::setOpen(false);
++    BOOST_TEST(!distribution::isShown());
++    reset();
++}
++
+ BOOST_AUTO_TEST_CASE(EachBarShowsItsValueInPercentAsTheDistributionWindow)
+ {
+     // The bars of the distribution window write position * 100 / maximum on themselves (ctrlProgress)

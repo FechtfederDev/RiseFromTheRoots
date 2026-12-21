@@ -1,0 +1,377 @@
+From e3cc5a3f2a415911db03e9f6cf6e9f58a12dc25a Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 102/677] Graphics mod: cloud shadows drifting over the world
+
+Large soft patches of shade drift slowly with the wind over the whole
+world (terrain, buildings, trees, figures), not over the interface. The
+clouds themselves are not drawn. Module graphicsMod/clouds/CloudShadow:
+a full screen pass multiplied onto the world, two layers of periodic
+gradient noise in world coordinates on the ground plane, repeating with
+the map, drifting in the direction of the gusts of the ground
+decoration. Real time as clock, the time of the game with reproducible
+frames; setting cloud_shadow_still holds the clouds at time 0.
+
+Settings cloud_shadow (0 off, 1 subtle, 2 stronger, default 1, part of
+the new look) and cloud_shadow_still (internal). With 0 nothing
+changes.
+
+Co-Authored-By: Rise from the Roots <noreply@invalid>
+---
+ .../graphicsMod/clouds/CloudShadow.cpp        | 173 ++++++++++++++++++
+ .../graphicsMod/clouds/CloudShadow.frag.glsl  |  69 +++++++
+ libs/s25main/graphicsMod/clouds/CloudShadow.h |  71 +++++++
+ libs/s25main/graphicsMod/light/switches.inc   |   6 +
+ 4 files changed, 319 insertions(+)
+ create mode 100644 libs/s25main/graphicsMod/clouds/CloudShadow.cpp
+ create mode 100644 libs/s25main/graphicsMod/clouds/CloudShadow.frag.glsl
+ create mode 100644 libs/s25main/graphicsMod/clouds/CloudShadow.h
+
+diff --git a/libs/s25main/graphicsMod/clouds/CloudShadow.cpp b/libs/s25main/graphicsMod/clouds/CloudShadow.cpp
+new file mode 100644
+index 000000000..cf90d1611
+--- /dev/null
++++ b/libs/s25main/graphicsMod/clouds/CloudShadow.cpp
+@@ -0,0 +1,173 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "graphicsMod/clouds/CloudShadow.h"
++#include "RTTR_Assert.h"
++#include "graphicsMod/GameTime.h"
++#include "graphicsMod/Register.h"
++#include "graphicsMod/core/DevConfig.h"
++#include "graphicsMod/core/Fallback.h"
++#include "graphicsMod/core/GlContext.h"
++#include "graphicsMod/core/GlHandle.h"
++#include "graphicsMod/core/GlProgram.h"
++#include "graphicsMod/core/Glsl.h"
++#include "graphicsMod/core/MathHelpers.h"
++#include "graphicsMod/frame/FrameContext.h"
++#include "s25util/Log.h"
++#include <glad/glad.h>
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <stdexcept>
++
++namespace graphicsMod::cloudShadow {
++
++namespace {
++    struct Gl
++    {
++        bool tried = false;
++        gl::Program program;
++        GLint worldCenter = -1, screenCenter = -1, worldPerScreen = -1, mapInvSize = -1, cells = -1, driftLarge = -1,
++              driftSmall = -1, strength = -1;
++    };
++
++    void releaseGl(bool /*contextCurrent*/);
++
++    Gl& gl()
++    {
++        static Gl g;
++        static const bool registered = (glContext::addReleaser(releaseGl), true);
++        (void)registered;
++        return g;
++    }
++
++    void releaseGl(bool /*contextCurrent*/) { gl() = Gl(); }
++
++    // The full screen quad of the object shadows
++    const graphicsMod::glsl::Source VERTEX_SHADER("light/ObjectShadow.vert.glsl");
++    const graphicsMod::glsl::Source FRAGMENT_SHADER("clouds/CloudShadow.frag.glsl");
++
++    /// The small layer: cells of half the size, a little slower and a little off the wind, so the patches change
++    /// their shape while they drift (both directions as on the screen)
++    constexpr float SMALL_SPEED_SHARE = 0.7f;
++    constexpr float SMALL_TURN_RAD = 0.35f;
++
++    /// Sets the program up on first use; false if it is not available
++    bool ensureProgram(Gl& g)
++    {
++        if(g.tried)
++            return g.program.isValid();
++        g.tried = true;
++        try
++        {
++            fallback::require(glCreateShader && glUseProgram, "OpenGL 2.0 functions are missing");
++            g.program = glProgram::build(VERTEX_SHADER, FRAGMENT_SHADER, "cloud shadow shader", "cloud shadow shader",
++                                         "cloud shadow program");
++        } catch(const std::exception& e)
++        {
++            reg::fail(reg::Key::cloud_shadow, e.what());
++            LOG.write("Cloud shadows are not available: %1%\n") % e.what();
++            return false;
++        }
++        const GLuint program = g.program.get();
++        g.worldCenter = glGetUniformLocation(program, "worldCenter");
++        g.screenCenter = glGetUniformLocation(program, "screenCenter");
++        g.worldPerScreen = glGetUniformLocation(program, "worldPerScreen");
++        g.mapInvSize = glGetUniformLocation(program, "mapInvSize");
++        g.cells = glGetUniformLocation(program, "cells");
++        g.driftLarge = glGetUniformLocation(program, "driftLarge");
++        g.driftSmall = glGetUniformLocation(program, "driftSmall");
++        g.strength = glGetUniformLocation(program, "strength");
++        return true;
++    }
++
++    unsigned getLevel() { return static_cast<unsigned>(reg::value(reg::Key::cloud_shadow)); }
++
++    /// Seconds of the wall clock since the first frame with clouds
++    double getRealSeconds()
++    {
++        using Clock = std::chrono::steady_clock;
++        static const Clock::time_point start = Clock::now();
++        return std::chrono::duration<double>(Clock::now() - start).count();
++    }
++
++    PointF rotate(const PointF& v, float angle)
++    {
++        const float c = std::cos(angle), s = std::sin(angle);
++        return PointF((c * v.x) - (s * v.y), (s * v.x) + (c * v.y));
++    }
++} // namespace
++
++static_assert(static_cast<int>(MAX_LEVEL) == reg::entry(reg::Key::cloud_shadow).maxValue);
++
++float getStrength(unsigned level)
++{
++    // Share of the light taken away under a full cloud (linear light): about 15 and 25 percent darker on the screen
++    constexpr float strengths[MAX_LEVEL + 1] = {0.f, 0.3f, 0.47f};
++    return strengths[std::min(level, MAX_LEVEL)];
++}
++
++unsigned getCells(float mapPx, float cellPx)
++{
++    RTTR_Assert(cellPx > 0.f);
++    return std::max(1u, static_cast<unsigned>(std::lround(std::max(mapPx, 0.f) / cellPx)));
++}
++
++PointF getDrift(double seconds, const PointF& velocity, const PointF& mapSize)
++{
++    RTTR_Assert(mapSize.x > 0.f && mapSize.y > 0.f);
++    return PointF(static_cast<float>(math::wrapPeriod(seconds * velocity.x, static_cast<double>(mapSize.x))),
++                  static_cast<float>(math::wrapPeriod(seconds * velocity.y, static_cast<double>(mapSize.y))));
++}
++
++double getSeconds()
++{
++    if(reg::value(reg::Key::cloud_shadow_still) != 0)
++        return 0.;
++    return devConfig::isReproducible() ? gameTime::getSeconds() : getRealSeconds();
++}
++
++bool isWanted()
++{
++    return getLevel() > 0 && !reg::isFailed(reg::Key::cloud_shadow);
++}
++
++void apply(const View& view, unsigned width, unsigned height)
++{
++    if(!isWanted() || !width || !height || view.mapSize.x <= 0.f || view.mapSize.y <= 0.f || view.screenPerWorld <= 0.f)
++        return;
++    Gl& g = gl();
++    if(!ensureProgram(g))
++        return;
++    const double seconds = getSeconds();
++    const PointF wind = WIND_DIRECTION * WIND_SPEED_PX;
++    const PointF driftLarge = getDrift(seconds, wind, view.mapSize);
++    const PointF driftSmall = getDrift(seconds, rotate(wind, SMALL_TURN_RAD) * SMALL_SPEED_SHARE, view.mapSize);
++    glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_VIEWPORT_BIT);
++    glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
++    glDisable(GL_ALPHA_TEST);
++    glEnable(GL_BLEND);
++    // Destination times the factor of the shader
++    glBlendFunc(GL_DST_COLOR, GL_ZERO);
++    glUseProgram(g.program.get());
++    glUniform2f(g.worldCenter, view.worldCenter.x, view.worldCenter.y);
++    glUniform2f(g.screenCenter, view.screenCenter.x, view.screenCenter.y);
++    glUniform1f(g.worldPerScreen, 1.f / view.screenPerWorld);
++    glUniform2f(g.mapInvSize, 1.f / view.mapSize.x, 1.f / view.mapSize.y);
++    glUniform2f(g.cells, static_cast<float>(getCells(view.mapSize.x, CELL_PX)),
++                static_cast<float>(getCells(view.mapSize.y * frame::GROUND_Y_SCALE, CELL_PX)));
++    glUniform2f(g.driftLarge, driftLarge.x, driftLarge.y);
++    glUniform2f(g.driftSmall, driftSmall.x, driftSmall.y);
++    glUniform1f(g.strength, getStrength(getLevel()));
++    glBegin(GL_QUADS);
++    glVertex2f(-1.f, -1.f);
++    glVertex2f(1.f, -1.f);
++    glVertex2f(1.f, 1.f);
++    glVertex2f(-1.f, 1.f);
++    glEnd();
++    glUseProgram(0);
++    glPopAttrib();
++}
++
++} // namespace graphicsMod::cloudShadow
+diff --git a/libs/s25main/graphicsMod/clouds/CloudShadow.frag.glsl b/libs/s25main/graphicsMod/clouds/CloudShadow.frag.glsl
+new file mode 100644
+index 000000000..1b923e2f2
+--- /dev/null
++++ b/libs/s25main/graphicsMod/clouds/CloudShadow.frag.glsl
+@@ -0,0 +1,69 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#version 120
++#include "core/glsl/noise.glsl"
++uniform vec2 worldCenter;    // world pixel at the centre of the view
++uniform vec2 screenCenter;   // centre of the view in pixels of the framebuffer (y up)
++uniform float worldPerScreen;
++uniform vec2 mapInvSize;     // 1 / size of the map in world pixels
++uniform vec2 cells;          // cells of the large layer along the map (ground plane)
++uniform vec2 driftLarge;     // shift of the layers with the wind (world pixels, wrapped into the map)
++uniform vec2 driftSmall;
++uniform float strength;      // darkening in linear light under a full cloud
++// Share of the darkening per colour: the blue light of the sky still falls into the shade
++const vec3 TINT = vec3(1.0, 0.97, 0.88);
++// Weight of the small layer in the pattern
++const float SMALL_SHARE = 0.35;
++// Octaves of a layer, each half the size and weight of the one before
++const int OCTAVES = 4;
++// Cloud cover: the pattern (about -0.6 .. 0.6) from COVER_FROM is shade, full from COVER_TO (soft edges)
++const float COVER_FROM = -0.03;
++const float COVER_TO = 0.17;
++
++// Gradient noise in about [-0.7, 0.7] whose lattice repeats every period cells (whole numbers)
++float periodicNoise(vec2 p, vec2 period)
++{
++    vec2 i = floor(p);
++    vec2 f = p - i;
++    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
++    float a00 = 6.2831853 * hashUnit(mod(i, period));
++    float a10 = 6.2831853 * hashUnit(mod(i + vec2(1.0, 0.0), period));
++    float a01 = 6.2831853 * hashUnit(mod(i + vec2(0.0, 1.0), period));
++    float a11 = 6.2831853 * hashUnit(mod(i + vec2(1.0, 1.0), period));
++    float n00 = dot(vec2(cos(a00), sin(a00)), f);
++    float n10 = dot(vec2(cos(a10), sin(a10)), f - vec2(1.0, 0.0));
++    float n01 = dot(vec2(cos(a01), sin(a01)), f - vec2(0.0, 1.0));
++    float n11 = dot(vec2(cos(a11), sin(a11)), f - vec2(1.0, 1.0));
++    return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
++}
++
++// Sum of OCTAVES octaves at p (cells of the first octave), repeating every period cells
++float layer(vec2 p, vec2 period)
++{
++    float sum = 0.0;
++    float weight = 0.5;
++    for(int k = 0; k < OCTAVES; k++)
++    {
++        // (a whole offset per octave keeps the lattice of the octaves apart without breaking the period)
++        sum += weight * periodicNoise(p + vec2(float(k) * 17.0, float(k) * 31.0), period);
++        p *= 2.0;
++        period *= 2.0;
++        weight *= 0.5;
++    }
++    return sum / (1.0 - weight * 2.0);
++}
++
++void main()
++{
++    // World pixel of this fragment: the screen y of the world runs down
++    vec2 world = worldCenter + vec2(1.0, -1.0) * (gl_FragCoord.xy - screenCenter) * worldPerScreen;
++    float large = layer((world + driftLarge) * mapInvSize * cells, cells);
++    float small = layer((world + driftSmall) * mapInvSize * cells * 2.0, cells * 2.0);
++    float cloud = (1.0 - SMALL_SHARE) * large + SMALL_SHARE * small;
++    float shade = smoothstep(COVER_FROM, COVER_TO, cloud);
++    vec3 factor = vec3(1.0) - strength * shade * TINT;
++    // The image is in sRGB: this factor darkens in linear light
++    gl_FragColor = vec4(pow(factor, vec3(1.0 / 2.2)), 1.0);
++}
+diff --git a/libs/s25main/graphicsMod/clouds/CloudShadow.h b/libs/s25main/graphicsMod/clouds/CloudShadow.h
+new file mode 100644
+index 000000000..0b1f67e38
+--- /dev/null
++++ b/libs/s25main/graphicsMod/clouds/CloudShadow.h
+@@ -0,0 +1,71 @@
++// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include "Point.h"
++
++/// Shadows of clouds (graphics mod): large soft patches of shade that drift slowly with the wind over the whole world,
++/// the terrain as well as buildings, trees and figures, but not over the interface. The clouds themselves are not
++/// drawn, they would hide the game.
++///
++/// The pattern is a soft noise in world coordinates (the ground plane: screen y of the map times
++/// frame::GROUND_Y_SCALE), so it stays fixed to the world while the view scrolls or zooms. It repeats with the map, so
++/// it continues without a seam where the map wraps. Two layers drift with the wind at different speeds, so the patches
++/// change their shape slowly while they move. The clock is the real time (the clouds move on while the game is
++/// paused); with reproducible frames (devConfig::isReproducible) the time of the game, so every capture shows the same
++/// clouds; setting "cloud_shadow_still" holds them at time 0 (measurements of flicker).
++///
++/// The pass is a full screen quad multiplied onto the world (blending, no copy of the image) after the shadows of the
++/// objects, before the passes of the world look. The darkening is limited, so the colours of the players stay
++/// readable, and a little less in blue (the light of the sky still falls into the shade).
++///
++/// Display only: no game state, only while the world look is shown and the switch (setting "cloud_shadow") is on.
++/// Without it, nothing changes.
++namespace graphicsMod::cloudShadow {
++
++/// Setting "cloud_shadow": 0 off, 1 subtle, 2 stronger
++constexpr unsigned MAX_LEVEL = 2;
++/// Darkening in linear light under a full cloud for a level (0 for level 0)
++float getStrength(unsigned level);
++
++/// Size of a cell of the large layer of the pattern on the ground (world pixels): a patch of shade is about half of it,
++/// so at zoom 1 to 3 a few large patches cover parts of the view
++constexpr float CELL_PX = 1200.f;
++/// Speed of the large layer (world pixels per second along the ground); the small layer drifts slower
++constexpr float WIND_SPEED_PX = 30.f;
++/// Direction of the wind on the screen (x right, y down), unit length: the direction in which the gusts of the ground
++/// decoration run over the grass (their phase wave sin(t + dot(root, (0.045, 0.027))) travels against that vector)
++constexpr PointF WIND_DIRECTION(-0.857493f, -0.514496f);
++
++/// Number of cells of a layer along a side of the map of mapPx world pixels: about mapPx / cellPx, at least 1, so the
++/// pattern repeats exactly with the map
++unsigned getCells(float mapPx, float cellPx);
++/// Shift of a layer drifting with velocity (world pixels per second) after seconds, wrapped into the map
++/// [0, mapSize); in double, so a long session keeps its precision
++PointF getDrift(double seconds, const PointF& velocity, const PointF& mapSize);
++/// Time of the clouds in seconds (see above)
++double getSeconds();
++
++/// Where the world is on the screen in the frame drawn now
++struct View
++{
++    /// World pixel at the centre of the view (GameWorldView offset plus half its size)
++    PointF worldCenter;
++    /// Centre of the view in pixels of the framebuffer (x right, y up)
++    PointF screenCenter;
++    /// Screen pixels per world pixel (zoom times the DPI scale)
++    float screenPerWorld = 1.f;
++    /// Size of the map in world pixels
++    PointF mapSize;
++};
++
++/// True if the next frame wants the pass: switched on and not failed
++bool isWanted();
++
++/// worldLook::DrawScope::finish: multiplies the cloud shadows onto the world just drawn into the bound framebuffer of
++/// width x height pixels (viewport at 0, 0). Does nothing if switched off or unavailable.
++void apply(const View& view, unsigned width, unsigned height);
++
++} // namespace graphicsMod::cloudShadow
+diff --git a/libs/s25main/graphicsMod/light/switches.inc b/libs/s25main/graphicsMod/light/switches.inc
+index 0e09f5751..3f0b6a083 100644
+--- a/libs/s25main/graphicsMod/light/switches.inc
++++ b/libs/s25main/graphicsMod/light/switches.inc
+@@ -13,6 +13,12 @@ GM_SWITCH(cast_shadow, Light, false, true, 0, 3, 0, 3, 3, Switch, Accepted, "202
+ GM_SWITCH(object_shadow, Light, false, true, 0, 3, 0, 3, 3, Switch, Accepted, "2026-10-24",
+           gettext_noop("Light & shadow"), gettext_noop("Shadows"), gettext_noop("Shadows"), "",
+           gettext_noop("Objects shade each other (0 off, G-buffer)"))
++GM_SWITCH(cloud_shadow, Light, false, true, 0, 2, 0x07, 1, 1, Stages, Accepted, "2026-11-08",
++          gettext_noop("Light & shadow"), gettext_noop("Shadows"), gettext_noop("Cloud shadows"), "",
++          gettext_noop("Shadows of clouds drifting over the world (0 off, 1 subtle, 2 stronger)"))
++GM_SWITCH(cloud_shadow_still, Light, false, false, 0, 1, 0, 0, 0, Internal, Accepted, "2026-11-08",
++          gettext_noop("Light & shadow"), gettext_noop("Shadows"), gettext_noop("Cloud shadows: fine values"),
++          "cloud_shadow", gettext_noop("Cloud shadows: clouds stand still (measurements)"))
+ GM_SWITCH(cast_shadow_strength, Light, false, true, 0, 4, 0x1c, 3, 3, Stages, Accepted, "2026-10-24",
+           gettext_noop("Light & shadow"), gettext_noop("Shadows"), gettext_noop("Shadows"), "cast_shadow",
+           gettext_noop("Cast shadows: darkness (0 preset)"))

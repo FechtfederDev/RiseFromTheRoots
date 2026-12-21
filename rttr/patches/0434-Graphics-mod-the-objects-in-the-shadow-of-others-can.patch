@@ -1,0 +1,280 @@
+From a74c4782b4d3cd6f1207c53827ffda0c47e21199 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 434/677] Graphics mod: the objects in the shadow of others can
+ be drawn sorted by texture, one call per texture instead of one per sprite,
+ the later sprite in front by depth (prototype)
+
+---
+ libs/s25main/graphicsMod/CastShadow.cpp       | 115 ++++++++++++++----
+ .../light/CastShadow.receive.vert.glsl        |   4 +
+ 2 files changed, 95 insertions(+), 24 deletions(-)
+
+diff --git a/libs/s25main/graphicsMod/CastShadow.cpp b/libs/s25main/graphicsMod/CastShadow.cpp
+index 287bd3798..a43d90d85 100644
+--- a/libs/s25main/graphicsMod/CastShadow.cpp
++++ b/libs/s25main/graphicsMod/CastShadow.cpp
+@@ -205,12 +205,14 @@ namespace {
+         gl::Program heightProgram, receiveProgram;
+         GLint heightTex = -1, heightGround = -1, heightGroundOn = -1, heightAlphaMin = -1;
+         GLint rcvTex = -1, rcvAlphaMin = -1, rcvHeight = -1, rcvHeightScale = -1, rcvDarknessScale = -1, rcvMargin = -1,
+-              rcvRamp = -1;
++              rcvRamp = -1, rcvDepthOn = -1;
+         GLint compReceivedOn = -1, compReceived = -1;
+         /// casterHeight: per place the highest caster whose shadow ends there (r its length, g its darkness), kept by
+         /// the depth casterDepth; heightBlurB: the same blurred at half size
+         gl::Texture casterHeight, receivedShadow, heightBlurA, heightBlurB;
+         gl::Framebuffer casterHeightFbo, receivedShadowFbo, heightBlurAFbo, heightBlurBFbo;
++        /// receivedShadow with the depth buffer casterDepth (the visible sprites drawn sorted, in front by depth)
++        gl::Framebuffer receivedDepthFbo;
+         gl::Renderbuffer casterDepth;
+         int receiveWidth = 0, receiveHeight = 0;
+     };
+@@ -261,6 +263,9 @@ namespace {
+         std::vector<Quad> seen;
+         std::vector<ReceiveVertex> receiveVertices;
+         std::vector<ReceiveRun> receiveRuns;
++        /// Drawn sorted (receiveBatch): per vertex of receiveVertices the depth of its sprite, the sprites sorted
++        std::vector<GLfloat> receiveDepths;
++        std::vector<unsigned> seenOrder;
+         /// getReceivedTexture holds the shadow on the objects of this frame
+         bool hasReceived = false;
+         /// The alpha of the snapshot of the ground takes on the effects of this frame (getEffectCover)
+@@ -293,7 +298,8 @@ namespace {
+     {
+         for(gl::Framebuffer* fbo :
+             {&gl.sharpFbo, &gl.blurAFbo, &gl.blurBFbo, &gl.groundFbo, &gl.buildingSharpFbo, &gl.buildingBlurAFbo,
+-             &gl.buildingBlurBFbo, &gl.casterHeightFbo, &gl.receivedShadowFbo, &gl.heightBlurAFbo, &gl.heightBlurBFbo})
++             &gl.buildingBlurBFbo, &gl.casterHeightFbo, &gl.receivedShadowFbo, &gl.receivedDepthFbo, &gl.heightBlurAFbo,
++             &gl.heightBlurBFbo})
+             fbo->reset();
+         for(gl::Texture* texture :
+             {&gl.ground, &gl.frame, &gl.sharp, &gl.blurA, &gl.blurB, &gl.buildingSharp, &gl.buildingBlurA,
+@@ -495,6 +501,7 @@ namespace {
+                 gl.rcvMargin = glGetUniformLocation(program, "uMargin");
+                 gl.rcvRamp = glGetUniformLocation(program, "uRamp");
+                 gl.rcvDarknessScale = glGetUniformLocation(program, "uDarknessScale");
++                gl.rcvDepthOn = glGetUniformLocation(program, "uDepthOn");
+             } catch(const std::exception& e)
+             {
+                 gl.heightProgram.reset();
+@@ -527,6 +534,11 @@ namespace {
+                                           glFramebuffer::RENDERBUFFER, gl.casterDepth.get());
+             if(!gl.fb.isComplete("cast shadow height"))
+                 throw std::runtime_error("cast shadow: height buffer incomplete");
++            gl.receivedDepthFbo = makeFramebuffer(gl.fb, gl.receivedShadow.get());
++            gl.fb.framebufferRenderbuffer(glFramebuffer::FRAMEBUFFER, glFramebuffer::DEPTH_ATTACHMENT,
++                                          glFramebuffer::RENDERBUFFER, gl.casterDepth.get());
++            if(!gl.fb.isComplete("cast shadow received"))
++                throw std::runtime_error("cast shadow: buffer of the received shadow incomplete");
+             gl.receiveWidth = gl.width;
+             gl.receiveHeight = gl.height;
+         } catch(const std::exception& e)
+@@ -542,6 +554,10 @@ namespace {
+ 
+     unsigned fine(unsigned value) { return std::min(value, MAX_FINE); }
+ 
++    /// Setting "cast_shadow_receive_batch": the receive pass draws the visible sprites sorted by texture (a call per
++    /// texture instead of one per sprite), the later in front of the earlier by the depth of its place in the order
++    bool isReceiveBatched() { return reg::value(reg::Key::cast_shadow_receive_batch) != 0; }
++
+     // getEffectCover: the alpha of the effects into that of the snapshot of the ground (cleared when the objects began)
+     void bindCover()
+     {
+@@ -1051,6 +1067,28 @@ namespace {
+         }
+     }
+ 
++    /// order: the indices of keys sorted by them, equal ones in the order of their index (as a stable sort): counting
++    /// sort over the bytes of the key, the lowest byte first (sorted: room for the passes)
++    void sortByKeys(const std::vector<uint64_t>& keys, const uint64_t maxKey, std::vector<unsigned>& order,
++                    std::vector<unsigned>& sorted)
++    {
++        const size_t n = keys.size();
++        order.resize(n);
++        std::iota(order.begin(), order.end(), 0u);
++        sorted.resize(n);
++        for(unsigned shift = 0; shift < 64 && (maxKey >> shift) != 0; shift += 8)
++        {
++            std::array<size_t, 257> start{};
++            for(const unsigned i : order)
++                start[((keys[i] >> shift) & 0xFF) + 1]++;
++            for(size_t b = 1; b < start.size(); b++)
++                start[b] += start[b - 1];
++            for(const unsigned i : order)
++                sorted[start[(keys[i] >> shift) & 0xFF]++] = i;
++            order.swap(sorted);
++        }
++    }
++
+     /// s.order: the indices of the quads sorted by buffer (those of the buildings last), texture and pad, quads of
+     /// equal ones in the order they were collected (as a stable sort): counting sort over the bytes of the key, the
+     /// lowest byte first
+@@ -1066,20 +1104,7 @@ namespace {
+                             | (static_cast<uint64_t>(q.texture) << 1u) | (q.pad ? 1u : 0u);
+             maxKey = std::max(maxKey, s.sortKeys[i]);
+         }
+-        s.order.resize(n);
+-        std::iota(s.order.begin(), s.order.end(), 0u);
+-        s.sorted.resize(n);
+-        for(unsigned shift = 0; shift < 64 && (maxKey >> shift) != 0; shift += 8)
+-        {
+-            std::array<size_t, 257> start{};
+-            for(const unsigned i : s.order)
+-                start[((s.sortKeys[i] >> shift) & 0xFF) + 1]++;
+-            for(size_t b = 1; b < start.size(); b++)
+-                start[b] += start[b - 1];
+-            for(const unsigned i : s.order)
+-                s.sorted[start[(s.sortKeys[i] >> shift) & 0xFF]++] = i;
+-            s.order.swap(s.sorted);
+-        }
++        sortByKeys(s.sortKeys, maxKey, s.order, s.sorted);
+     }
+ 
+     /// Width of a sprite at least (a pixel): the place a vertex lands on in it is divided by the width
+@@ -1256,7 +1281,7 @@ namespace {
+     /// Appends the vertices of a visible sprite for the receive pass: the rows above its foot (per strip of the foot
+     /// line of a body) with the place their sun ray meets the ground as the silhouette is sheared, the rows below it
+     /// in place at the height 0
+-    void addSeen(std::vector<ReceiveVertex>& out, const Quad& q, const Params& p)
++    void addSeen(std::vector<ReceiveVertex>& out, const Quad& q, const Params& p, const frame::Sun& sun)
+     {
+         const float left = q.v[0], right = q.v[4], top = q.v[1], bottom = q.v[3];
+         const float height = bottom - top;
+@@ -1265,7 +1290,6 @@ namespace {
+         const float u0 = q.tc[0], u1 = q.tc[4];
+         const float vTop = q.tc[1], vBottom = q.tc[3];
+         const float length = p.length * q.lengthScale;
+-        const frame::Sun sun = frame::getSun();
+         const auto vertex = [&](float t, float y, float footY) {
+             const float x = left + (right - left) * t;
+             const float h = std::max(footY - y, 0.f);
+@@ -1304,14 +1328,36 @@ namespace {
+     }
+ 
+     /// Vertices of the visible sprites in the order drawn, runs of the same texture and alpha test drawn together
+-    void buildReceiveVertices(State& s, const Params& p)
++    void buildReceiveVertices(State& s, const Params& p, const bool sorted)
+     {
+         s.receiveVertices.clear();
+         s.receiveRuns.clear();
+-        for(const Quad& q : s.seen)
++        s.receiveDepths.clear();
++        // Sorted: by texture and alpha test, the later sprite in front of the earlier by its depth
++        if(sorted)
++        {
++            s.sortKeys.resize(s.seen.size());
++            uint64_t maxKey = 0;
++            for(size_t i = 0; i < s.seen.size(); i++)
++            {
++                s.sortKeys[i] = (static_cast<uint64_t>(s.seen[i].texture) << 8u) | toByte(s.seen[i].alphaMin);
++                maxKey = std::max(maxKey, s.sortKeys[i]);
++            }
++            sortByKeys(s.sortKeys, maxKey, s.seenOrder, s.sorted);
++        } else
++        {
++            s.seenOrder.resize(s.seen.size());
++            std::iota(s.seenOrder.begin(), s.seenOrder.end(), 0u);
++        }
++        const auto count = static_cast<float>(s.seen.size() + 1);
++        const frame::Sun sun = frame::getSun();
++        for(const unsigned i : s.seenOrder)
+         {
++            const Quad& q = s.seen[i];
+             const size_t before = s.receiveVertices.size();
+-            addSeen(s.receiveVertices, q, p);
++            addSeen(s.receiveVertices, q, p, sun);
++            if(sorted)
++                s.receiveDepths.resize(s.receiveVertices.size(), 1.f - static_cast<float>(i + 1) / count);
+             const auto added = static_cast<unsigned>((s.receiveVertices.size() - before) / QUAD_VERTICES);
+             if(!added)
+                 continue;
+@@ -1411,10 +1457,12 @@ namespace {
+     void drawReceived(State& s, const Params& p, const GLuint heights, const float scale)
+     {
+         Gl& gl = s.gl;
++        const bool sorted = isReceiveBatched();
+         {
+             const frameProfile::Scope profileBuild(frameProfile::ShadowReceiveBuild);
+-            buildReceiveVertices(s, p);
++            buildReceiveVertices(s, p, sorted);
+         }
++        const GLuint target = sorted ? gl.receivedDepthFbo.get() : gl.receivedShadowFbo.get();
+         if(s.hasCover)
+         {
+             // The cover of the effects from the snapshot of the ground into the alpha, the colour cleared
+@@ -1423,18 +1471,30 @@ namespace {
+             glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, gl.width, gl.height);
+             glBindTexture(GL_TEXTURE_2D, 0);
+             VIDEODRIVER.bindTexture(0);
+-            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.receivedShadowFbo.get());
++            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, target);
+             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+             clearBuffer(GL_COLOR_BUFFER_BIT);
+             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         } else
+         {
+-            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, gl.receivedShadowFbo.get());
++            gl.fb.bindFramebuffer(glFramebuffer::FRAMEBUFFER, target);
+             clearBuffer(GL_COLOR_BUFFER_BIT);
+         }
+         s.hasReceived = true;
+         if(s.receiveVertices.empty())
+             return;
++        if(sorted)
++        {
++            glPushAttrib(GL_DEPTH_BUFFER_BIT);
++            glDepthMask(GL_TRUE);
++            clearBuffer(GL_DEPTH_BUFFER_BIT);
++            glEnable(GL_DEPTH_TEST);
++            glDepthFunc(GL_LESS);
++            glClientActiveTexture(GL_TEXTURE2);
++            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
++            glTexCoordPointer(1, GL_FLOAT, 0, s.receiveDepths.data());
++            glClientActiveTexture(GL_TEXTURE0);
++        }
+         // (the alpha keeps the cover of the effects)
+         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+         constexpr float maxStep = 255.f;
+@@ -1447,6 +1507,7 @@ namespace {
+         // One texel of the screen upwards is 1 / (scale * sunY) of length, the steps of the buffer come on top
+         glUniform1f(gl.rcvMargin, HEIGHT_SPREAD_TEXELS / (scale * sunY) + HEIGHT_UNIT);
+         glUniform1f(gl.rcvRamp, getReceiveRamp());
++        glUniform1f(gl.rcvDepthOn, sorted ? 1.f : 0.f);
+         glActiveTexture(GL_TEXTURE1);
+         glBindTexture(GL_TEXTURE_2D, heights);
+         glActiveTexture(GL_TEXTURE0);
+@@ -1468,6 +1529,12 @@ namespace {
+         }
+         glClientActiveTexture(GL_TEXTURE1);
+         glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++        if(sorted)
++        {
++            glClientActiveTexture(GL_TEXTURE2);
++            glDisableClientState(GL_TEXTURE_COORD_ARRAY);
++            glPopAttrib();
++        }
+         glClientActiveTexture(GL_TEXTURE0);
+         glActiveTexture(GL_TEXTURE1);
+         glBindTexture(GL_TEXTURE_2D, 0);
+diff --git a/libs/s25main/graphicsMod/light/CastShadow.receive.vert.glsl b/libs/s25main/graphicsMod/light/CastShadow.receive.vert.glsl
+index d45ba0c70..1b596865e 100644
+--- a/libs/s25main/graphicsMod/light/CastShadow.receive.vert.glsl
++++ b/libs/s25main/graphicsMod/light/CastShadow.receive.vert.glsl
+@@ -5,12 +5,16 @@
+ #version 120
+ // gl_MultiTexCoord1: where the sun ray through this point meets the ground (xy, drawing space), the height of the point
+ // above its foot (z, world pixels) and the length of its shadow per pixel of height (w)
++uniform float uDepthOn;
+ varying vec2 vLands;
+ varying float vHeight;
+ varying float vLength;
+ void main()
+ {
+     gl_Position = ftransform();
++    // Drawn sorted by texture: the order of drawing as depth (the later in front)
++    if(uDepthOn > 0.5)
++        gl_Position.z = (gl_MultiTexCoord2.x * 2.0 - 1.0) * gl_Position.w;
+     gl_TexCoord[0] = gl_MultiTexCoord0;
+     vec4 lands = gl_ModelViewProjectionMatrix * vec4(gl_MultiTexCoord1.xy, 0.0, 1.0);
+     vLands = lands.xy / lands.w * 0.5 + 0.5;

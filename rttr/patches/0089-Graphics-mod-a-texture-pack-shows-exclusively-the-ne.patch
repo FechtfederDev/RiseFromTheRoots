@@ -1,0 +1,777 @@
+From 57c764d1b14e68df83af499df2ff8ef24e5d7fd8 Mon Sep 17 00:00:00 2001
+From: Rise from the Roots <noreply@invalid>
+Date: Mon, 21 Dec 2026 00:00:00 +0000
+Subject: [PATCH 089/677] Graphics mod: a texture pack shows exclusively, the
+ new look is held back
+
+Derived from the choice: switches and settings keep their values and all of the
+new look is back when the pack is no longer chosen. The all key switches between
+pack and original. HD textures of sprites also drop their maps when forgotten.
+---
+ libs/s25main/CaptureControl.cpp               |  15 +-
+ libs/s25main/desktops/dskGameInterface.cpp    |   3 +-
+ libs/s25main/graphicsMod/LandscapeChoice.cpp  |  63 +++++++--
+ libs/s25main/graphicsMod/LandscapeChoice.h    |  22 ++-
+ libs/s25main/graphicsMod/ModKeys.cpp          |   8 ++
+ libs/s25main/graphicsMod/NewLook.cpp          |   6 +-
+ libs/s25main/graphicsMod/OverlayFont.cpp      |   7 +-
+ libs/s25main/graphicsMod/OverlayFont.h        |   2 +
+ libs/s25main/graphicsMod/WorldLook.cpp        |   5 +
+ libs/s25main/graphicsMod/WorldLook.h          |   2 +
+ libs/s25main/graphicsMod/frame/FrameContext.h |   4 +-
+ libs/s25main/hd/HdAssets.cpp                  |  42 ++++--
+ libs/s25main/hd/HdAssets.h                    |   5 +
+ libs/s25main/hd/HdPackages.cpp                |   2 +-
+ libs/s25main/ingameWindows/iwGraphicsMod.cpp  |   2 +-
+ tests/s25Main/UI/testLandscapeChoice.cpp      | 129 ++++++++++++++++--
+ 16 files changed, 268 insertions(+), 49 deletions(-)
+
+diff --git a/libs/s25main/CaptureControl.cpp b/libs/s25main/CaptureControl.cpp
+index 4bc050d1a..38f9d2ebe 100644
+--- a/libs/s25main/CaptureControl.cpp
++++ b/libs/s25main/CaptureControl.cpp
+@@ -6,6 +6,7 @@
+ #include "CaptureMask.h"
+ #include "GamePlayer.h"
+ #include "GlobalVars.h"
++#include "Loader.h"
+ #include "RttrForeachPt.h"
+ #include "Settings.h"
+ #include "WindowManager.h"
+@@ -50,6 +51,7 @@
+ #include "helpers/containerUtils.h"
+ #include "helpers/format.hpp"
+ #include "network/GameClient.h"
++#include "texturePacks/ObjectOverride.h"
+ #include "texturePacks/TexturePacks.h"
+ #include "world/GameWorldBase.h"
+ #include "world/GameWorldView.h"
+@@ -784,6 +786,7 @@ namespace {
+         const std::string& failed = graphicsMod::landscapeChoice::getFailedPack();
+         return json::object{{"chosen", SETTINGS.getGraphicsMod().texturePack},
+                             {"active", active ? json::value(active->name) : json::value(nullptr)},
++                            {"objects_shown", static_cast<uint64_t>(LOADER.getMapOverride().getNumShown())},
+                             {"failed", failed.empty() ? json::value(nullptr) : json::value(failed)},
+                             {"packs", std::move(packs)}};
+     }
+@@ -1260,7 +1263,7 @@ namespace {
+             {
+                 if(!hasId(hdAssets::getTexturePacks(), *id))
+                     throw CommandError("unknown HD texture pack '" + *id + "'");
+-                if(!hdAssets::selectPackage(*id))
++                if(!graphicsMod::landscapeChoice::selectHdPackage(*id))
+                     throw CommandError("cannot load the HD package '" + *id + "'");
+             }
+             if(const auto id = getId("ground"))
+@@ -1272,8 +1275,9 @@ namespace {
+             res["hd"] = hdInfo();
+         } else if(cmd == "texture_pack")
+         {
+-            // Texture pack of the list Landscape ("": the original ground). The terrain follows with the next frame.
+-            // A damaged pack changes nothing and shows in "failed". Display only, not saved in the settings file.
++            // Texture pack of the list Landscape ("": no pack, the ground chosen before it is back). The terrain and
++            // the objects follow with the next frame. A damaged pack changes nothing and shows in "failed". Display
++            // only, not saved in the settings file.
+             requireOnly(req, {"name"});
+             if(const json::value* name = req.if_contains("name"))
+             {
+@@ -1283,8 +1287,9 @@ namespace {
+                 choice::findPacks();
+                 const std::string wanted(name->as_string());
+                 const auto entries = choice::getEntries();
+-                const auto entry = helpers::findIf(entries, [&wanted](const choice::Entry& cur) {
+-                    return !cur.groundPackage && cur.packName == wanted;
++                const hdAssets::PackageInfo* const ground = wanted.empty() ? hdAssets::getGroundPackage() : nullptr;
++                const auto entry = helpers::findIf(entries, [&](const choice::Entry& cur) {
++                    return cur.groundPackage == ground && cur.packName == wanted;
+                 });
+                 if(entry == entries.end())
+                     throw CommandError("unknown texture pack '" + wanted + "'");
+diff --git a/libs/s25main/desktops/dskGameInterface.cpp b/libs/s25main/desktops/dskGameInterface.cpp
+index 6594e4792..34e6c74b0 100644
+--- a/libs/s25main/desktops/dskGameInterface.cpp
++++ b/libs/s25main/desktops/dskGameInterface.cpp
+@@ -208,6 +208,7 @@ dskGameInterface::~dskGameInterface()
+         deletePtr(border);
+     GAMECLIENT.removeInterface(this);
+     LOBBYCLIENT.removeListener(this);
++    graphicsMod::landscapeChoice::leaveGame();
+     graphicsMod::switchNotice::clear();
+ }
+ 
+@@ -1029,7 +1030,7 @@ void dskGameInterface::run()
+     // Reset draw counter of the trees before drawing
+     noTree::resetDrawCounter();
+ 
+-    // Another texture pack or the new look switched: the textures of the terrain are cut again
++    // Another texture pack or the all key: the textures of the terrain are cut again
+     if(graphicsMod::landscapeChoice::sync(SETTINGS.getGraphicsMod()))
+         worldViewer.initTerrainRenderer();
+ 
+diff --git a/libs/s25main/graphicsMod/LandscapeChoice.cpp b/libs/s25main/graphicsMod/LandscapeChoice.cpp
+index 2e6ab5672..8136a375b 100644
+--- a/libs/s25main/graphicsMod/LandscapeChoice.cpp
++++ b/libs/s25main/graphicsMod/LandscapeChoice.cpp
+@@ -4,10 +4,13 @@
+ 
+ #include "LandscapeChoice.h"
+ #include "GraphicsModSettings.h"
+-#include "NewLook.h"
++#include "OverlayFont.h"
++#include "WorldLook.h"
++#include "hd/HdAssets.h"
+ #include "hd/HdPackages.h"
+ #include "helpers/containerUtils.h"
+ #include "texturePacks/TexturePacks.h"
++#include <optional>
+ #include <utility>
+ 
+ namespace graphicsMod::landscapeChoice {
+@@ -18,6 +21,8 @@ namespace {
+     std::string failedPack;
+     /// The pack the textures of the terrain were cut from at the last call of sync
+     std::string terrainPack;
++    /// State of the all key while a pack is chosen, not set: as the setting of the main switch says
++    std::optional<bool> packKey;
+ 
+     const texturePacks::Pack* findPack(const std::string& name)
+     {
+@@ -46,8 +51,17 @@ namespace {
+         return active ? active->name : std::string();
+     }
+ 
+-    /// False if the new look is switched off. With nothing else of the new look there is nothing to switch.
+-    bool isNewLookShown() { return newLook::isOn() || !newLook::isAvailable(); }
++    bool isPackKeyOn(const GraphicsModSettings& settings)
++    {
++        return packKey.value_or(settings.get(reg::Key::new_look) != 0);
++    }
++
++    void holdBackNewLook(const bool heldBack)
++    {
++        hdAssets::setHeldBack(heldBack);
++        worldLook::setHeldBack(heldBack);
++        overlayFont::setHeldBack(heldBack);
++    }
+ } // namespace
+ 
+ void findPacks()
+@@ -99,32 +113,63 @@ bool select(const Entry& entry, GraphicsModSettings& settings)
+             return false;
+         settings.hdGroundPackageId = groundId;
+         failedPack.clear();
++        packKey.reset();
+     } else
+     {
+         if(!activate(entry.packName))
+             return false;
+-        hdAssets::selectGroundPackage("");
+-        settings.hdGroundPackageId.clear();
++        packKey = true;
+     }
+     settings.texturePack = entry.packName;
+     return true;
+ }
+ 
++bool selectHdPackage(const std::string& id)
++{
++    // The layers of a package bind to the graphics in the archives, which have to be those of the original files
++    texturePacks::hideObjects();
++    const bool isSelected = hdAssets::selectPackage(id);
++    texturePacks::syncObjects();
++    return isSelected;
++}
++
+ bool sync(const GraphicsModSettings& settings)
+ {
+     const std::string& wanted = settings.texturePack;
+-    const bool isShown = !wanted.empty() && wanted != failedPack && isNewLookShown();
+-    if(!isShown || (wanted != getActiveName() && !activate(wanted)))
++    bool isChosen = isPackChosen(settings);
++    if(!isChosen)
++        packKey.reset();
++    const bool isWanted = isChosen && isPackKeyOn(settings);
++    if(isWanted && wanted != getActiveName() && !activate(wanted))
++        isChosen = false;
++    if(!isChosen || !isWanted)
+         texturePacks::deactivate();
++    // First the new look: filling the caches makes the HD textures only if it is not held back
++    holdBackNewLook(isChosen);
++    texturePacks::syncObjects();
+     std::string active = getActiveName();
+     if(active == terrainPack)
+         return false;
+-    if(!active.empty())
+-        hdAssets::selectGroundPackage("");
+     terrainPack = std::move(active);
+     return true;
+ }
+ 
++void leaveGame()
++{
++    holdBackNewLook(false);
++}
++
++bool isPackChosen(const GraphicsModSettings& settings)
++{
++    return !settings.texturePack.empty() && settings.texturePack != failedPack;
++}
++
++bool togglePack(const GraphicsModSettings& settings)
++{
++    packKey = !isPackKeyOn(settings);
++    return *packKey;
++}
++
+ const std::string& getFailedPack()
+ {
+     return failedPack;
+diff --git a/libs/s25main/graphicsMod/LandscapeChoice.h b/libs/s25main/graphicsMod/LandscapeChoice.h
+index 4098a1ba3..3c95755a9 100644
+--- a/libs/s25main/graphicsMod/LandscapeChoice.h
++++ b/libs/s25main/graphicsMod/LandscapeChoice.h
+@@ -12,10 +12,12 @@ namespace hdAssets {
+ struct PackageInfo;
+ }
+ 
+-/// What the terrain is drawn from, one choice of the menu: the original files, the ground textures of an HD package
+-/// (hdAssets::selectGroundPackage) or a texture pack (texturePacks). A texture pack needs the HD ground off, as that
+-/// draws over the terrain in world coordinates. It shows as long as the new look does (newLook). Display only: nothing
+-/// here touches game state, savegames, replays or network.
++/// What the landscape is drawn from, one choice of the menu: the original files, the ground textures of an HD package
++/// (hdAssets::selectGroundPackage) or a texture pack (texturePacks). A texture pack is shown like the original game:
++/// while one is chosen the new look (HD graphics, ground textures, look with its shaders, overlay font) is held back.
++/// That is derived from the choice: the switches and settings of the new look keep their values and all of it is back
++/// as soon as the pack is no longer chosen. The all key then switches between the pack and the original files. Display
++/// only: nothing here touches game state, savegames, replays or network.
+ namespace graphicsMod::landscapeChoice {
+ 
+ struct Entry
+@@ -37,9 +39,17 @@ unsigned getCurrent(const std::vector<Entry>& entries, const GraphicsModSettings
+ /// Make the entry the choice in the settings (not saved). Returns false and keeps the choice for a pack that cannot
+ /// be read, its name is then getFailedPack.
+ bool select(const Entry& entry, GraphicsModSettings& settings);
+-/// Bring the active texture pack in line with the choice and the new look. Returns true if the textures cut from
+-/// the atlases have to be made again. Call before the terrain is drawn.
++/// Choose the HD package with the graphics of the buildings and the world. Returns false if it cannot be read.
++bool selectHdPackage(const std::string& id);
++/// Bring the active texture pack, its objects and the new look in line with the choice and the all key. Needs the GL
++/// context. Returns true if the textures cut from the atlases have to be made again. Call before the terrain is drawn.
+ bool sync(const GraphicsModSettings& settings);
++/// The game ends: outside of a game nothing is held back
++void leaveGame();
++/// True if a texture pack is chosen that did not fail. The new look is held back then.
++bool isPackChosen(const GraphicsModSettings& settings);
++/// All key while a pack is chosen: switch between the pack and the original files. Returns true if the pack shows now.
++bool togglePack(const GraphicsModSettings& settings);
+ /// Name of the pack that could not be read on the last try, empty if there is none
+ const std::string& getFailedPack();
+ 
+diff --git a/libs/s25main/graphicsMod/ModKeys.cpp b/libs/s25main/graphicsMod/ModKeys.cpp
+index 721df0d5c..b76ca8aca 100644
+--- a/libs/s25main/graphicsMod/ModKeys.cpp
++++ b/libs/s25main/graphicsMod/ModKeys.cpp
+@@ -5,6 +5,7 @@
+ #include "ModKeys.h"
+ #include "GraphicsModSettings.h"
+ #include "GraphicsModSwitches.h"
++#include "LandscapeChoice.h"
+ #include "SwitchNotice.h"
+ #include "driver/KeyEvent.h"
+ #include "mygettext/mygettext.h"
+@@ -105,6 +106,13 @@ namespace graphicsMod { namespace modKeys {
+ 
+         std::string perform(Action action, const GraphicsModSettings& settings)
+         {
++            // A texture pack holds the new look back, its parts have nothing to switch
++            if(landscapeChoice::isPackChosen(settings))
++            {
++                if(action == Action::All)
++                    return switchNotice::allText(landscapeChoice::togglePack(settings), "");
++                return {};
++            }
+             const switches::Switch& look = getSwitch("look");
+             const bool lookLoaded = switches::isAvailable(look);
+             switch(action)
+diff --git a/libs/s25main/graphicsMod/NewLook.cpp b/libs/s25main/graphicsMod/NewLook.cpp
+index 52ed7e6b4..b645fea67 100644
+--- a/libs/s25main/graphicsMod/NewLook.cpp
++++ b/libs/s25main/graphicsMod/NewLook.cpp
+@@ -51,8 +51,12 @@ namespace graphicsMod { namespace newLook {
+                 switches::applyToGame(*sw, on ? 1u : 0u);
+         }
+         // The look sets its shaders up when switched on (switches::toggle)
+-        if(switches::isAvailable(look()) && isShown(look()) != on)
++        if(!switches::isAvailable(look()))
++            return;
++        if(isShown(look()) != on)
+             switches::toggle(look(), 0u, 1u);
++        else if(!on)
++            switches::applyToGame(look(), 0u); // Shown as off while held back, the switch itself can still be on
+     }
+ 
+     bool getAllTarget(bool hdLoaded, bool hdShown, bool lookLoaded, bool lookShown, bool fontLoaded, bool fontShown)
+diff --git a/libs/s25main/graphicsMod/OverlayFont.cpp b/libs/s25main/graphicsMod/OverlayFont.cpp
+index c5e63a6a3..d787f6fa5 100644
+--- a/libs/s25main/graphicsMod/OverlayFont.cpp
++++ b/libs/s25main/graphicsMod/OverlayFont.cpp
+@@ -48,6 +48,7 @@ namespace graphicsMod { namespace overlayFont {
+             std::string folder;
+             std::vector<Size> sizes;
+             bool enabled = true;
++            bool heldBack = false;
+             double zoom = 1.0, diffX = 0, diffY = 0; // projection zoom of the world view (setWorldZoom)
+         };
+         /// The textures of the atlases belong to a GL context: a new one uploads them again
+@@ -206,12 +207,14 @@ namespace graphicsMod { namespace overlayFont {
+ 
+     bool isLoaded() { return !state().sizes.empty(); }
+ 
+-    bool isEnabled() { return state().enabled; }
++    bool isEnabled() { return state().enabled && !state().heldBack; }
+ 
+-    bool isActive() { return state().enabled && !state().sizes.empty(); }
++    bool isActive() { return isEnabled() && !state().sizes.empty(); }
+ 
+     void setEnabled(bool enabled) { state().enabled = enabled; }
+ 
++    void setHeldBack(bool heldBack) { state().heldBack = heldBack; }
++
+     void setWorldZoom(double zoom, double diffX, double diffY)
+     {
+         State& s = state();
+diff --git a/libs/s25main/graphicsMod/OverlayFont.h b/libs/s25main/graphicsMod/OverlayFont.h
+index e397506a9..eec304baa 100644
+--- a/libs/s25main/graphicsMod/OverlayFont.h
++++ b/libs/s25main/graphicsMod/OverlayFont.h
+@@ -26,6 +26,8 @@ namespace graphicsMod { namespace overlayFont {
+     bool isEnabled();
+     /// Show/hide the font without unloading it (keys F5 and F4 with feature overlay_font: original font again)
+     void setEnabled(bool enabled);
++    /// While held back the font is not used, its switch keeps its value and goes on to take changes
++    void setHeldBack(bool heldBack);
+ 
+     /// Height of one line of text at the current render size (line distance)
+     unsigned lineHeight();
+diff --git a/libs/s25main/graphicsMod/WorldLook.cpp b/libs/s25main/graphicsMod/WorldLook.cpp
+index e9c002c47..3a8cac662 100644
+--- a/libs/s25main/graphicsMod/WorldLook.cpp
++++ b/libs/s25main/graphicsMod/WorldLook.cpp
+@@ -221,6 +221,11 @@ void setShown(bool shown)
+     context().lookOn = shown;
+ }
+ 
++void setHeldBack(bool heldBack)
++{
++    context().lookHeldBack = heldBack;
++}
++
+ bool toggle()
+ {
+     if(!isAvailable())
+diff --git a/libs/s25main/graphicsMod/WorldLook.h b/libs/s25main/graphicsMod/WorldLook.h
+index 9ae05e5bb..0da2c71c5 100644
+--- a/libs/s25main/graphicsMod/WorldLook.h
++++ b/libs/s25main/graphicsMod/WorldLook.h
+@@ -39,6 +39,8 @@ bool isAvailable();
+ /// Main switch: true if the look is available and switched on
+ bool isShown();
+ void setShown(bool shown);
++/// While held back the look is not shown, its switch keeps its value and goes on to take changes
++void setHeldBack(bool heldBack);
+ /// Switch the look on or off (sets the shaders up when switched on, needs the GL context). Returns false (and does
+ /// nothing) if the look is not available
+ bool toggle();
+diff --git a/libs/s25main/graphicsMod/frame/FrameContext.h b/libs/s25main/graphicsMod/frame/FrameContext.h
+index dcc0f33d0..799c7aee9 100644
+--- a/libs/s25main/graphicsMod/frame/FrameContext.h
++++ b/libs/s25main/graphicsMod/frame/FrameContext.h
+@@ -83,6 +83,8 @@ struct FrameContext
+     bool lookLoaded = false;
+     /// The look is switched on (worldLook::setShown); shown only if it is available, see isLookShown
+     bool lookOn = false;
++    /// Nothing of the look is shown, lookOn keeps its value (worldLook::setHeldBack)
++    bool lookHeldBack = false;
+     /// Number of worldLook::Suppress instances: the world is drawn without the look
+     unsigned lookSuppressed = 0;
+     /// A worldLook::DrawScope is active (the world is drawn with the look, the mask pass draws it a second time)
+@@ -100,7 +102,7 @@ struct FrameContext
+     /// The look can be shown: a package is loaded or the shaders are switched on without one (setting "shaders")
+     bool isLookAvailable() const;
+     /// Main switch: the look is available and switched on
+-    bool isLookShown() const { return lookOn && isLookAvailable(); }
++    bool isLookShown() const { return lookOn && !lookHeldBack && isLookAvailable(); }
+     /// What is drawn of the world now gets the new look: the look is shown, not suppressed and this is not a mask
+     /// pass (worldLook::appliesToWorld)
+     bool isLookActive() const { return isLookShown() && !lookSuppressed && !maskActive; }
+diff --git a/libs/s25main/hd/HdAssets.cpp b/libs/s25main/hd/HdAssets.cpp
+index 5446235f7..22378cbbd 100644
+--- a/libs/s25main/hd/HdAssets.cpp
++++ b/libs/s25main/hd/HdAssets.cpp
+@@ -141,6 +141,7 @@ namespace {
+ 
+         bool loaded = false;
+         bool shown = false;
++        bool heldBack = false;
+         /// Folders of the loaded packages in the order of load (empty without one)
+         std::vector<std::string> dirs;
+         PerArea<bool> areaEnabled = {true, true};
+@@ -210,6 +211,17 @@ namespace {
+         return {texture.lightTexture, texture.heightTexture, texture.normalTexture, texture.groundTexture};
+     }
+ 
++    template<typename T>
++    void deleteGl(const T& entry)
++    {
++        VIDEODRIVER.deleteTexture(entry.texture);
++        for(const unsigned map : getMaps(entry))
++        {
++            if(map)
++                VIDEODRIVER.deleteTexture(map);
++        }
++    }
++
+     /// Delete the GL textures of the HD textures in the maps and empty them
+     template<typename Map>
+     void deleteTextures(PerArea<Map>& perArea)
+@@ -218,14 +230,8 @@ namespace {
+         {
+             for(const auto& it : textures)
+             {
+-                if(!it.second)
+-                    continue;
+-                VIDEODRIVER.deleteTexture(it.second->texture);
+-                for(const unsigned map : getMaps(*it.second))
+-                {
+-                    if(map)
+-                        VIDEODRIVER.deleteTexture(map);
+-                }
++                if(it.second)
++                    deleteGl(*it.second);
+             }
+             textures.clear();
+         }
+@@ -1367,7 +1373,7 @@ const std::vector<std::string>& getDirs()
+ 
+ bool isShown()
+ {
+-    return state().shown;
++    return state().shown && !state().heldBack;
+ }
+ 
+ void setShown(bool shown)
+@@ -1375,6 +1381,16 @@ void setShown(bool shown)
+     state().shown = shown && state().loaded;
+ }
+ 
++bool isSwitchedOn()
++{
++    return state().shown;
++}
++
++void setHeldBack(bool heldBack)
++{
++    state().heldBack = heldBack;
++}
++
+ unsigned getPlayerSmooth()
+ {
+     return state().playerSmooth;
+@@ -1412,7 +1428,7 @@ void setAreaEnabled(Area area, bool enabled)
+ bool isActive()
+ {
+     const State& s = state();
+-    return s.shown && s.areaEnabled[idx(s.currentArea)];
++    return s.shown && !s.heldBack && s.areaEnabled[idx(s.currentArea)];
+ }
+ 
+ float getLightRange()
+@@ -1609,7 +1625,7 @@ void preload(const std::vector<glSmartBitmap*>& sprites)
+ void repeatPreload()
+ {
+     State& s = state();
+-    if(!s.loaded)
++    if(!s.loaded || s.heldBack)
+         return;
+     const auto start = std::chrono::steady_clock::now();
+     deleteTextures();
+@@ -1760,7 +1776,7 @@ void forget(const glSmartBitmap& bmp)
+         if(it == textures.end())
+             continue;
+         if(it->second)
+-            VIDEODRIVER.deleteTexture(it->second->texture);
++            deleteGl(*it->second);
+         textures.erase(it);
+     }
+     for(auto& textures : state().variantTextures)
+@@ -1773,7 +1789,7 @@ void forget(const glSmartBitmap& bmp)
+                 continue;
+             }
+             if(it->second)
+-                VIDEODRIVER.deleteTexture(it->second->texture);
++                deleteGl(*it->second);
+             it = textures.erase(it);
+         }
+     }
+diff --git a/libs/s25main/hd/HdAssets.h b/libs/s25main/hd/HdAssets.h
+index b02607fe5..184848a31 100644
+--- a/libs/s25main/hd/HdAssets.h
++++ b/libs/s25main/hd/HdAssets.h
+@@ -207,7 +207,12 @@ bool isLoaded();
+ const std::vector<std::string>& getDirs();
+ /// Main switch (HD key, graphicsMod::modKeys): true if a package is loaded and HD display is switched on
+ bool isShown();
++/// The main switch itself, also while setHeldBack hides the graphics
++bool isSwitchedOn();
+ void setShown(bool shown);
++/// While held back nothing of the HD graphics is shown or made, the main switch keeps its value and goes on to take
++/// changes. Making the textures again is up to the next preload.
++void setHeldBack(bool heldBack);
+ /// Switch HD display on or off. Returns false (and does nothing) if no package is loaded
+ bool toggle();
+ /// Softening of the player color mask of the HD graphics (setting "hd_player_smooth"): 0 the mask of the original
+diff --git a/libs/s25main/hd/HdPackages.cpp b/libs/s25main/hd/HdPackages.cpp
+index 848deed3a..6f511bc56 100644
+--- a/libs/s25main/hd/HdPackages.cpp
++++ b/libs/s25main/hd/HdPackages.cpp
+@@ -253,7 +253,7 @@ bool selectPackage(const std::string& id)
+     const PackageInfo& package = **it;
+     if(&package == getActivePackage())
+         return true;
+-    const bool wasShown = isShown();
++    const bool wasShown = isSwitchedOn();
+     // Fails before it drops the active package if the description cannot be read
+     if(!load(getDirsToLoad(&package)))
+         return false;
+diff --git a/libs/s25main/ingameWindows/iwGraphicsMod.cpp b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+index 4c708aa5b..e3aa0278f 100644
+--- a/libs/s25main/ingameWindows/iwGraphicsMod.cpp
++++ b/libs/s25main/ingameWindows/iwGraphicsMod.cpp
+@@ -334,7 +334,7 @@ void iwGraphicsMod::setItem(const unsigned index, const unsigned value)
+ void iwGraphicsMod::selectPackage(const unsigned index)
+ {
+     const auto texturePacks = hdAssets::getTexturePacks();
+-    if(index < texturePacks.size() && hdAssets::selectPackage(texturePacks[index]->id))
++    if(index < texturePacks.size() && landscapeChoice::selectHdPackage(texturePacks[index]->id))
+     {
+         SETTINGS.getGraphicsMod().hdPackageId = texturePacks[index]->id;
+         SETTINGS.save();
+diff --git a/tests/s25Main/UI/testLandscapeChoice.cpp b/tests/s25Main/UI/testLandscapeChoice.cpp
+index 536d892a9..31254f6ec 100644
+--- a/tests/s25Main/UI/testLandscapeChoice.cpp
++++ b/tests/s25Main/UI/testLandscapeChoice.cpp
+@@ -2,6 +2,7 @@
+ //
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include "Loader.h"
+ #include "RttrConfig.h"
+ #include "Settings.h"
+ #include "controls/ctrlComboBox.h"
+@@ -9,6 +10,7 @@
+ #include "graphicsMod/GraphicsModSettings.h"
+ #include "graphicsMod/LandscapeChoice.h"
+ #include "graphicsMod/NewLook.h"
++#include "graphicsMod/WorldLook.h"
+ #include "hd/HdAssets.h"
+ #include "hd/HdPackages.h"
+ #include "ingameWindows/iwGraphicsMod.h"
+@@ -18,12 +20,14 @@
+ #include "uiHelper/uiHelpers.hpp"
+ #include "libsiedler2/Archiv.h"
+ #include "libsiedler2/ArchivItem_Palette.h"
++#include "libsiedler2/PixelBufferBGRA.h"
+ #include "libsiedler2/PixelBufferPaletted.h"
+ #include "libsiedler2/libsiedler2.h"
+ #include "rttr/test/LogAccessor.hpp"
+ #include "rttr/test/TmpFolder.hpp"
+ #include <boost/filesystem/operations.hpp>
+ #include <boost/nowide/fstream.hpp>
++#include <boost/test/data/test_case.hpp>
+ #include <boost/test/unit_test.hpp>
+ #include <algorithm>
+ #include <memory>
+@@ -131,7 +135,7 @@ BOOST_AUTO_TEST_CASE(EntriesAreOriginalThenGroundThenClassicPacks)
+     BOOST_TEST(getCurrent() == 0u);
+ }
+ 
+-BOOST_AUTO_TEST_CASE(PackMeansNoHdGroundAndTheTerrainIsMadeAgainOnce)
++BOOST_AUTO_TEST_CASE(PackHoldsTheHdGroundBackAndTheTerrainIsMadeAgainOnce)
+ {
+     BOOST_TEST_REQUIRE(choice::select(findEntry("ground"), settings));
+     BOOST_TEST(settings.hdGroundPackageId == "ground");
+@@ -141,12 +145,14 @@ BOOST_AUTO_TEST_CASE(PackMeansNoHdGroundAndTheTerrainIsMadeAgainOnce)
+ 
+     BOOST_TEST_REQUIRE(choice::select(findEntry("good"), settings));
+     BOOST_TEST(settings.texturePack == "good");
+-    BOOST_TEST(settings.hdGroundPackageId.empty());
+-    BOOST_TEST(!hdAssets::getGroundPackage());
+     BOOST_TEST(getCurrent() == 3u);
+     BOOST_TEST(choice::sync(settings));
+     BOOST_TEST(!choice::sync(settings));
+     BOOST_TEST(isPackAtlasShown());
++    BOOST_TEST(!hdAssets::isShown());
++    // The choice of the ground stays for the time after the pack
++    BOOST_TEST(settings.hdGroundPackageId == "ground");
++    BOOST_TEST(hdAssets::getGroundPackage());
+ 
+     BOOST_TEST_REQUIRE(choice::select(findEntry("zweite"), settings));
+     BOOST_TEST(choice::sync(settings));
+@@ -156,6 +162,7 @@ BOOST_AUTO_TEST_CASE(PackMeansNoHdGroundAndTheTerrainIsMadeAgainOnce)
+     BOOST_TEST(settings.texturePack.empty());
+     BOOST_TEST(choice::sync(settings));
+     BOOST_TEST(!isPackAtlasShown());
++    BOOST_TEST(hdAssets::isShown());
+     BOOST_TEST(hdAssets::getGroundPackage());
+ 
+     BOOST_TEST_REQUIRE(choice::select(choice::Entry{}, settings));
+@@ -165,32 +172,83 @@ BOOST_AUTO_TEST_CASE(PackMeansNoHdGroundAndTheTerrainIsMadeAgainOnce)
+     BOOST_TEST(!choice::sync(settings));
+ }
+ 
+-BOOST_AUTO_TEST_CASE(SavedPackIsShownWithoutHdGround)
++BOOST_AUTO_TEST_CASE(SavedPackIsShownAndHoldsTheNewLookBack)
+ {
+     settings.texturePack = "good";
+     BOOST_TEST_REQUIRE(hdAssets::selectGroundPackage("ground"));
+     BOOST_TEST(choice::sync(settings));
+     BOOST_TEST(isPackAtlasShown());
+-    BOOST_TEST(!hdAssets::getGroundPackage());
++    BOOST_TEST(!hdAssets::isShown());
++    BOOST_TEST(!hdAssets::isActive());
++    BOOST_TEST(!newLook::isOn());
++    BOOST_TEST(hdAssets::getGroundPackage());
++}
++
++BOOST_DATA_TEST_CASE(SwitchesOfTheNewLookKeepTheirValuesWhileHeldBack, boost::unit_test::data::make({false, true}),
++                     shownBefore)
++{
++    hdAssets::setShown(shownBefore);
++    graphicsMod::worldLook::setShown(shownBefore);
++    const GraphicsModSettings settingsBefore = settings;
++
++    BOOST_TEST_REQUIRE(choice::select(findEntry("good"), settings));
++    choice::sync(settings);
++    BOOST_TEST(!hdAssets::isShown());
++    BOOST_TEST(!graphicsMod::worldLook::isShown());
++
++    BOOST_TEST_REQUIRE(choice::select(choice::Entry{}, settings));
++    choice::sync(settings);
++    BOOST_TEST(hdAssets::isShown() == shownBefore);
++    BOOST_TEST(settings.hdGroundPackageId == settingsBefore.hdGroundPackageId);
++    graphicsMod::worldLook::setShown(false);
+ }
+ 
+-BOOST_AUTO_TEST_CASE(NewLookOffShowsTheOriginal)
++BOOST_AUTO_TEST_CASE(AllKeySwitchesBetweenPackAndOriginalWithoutTheNewLook)
+ {
+     BOOST_TEST_REQUIRE(choice::select(findEntry("good"), settings));
+     BOOST_TEST(choice::sync(settings));
+-    BOOST_TEST_REQUIRE(newLook::isOn());
+ 
+-    newLook::setOn(false);
++    BOOST_TEST(!choice::togglePack(settings));
+     BOOST_TEST(choice::sync(settings));
+     BOOST_TEST(!isPackAtlasShown());
+     BOOST_TEST(!choice::sync(settings));
++    BOOST_TEST(!hdAssets::isShown());
+     // The choice stays
+     BOOST_TEST(settings.texturePack == "good");
+     BOOST_TEST(getCurrent() == 3u);
+ 
+-    newLook::setOn(true);
++    BOOST_TEST(choice::togglePack(settings));
+     BOOST_TEST(choice::sync(settings));
+     BOOST_TEST(isPackAtlasShown());
++    BOOST_TEST(!hdAssets::isShown());
++}
++
++BOOST_AUTO_TEST_CASE(MainSwitchOffShowsTheOriginalUntilTheKeyOrTheMenuSaysOtherwise)
++{
++    settings.set(graphicsMod::reg::Key::new_look, 0);
++    settings.texturePack = "good";
++    choice::sync(settings);
++    BOOST_TEST(!isPackAtlasShown());
++    BOOST_TEST(choice::togglePack(settings));
++    BOOST_TEST(choice::sync(settings));
++    BOOST_TEST(isPackAtlasShown());
++
++    BOOST_TEST_REQUIRE(choice::select(choice::Entry{}, settings));
++    choice::sync(settings);
++    BOOST_TEST_REQUIRE(choice::select(findEntry("good"), settings));
++    choice::sync(settings);
++    BOOST_TEST(isPackAtlasShown());
++}
++
++BOOST_AUTO_TEST_CASE(LeavingTheGameEndsTheHoldUntilTheNextSync)
++{
++    settings.texturePack = "good";
++    choice::sync(settings);
++    BOOST_TEST(!hdAssets::isShown());
++    choice::leaveGame();
++    BOOST_TEST(hdAssets::isShown());
++    choice::sync(settings);
++    BOOST_TEST(!hdAssets::isShown());
+ }
+ 
+ BOOST_AUTO_TEST_CASE(DamagedPackKeepsTheChoiceAndIsReported)
+@@ -228,6 +286,59 @@ BOOST_AUTO_TEST_CASE(SavedDamagedOrMissingPackStaysOriginal)
+     }
+ }
+ 
++BOOST_AUTO_TEST_CASE(HdPackageChosenWhilePackIsShownBindsToTheOriginalGraphics)
++{
++    constexpr unsigned mapIndex = 20;
++    LOADER.loadDummyMapFiles();
++    const glArchivItem_Bitmap* const originalBmp = LOADER.getMapImage(mapIndex);
++    BOOST_TEST_REQUIRE(originalBmp);
++
++    const bfs::path packDir = dir / "user/textures/objects";
++    bfs::create_directories(packDir);
++    libsiedler2::Archiv packArchive;
++    packArchive.alloc(mapIndex + 1);
++    auto packBmp = std::make_unique<glArchivItem_Bitmap_Raw>();
++    libsiedler2::PixelBufferBGRA buffer(originalBmp->getWidth() + 1, originalBmp->getHeight());
++    BOOST_TEST_REQUIRE(packBmp->create(buffer) == 0);
++    packArchive.set(mapIndex, std::move(packBmp));
++    BOOST_TEST_REQUIRE(libsiedler2::write(packDir / "MAP_0_Z.LST", packArchive, LOADER.getPaletteN("pal5")) == 0);
++    choice::findPacks();
++
++    // Two packages with one layer for the graphic of the original files
++    const std::string entry = "{\"archiv\": \"map_0_z\", \"index\": " + std::to_string(mapIndex)
++                              + ", \"faktor\": 2, \"nx\": " + std::to_string(originalBmp->getNx())
++                              + ", \"ny\": " + std::to_string(originalBmp->getNy()) + ", \"groesse\": ["
++                              + std::to_string(originalBmp->getWidth()) + ", "
++                              + std::to_string(originalBmp->getHeight()) + "], \"ebenen\": {\"bild\": \"img.png\"}}";
++    const bfs::path hdDir = dir / "hdObjects";
++    for(const std::string id : {"first", "second"})
++    {
++        bfs::create_directories(hdDir / id);
++        writeFile(hdDir / id / "img.png", "");
++        writeFile(hdDir / id / "hd.json", "{\"version\": 1, \"id\": \"" + id + "\", \"eintraege\": [" + entry + "]}");
++    }
++    BOOST_TEST_REQUIRE(hdAssets::loadPackages(hdDir.string(), "first"));
++    hdAssets::setShown(true);
++    BOOST_TEST_REQUIRE(hdAssets::getNumResolved() == 1u);
++
++    BOOST_TEST_REQUIRE(choice::select(findEntry("objects"), settings));
++    choice::sync(settings);
++    const glArchivItem_Bitmap* const shownBmp = LOADER.getMapImage(mapIndex);
++    BOOST_TEST(shownBmp != originalBmp);
++
++    BOOST_TEST_REQUIRE(choice::selectHdPackage("second"));
++    BOOST_TEST(hdAssets::getActivePackage()->id == "second");
++    // The layer found its graphic, the pack is shown as before, and the main switch waits for the way back
++    BOOST_TEST(hdAssets::getNumResolved() == 1u);
++    BOOST_TEST(LOADER.getMapImage(mapIndex) == shownBmp);
++    BOOST_TEST(!hdAssets::isShown());
++
++    BOOST_TEST_REQUIRE(choice::select(choice::Entry{}, settings));
++    choice::sync(settings);
++    BOOST_TEST(LOADER.getMapImage(mapIndex) == originalBmp);
++    BOOST_TEST(hdAssets::isShown());
++}
++
+ BOOST_AUTO_TEST_CASE(MenuListsThePacksAndSavesTheChoice)
+ {
+     GraphicsModSettings& saved = SETTINGS.getGraphicsMod();
