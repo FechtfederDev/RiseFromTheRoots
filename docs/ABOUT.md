@@ -52,12 +52,12 @@ The in-game map is now computed from the new textures, which gives it a much hig
 **Economy view**  
 The economy view quickly shows you where things are stuck in your realm. You can see at a glance how busy your roads and workplaces are. Highlight single workplaces or whole production chains, follow the flow of goods and find bottlenecks. You can see what your workplaces need, and it is easier to adjust the distribution of goods and the transport order. Optional.
 
-[Video: the economy view](https://youtu.be/DfltyVzMYcM)
+[![Watch the video: the economy view](images/video-economy.jpg)](https://youtu.be/DfltyVzMYcM)
 
 **Military view**  
 The military view shows you at a glance how your military buildings are manned. You can spot weaknesses in your defence, see which buildings threaten you and plan attacks. You also control the coin supply and the behaviour of your soldiers directly from here. Optional.
 
-[Video: the military view](https://youtu.be/XjWnfXRZQxs)
+[![Watch the video: the military view](images/video-military.jpg)](https://youtu.be/XjWnfXRZQxs)
 
 **Mailbox**  
 New messages pop up as a notification for a few seconds. The reworked mailbox sorts messages by category. Optional.
@@ -67,7 +67,7 @@ New messages pop up as a notification for a few seconds. The reworked mailbox so
 **More satisfying victories**  
 After a victory, the game shows you the whole match on the map as a 30-second time lapse, so you can watch your borders gradually take over the entire map. There are more detailed game statistics, too. Optional.
 
-[Video: the time lapse after a victory](https://youtu.be/-3lMy2uaPsY)
+[![Watch the video: the time lapse after a victory](images/video-victory.jpg)](https://youtu.be/-3lMy2uaPsY)
 
 ![Statistics](images/statistics.jpg)
 
