@@ -76,6 +76,8 @@ Until now the Babylonians had no soldiers of their own and used the Roman models
 ### Asset Converter
 You don't like a building? With the Asset Converter you can recompute individual buildings yourself, adjust the description the model works from, compare up to six variants with the original and swap the best one into your game. If one turned out particularly well, you can share its recipe entry, a plain text file without any image: see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
+![Asset Converter: original, current version and new variant of the Babylonian iron smelter](images/asset-converter.jpg)
+
 ## Development
 
 ### Developed with agents
@@ -115,4 +117,4 @@ Besides these plans, I will try to update RfR within a few days whenever a new R
 
 ---
 
-*Images labelled "Original" or "Return to the Roots" show graphics from The Settlers II for comparison. The rights to The Settlers II and its graphics belong to Ubisoft. Rise from the Roots is a non-commercial fan project and is not affiliated with Ubisoft.*
+*Images labelled "Original" or "Return to the Roots" show graphics from The Settlers II for comparison. The Babylonian buildings are artwork of Return to the Roots (GPL-2.0-or-later). The rights to The Settlers II and its graphics belong to Ubisoft. Rise from the Roots is a non-commercial fan project and is not affiliated with Ubisoft.*
