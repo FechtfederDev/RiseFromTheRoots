@@ -1,3 +1,5 @@
+![Rise from the Roots, an HD mod for Return to the Roots](docs/images/logo.png)
+
 # Rise from the Roots
 
 *Rise from the Roots* is a graphics remaster for [Return to the Roots](https://github.com/Return-To-The-Roots/s25client),
